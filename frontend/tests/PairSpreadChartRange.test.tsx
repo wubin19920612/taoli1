@@ -101,4 +101,187 @@ describe("价差图拖选", () => {
     expect(chart.querySelector(".pair-chart-range-selection")).toBeNull();
     expect(onRangeClear).toHaveBeenCalledTimes(2);
   });
+
+  it("原版三区模式渲染溢价指数区、实时费率区、溢价差虚线，切换按钮可用且保留左键拖选回测", () => {
+    const onRangeSelect = vi.fn();
+    const onRangeClear = vi.fn();
+    const onTogglePremium = vi.fn();
+    const base = chartFixture(false);
+    const result: PairSpreadQueryResult = {
+      ...base,
+      funding_history: [
+        {
+          exchange: base.leg1.exchange,
+          dex: base.leg1.dex,
+          symbol: base.leg1.symbol,
+          funding_time: "2026-11-01T00:00:00.000Z",
+          funding_rate_pct: -0.2
+        },
+        {
+          exchange: base.leg2.exchange,
+          dex: base.leg2.dex,
+          symbol: base.leg2.symbol,
+          funding_time: "2026-11-01T00:00:00.000Z",
+          funding_rate_pct: -0.04
+        }
+      ],
+      realtime_funding: [
+        {
+          bucket_at: "2026-11-01T00:05:00.000Z",
+          left_rate_pct: -0.16,
+          right_rate_pct: -0.05,
+          net_rate_pct: 0.11
+        }
+      ]
+    };
+    const premiumPoints = (values: number[]) =>
+      values.map((premium_pct, idx) => ({
+        bucket_at: new Date(Date.parse("2026-11-01T00:00:00Z") + [0, 1, 2, 9, 10][idx] * 60_000).toISOString(),
+        mark_price: 100 * (1 + premium_pct / 100),
+        index_price: 100,
+        premium_pct,
+        source: "test_premium"
+      }));
+    const premiumCompare = {
+      pairKey: `${base.leg1.exchange}:future:${base.leg1.symbol}|${base.leg2.exchange}:future:${base.leg2.symbol}`,
+      left: {
+        exchange: base.leg1.exchange, market_type: "future", symbol: base.leg1.symbol, hours: 1, interval_minutes: 1, interval_seconds: 60,
+        observed_at: base.observed_at, point_count: 5, first_seen_at: base.first_seen_at, last_seen_at: base.last_seen_at,
+        premium_pct: { min: -0.4, max: -0.2, mean: -0.3, current: -0.3 }, current: null,
+        points: premiumPoints([-0.4, -0.35, -0.3, -0.25, -0.2]), warnings: []
+      },
+      right: {
+        exchange: base.leg2.exchange, market_type: "future", symbol: base.leg2.symbol, hours: 1, interval_minutes: 1, interval_seconds: 60,
+        observed_at: base.observed_at, point_count: 5, first_seen_at: base.first_seen_at, last_seen_at: base.last_seen_at,
+        premium_pct: { min: 0.1, max: 0.3, mean: 0.2, current: 0.2 }, current: null,
+        points: premiumPoints([0.1, 0.15, 0.2, 0.25, 0.3]), warnings: []
+      },
+      warnings: []
+    };
+
+    render(
+      <PairSpreadChart
+        result={result}
+        onRangeSelect={onRangeSelect}
+        onRangeClear={onRangeClear}
+        premiumEnabled
+        premiumLoading={false}
+        premiumSupported
+        premiumCompare={premiumCompare}
+        onTogglePremium={onTogglePremium}
+        fundingRecordSamples={[]}
+        fundingRecordWatched={false}
+      />
+    );
+
+    const chart = screen.getByRole("img", { name: "均值价差率曲线" });
+    expect(chart.getAttribute("data-v1-panes")).toBe("3pane");
+    expect(screen.getByTestId("pair-v1-premium-pane")).toBeTruthy();
+    expect(screen.getByTestId("pair-v1-funding-pane")).toBeTruthy();
+    expect(chart.querySelector(".pair-v1-premium-diff-line")).toBeTruthy();
+    expect(screen.getByTestId("pair-v1-readout")).toBeTruthy();
+
+    // 切换溢价差虚线
+    fireEvent.click(screen.getByRole("button", { name: "溢价差虚线" }));
+    expect(chart.querySelector(".pair-v1-premium-diff-line")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "溢价差虚线" }));
+    expect(chart.querySelector(".pair-v1-premium-diff-line")).toBeTruthy();
+
+    // 切换拆看两腿费率
+    fireEvent.click(screen.getByRole("button", { name: "拆看两腿费率" }));
+    expect(chart.querySelectorAll(".pair-v1-funding-leg-line")).toHaveLength(2);
+    fireEvent.click(screen.getByRole("button", { name: "拆看两腿费率" }));
+    expect(chart.querySelectorAll(".pair-v1-funding-leg-line")).toHaveLength(0);
+
+    // 点击溢价指数按钮触发外部回调
+    fireEvent.click(screen.getByRole("button", { name: "溢价指数" }));
+    expect(onTogglePremium).toHaveBeenCalledTimes(1);
+
+    // 悬停后读数条切换为悬停状态并显示三项指标
+    vi.spyOn(chart, "getBoundingClientRect").mockReturnValue({
+      bottom: 320, height: 300, left: 35, right: 625, top: 20, width: 590,
+      x: 35, y: 20, toJSON: () => ({})
+    });
+    const target = chart.querySelector(".pair-chart-hover-target")!;
+    const clientX = (fraction: number) => 35 + (56 + (1180 - 56 - 28) * fraction) / 2;
+    fireEvent.mouseMove(target, { clientX: clientX(0.5) });
+    expect(screen.getByTestId("pair-v1-readout").getAttribute("role")).toBe("status");
+    expect(screen.getByTestId("pair-v1-readout").textContent).toContain("溢价差");
+    expect(screen.getByTestId("pair-v1-readout").textContent).toContain("实时净费率");
+
+    // 三区模式下仍支持左键拖选区间回测
+    fireEvent.mouseDown(target, { button: 0, clientX: clientX(0.2) });
+    fireEvent.mouseMove(window, { buttons: 1, clientX: clientX(0.8) });
+    fireEvent.mouseUp(window, { button: 0, clientX: clientX(0.8) });
+    expect(onRangeSelect).toHaveBeenCalledTimes(1);
+    expect(onRangeSelect).toHaveBeenCalledWith(
+      Date.parse("2026-11-01T00:02:00Z"),
+      Date.parse("2026-11-01T00:08:00Z")
+    );
+    // 净费率区合并为常数 <path>（正段填充+描边），不按段膨胀 DOM 节点
+    expect(chart.querySelectorAll(".pair-v1-net-funding-pos-fill")).toHaveLength(1);
+    expect(chart.querySelectorAll(".pair-v1-net-funding-pos-line")).toHaveLength(1);
+  });
+
+  it("原版三区模式兼容无Z UTC时间串、非整分首点保留首分钟溢价桶，以及仅有current晚于末桶实时费率", () => {
+    const base = chartFixture(false);
+    // 无 Z 时间串 + :05 非整分起点
+    const naivePoints = [5, 65, 125].map((sec) => ({
+      bucket_at: new Date(Date.parse("2026-11-01T00:00:00Z") + sec * 1000).toISOString().replace("Z", ""),
+      leg1_close: 100,
+      leg2_close: 101,
+      spread_abs: 1,
+      spread_pct: 1
+    }));
+    const result: PairSpreadQueryResult = {
+      ...base,
+      points: naivePoints,
+      first_seen_at: naivePoints[0].bucket_at,
+      last_seen_at: naivePoints[2].bucket_at,
+      observed_at: "2026-11-01T00:03:00",
+      funding_history: [],
+      realtime_funding: [],
+      current: {
+        observed_at: "2026-11-01T00:03:00",
+        leg1: { price: 100, funding_rate_pct: -0.05, funding_interval_hours: 1 },
+        leg2: { price: 101, funding_rate_pct: 0.02, funding_interval_hours: 1 },
+        spread_abs: 1,
+        spread_pct: 1
+      } as unknown as PairSpreadQueryResult["current"]
+    };
+    const premiumCompare = {
+      pairKey: `${base.leg1.exchange}:future:${base.leg1.symbol}|${base.leg2.exchange}:future:${base.leg2.symbol}`,
+      left: {
+        exchange: base.leg1.exchange, market_type: "future", symbol: base.leg1.symbol, hours: 1, interval_minutes: 1, interval_seconds: 60,
+        observed_at: result.observed_at, point_count: 1, first_seen_at: "2026-11-01T00:00:00", last_seen_at: "2026-11-01T00:00:00",
+        premium_pct: { min: -0.3, max: -0.3, mean: -0.3, current: -0.3 }, current: null,
+        // 仅有首分钟 :00 溢价桶（早于首价差点 :05）
+        points: [{ bucket_at: "2026-11-01T00:00:00", mark_price: 99.7, index_price: 100, premium_pct: -0.3, source: "test" }],
+        warnings: []
+      },
+      right: {
+        exchange: base.leg2.exchange, market_type: "future", symbol: base.leg2.symbol, hours: 1, interval_minutes: 1, interval_seconds: 60,
+        observed_at: result.observed_at, point_count: 1, first_seen_at: "2026-11-01T00:00:00", last_seen_at: "2026-11-01T00:00:00",
+        premium_pct: { min: 0.2, max: 0.2, mean: 0.2, current: 0.2 }, current: null,
+        points: [{ bucket_at: "2026-11-01T00:00:00", mark_price: 100.2, index_price: 100, premium_pct: 0.2, source: "test" }],
+        warnings: []
+      },
+      warnings: []
+    };
+
+    render(
+      <PairSpreadChart
+        result={result}
+        premiumEnabled
+        premiumSupported
+        premiumCompare={premiumCompare}
+      />
+    );
+
+    const chart = screen.getByRole("img", { name: "均值价差率曲线" });
+    expect(chart.getAttribute("data-v1-panes")).toBe("3pane");
+    expect(screen.getByTestId("pair-v1-premium-pane")).toBeTruthy();
+    expect(screen.getByTestId("pair-v1-funding-pane")).toBeTruthy();
+    expect(screen.getByTestId("pair-v1-readout").textContent).toContain("实时净费率");
+  });
 });

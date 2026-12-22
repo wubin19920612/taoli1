@@ -1,6 +1,13 @@
 import { PairTemplateCard, type TemplateDexSelection } from "../components/pairTemplate/PairTemplateCard";
 import type { TemplateLines } from "../components/pairTemplate/recommend";
-import { thresholdMetric } from "../components/pairChartV2/data";
+import {
+  chartData, exactAt, fundingSourceLabel, latestAt, MAX_CHART_HOURS, readoutVerdict, thresholdMetric, utcMs, utcSeconds,
+  type ValuePoint
+} from "../components/pairChartV2/data";
+import {
+  hasStoredPremiumComparePreference, readPremiumCompareEnabled, readShowPremiumDiff, readSplitFundingRates,
+  readVersion, writePremiumCompareEnabled, writeShowPremiumDiff, writeSplitFundingRates, writeVersion, type ChartVersion
+} from "../components/pairChartV2/storage";
 import { redirectToLogin } from "../api/auth";
 import {
   DeleteOutlined,
@@ -76,11 +83,6 @@ import { QuoteAgeTag } from "../components/QuoteAgeTag";
 import { PairSummaryCards } from "../components/pairSummary/PairSummaryCards";
 import { RangeBacktestPanel } from "../components/RangeBacktestPanel";
 import { PairChartV2, type PairChartV2Controls } from "../components/pairChartV2/PairChartV2";
-import { MAX_CHART_HOURS } from "../components/pairChartV2/data";
-import {
-  hasStoredPremiumComparePreference, readPremiumCompareEnabled, readVersion,
-  writePremiumCompareEnabled, writeVersion, type ChartVersion
-} from "../components/pairChartV2/storage";
 import type { RangeBacktestRange } from "../api/rangeBacktest";
 import { addFloatingWatchPair } from "../utils/floatingWatch";
 import { buildTimeScale } from "../utils/chartTimeScale";
@@ -2659,26 +2661,323 @@ function PairSpreadDiagnosticCard({
   );
 }
 
-export function PairSpreadChart({ result, onRangeSelect, onRangeClear, templateLines }: {
+type PairSpreadChartOverlayProps = {
+  premiumEnabled?: boolean;
+  premiumLoading?: boolean;
+  premiumSupported?: boolean;
+  premiumCompare?: PairPremiumCompareResult | null;
+  onTogglePremium?: (enabled: boolean) => void;
+  fundingRecordSamples?: PairSpreadRealtimeFundingPoint[];
+  fundingRecordWatched?: boolean;
+};
+
+function finiteMinMax(values: readonly number[], includeZero = false): [number, number] {
+  let minVal = includeZero ? 0 : Infinity;
+  let maxVal = includeZero ? 0 : -Infinity;
+  for (let i = 0; i < values.length; i += 1) {
+    const v = values[i];
+    if (!Number.isFinite(v)) continue;
+    if (v < minVal) minVal = v;
+    if (v > maxVal) maxVal = v;
+  }
+  if (!Number.isFinite(minVal) || !Number.isFinite(maxVal)) return [0, 1];
+  return [minVal, maxVal];
+}
+
+function v1SignedPct(value: number | null | undefined, digits = 4): string {
+  if (typeof value !== "number" || !Number.isFinite(value)) return "—";
+  return `${value >= 0 ? "+" : ""}${value.toFixed(digits)}%`;
+}
+
+function v1PremiumLabel(value: number | null | undefined, isSpot: boolean): string {
+  if (isSpot) return "0.00% (现货)";
+  if (typeof value !== "number" || !Number.isFinite(value)) return "—";
+  return `${v1SignedPct(value, 2)} (${value > 0 ? "溢价" : value < 0 ? "贴水" : "平水"})`;
+}
+
+function clippedStepSegments(
+  rows: readonly ValuePoint[],
+  startSec: number,
+  endSec: number
+): Array<{ startSec: number; endSec: number; value: number }> {
+  if (!rows.length || endSec < startSec) return [];
+  const anchors: ValuePoint[] = [];
+  const before = latestAt(rows, startSec);
+  if (before && before.time < startSec) {
+    anchors.push({ time: startSec as ValuePoint["time"], value: before.value });
+  }
+  for (const row of rows) {
+    if (row.time >= startSec && row.time <= endSec) {
+      anchors.push(row);
+    }
+  }
+  // 当短窗口无历史结算、仅有观察时间略晚于末桶的 current 实时费率点时，钳制延伸到当前窗口避免费率区消失
+  if (!anchors.length) {
+    const trailing = rows[rows.length - 1];
+    if (trailing && trailing.time >= startSec) {
+      anchors.push({ time: startSec as ValuePoint["time"], value: trailing.value });
+    }
+  }
+  if (!anchors.length) return [];
+  const segments: Array<{ startSec: number; endSec: number; value: number }> = [];
+  for (let i = 0; i < anchors.length; i += 1) {
+    const cur = anchors[i];
+    const nextSec = i + 1 < anchors.length ? anchors[i + 1].time : endSec;
+    if (nextSec >= cur.time) {
+      segments.push({ startSec: cur.time, endSec: nextSec, value: cur.value });
+    }
+  }
+  return segments;
+}
+
+export function PairSpreadChart({
+  result,
+  onRangeSelect,
+  onRangeClear,
+  templateLines,
+  premiumEnabled = false,
+  premiumLoading = false,
+  premiumSupported = false,
+  premiumCompare = null,
+  onTogglePremium,
+  fundingRecordSamples,
+  fundingRecordWatched = false
+}: PairSpreadChartOverlayProps & {
   templateLines?: TemplateLines | null;
   result: PairSpreadQueryResult | null;
   onRangeSelect?: (start: number, end: number) => void;
   onRangeClear?: () => void;
 }) {
   const [hoveredIndex, setHoveredIndex] = useState<number | null>(null);
+  const [splitRates, setSplitRates] = useState(readSplitFundingRates);
+  const [showPremiumDiff, setShowPremiumDiff] = useState(readShowPremiumDiff);
   const svgRef = useRef<SVGSVGElement>(null);
   const dragRef = useRef<number | null>(null);
   const [dragRange, setDragRange] = useState<{ start: number; end: number } | null>(null);
   const [selectedRange, setSelectedRange] = useState<{ start: number; end: number } | null>(null);
   const ratioMode = pairUsesRatio(result);
   const metric = ratioMode ? formatPriceRatio : signedPct;
-  const points = useMemo(() => ratioChartPoints(pairDisplayPoints(result), ratioMode), [result, ratioMode]);
+  const displayPoints = useMemo(() => pairDisplayPoints(result), [result]);
+  const points = useMemo(() => ratioChartPoints(displayPoints, ratioMode), [displayPoints, ratioMode]);
+  const syncData = useMemo(
+    () => chartData(result, displayPoints, { premiumCompare: premiumEnabled ? premiumCompare : null, fundingRecordSamples }),
+    [result, displayPoints, premiumEnabled, premiumCompare, fundingRecordSamples]
+  );
   const width = 1180;
-  const height = 330;
-  const padding = { top: 24, right: 28, bottom: 34, left: ratioMode ? 78 : 56 };
+  const paddingLeft = ratioMode ? 78 : 56;
+  const padding = { top: 24, right: 28, bottom: 34, left: paddingLeft };
   const chartWidth = width - padding.left - padding.right;
-  const chartHeight = height - padding.top - padding.bottom;
-  const timeScale = useMemo(() => buildTimeScale(points, chartWidth), [points, chartWidth]);
+  // 统一以 UTC 解析毫秒时间戳，避免无 Z 的 naive 时间串与 syncData.utcSeconds 跨时区错位
+  const pointMs = useMemo(
+    () => points.map((pt) => utcMs(pt.bucket_at) ?? Date.parse(pt.bucket_at)),
+    [points]
+  );
+  const timeScale = useMemo(
+    () => buildTimeScale(
+      points.map((pt, idx) => {
+        const ms = pointMs[idx];
+        return Number.isFinite(ms) ? { bucket_at: new Date(ms).toISOString() } : pt;
+      }),
+      chartWidth
+    ),
+    [points, pointMs, chartWidth]
+  );
+
+  // 将所有与悬停/拖选无关的序列过滤、拐点检测、坐标映射与 SVG 路径缓存到 useMemo，保证 7 天大数据量下 60fps 悬停
+  const layout = useMemo(() => {
+    if (!result || points.length === 0) return null;
+    const startMs = pointMs[0];
+    const endMs = pointMs[pointMs.length - 1];
+    const startSec = Math.floor(startMs / 1000);
+    const endSec = Math.floor(endMs / 1000);
+    const rightEdge = padding.left + chartWidth;
+    const xOfMs = (ms: number) => padding.left + Math.max(0, Math.min(chartWidth, timeScale.xOf(ms)));
+    const xAt = (index: number) => padding.left + timeScale.xOf(pointMs[index]);
+
+    // 溢价起点按桶对齐，避免 5s/10s 非整分首点裁掉首分钟 :00 溢价桶
+    const startPremBucketSec = Math.floor(startSec / syncData.premiumBucketSec) * syncData.premiumBucketSec;
+    const visibleLeftPrem = syncData.leftPremium.filter((pt) => pt.time >= startPremBucketSec && pt.time <= endSec);
+    const visibleRightPrem = syncData.rightPremium.filter((pt) => pt.time >= startPremBucketSec && pt.time <= endSec);
+    const visiblePremDiff = syncData.premiumDiff.filter((pt) => pt.time >= startPremBucketSec && pt.time <= endSec);
+    const showPremiumPane = Boolean(premiumEnabled && !ratioMode && (visibleLeftPrem.length > 0 || visibleRightPrem.length > 0));
+    const showPremDiffLine = Boolean(showPremiumPane && showPremiumDiff && syncData.canOverlayPremiumDiff && visiblePremDiff.length > 0);
+    const netFundingSegments = clippedStepSegments(syncData.netFunding, startSec, endSec);
+    const leftFundingSegments = clippedStepSegments(syncData.leftFunding, startSec, endSec);
+    const rightFundingSegments = clippedStepSegments(syncData.rightFunding, startSec, endSec);
+    const showFundingPane = !ratioMode && (netFundingSegments.length > 0 || leftFundingSegments.length > 0 || rightFundingSegments.length > 0);
+    const multiPane = showPremiumPane || showFundingPane;
+    const v1PaneMode = showPremiumPane && showFundingPane ? "3pane" : showPremiumPane || showFundingPane ? "2pane" : "1pane";
+
+    const paneGap = 16;
+    const chartHeight = showPremiumPane ? 226 : showFundingPane ? 250 : 272;
+    const premTop = padding.top + chartHeight + paneGap;
+    const premHeight = 122;
+    const fundTop = (showPremiumPane ? premTop + premHeight : padding.top + chartHeight) + paneGap;
+    const fundHeight = 112;
+    const bottomPaneBottom = showFundingPane
+      ? fundTop + fundHeight
+      : showPremiumPane
+        ? premTop + premHeight
+        : padding.top + chartHeight;
+    const height = bottomPaneBottom + padding.bottom;
+
+    const values = points.map((point) => point.spread_pct).filter((value) => Number.isFinite(value));
+    const templateValues = templateLines ? Object.entries(templateLines).flatMap(([key, value]) => {
+      const priceVal = thresholdMetric(value, ratioMode);
+      return priceVal === null ? [] : [{ key, value: priceVal }];
+    }) : [];
+    values.push(...templateValues.map((line) => line.value));
+    if (showPremDiffLine) {
+      for (const pt of visiblePremDiff) values.push(pt.value);
+    }
+    const [minValue, maxValue] = finiteMinMax(values);
+    const span = maxValue - minValue || Math.max(Math.abs(maxValue), 1);
+    const min = minValue - span * 0.12;
+    const max = maxValue + span * 0.12;
+    const spreadAxisDigits = span < 4 ? 2 : span < 12 ? 1 : 0;
+    const gapBeforeIndices = new Set(timeScale.gaps.map((gap) => gap.afterIndex));
+    const yAt = (value: number) => padding.top + ((max - value) / (max - min)) * chartHeight;
+    const baselineValue = min <= 0 && max >= 0 ? 0 : minValue > 0 ? min : max;
+    const baselineY = yAt(baselineValue);
+
+    const premValues = [...visibleLeftPrem.map((pt) => pt.value), ...visibleRightPrem.map((pt) => pt.value)];
+    const [premMinRaw, premMaxRaw] = finiteMinMax(premValues, true);
+    const premSpan = premMaxRaw - premMinRaw || 0.4;
+    const premMin = premMinRaw - premSpan * 0.2;
+    const premMax = premMaxRaw + premSpan * 0.24;
+    const yPrem = (value: number) => premTop + 18 + ((premMax - value) / (premMax - premMin)) * (premHeight - 24);
+    const premAxisDigits = premSpan < 2 ? 2 : 1;
+
+    const fundValues = splitRates
+      ? [...leftFundingSegments.map((seg) => seg.value), ...rightFundingSegments.map((seg) => seg.value)]
+      : netFundingSegments.map((seg) => seg.value);
+    const [fundMinRaw, fundMaxRaw] = finiteMinMax(fundValues, true);
+    const fundSpan = fundMaxRaw - fundMinRaw || 0.04;
+    const fundMin = fundMinRaw - fundSpan * 0.2;
+    const fundMax = fundMaxRaw + fundSpan * 0.24;
+    const yFund = (value: number) => fundTop + 18 + ((fundMax - value) / (fundMax - fundMin)) * (fundHeight - 24);
+    const yFundZero = yFund(0);
+    const fundAxisDigits = fundSpan < 0.2 ? 3 : 2;
+
+    const polylineFromValuePoints = (rows: readonly ValuePoint[], yMapper: (v: number) => number) =>
+      rows
+        .map((pt, idx) => `${idx === 0 ? "M" : "L"} ${xOfMs(pt.time * 1000).toFixed(2)} ${yMapper(pt.value).toFixed(2)}`)
+        .join(" ");
+
+    const stepPathFromSegments = (
+      segments: ReadonlyArray<{ startSec: number; endSec: number; value: number }>,
+      yMapper: (v: number) => number
+    ) =>
+      segments
+        .map((seg, idx) => {
+          const rawX1 = xOfMs(seg.startSec * 1000);
+          const rawX2 = xOfMs(seg.endSec * 1000);
+          const x1 = Math.min(rawX1, rightEdge - 1.5);
+          const x2 = Math.min(rightEdge, Math.max(x1 + 1.5, rawX2));
+          const y = yMapper(seg.value).toFixed(2);
+          return idx === 0
+            ? `M ${x1.toFixed(2)} ${y} L ${x2.toFixed(2)} ${y}`
+            : `L ${x1.toFixed(2)} ${y} L ${x2.toFixed(2)} ${y}`;
+        })
+        .join(" ");
+
+    // 将任意数量净费率段合并为 4 条常数 SVG <path>（正/负填充 + 正/负顶边），避免 7 天分钟记录膨胀数万 DOM 节点
+    const posFillParts: string[] = [];
+    const posStrokeParts: string[] = [];
+    const negFillParts: string[] = [];
+    const negStrokeParts: string[] = [];
+    if (showFundingPane && !splitRates) {
+      const zeroStr = yFundZero.toFixed(2);
+      for (const seg of netFundingSegments) {
+        const rawX1 = xOfMs(seg.startSec * 1000);
+        const rawX2 = xOfMs(seg.endSec * 1000);
+        const x1 = Math.min(rawX1, rightEdge - 1.5);
+        const x2 = Math.min(rightEdge, Math.max(x1 + 1.5, rawX2));
+        const x1s = x1.toFixed(2);
+        const x2s = x2.toFixed(2);
+        const ys = yFund(seg.value).toFixed(2);
+        const rectPath = `M ${x1s} ${zeroStr} L ${x1s} ${ys} L ${x2s} ${ys} L ${x2s} ${zeroStr} Z`;
+        const strokePath = `M ${x1s} ${ys} L ${x2s} ${ys}`;
+        if (seg.value >= 0) {
+          posFillParts.push(rectPath);
+          posStrokeParts.push(strokePath);
+        } else {
+          negFillParts.push(rectPath);
+          negStrokeParts.push(strokePath);
+        }
+      }
+    }
+
+    const spanHours = chartSpanHours(points);
+    const hourlyTicks = spanHours > 12 && spanHours <= 26;
+    const ticks = chartTicks(points, hourlyTicks ? 25 : spanHours <= 12 ? 13 : spanHours >= 168 ? 7 : 6);
+    const turningPoints = chartTurningPoints(points);
+
+    return {
+      visibleLeftPrem,
+      visibleRightPrem,
+      visiblePremDiff,
+      showPremiumPane,
+      showPremDiffLine,
+      leftFundingSegments,
+      rightFundingSegments,
+      showFundingPane,
+      multiPane,
+      v1PaneMode,
+      chartHeight,
+      premTop,
+      premHeight,
+      fundTop,
+      fundHeight,
+      bottomPaneBottom,
+      height,
+      templateValues,
+      min,
+      max,
+      spreadAxisDigits,
+      premMin,
+      premMax,
+      premAxisDigits,
+      fundMin,
+      fundMax,
+      fundAxisDigits,
+      xOfMs,
+      xAt,
+      yAt,
+      yPrem,
+      yFund,
+      spreadAreaD: spreadAreaPath(points, xAt, yAt, baselineY, gapBeforeIndices),
+      spreadLineD: spreadLinePath(points, xAt, yAt, gapBeforeIndices),
+      premDiffD: visiblePremDiff.length > 1 ? polylineFromValuePoints(visiblePremDiff, yAt) : "",
+      leftPremD: visibleLeftPrem.length > 1 ? polylineFromValuePoints(visibleLeftPrem, yPrem) : "",
+      rightPremD: visibleRightPrem.length > 1 ? polylineFromValuePoints(visibleRightPrem, yPrem) : "",
+      leftFundD: leftFundingSegments.length > 0 ? stepPathFromSegments(leftFundingSegments, yFund) : "",
+      rightFundD: rightFundingSegments.length > 0 ? stepPathFromSegments(rightFundingSegments, yFund) : "",
+      netPosFillD: posFillParts.join(" "),
+      netPosStrokeD: posStrokeParts.join(" "),
+      netNegFillD: negFillParts.join(" "),
+      netNegStrokeD: negStrokeParts.join(" "),
+      spanHours,
+      hourlyTicks,
+      ticks,
+      turningPoints
+    };
+  }, [
+    result,
+    points,
+    pointMs,
+    syncData,
+    timeScale,
+    ratioMode,
+    premiumEnabled,
+    showPremiumDiff,
+    splitRates,
+    templateLines,
+    padding.left,
+    padding.top,
+    padding.bottom,
+    chartWidth
+  ]);
 
   const plotXOf = useCallback((clientX: number) => {
     const bounds = svgRef.current?.getBoundingClientRect();
@@ -2727,35 +3026,90 @@ export function PairSpreadChart({ result, onRangeSelect, onRangeClear, templateL
     };
   }, [plotXOf, timeScale, onRangeSelect, clearRange]);
 
-  if (!result || points.length === 0) {
+  if (!result || points.length === 0 || !layout) {
     return <div className="pair-chart-empty">暂无查询结果</div>;
   }
 
-  const values = points.map((point) => point.spread_pct).filter((value) => Number.isFinite(value));
-  const templateValues = templateLines ? Object.entries(templateLines).flatMap(([key, value]) => {
-    const price = thresholdMetric(value, ratioMode);
-    return price === null ? [] : [{ key, value: price }];
-  }) : [];
-  values.push(...templateValues.map((line) => line.value));
-  const minValue = Math.min(...values);
-  const maxValue = Math.max(...values);
-  const span = maxValue - minValue || Math.max(Math.abs(maxValue), 1);
-  const min = minValue - span * 0.12;
-  const max = maxValue + span * 0.12;
-  const gapBeforeIndices = new Set(timeScale.gaps.map((gap) => gap.afterIndex));
-  const xAt = (index: number) => padding.left + timeScale.xOf(Date.parse(points[index].bucket_at));
-  const yAt = (value: number) => padding.top + ((max - value) / (max - min)) * chartHeight;
-  const baselineValue = min <= 0 && max >= 0 ? 0 : minValue > 0 ? min : max;
-  const baselineY = yAt(baselineValue);
-  const spanHours = chartSpanHours(points);
-  const hourlyTicks = spanHours > 12 && spanHours <= 26;
-  const ticks = chartTicks(points, hourlyTicks ? 25 : spanHours <= 12 ? 13 : spanHours >= 168 ? 7 : 6);
-  const turningPoints = chartTurningPoints(points);
+  const {
+    visibleLeftPrem,
+    visibleRightPrem,
+    visiblePremDiff,
+    showPremiumPane,
+    showPremDiffLine,
+    leftFundingSegments,
+    rightFundingSegments,
+    showFundingPane,
+    multiPane,
+    v1PaneMode,
+    chartHeight,
+    premTop,
+    premHeight,
+    fundTop,
+    fundHeight,
+    bottomPaneBottom,
+    height,
+    templateValues,
+    min,
+    max,
+    spreadAxisDigits,
+    premMin,
+    premMax,
+    premAxisDigits,
+    fundMin,
+    fundMax,
+    fundAxisDigits,
+    xOfMs,
+    xAt,
+    yAt,
+    yPrem,
+    yFund,
+    spreadAreaD,
+    spreadLineD,
+    premDiffD,
+    leftPremD,
+    rightPremD,
+    leftFundD,
+    rightFundD,
+    netPosFillD,
+    netPosStrokeD,
+    netNegFillD,
+    netNegStrokeD,
+    spanHours,
+    hourlyTicks,
+    ticks,
+    turningPoints
+  } = layout;
+
   const latestPoint = points[points.length - 1];
   const latestTone = ratioMode ? "neutral" : fundingRateTone(latestPoint.spread_pct);
   const hoveredPoint = hoveredIndex === null ? null : points[hoveredIndex] ?? null;
   const hoveredX = hoveredPoint && hoveredIndex !== null ? xAt(hoveredIndex) : null;
   const hoveredY = hoveredPoint ? yAt(hoveredPoint.spread_pct) : null;
+
+  const activePoint = hoveredPoint ?? latestPoint;
+  const activeSec = utcSeconds(activePoint.bucket_at);
+  const activeBucketSec = activeSec === null ? null : Math.floor(activeSec / syncData.premiumBucketSec) * syncData.premiumBucketSec;
+  const activeLeftPrem = activeBucketSec === null ? undefined : exactAt(syncData.leftPremium, activeBucketSec);
+  const activeRightPrem = activeBucketSec === null ? undefined : exactAt(syncData.rightPremium, activeBucketSec);
+  const activePremDiff = activeBucketSec === null ? undefined : exactAt(syncData.premiumDiff, activeBucketSec);
+  const activeNetFunding = activeSec === null
+    ? undefined
+    : (hoveredPoint === null
+      ? (syncData.netFunding[syncData.netFunding.length - 1] ?? latestAt(syncData.netFunding, activeSec))
+      : latestAt(syncData.netFunding, activeSec));
+  const activeResidual =
+    !ratioMode && activePremDiff && activePremDiff.exactIndexDiffPct === null
+      ? activePoint.spread_pct - activePremDiff.value
+      : null;
+  const activeDivergence = activePremDiff?.exactIndexDiffPct ?? activeResidual;
+  const activeVerdict = readoutVerdict(
+    ratioMode,
+    activePoint.spread_pct,
+    activePremDiff?.value,
+    activeDivergence,
+    activeNetFunding?.value
+  );
+
   const tooltipWidth = 184;
   const tooltipHeight = 88;
   const tooltipX =
@@ -2782,19 +3136,116 @@ export function PairSpreadChart({ result, onRangeSelect, onRangeClear, templateL
   } : null);
 
   return (
-    <div className="pair-chart-card">
+    <div className="pair-chart-card" data-v1-panes={v1PaneMode}>
       <div className="pair-chart-head">
         <Typography.Title level={5}>{ratioMode ? "价格比值曲线（左 ÷ 右）" : "价差曲线"}</Typography.Title>
         <div className="pair-chart-head-meta">
           <Tag color={latestTone === "positive" ? "red" : latestTone === "negative" ? "green" : undefined}>
             最新 {metric(latestPoint.spread_pct)}
           </Tag>
+          {onTogglePremium && !ratioMode ? (
+            <Button
+              size="small"
+              type={premiumEnabled ? "primary" : "default"}
+              ghost={premiumEnabled}
+              loading={premiumLoading}
+              disabled={!premiumSupported && !premiumEnabled}
+              aria-pressed={premiumEnabled}
+              onClick={() => onTogglePremium(!premiumEnabled)}
+            >
+              溢价指数
+            </Button>
+          ) : null}
+          {showPremiumPane && syncData.canOverlayPremiumDiff && visiblePremDiff.length > 0 ? (
+            <Button
+              size="small"
+              type="text"
+              aria-pressed={showPremiumDiff}
+              style={{ color: "#8B5CF6", opacity: showPremiumDiff ? 1 : 0.4 }}
+              onClick={() => {
+                setShowPremiumDiff((prev) => {
+                  const next = !prev;
+                  writeShowPremiumDiff(next);
+                  return next;
+                });
+              }}
+            >
+              溢价差虚线
+            </Button>
+          ) : null}
+          {showFundingPane ? (
+            <Button
+              size="small"
+              type={splitRates ? "primary" : "default"}
+              ghost={splitRates}
+              aria-pressed={splitRates}
+              onClick={() => {
+                setSplitRates((prev) => {
+                  const next = !prev;
+                  writeSplitFundingRates(next);
+                  return next;
+                });
+              }}
+            >
+              拆看两腿费率
+            </Button>
+          ) : null}
           <Typography.Text type="secondary">{fullTime(latestPoint.bucket_at)}</Typography.Text>
           <Button size="small" aria-label="清除" disabled={!selection} onClick={clearRange}>清除</Button>
         </div>
       </div>
       <Typography.Text type="secondary">按住鼠标左键拖选区间，松开后估算；按 Esc 或点“清除”取消选区。</Typography.Text>
-      <svg ref={svgRef} className="pair-spread-chart" role="img" aria-label={ratioMode ? "价格比值曲线" : "均值价差率曲线"} viewBox={`0 0 ${width} ${height}`}>
+      {multiPane ? (
+        <div
+          className={`pair-v2-readout${hoveredPoint ? " pair-v2-readout-hover" : ""}`}
+          data-testid="pair-v1-readout"
+          role={hoveredPoint ? "status" : undefined}
+          style={{ marginTop: 6 }}
+        >
+          <div className="pair-v2-readout-items">
+            <strong>{hoveredPoint ? fullTime(activePoint.bucket_at) : `最新 ${fullTime(activePoint.bucket_at)}`}</strong>
+            <span>{ratioMode ? "价格比值" : "价差"}：<strong style={{ color: "#2f80ed" }}>{metric(activePoint.spread_pct)}</strong></span>
+            {showPremiumPane && activePremDiff ? (
+              <span>
+                溢价差（右−左）：<strong style={{ color: "#8B5CF6" }}>{v1SignedPct(activePremDiff.value, 2)}</strong>
+                {activePremDiff.exactIndexDiffPct !== null ? (
+                  <>
+                    {" · "}参考指数差：
+                    <span className={Math.abs(activePremDiff.exactIndexDiffPct) >= 0.5 ? "pair-v2-tooltip-warn" : undefined}>
+                      {v1SignedPct(activePremDiff.exactIndexDiffPct, 2)}
+                    </span>
+                  </>
+                ) : activeResidual !== null ? (
+                  <>
+                    {" · "}基差残差（约值）：
+                    <span className={Math.abs(activeResidual) >= 0.5 ? "pair-v2-tooltip-warn" : undefined}>
+                      {v1SignedPct(activeResidual, 2)}
+                    </span>
+                  </>
+                ) : null}
+              </span>
+            ) : null}
+            {showPremiumPane && (activeLeftPrem || activeRightPrem || activePremDiff) ? (
+              <span>
+                买腿(左)溢价：{v1PremiumLabel(activeLeftPrem?.value, syncData.leftIsSpot)} · 卖腿(右)溢价：{v1PremiumLabel(activeRightPrem?.value, syncData.rightIsSpot)}
+              </span>
+            ) : null}
+            {activeNetFunding ? (
+              <span>
+                实时净费率：
+                <span className={activeNetFunding.value >= 0 ? "pair-v2-tooltip-pos" : "pair-v2-tooltip-neg"}>
+                  {v1SignedPct(activeNetFunding.value, 4)}{syncData.netFundingUnit === "%/h" ? "/h" : ""}（{activeNetFunding.value >= 0 ? "收息" : "付息"}）
+                </span>
+                {" · "}{fundingSourceLabel(activeNetFunding.source)}
+                {syncData.mixedFundingIntervals ? ` · 异周期(${syncData.leftIntervalHours}h/${syncData.rightIntervalHours}h)` : ""}
+              </span>
+            ) : null}
+            <span>左价：{price(activePoint.leg1_close)} · 右价：{price(activePoint.leg2_close)}</span>
+          </div>
+          {activeVerdict ? <span className={`pair-v2-verdict pair-v2-verdict-${activeVerdict.tone}`}>{activeVerdict.text}</span> : null}
+        </div>
+      ) : null}
+      <svg ref={svgRef} className="pair-spread-chart" data-v1-panes={v1PaneMode} role="img" aria-label={ratioMode ? "价格比值曲线" : "均值价差率曲线"} viewBox={`0 0 ${width} ${height}`}>
         <defs>
           <linearGradient id="pairSpreadFill" x1="0" x2="0" y1="0" y2="1">
             <stop offset="0%" stopColor="#2f80ed" stopOpacity="0.18" />
@@ -2802,6 +3253,12 @@ export function PairSpreadChart({ result, onRangeSelect, onRangeClear, templateL
           </linearGradient>
         </defs>
         <rect className="pair-chart-plot-bg" x={padding.left} y={padding.top} width={chartWidth} height={chartHeight} rx="4" />
+        {showPremiumPane ? (
+          <rect className="pair-chart-plot-bg" x={padding.left} y={premTop} width={chartWidth} height={premHeight} rx="4" />
+        ) : null}
+        {showFundingPane ? (
+          <rect className="pair-chart-plot-bg" x={padding.left} y={fundTop} width={chartWidth} height={fundHeight} rx="4" />
+        ) : null}
         {timeScale.gaps.map((gap) => (
           <rect
             key={gap.afterIndex}
@@ -2809,7 +3266,7 @@ export function PairSpreadChart({ result, onRangeSelect, onRangeClear, templateL
             x={padding.left + timeScale.xOf(gap.startMs)}
             y={padding.top}
             width={timeScale.xOf(gap.endMs) - timeScale.xOf(gap.startMs)}
-            height={chartHeight}
+            height={bottomPaneBottom - padding.top}
             fill="#94a3b8"
             fillOpacity="0.12"
             pointerEvents="none"
@@ -2822,7 +3279,7 @@ export function PairSpreadChart({ result, onRangeSelect, onRangeClear, templateL
             <g key={tick}>
               <line className="pair-chart-grid-line" x1={padding.left} y1={y} x2={padding.left + chartWidth} y2={y} />
               <text className="pair-chart-axis-label" x={padding.left - 10} y={y + 4} textAnchor="end">
-                {ratioMode ? formatPriceRatio(value) : `${value.toFixed(0)}%`}
+                {ratioMode ? formatPriceRatio(value) : `${value.toFixed(spreadAxisDigits)}%`}
               </text>
             </g>
           );
@@ -2832,7 +3289,7 @@ export function PairSpreadChart({ result, onRangeSelect, onRangeClear, templateL
           const textAnchor = tickIndex === 0 ? "start" : tickIndex === ticks.length - 1 ? "end" : "middle";
           return (
             <g key={point.bucket_at}>
-              <line className="pair-chart-time-tick" x1={x} y1={padding.top} x2={x} y2={padding.top + chartHeight} />
+              <line className="pair-chart-time-tick" x1={x} y1={padding.top} x2={x} y2={bottomPaneBottom} />
               <text
                 className={`pair-chart-axis-label${hourlyTicks ? " pair-chart-axis-label-hourly" : ""}`}
                 x={x}
@@ -2847,8 +3304,35 @@ export function PairSpreadChart({ result, onRangeSelect, onRangeClear, templateL
         {min <= 0 && max >= 0 ? (
           <line className="pair-chart-zero-line" x1={padding.left} y1={yAt(0)} x2={padding.left + chartWidth} y2={yAt(0)} />
         ) : null}
-        <path className="pair-chart-area" d={spreadAreaPath(points, xAt, yAt, baselineY, gapBeforeIndices)} />
-        <path className="pair-chart-line" d={spreadLinePath(points, xAt, yAt, gapBeforeIndices)} />
+        <path className="pair-chart-area" d={spreadAreaD} />
+        <path className="pair-chart-line" d={spreadLineD} />
+        {showPremDiffLine ? (
+          visiblePremDiff.length === 1 ? (
+            <circle
+              className="pair-v1-premium-diff-line"
+              cx={xOfMs(visiblePremDiff[0].time * 1000)}
+              cy={yAt(visiblePremDiff[0].value)}
+              r="3.5"
+              fill="#8B5CF6"
+              pointerEvents="none"
+            />
+          ) : (
+            <path
+              className="pair-v1-premium-diff-line"
+              d={premDiffD}
+              fill="none"
+              stroke="#8B5CF6"
+              strokeWidth="2.2"
+              strokeDasharray="6 4"
+              pointerEvents="none"
+            />
+          )
+        ) : null}
+        {multiPane ? (
+          <text className="pair-chart-axis-label" x={padding.left + 8} y={padding.top + 14} style={{ fontWeight: 600 }}>
+            {showPremDiffLine ? "① 价差（蓝）vs 溢价差（紫虚）" : ratioMode ? "① 价格比值" : "① 价差"}
+          </text>
+        ) : null}
         {templateValues.map(({ key, value }) => <g key={`template-${key}`} data-testid={`template-line-${key}`}>
           <line x1={padding.left} x2={padding.left + chartWidth} y1={yAt(value)} y2={yAt(value)} stroke={key === "open" ? "#1677ff" : "#d97706"} strokeDasharray="6 4" />
           <text x={padding.left + 8} y={yAt(value) - 5} fill={key === "open" ? "#1677ff" : "#d97706"}>{key === "open" ? "模板开仓线" : "模板平仓线"} {metric(value)}</text>
@@ -2897,12 +3381,97 @@ export function PairSpreadChart({ result, onRangeSelect, onRangeClear, templateL
             </g>
           );
         })}
+
+        {/* 中区：买腿(蓝) / 卖腿(橙) 溢价指数（0% = 现货） */}
+        {showPremiumPane ? (
+          <g className="pair-v1-premium-pane" data-testid="pair-v1-premium-pane" pointerEvents="none">
+            {[premMax, 0, premMin].map((val, idx) => {
+              const y = yPrem(val);
+              return (
+                <g key={`prem-tick-${idx}`}>
+                  <line
+                    className={val === 0 ? "pair-chart-zero-line" : "pair-chart-grid-line"}
+                    x1={padding.left}
+                    y1={y}
+                    x2={padding.left + chartWidth}
+                    y2={y}
+                    strokeDasharray={val === 0 ? "4 3" : undefined}
+                  />
+                  <text className="pair-chart-axis-label" x={padding.left - 10} y={y + 4} textAnchor="end">
+                    {val === 0 ? "0%" : `${val.toFixed(premAxisDigits)}%`}
+                  </text>
+                </g>
+              );
+            })}
+            {visibleLeftPrem.length === 1 ? (
+              <circle cx={xOfMs(visibleLeftPrem[0].time * 1000)} cy={yPrem(visibleLeftPrem[0].value)} r="3.2" fill="#378ADD" />
+            ) : leftPremD ? (
+              <path d={leftPremD} fill="none" stroke="#378ADD" strokeWidth="2" />
+            ) : null}
+            {visibleRightPrem.length === 1 ? (
+              <circle cx={xOfMs(visibleRightPrem[0].time * 1000)} cy={yPrem(visibleRightPrem[0].value)} r="3.2" fill="#D85A30" />
+            ) : rightPremD ? (
+              <path d={rightPremD} fill="none" stroke="#D85A30" strokeWidth="2" />
+            ) : null}
+            <text className="pair-chart-axis-label" x={padding.left + 8} y={premTop + 13} style={{ fontWeight: 600 }}>
+              ② 溢价指数 · 买腿(蓝 {result.leg1.exchange}) / 卖腿(橙 {result.leg2.exchange})（0% = 现货，上方溢价 / 下方贴水）
+            </text>
+          </g>
+        ) : null}
+
+        {/* 下区：红绿实时净费率面积（绿=收息 / 红=付息）或两腿明细 */}
+        {showFundingPane ? (
+          <g className="pair-v1-funding-pane" data-testid="pair-v1-funding-pane" pointerEvents="none">
+            {[fundMax, 0, fundMin].map((val, idx) => {
+              const y = yFund(val);
+              return (
+                <g key={`fund-tick-${idx}`}>
+                  <line
+                    className={val === 0 ? "pair-chart-zero-line" : "pair-chart-grid-line"}
+                    x1={padding.left}
+                    y1={y}
+                    x2={padding.left + chartWidth}
+                    y2={y}
+                    strokeDasharray={val === 0 ? "4 3" : undefined}
+                  />
+                  <text className="pair-chart-axis-label" x={padding.left - 10} y={y + 4} textAnchor="end">
+                    {val === 0 ? "0%" : `${val.toFixed(fundAxisDigits)}%`}
+                  </text>
+                </g>
+              );
+            })}
+            {!splitRates ? (
+              <>
+                {netPosFillD ? <path className="pair-v1-net-funding-pos-fill" d={netPosFillD} fill="#16a34a" fillOpacity="0.22" /> : null}
+                {netPosStrokeD ? <path className="pair-v1-net-funding-pos-line" d={netPosStrokeD} fill="none" stroke="#16a34a" strokeWidth="2.2" strokeLinecap="round" /> : null}
+                {netNegFillD ? <path className="pair-v1-net-funding-neg-fill" d={netNegFillD} fill="#dc2626" fillOpacity="0.22" /> : null}
+                {netNegStrokeD ? <path className="pair-v1-net-funding-neg-line" d={netNegStrokeD} fill="none" stroke="#dc2626" strokeWidth="2.2" strokeLinecap="round" /> : null}
+              </>
+            ) : (
+              <>
+                {leftFundingSegments.length > 0 && leftFundD ? (
+                  <path className="pair-v1-funding-leg-line" d={leftFundD} fill="none" stroke="#378ADD" strokeWidth="2" strokeLinecap="round" />
+                ) : null}
+                {rightFundingSegments.length > 0 && rightFundD ? (
+                  <path className="pair-v1-funding-leg-line" d={rightFundD} fill="none" stroke="#D85A30" strokeWidth="2" strokeLinecap="round" />
+                ) : null}
+              </>
+            )}
+            <text className="pair-chart-axis-label" x={padding.left + 8} y={fundTop + 13} style={{ fontWeight: 600 }}>
+              {showPremiumPane ? "③ " : "② "}
+              {splitRates
+                ? `两腿实时费率 · 左(蓝 ${result.leg1.exchange}) / 右(橙 ${result.leg2.exchange})`
+                : `实时净费率（${syncData.netFundingUnit}）· 绿=拿单收息 / 红=拿单付息${syncData.mixedFundingIntervals ? ` · 异周期(${syncData.leftIntervalHours}h/${syncData.rightIntervalHours}h)已折算` : ""}${fundingRecordWatched ? " · 分钟记录" : ""}`}
+            </text>
+          </g>
+        ) : null}
+
         {selection ? <rect
           className="pair-chart-range-selection"
           x={padding.left + Math.min(selection.start, selection.end)}
           y={padding.top}
           width={Math.abs(selection.end - selection.start)}
-          height={chartHeight}
+          height={bottomPaneBottom - padding.top}
           fill="#2f80ed"
           fillOpacity="0.2"
           pointerEvents="none"
@@ -2912,7 +3481,7 @@ export function PairSpreadChart({ result, onRangeSelect, onRangeClear, templateL
           x={padding.left}
           y={padding.top}
           width={chartWidth}
-          height={chartHeight}
+          height={bottomPaneBottom - padding.top}
           style={{ fill: "transparent", stroke: "none" }}
           onMouseMove={handleChartMouseMove}
           onMouseLeave={() => setHoveredIndex(null)}
@@ -2932,9 +3501,28 @@ export function PairSpreadChart({ result, onRangeSelect, onRangeClear, templateL
               x1={hoveredX}
               y1={padding.top}
               x2={hoveredX}
-              y2={padding.top + chartHeight}
+              y2={bottomPaneBottom}
             />
             <circle className="pair-chart-hover-point" cx={hoveredX} cy={hoveredY} r="5" />
+            {showPremDiffLine && activePremDiff ? (
+              <circle cx={hoveredX} cy={yAt(activePremDiff.value)} r="4" fill="#8B5CF6" stroke="#ffffff" strokeWidth="1.5" />
+            ) : null}
+            {showPremiumPane && activeLeftPrem ? (
+              <circle cx={hoveredX} cy={yPrem(activeLeftPrem.value)} r="3.8" fill="#378ADD" stroke="#ffffff" strokeWidth="1.5" />
+            ) : null}
+            {showPremiumPane && activeRightPrem ? (
+              <circle cx={hoveredX} cy={yPrem(activeRightPrem.value)} r="3.8" fill="#D85A30" stroke="#ffffff" strokeWidth="1.5" />
+            ) : null}
+            {showFundingPane && !splitRates && activeNetFunding ? (
+              <circle
+                cx={hoveredX}
+                cy={yFund(activeNetFunding.value)}
+                r="4"
+                fill={activeNetFunding.value >= 0 ? "#16a34a" : "#dc2626"}
+                stroke="#ffffff"
+                strokeWidth="1.5"
+              />
+            ) : null}
             <rect className="pair-chart-hover-tooltip-bg" x={tooltipX} y={tooltipY} width={tooltipWidth} height={tooltipHeight} rx="4" />
             <text className="pair-chart-hover-tooltip-time" x={tooltipX + 10} y={tooltipY + 18}>
               {time(hoveredPoint.bucket_at)}
@@ -2978,7 +3566,17 @@ export function PairSpreadChart({ result, onRangeSelect, onRangeClear, templateL
   );
 }
 
-function PairSpreadBacktest({ result, v2, templateLines }: { result: PairSpreadQueryResult | null; v2?: PairChartV2Controls; templateLines?: TemplateLines | null }) {
+function PairSpreadBacktest({
+  result,
+  v2,
+  v1Overlay,
+  templateLines
+}: {
+  result: PairSpreadQueryResult | null;
+  v2?: PairChartV2Controls;
+  v1Overlay?: PairSpreadChartOverlayProps;
+  templateLines?: TemplateLines | null;
+}) {
   const [range, setRange] = useState<RangeBacktestRange | null>(null);
   const selectRange = useCallback((start: number, end: number) => {
     setRange({ start_at: new Date(start).toISOString(), end_at: new Date(end).toISOString() });
@@ -2987,7 +3585,7 @@ function PairSpreadBacktest({ result, v2, templateLines }: { result: PairSpreadQ
   return <>
     {v2 ? <PairChartV2 {...v2} templateLines={templateLines} result={result} points={pairDisplayPoints(result)}
       labels={[leftLegLabel(result), rightLegLabel(result)]} onRangeSelect={selectRange} onRangeClear={clearRange} />
-      : <PairSpreadChart result={result} templateLines={templateLines} onRangeSelect={selectRange} onRangeClear={clearRange} />}
+      : <PairSpreadChart {...v1Overlay} result={result} templateLines={templateLines} onRangeSelect={selectRange} onRangeClear={clearRange} />}
     {result && range ? <RangeBacktestPanel leg1={result.leg1} leg2={result.leg2} range={range} defaultDirection="long1_short2" /> : null}
   </>;
 }
@@ -6278,7 +6876,21 @@ export function PairMonitorPage() {
               }
             }
           }} />
-        <PairSpreadBacktest templateLines={templateLines} key={JSON.stringify([chartVersion, result?.leg1, result?.leg2, result?.leg2_multiplier])} result={result}
+        <PairSpreadBacktest
+          templateLines={templateLines}
+          key={JSON.stringify([chartVersion, result?.leg1, result?.leg2, result?.leg2_multiplier])}
+          result={result}
+          v1Overlay={{
+            premiumEnabled: showPremiumCompare,
+            premiumLoading,
+            premiumSupported: Boolean(result && supportsPremiumCompare(result)),
+            premiumCompare: premiumCompare && premiumCompare.pairKey === fundingPairKey ? premiumCompare : null,
+            onTogglePremium: handleTogglePremiumCompare,
+            fundingRecordSamples: fundingRecordOwnerKey === fundingPairKey && Array.isArray(fundingRecordStatus?.samples)
+              ? fundingRecordStatus.samples
+              : undefined,
+            fundingRecordWatched: fundingRecordOwnerKey === fundingPairKey && fundingRecordWatched
+          }}
           v2={chartVersion === "v2" ? {
             loading,
             onSwap: () => void swapPairLegs(),
@@ -6310,7 +6922,7 @@ export function PairMonitorPage() {
           />
           <Typography.Text type="secondary">
             {showPremiumCompare
-              ? chartVersion === "v2" && !ratioMode
+              ? !ratioMode
                 ? "已同轴联动至上方价差图（含溢价差虚线与买/卖腿溢价中区），自动刷新时追加最新点"
                 : "显示左右腿隐含溢价指数，自动刷新时追加最新点"
               : "关闭后只显示价差曲线"}
@@ -6505,7 +7117,7 @@ export function PairMonitorPage() {
           ratioMode={ratioMode}
         />
       ) : null}
-      {showPremiumCompare && (chartVersion === "v1" || ratioMode) ? <PairPremiumCompareChart comparison={premiumCompare} loading={premiumLoading} /> : null}
+      {showPremiumCompare && ratioMode ? <PairPremiumCompareChart comparison={premiumCompare} loading={premiumLoading} /> : null}
 
       <PairDetailTabs items={[
         { key: "funding", label: "资金费率差", children: (

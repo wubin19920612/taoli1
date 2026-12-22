@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { UTCTimestamp } from "lightweight-charts";
 import {
-  chartData, historyRates, indexPrices, inferFundingIntervalHours, latestAt, netSettlements,
+  chartData, exactAt, historyRates, indexPrices, inferFundingIntervalHours, latestAt, netSettlements,
   priceFormatFor, sameUnderlyingSymbol, sortedTimed, spreadTurningPoints, thresholdMetric, utcSeconds
 } from "./data";
 import { binanceBybitFixture, chartFixture, premiumCompareFixture, premiumSideFixture } from "./chartTestUtils";
@@ -253,5 +253,19 @@ describe("v2 chart data", () => {
     for (let i = 1; i < ratioTurns.length; i++) {
       expect(ratioTurns[i].point.time).toBeGreaterThan(ratioTurns[i - 1].point.time);
     }
+  });
+
+  it("finds exact timestamps via binary search without linear scans", () => {
+    const rows = [
+      { time: 100 as UTCTimestamp, value: 1 },
+      { time: 200 as UTCTimestamp, value: 2 },
+      { time: 500 as UTCTimestamp, value: 5 }
+    ];
+    expect(exactAt([], 100)).toBeUndefined();
+    expect(exactAt(rows, 100)?.value).toBe(1);
+    expect(exactAt(rows, 200)?.value).toBe(2);
+    expect(exactAt(rows, 500)?.value).toBe(5);
+    expect(exactAt(rows, 150)).toBeUndefined();
+    expect(exactAt(rows, 600)).toBeUndefined();
   });
 });

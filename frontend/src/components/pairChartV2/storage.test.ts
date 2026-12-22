@@ -33,7 +33,7 @@ describe("v2 chart preferences", () => {
     expect(() => writeVersion("v1")).not.toThrow();
     expect(() => writeThresholds({ open: 1, close: null })).not.toThrow();
     expect(readPremiumCompareEnabled("v2")).toBe(true);
-    expect(readPremiumCompareEnabled("v1")).toBe(false);
+    expect(readPremiumCompareEnabled("v1")).toBe(true);
     expect(hasStoredPremiumComparePreference()).toBe(false);
     expect(readSplitFundingRates()).toBe(false);
     expect(readShowPremiumDiff()).toBe(true);
@@ -48,11 +48,12 @@ describe("v2 chart preferences", () => {
   it("persists premium compare, split funding rates, turning points, and premium diff overlay preferences", () => {
     expect(hasStoredPremiumComparePreference()).toBe(false);
     expect(readPremiumCompareEnabled("v2")).toBe(true);
-    expect(readPremiumCompareEnabled("v1")).toBe(false);
+    expect(readPremiumCompareEnabled("v1")).toBe(true);
     writePremiumCompareEnabled(false);
     expect(hasStoredPremiumComparePreference()).toBe(true);
     expect(localStorage.getItem("pair-chart-premium-compare")).toBe("false");
     expect(readPremiumCompareEnabled("v2")).toBe(false);
+    expect(readPremiumCompareEnabled("v1")).toBe(false);
     writePremiumCompareEnabled(true);
     expect(readPremiumCompareEnabled("v1")).toBe(true);
 

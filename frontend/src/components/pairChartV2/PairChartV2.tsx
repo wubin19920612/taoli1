@@ -12,8 +12,9 @@ import type { PairSpreadPoint, PairSpreadQueryResult, PairSpreadRealtimeFundingP
 import { formatPriceRatio } from "../../utils/pairRatio";
 import { startAdaptivePoll } from "../../utils/pageVisibility";
 import {
-  chartData, isFiniteNumber, latestAt, MAX_CHART_HOURS, priceFormatFor, spreadTurningPoints, thresholdMetric, utcSeconds,
-  type NetFundingSource, type PremiumCompareInput
+  chartData, exactAt, fundingSourceLabel, isFiniteNumber, latestAt, MAX_CHART_HOURS, priceFormatFor,
+  readoutVerdict, spreadTurningPoints, thresholdMetric, utcSeconds,
+  type PremiumCompareInput
 } from "./data";
 import {
   readShowPremiumDiff, readShowTurningPoints, readSplitFundingRates, readThresholds,
@@ -72,47 +73,11 @@ const colors = {
   fundingNeg: "#ef4444"
 };
 
-function fundingSourceLabel(source: NetFundingSource): string {
-  if (source === "minute_record") return "分钟记录";
-  if (source === "realtime") return "实时";
-  return "历史阶梯";
-}
-
 function premiumStateLabel(value: number | null | undefined, isSpot: boolean): string {
   if (isSpot) return "0.0000% (现货)";
   if (!isFiniteNumber(value)) return "—";
   const tag = value > 0 ? "溢价" : value < 0 ? "贴水" : "平水";
   return `${signedPercent(value)} (${tag})`;
-}
-
-function readoutVerdict(
-  ratioMode: boolean,
-  spreadVal: number | null | undefined,
-  premDiffVal: number | null | undefined,
-  divergenceVal: number | null | undefined,
-  netRateVal: number | null | undefined
-): { text: string; tone: "pos" | "neg" | "warn" } | null {
-  if (ratioMode) return null;
-  if (isFiniteNumber(divergenceVal) && Math.abs(divergenceVal) >= 0.5) {
-    return {
-      text: `价差与溢价差劈叉 ${signedPercent(divergenceVal, 2)}`,
-      tone: "warn"
-    };
-  }
-  if (isFiniteNumber(spreadVal) && spreadVal > 0.3 && isFiniteNumber(netRateVal) && netRateVal < 0) {
-    return { text: "逆风付息（注意结算扣费）", tone: "neg" };
-  }
-  if (
-    isFiniteNumber(spreadVal) &&
-    isFiniteNumber(premDiffVal) &&
-    Math.abs(spreadVal) >= 0.3 &&
-    Math.sign(spreadVal) === Math.sign(premDiffVal) &&
-    isFiniteNumber(netRateVal) &&
-    netRateVal >= 0
-  ) {
-    return { text: "溢价驱动 · 顺风收息", tone: "pos" };
-  }
-  return null;
 }
 
 function QuoteAge({ label, age }: { label: string; age?: number | null }) {
@@ -251,6 +216,11 @@ export function PairChartV2({
     right: rightPriceVisible,
     thresholds: visible.thresholds
   };
+
+  // 2pane ↔ 3pane 切换时清零手动价格覆写，避免旧模式残留状态覆盖新模式默认显隐
+  useEffect(() => {
+    setPriceOverride({});
+  }, [showPremiumPane]);
 
   useEffect(() => {
     if (!host.current) return;
@@ -542,21 +512,29 @@ export function PairChartV2({
 
   const toggleLegendItem = (key: "spread" | "left" | "right" | "thresholds") => {
     if (key === "left" || key === "right") {
-      setPriceOverride((prev) => ({ ...prev, [key]: !(prev[key] ?? !showPremiumPane) }));
+      setPriceOverride((prev) => {
+        const defaultVisible = !showPremiumPane;
+        const next = !(prev[key] ?? defaultVisible);
+        return { ...prev, [key]: next === defaultVisible ? undefined : next };
+      });
     } else {
       setVisible((prev) => ({ ...prev, [key]: !prev[key] }));
     }
   };
 
   const activeTime = hoverTime ?? data.spread[data.spread.length - 1]?.time ?? null;
-  const activePrice = activeTime === null ? undefined : data.prices.find((point) => point.time === activeTime);
-  const activeSpread = activeTime === null ? undefined : data.spread.find((point) => point.time === activeTime);
+  const activePrice = activeTime === null ? undefined : (exactAt(data.prices, activeTime) ?? latestAt(data.prices, activeTime));
+  const activeSpread = activeTime === null ? undefined : (exactAt(data.spread, activeTime) ?? latestAt(data.spread, activeTime));
   const activeSettlement = activeTime === null ? undefined : latestAt(data.settlements, activeTime);
-  const activeNetFunding = activeTime === null ? undefined : latestAt(data.netFunding, activeTime);
+  const activeNetFunding = activeTime === null
+    ? undefined
+    : (hoverTime === null
+      ? (data.netFunding[data.netFunding.length - 1] ?? latestAt(data.netFunding, activeTime))
+      : latestAt(data.netFunding, activeTime));
   const activeBucketTime = activeTime === null ? null : Math.floor(activeTime / data.premiumBucketSec) * data.premiumBucketSec;
-  const activeLeftPrem = activeBucketTime === null ? undefined : data.leftPremium.find((point) => point.time === activeBucketTime);
-  const activeRightPrem = activeBucketTime === null ? undefined : data.rightPremium.find((point) => point.time === activeBucketTime);
-  const activePremDiff = activeBucketTime === null ? undefined : data.premiumDiff.find((point) => point.time === activeBucketTime);
+  const activeLeftPrem = activeBucketTime === null ? undefined : exactAt(data.leftPremium, activeBucketTime);
+  const activeRightPrem = activeBucketTime === null ? undefined : exactAt(data.rightPremium, activeBucketTime);
+  const activePremDiff = activeBucketTime === null ? undefined : exactAt(data.premiumDiff, activeBucketTime);
 
   const residualDiff =
     !ratioMode && activeSpread && activePremDiff && activePremDiff.exactIndexDiffPct === null

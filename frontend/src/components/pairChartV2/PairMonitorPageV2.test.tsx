@@ -121,18 +121,30 @@ describe("PairMonitorPage v2 integration", () => {
     expect(screen.queryByRole("region", { name: "区间回测结果" })).toBeNull();
   });
 
-  it("defaults to synchronized 3-pane premium overlay in v2, suppresses duplicate legacy card, and persists manual toggle", async () => {
+  it("defaults to synchronized 3-pane premium overlay in both v2 and v1, suppresses duplicate legacy card, and persists manual toggle", async () => {
     render(<PairMonitorPage />);
     await waitFor(() => expect(screen.getByTestId("pair-chart-v2").getAttribute("data-pane-mode")).toBe("3pane"));
     expect(requests.filter((r) => r.pathname.endsWith("/premium-index/query"))).toHaveLength(2);
-    // In v2 non-ratio mode, legacy standalone PairPremiumCompareChart is suppressed
+    // In non-ratio mode, legacy standalone PairPremiumCompareChart is suppressed for both v2 and v1
     expect(document.querySelector(".pair-premium-card")).toBeNull();
 
-    // Switching to v1 restores the standalone PairPremiumCompareChart
+    // Switching to v1 renders the synchronized 3-pane SVG chart with premium diff, premium pane, and funding pane
     fireEvent.click(screen.getByText("原版", { exact: true }));
-    await waitFor(() => expect(document.querySelector(".pair-premium-card")).toBeTruthy());
+    await waitFor(() => expect(document.querySelector('.pair-spread-chart[data-v1-panes="3pane"]')).toBeTruthy());
+    expect(screen.getByTestId("pair-v1-premium-pane")).toBeTruthy();
+    expect(screen.getByTestId("pair-v1-funding-pane")).toBeTruthy();
+    expect(document.querySelector(".pair-v1-premium-diff-line")).toBeTruthy();
+    expect(document.querySelector(".pair-premium-card")).toBeNull();
 
-    // Switching back to v2 and toggling off collapses to 2pane and persists false
+    // Toggling off in v1 collapses v1 to 2-pane (spread + funding) and persists false
+    fireEvent.click(screen.getByRole("button", { name: "溢价指数" }));
+    await waitFor(() => expect(document.querySelector('.pair-spread-chart[data-v1-panes="2pane"]')).toBeTruthy());
+    expect(screen.queryByTestId("pair-v1-premium-pane")).toBeNull();
+    expect(localStorage.getItem("pair-chart-premium-compare")).toBe("false");
+
+    // Re-enable in v1 and switch back to v2, verifying v2 resumes 3-pane
+    fireEvent.click(screen.getByRole("button", { name: "溢价指数" }));
+    await waitFor(() => expect(document.querySelector('.pair-spread-chart[data-v1-panes="3pane"]')).toBeTruthy());
     fireEvent.click(screen.getByText("新版图表", { exact: true }));
     await waitFor(() => expect(screen.getByTestId("pair-chart-v2").getAttribute("data-pane-mode")).toBe("3pane"));
     fireEvent.click(screen.getByRole("button", { name: "溢价指数" }));

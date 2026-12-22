@@ -243,6 +243,20 @@ describe("PairChartV2", () => {
     // Toggling 溢价差虚线 hides series[7]
     fireEvent.click(screen.getByRole("button", { name: "溢价差虚线" }));
     expect(secondChart.series[7].applyOptions).toHaveBeenLastCalledWith({ visible: false });
+
+    // Hovering an off-grid timestamp (e.g. funding sample between spread points) falls back to latestAt instead of flashing "—"
+    act(() => hover({ time: Date.parse("2026-11-03T00:06:30Z") / 1000, point: { x: 350, y: 30 } }));
+    const offGridReadout = screen.getByRole("status").textContent;
+    expect(offGridReadout).toContain("价差：0.9900%");
+    expect(offGridReadout).toContain("左价：101");
+
+    // Manual price override in 3pane resets when switching back to 2pane so default visible prices are restored
+    fireEvent.click(screen.getByRole("button", { name: /价格 A/ }));
+    fireEvent.click(screen.getByRole("button", { name: /价格 A/ }));
+    rerender(<PairChartV2 {...p} premiumEnabled={false} premiumCompare={null} />);
+    const thirdChart = chartMocks[2];
+    expect(thirdChart.series[1].applyOptions).toHaveBeenLastCalledWith({ visible: true });
+    expect(thirdChart.applyOptions).toHaveBeenLastCalledWith({ leftPriceScale: { visible: true } });
   });
 
   it("renders peak/trough spread turning point markers by default and toggles cleanly", () => {

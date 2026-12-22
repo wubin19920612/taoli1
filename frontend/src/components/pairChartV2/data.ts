@@ -42,6 +42,42 @@ export type ChartDataOptions = {
 export const isFiniteNumber = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
 export const MAX_CHART_HOURS = 168;
 
+export function fundingSourceLabel(source: NetFundingSource): string {
+  if (source === "minute_record") return "分钟记录";
+  if (source === "realtime") return "实时";
+  return "历史阶梯";
+}
+
+export function readoutVerdict(
+  ratioMode: boolean,
+  spreadVal: number | null | undefined,
+  premDiffVal: number | null | undefined,
+  divergenceVal: number | null | undefined,
+  netRateVal: number | null | undefined
+): { text: string; tone: "pos" | "neg" | "warn" } | null {
+  if (ratioMode) return null;
+  if (isFiniteNumber(divergenceVal) && Math.abs(divergenceVal) >= 0.5) {
+    return {
+      text: `价差与溢价差劈叉 ${divergenceVal >= 0 ? "+" : ""}${divergenceVal.toFixed(2)}%`,
+      tone: "warn"
+    };
+  }
+  if (isFiniteNumber(spreadVal) && spreadVal > 0.3 && isFiniteNumber(netRateVal) && netRateVal < 0) {
+    return { text: "逆风付息（注意结算扣费）", tone: "neg" };
+  }
+  if (
+    isFiniteNumber(spreadVal) &&
+    isFiniteNumber(premDiffVal) &&
+    Math.abs(spreadVal) >= 0.3 &&
+    Math.sign(spreadVal) === Math.sign(premDiffVal) &&
+    isFiniteNumber(netRateVal) &&
+    netRateVal >= 0
+  ) {
+    return { text: "溢价驱动 · 顺风收息", tone: "pos" };
+  }
+  return null;
+}
+
 export function priceFormatFor(value: number | undefined, indexed = false) {
   const magnitude = Math.abs(value ?? 0);
   const precision = indexed || magnitude >= 1000 ? 2 : magnitude >= 1 ? 4 : 6;
@@ -49,9 +85,27 @@ export function priceFormatFor(value: number | undefined, indexed = false) {
 }
 
 // Naive API dates are UTC too. Last input wins within the same UTC second.
-export function utcSeconds(value: string): UTCTimestamp | null {
+export function utcMs(value: string): number | null {
   const ms = dayjs.utc(value).valueOf();
-  return Number.isFinite(ms) ? Math.floor(ms / 1000) as UTCTimestamp : null;
+  return Number.isFinite(ms) ? ms : null;
+}
+
+export function utcSeconds(value: string): UTCTimestamp | null {
+  const ms = utcMs(value);
+  return ms !== null ? Math.floor(ms / 1000) as UTCTimestamp : null;
+}
+
+export function exactAt<T extends { time: UTCTimestamp }>(rows: readonly T[], time: number): T | undefined {
+  let low = 0;
+  let high = rows.length - 1;
+  while (low <= high) {
+    const mid = (low + high) >>> 1;
+    const midTime = rows[mid].time;
+    if (midTime === time) return rows[mid];
+    if (midTime < time) low = mid + 1;
+    else high = mid - 1;
+  }
+  return undefined;
 }
 
 export function sortedTimed<T>(rows: readonly T[], date: (row: T) => string): (T & { time: UTCTimestamp })[] {

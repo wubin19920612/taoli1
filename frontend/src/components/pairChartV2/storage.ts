@@ -39,14 +39,14 @@ export function hasStoredPremiumComparePreference(): boolean {
   }
 }
 
-export function readPremiumCompareEnabled(version: ChartVersion = "v2"): boolean {
+export function readPremiumCompareEnabled(_version: ChartVersion = "v2"): boolean {
   try {
     const raw = localStorage.getItem(PREMIUM_COMPARE_KEY);
     if (raw === "true") return true;
     if (raw === "false") return false;
-    return version === "v2";
+    return true;
   } catch {
-    return version === "v2";
+    return true;
   }
 }
 
