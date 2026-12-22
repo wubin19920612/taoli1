@@ -57,6 +57,27 @@ _PF_WINDOW_BUCKETS = 65  # 保留约 65 分钟 1m 桶
 _PF_MAX_MARKETS = 8_000
 _NAN = float("nan")
 
+# 仅对原生上报瞬时盘口冲击价溢价的交易所启用短窗中位数降噪（主流 CEX 维持零额外滞后）
+INSTANT_IMPACT_PREMIUM_EXCHANGES = frozenset({"hyperliquid"})
+_PF_DENOISE_WINDOW_SECONDS = 120
+_PF_DENOISE_RETAIN_SECONDS = 180
+_PF_DENOISE_MAX_SAMPLES = 40
+_PF_DENOISE_MIN_SAMPLES = 3
+_PF_DENOISE_RECENT_FRESH_SECONDS = 45
+_PF_DENOISE_RECENT_FRESH_MIN = 2
+_PF_DENOISE_BREAKOUT_TICKS = 6
+_PF_DENOISE_BREAKOUT_MIN_SPAN_S = 25
+_PF_DENOISE_BREAKOUT_DELTA_PCT = 0.80
+
+
+def _median_float(vals: list[float]) -> float:
+    ordered = sorted(vals)
+    n = len(ordered)
+    mid = n // 2
+    if n % 2 == 1:
+        return ordered[mid]
+    return 0.5 * (ordered[mid - 1] + ordered[mid])
+
 _FUNDING_RULE_INCLUDE_KEYWORDS = (
     "funding rate interval",
     "funding rate settlement frequency",
@@ -180,6 +201,78 @@ def resolve_leg_premium_pct(
     return None, "unavailable"
 
 
+@dataclass(frozen=True)
+class ResolvedLegPremium:
+    """统一单腿有效溢价解析结果（同时保留瞬时原值与降噪元信息）。"""
+
+    effective_pct: float | None
+    raw_pct: float | None
+    source: str
+    is_denoised: bool
+    denoise_samples: int
+
+
+def resolve_effective_leg_premium(
+    market: MarketSnapshot | None,
+    *,
+    memory: RollingPremiumFundingMemory | None = None,
+    now: datetime | None = None,
+    opp_mark_index_diff_pct: float | None = None,
+    spot_median_price: float | None = None,
+    denoise_instant: bool = True,
+) -> ResolvedLegPremium:
+    """统一只读解析有效溢价：仅对 HL 等瞬时冲击溢价且 source=='exchange_premium' 按严格 MarketSnapshot 键查短窗中位去噪。"""
+    raw_pct, src = resolve_leg_premium_pct(
+        market,
+        opp_mark_index_diff_pct=opp_mark_index_diff_pct,
+        spot_median_price=spot_median_price,
+    )
+    if (
+        denoise_instant
+        and memory is not None
+        and market is not None
+        and src == "exchange_premium"
+        and market.exchange.strip().lower() in INSTANT_IMPACT_PREMIUM_EXCHANGES
+        and _is_finite_num(raw_pct)
+    ):
+        # 键匹配铁律（P1-5）：严格只从匹配到的 MarketSnapshot 自身字段构造 key
+        pf_key = _market_pf_key(
+            market.exchange,
+            market.market_type,
+            market.symbol,
+            market.raw_symbol,
+            market.dex,
+        )
+        now_s = int((_as_utc(now) or datetime.now(UTC)).timestamp())
+        eff, is_denoised, cnt = memory.denoised_premium_pct(
+            pf_key,
+            now_s=now_s,
+            current_premium_pct=raw_pct,
+        )
+        if is_denoised and _is_finite_num(eff):
+            return ResolvedLegPremium(
+                effective_pct=float(eff),
+                raw_pct=float(raw_pct),
+                source=src,
+                is_denoised=True,
+                denoise_samples=cnt,
+            )
+        return ResolvedLegPremium(
+            effective_pct=float(raw_pct),
+            raw_pct=float(raw_pct),
+            source=src,
+            is_denoised=False,
+            denoise_samples=cnt,
+        )
+    return ResolvedLegPremium(
+        effective_pct=raw_pct,
+        raw_pct=raw_pct,
+        source=src,
+        is_denoised=False,
+        denoise_samples=0,
+    )
+
+
 def compute_spot_spread_pct(
     markets: list[MarketSnapshot],
     *,
@@ -227,6 +320,8 @@ class _MarketPFRing:
         "intervals",
         "caps",
         "index_prices",
+        "recent_prem_ts",
+        "recent_prem_vals",
         "confirmed_iv",
         "confirmed_cap",
         "pending_iv",
@@ -248,6 +343,9 @@ class _MarketPFRing:
         self.intervals = array("b")
         self.caps = array("f")
         self.index_prices = array("f")
+        # 惰性短窗高频缓冲：非 HL 市场保持 None（零额外内存）
+        self.recent_prem_ts: array | None = None
+        self.recent_prem_vals: array | None = None
         self.confirmed_iv: int = 0
         self.confirmed_cap: float = _NAN
         self.pending_iv: int = 0
@@ -270,6 +368,7 @@ class _MarketPFRing:
         index_price: float | None = None,
         cap_pct: float | None = None,
         now_s: int | None = None,
+        enable_recent_denoise: bool = False,
     ) -> None:
         p_val = float(prem) if _is_finite_num(prem) else _NAN
         f_val = float(fr) if _is_finite_num(fr) else _NAN
@@ -281,6 +380,54 @@ class _MarketPFRing:
         # M-01 / Y-2 双拍消抖：仅在具备实源 cap_pct（非 None/assumed）时推进周期与上限跳变确认；
         # 必须满足连续 >= 2 个独立采集周期且跨度 >= 15s 稳定在新值才固化跳变，严防瞬时缺元数据假报警。
         ts_s = int(now_s) if now_s is not None else int(bucket * _PF_BUCKET_SECONDS)
+
+        # 短窗高频溢价缓冲与 1m 桶安全净化（仅 HL 原生瞬时冲击溢价激活）
+        bucket_p_val = p_val
+        if enable_recent_denoise and not isnan(p_val) and ts_s >= 0:
+            if self.recent_prem_ts is None or self.recent_prem_vals is None:
+                self.recent_prem_ts = array("I")
+                self.recent_prem_vals = array("f")
+            out_of_order = False
+            if self.recent_prem_ts:
+                last_ts = self.recent_prem_ts[-1]
+                if ts_s == last_ts:
+                    self.recent_prem_vals[-1] = p_val
+                elif ts_s < last_ts:
+                    out_of_order = True
+                else:
+                    self.recent_prem_ts.append(ts_s)
+                    self.recent_prem_vals.append(p_val)
+            else:
+                self.recent_prem_ts.append(ts_s)
+                self.recent_prem_vals.append(p_val)
+
+            if not out_of_order:
+                cutoff_ts = max(0, ts_s - _PF_DENOISE_RETAIN_SECONDS)
+                drop_r = 0
+                nr = len(self.recent_prem_ts)
+                while drop_r < nr and (
+                    self.recent_prem_ts[drop_r] < cutoff_ts
+                    or (nr - drop_r) > _PF_DENOISE_MAX_SAMPLES
+                ):
+                    drop_r += 1
+                if drop_r > 0:
+                    del self.recent_prem_ts[:drop_r]
+                    del self.recent_prem_vals[:drop_r]
+
+            # 1m 桶安全净化：仅当本分钟内已有 >= 2 拍高频样本时，以本分钟中位数写入 1m 桶
+            same_bucket_vals: list[float] = []
+            for k in range(len(self.recent_prem_ts) - 1, -1, -1):
+                sample_b = self.recent_prem_ts[k] // _PF_BUCKET_SECONDS
+                if sample_b < bucket:
+                    break
+                if sample_b == bucket:
+                    sv = self.recent_prem_vals[k]
+                    if not isnan(sv):
+                        same_bucket_vals.append(float(sv))
+            if len(same_bucket_vals) >= 2:
+                bucket_p_val = _median_float(same_bucket_vals)
+            elif out_of_order:
+                bucket_p_val = _NAN
         if has_real_cap and i_val > 0:
             if self.confirmed_iv <= 0:
                 self.confirmed_iv = i_val
@@ -338,8 +485,8 @@ class _MarketPFRing:
                         self.pending_cap_last_ts = 0
 
         if self.buckets and self.buckets[-1] == bucket:
-            if not isnan(p_val):
-                self.premiums[-1] = p_val
+            if not isnan(bucket_p_val):
+                self.premiums[-1] = bucket_p_val
             if not isnan(f_val):
                 self.fundings[-1] = f_val
             if i_val > 0:
@@ -352,7 +499,7 @@ class _MarketPFRing:
         if self.buckets and bucket < self.buckets[-1]:
             return
         self.buckets.append(bucket)
-        self.premiums.append(p_val)
+        self.premiums.append(bucket_p_val)
         self.fundings.append(f_val)
         self.intervals.append(i_val)
         self.caps.append(c_val)
@@ -410,7 +557,7 @@ class RollingPremiumFundingMemory:
                 continue
             if m.exchange.lower() in excluded_exchanges:
                 continue
-            prem, _src = resolve_leg_premium_pct(m, spot_median_price=spot_medians.get(m.symbol.upper()))
+            prem, src = resolve_leg_premium_pct(m, spot_median_price=spot_medians.get(m.symbol.upper()))
             if prem is None and m.funding_rate_pct is None and m.funding_interval_hours is None:
                 continue
             key = _market_pf_key(m.exchange, m.market_type, m.symbol, m.raw_symbol, m.dex)
@@ -422,6 +569,10 @@ class RollingPremiumFundingMemory:
                 self._rings[key] = ring
             else:
                 self._rings.move_to_end(key)
+            enable_denoise = (
+                m.exchange.strip().lower() in INSTANT_IMPACT_PREMIUM_EXCHANGES
+                and src == "exchange_premium"
+            )
             ring.observe(
                 bucket,
                 prem,
@@ -430,9 +581,58 @@ class RollingPremiumFundingMemory:
                 index_price=m.index_price,
                 cap_pct=m.funding_cap_pct,
                 now_s=now_s,
+                enable_recent_denoise=enable_denoise,
             )
             observed += 1
         return observed
+
+    def denoised_premium_pct(
+        self,
+        key: tuple[str, str, str, str, str],
+        *,
+        now_s: int,
+        current_premium_pct: float | None = None,
+        window_seconds: int = _PF_DENOISE_WINDOW_SECONDS,
+    ) -> tuple[float | None, bool, int]:
+        """纯高频 120s 短窗中位数去噪（严禁回退扫描 1m 桶，含 6 拍真暴走逃生与断流新鲜度门禁）。"""
+        fallback_val = float(current_premium_pct) if _is_finite_num(current_premium_pct) else None
+        ring = self._lookup_ring(key)
+        win_s = max(1, int(window_seconds))
+        min_ts = now_s - win_s
+        samples: list[tuple[int, float]] = []
+        if ring is not None and ring.recent_prem_ts is not None and ring.recent_prem_vals is not None:
+            ts_arr = ring.recent_prem_ts
+            val_arr = ring.recent_prem_vals
+            for idx in range(len(ts_arr)):
+                ts = int(ts_arr[idx])
+                if ts < min_ts or ts > now_s:
+                    continue
+                v = val_arr[idx]
+                if not isnan(v):
+                    samples.append((ts, float(v)))
+
+        if fallback_val is not None:
+            if not samples or (now_s - samples[-1][0]) >= 1:
+                samples.append((now_s, fallback_val))
+
+        n = len(samples)
+        fresh_cutoff = now_s - _PF_DENOISE_RECENT_FRESH_SECONDS
+        fresh_cnt = sum(1 for ts, _ in samples if ts >= fresh_cutoff)
+        if n < _PF_DENOISE_MIN_SAMPLES or fresh_cnt < _PF_DENOISE_RECENT_FRESH_MIN:
+            return fallback_val, False, n
+
+        med_long = _median_float([v for _, v in samples])
+
+        # 真趋势突破逃生（P1-5）：末尾连续 6 拍且跨度 >= 25s 全部同向偏离长窗中位 >= 0.80%，切短窗快速跟随
+        if n >= _PF_DENOISE_BREAKOUT_TICKS:
+            tail = samples[-_PF_DENOISE_BREAKOUT_TICKS:]
+            if (tail[-1][0] - tail[0][0]) >= _PF_DENOISE_BREAKOUT_MIN_SPAN_S:
+                all_up = all((v - med_long) >= _PF_DENOISE_BREAKOUT_DELTA_PCT for _, v in tail)
+                all_down = all((v - med_long) <= -_PF_DENOISE_BREAKOUT_DELTA_PCT for _, v in tail)
+                if all_up or all_down:
+                    return _median_float([v for _, v in tail]), True, n
+
+        return med_long, True, n
 
     def recent_effective_funding(
         self,
@@ -1056,12 +1256,14 @@ class LegFundingPremiumState:
     premium_delta_span_min: int | None = None
     index_price: float | None = None
     interval_transition: dict[str, Any] | None = None
+    raw_premium_pct: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "exchange": self.exchange,
             "market_type": self.market_type,
             "premium_pct": round(self.premium_pct, 4) if _is_finite_num(self.premium_pct) else None,
+            "raw_premium_pct": round(self.raw_premium_pct, 4) if _is_finite_num(self.raw_premium_pct) else None,
             "premium_source": self.premium_source,
             "premium_peak_60m_pct": round(self.premium_peak_60m_pct, 4) if _is_finite_num(self.premium_peak_60m_pct) else None,
             "premium_delta_15m_pct": round(self.premium_delta_15m_pct, 4) if _is_finite_num(self.premium_delta_15m_pct) else None,
@@ -1117,6 +1319,7 @@ def _evaluate_leg_state(
     spot_median_price: float | None,
     memory: RollingPremiumFundingMemory | None,
     now: datetime,
+    denoise_instant_premium: bool = False,
 ) -> LegFundingPremiumState:
     ex_low = exchange.strip().lower()
     if market_type == MarketType.SPOT:
@@ -1141,11 +1344,17 @@ def _evaluate_leg_state(
         )
 
     now_s = int(now.timestamp())
-    prem, prem_src = resolve_leg_premium_pct(
+    resolved_prem = resolve_effective_leg_premium(
         market,
+        memory=memory,
+        now=now,
         opp_mark_index_diff_pct=opp_mark_diff,
         spot_median_price=spot_median_price,
+        denoise_instant=denoise_instant_premium,
     )
+    prem = resolved_prem.effective_pct
+    prem_src = resolved_prem.source
+    raw_prem_out = resolved_prem.raw_pct if resolved_prem.is_denoised else None
     raw_fr = (
         market.funding_rate_pct
         if (market is not None and _is_finite_num(market.funding_rate_pct))
@@ -1263,6 +1472,7 @@ def _evaluate_leg_state(
             side=side,
             now=now,
             peer_index_median=spot_median_price,
+            override_premium_pct=prem if resolved_prem.is_denoised else None,
         )
         if proj.twap_ramping_warning and proj.progress_ratio <= 0.40:
             blended = proj.projected_current_rate_pct
@@ -1308,6 +1518,7 @@ def _evaluate_leg_state(
         premium_delta_15m_pct=delta_15m,
         premium_delta_span_min=delta_span_min,
         index_price=leg_index_price,
+        raw_premium_pct=raw_prem_out,
     )
 
 
@@ -1465,6 +1676,7 @@ def analyze_arb_regime(
     now: datetime | None = None,
     buy_transition: Any = None,
     sell_transition: Any = None,
+    denoise_instant_premium: bool = False,
 ) -> ArbitrageRegimeReport:
     """对单条套利路线执行完整结构判别与全因子透明输出（严格互斥 DAG + 正交规则变更标）。"""
     current = _as_utc(now) or datetime.now(UTC)
@@ -1525,6 +1737,7 @@ def analyze_arb_regime(
         spot_median_price=spot_med,
         memory=memory,
         now=current,
+        denoise_instant_premium=denoise_instant_premium,
     )
     sell_state = _evaluate_leg_state(
         exchange=s_ex,
@@ -1540,6 +1753,7 @@ def analyze_arb_regime(
         spot_median_price=spot_med,
         memory=memory,
         now=current,
+        denoise_instant_premium=denoise_instant_premium,
     )
 
     if buy_transition is not None:

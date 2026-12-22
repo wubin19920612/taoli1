@@ -168,6 +168,7 @@ export interface TriageRegimeLegState {
   exchange: string;
   market_type: string;
   premium_pct: number | null;
+  raw_premium_pct?: number | null;
   premium_source: string;
   premium_peak_60m_pct: number | null;
   raw_funding_rate_pct: number | null;
@@ -527,6 +528,60 @@ export interface TriageTransitionComparison {
   dynamic_rr: number | null;
 }
 
+export type SpreadRationalityFundingRegime =
+  | "TAILWIND"
+  | "TURNING_TAILWIND"
+  | "TURNING_HEADWIND"
+  | "HEADWIND"
+  | "NEUTRAL";
+
+export type SpreadRationalityVerdictCode =
+  | "DOUBLE_POSITIVE"
+  | "TAILWIND"
+  | "NEUTRAL_SAFE"
+  | "BUFFER_AMPLE"
+  | "BUFFER_MODERATE"
+  | "BUFFER_THIN"
+  | "BREAKEVEN_FIRST_SETTLE"
+  | "NEGATIVE_NET_SPREAD"
+  | "TARGET_CLOSE_REACHED"
+  | "UNAVAILABLE";
+
+export interface TriageSpreadRationality {
+  status: "ok" | "unavailable";
+  basis: "open_entry" | "holding_close";
+  funding_regime: SpreadRationalityFundingRegime | string;
+  projected_funding_rate_a: number | null;
+  projected_funding_rate_b: number | null;
+  steady_funding_rate_a: number | null;
+  steady_funding_rate_b: number | null;
+  projected_net_hourly_pct: number | null;
+  steady_net_hourly_pct: number | null;
+  funding_drift_warning: boolean;
+  next_settlement_net_cf_pct: number | null;
+  next_settlement_minutes: number | null;
+  open_spread_pct: number | null;
+  close_spread_pct: number | null;
+  target_close_pct: number | null;
+  book_width_pct: number;
+  round_trip_fee_pct: number;
+  net_tradable_spread_pct: number | null;
+  holding_unrealized_loss: boolean;
+  index_diff_pct: number | null;
+  index_divergence_dir: "none" | "positive" | "negative" | "spot_basis" | string;
+  pure_contract_net_spread_pct: number | null;
+  runway_hours: number | null;
+  runway_capped: boolean;
+  runway_settlements: number | null;
+  runway_pure_hours: number | null;
+  runway_pure_capped: boolean;
+  includes_interval_switch: boolean;
+  interval_switch_note: string;
+  verdict_code: SpreadRationalityVerdictCode | string;
+  verdict_label: string;
+  verdict_tone: "green" | "blue" | "orange" | "red" | "default" | string;
+}
+
 export interface TriageEquilibriumAnalysis {
   status: TriageSectionStatus;
   target_rr: number;
@@ -573,6 +628,7 @@ export interface TriageEquilibriumAnalysis {
   reverse_evaluation?: TriageEquilibriumReverseEval;
   peer_comparison?: TriageEquilibriumPeerRow[];
   transition_comparison?: TriageTransitionComparison | null;
+  spread_rationality?: TriageSpreadRationality | null;
   warnings?: string[];
   rationale?: string[];
   error?: string;

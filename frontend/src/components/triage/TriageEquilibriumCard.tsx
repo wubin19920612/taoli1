@@ -48,7 +48,9 @@ interface LegTableRow {
   nextSettlementMs: number | null;
   reportedRatePct: number | null;
   projectedRatePct: number | null;
+  steadyRatePct: number | null;
   premiumPct: number | null;
+  rawPremiumPct: number | null;
   premiumSource: string;
   premiumDelta15mPct: number | null;
   premiumDeltaSpanMin: number | null;
@@ -195,7 +197,9 @@ function buildLegRow(
     nextSettlementMs: isSpot ? null : (eqLeg?.next_settlement_ms ?? null),
     reportedRatePct: reported,
     projectedRatePct: projected,
+    steadyRatePct: isSpot ? 0 : (isFiniteNum(eqLeg?.steady_rate_pct) ? eqLeg.steady_rate_pct : null),
     premiumPct,
+    rawPremiumPct: isSpot ? null : (isFiniteNum(regLeg?.raw_premium_pct) ? regLeg.raw_premium_pct : null),
     premiumSource,
     premiumDelta15mPct: regLeg?.premium_delta_15m_pct ?? null,
     premiumDeltaSpanMin: regLeg?.premium_delta_span_min ?? null,
@@ -278,6 +282,7 @@ export function TriageEquilibriumCard({
   const legRows = useMemo(() => [buyRow, sellRow], [buyRow, sellRow]);
 
   // 价差来源物理拆解：当前合约价差 ≈ 两所现货指数差 + 两所合约溢价差
+  const hasSpotLeg = route.buy_market_type === "spot" || route.sell_market_type === "spot";
   const decomp = useMemo(() => {
     const spread = isFiniteNum(openSpreadPct)
       ? openSpreadPct
@@ -307,8 +312,10 @@ export function TriageEquilibriumCard({
     );
 
     let tag: { text: string; color: string };
-    if (isFiniteNum(indexDiff) && Math.abs(indexDiff) >= 0.5) {
-      tag = { text: "警告：两所指数已劈叉！", color: "red" };
+    if (hasSpotLeg && isFiniteNum(indexDiff) && Math.abs(indexDiff) >= 0.5) {
+      tag = { text: "现指偏离", color: "orange" };
+    } else if (!hasSpotLeg && isFiniteNum(indexDiff) && Math.abs(indexDiff) >= 0.5) {
+      tag = { text: "指数劈叉 · 属成分博弈", color: "orange" };
     } else if (regime?.code === "PRICED_IN_FUNDING_TRAP") {
       tag = { text: "溢价横盘无松动 · 慎正开", color: "red" };
     } else if (regime?.code === "PREMIUM_COLLAPSE_LAG" || regime?.code === "PREMIUM_SURGE_LAG") {
@@ -316,15 +323,15 @@ export function TriageEquilibriumCard({
     } else if (isFiniteNum(indexDiff) && Math.abs(indexDiff) < 0.15 && isFiniteNum(premDiff) && Math.abs(premDiff) >= 0.3) {
       tag = { text: "指数一致 · 纯合约掉队", color: "green" };
     } else if (isFiniteNum(indexDiff) && Math.abs(indexDiff) < 0.15) {
-      tag = { text: "两所指数基本一致", color: "default" };
+      tag = { text: hasSpotLeg ? "现指基本一致" : "两所指数基本一致", color: "default" };
     } else if (isFiniteNum(indexDiff)) {
-      tag = { text: "两所指数略有偏差", color: "orange" };
+      tag = { text: hasSpotLeg ? "现指略有偏离" : "两所指数略有偏差", color: "orange" };
     } else {
       tag = { text: "指数价暂缺", color: "default" };
     }
 
     return { spread, indexDiff, premDiff, idxGap, tag };
-  }, [openSpreadPct, analysis, regime, venueAnchor, buyRow.premiumPct, sellRow.premiumPct]);
+  }, [hasSpotLeg, openSpreadPct, analysis, regime, venueAnchor, buyRow.premiumPct, sellRow.premiumPct]);
 
   const timeline = analysis?.funding_timeline ?? [];
   const peers = analysis?.peer_comparison ?? [];
@@ -359,9 +366,6 @@ export function TriageEquilibriumCard({
 
   const quickSummary = useMemo(() => {
     const parts: string[] = [];
-    if (isFiniteNum(decomp.indexDiff) && Math.abs(decomp.indexDiff) >= 0.5) {
-      parts.push(`两所指数差 ${fmtPct(decomp.indexDiff)}`);
-    }
     if (nextEvent) {
       const hm = fmtClockHm(nextEvent.at_ms);
       parts.push(`下次结算${hm ? `(${hm})` : ""} ${fmtPct(nextEvent.net_cf_pct)}`);
@@ -370,7 +374,7 @@ export function TriageEquilibriumCard({
       parts.push(`4h 累计 ${fmtPct(cum4h)}`);
     }
     return parts.join(" · ");
-  }, [decomp.indexDiff, nextEvent, cum4h]);
+  }, [nextEvent, cum4h]);
 
   const legColumns = useMemo<ColumnsType<LegTableRow>>(
     () => [
@@ -478,7 +482,9 @@ export function TriageEquilibriumCard({
           const cf = Object.is(rawCf, -0) ? 0 : rawCf;
           const cfColor = cf > 0.005 ? "#10b981" : cf < -0.005 ? "#ef4444" : undefined;
           const badge = legProjectedBadge(r);
-          return (
+          const showSteadyDiff =
+            isFiniteNum(r.steadyRatePct) && Math.abs(r.steadyRatePct - r.projectedRatePct) >= 0.05;
+          const content = (
             <div className="triage-proj-cell triage-mono" data-testid={`triage-proj-cell-${r.key}`}>
               <Space size={6} align="center">
                 <strong style={{ color: cfColor }}>
@@ -493,8 +499,27 @@ export function TriageEquilibriumCard({
               <Typography.Text type="secondary" className="triage-proj-raw-rate">
                 费率 {fmtSignedZeroCleanPct(r.projectedRatePct, 3)}
               </Typography.Text>
+              {showSteadyDiff && isFiniteNum(r.steadyRatePct) ? (
+                <Typography.Text
+                  type="secondary"
+                  className="triage-proj-raw-rate"
+                  data-testid={`triage-proj-steady-${r.key}`}
+                >
+                  下期稳态 {fmtSignedZeroCleanPct(r.steadyRatePct, 3)}
+                </Typography.Text>
+              ) : null}
             </div>
           );
+          if (showSteadyDiff && isFiniteNum(r.steadyRatePct)) {
+            return (
+              <Tooltip
+                title={`本期预计结算费率 ${fmtSignedZeroCleanPct(r.projectedRatePct, 3)}；若当前溢价维持，下期稳态费率约 ${fmtSignedZeroCleanPct(r.steadyRatePct, 3)}`}
+              >
+                {content}
+              </Tooltip>
+            );
+          }
+          return content;
         }
       },
       {
@@ -524,9 +549,26 @@ export function TriageEquilibriumCard({
             }
           }
           const srcMeta = isFiniteNum(r.premiumPct) ? resolvePremiumSourceMeta(r.premiumSource) : null;
+          const isDenoised = isFiniteNum(r.rawPremiumPct);
           return (
             <Space size={6} className="triage-mono" data-testid={`triage-prem-cell-${r.key}`}>
-              <strong>{fmtPct(r.premiumPct, 2)}</strong>
+              {isDenoised ? (
+                <Tooltip
+                  title={`2m去噪中位 ${fmtPct(r.premiumPct, 2)}（当前瞬时 ${fmtPct(r.rawPremiumPct, 2)}）`}
+                >
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 4, cursor: "help" }}>
+                    <strong>{fmtPct(r.premiumPct, 2)}</strong>
+                    <span
+                      className="triage-prem-src-badge is-denoised"
+                      data-testid={`triage-prem-denoised-${r.key}`}
+                    >
+                      2m稳
+                    </span>
+                  </span>
+                </Tooltip>
+              ) : (
+                <strong>{fmtPct(r.premiumPct, 2)}</strong>
+              )}
               {srcMeta ? (
                 <Tooltip title={srcMeta.tooltip}>
                   <span className={`triage-prem-src-badge ${srcMeta.isNative ? "is-native" : "is-est"}`}>
@@ -775,14 +817,18 @@ export function TriageEquilibriumCard({
             <span>
               当前合约价差 <strong>{fmtPct(decomp.spread)}</strong>
             </span>
-            <span className="triage-decomp-op">=</span>
+            <Tooltip title="受双腿盘口吃单宽度、标记价/冲击价口径差及采集时间差影响，实时合约价差与两项之和存在轻微偏差">
+              <span className="triage-decomp-op" style={{ cursor: "help" }}>
+                ≈
+              </span>
+            </Tooltip>
             <span>
-              两所现货指数差{" "}
+              {hasSpotLeg ? "现指偏离" : "两所现货指数差"}{" "}
               <strong
                 style={{
                   color: isFiniteNum(decomp.indexDiff)
                     ? Math.abs(decomp.indexDiff) >= 0.5
-                      ? "#ef4444"
+                      ? "#f59e0b"
                       : Math.abs(decomp.indexDiff) < 0.15
                         ? "#10b981"
                         : "#f59e0b"
@@ -802,6 +848,127 @@ export function TriageEquilibriumCard({
             {decomp.tag.text}
           </Tag>
         </div>
+
+        {/* 1 行价差合理性账本（仅 status === "ok" 展示，否则隐藏不留空壳） */}
+        {analysis?.spread_rationality?.status === "ok" ? (() => {
+          const rat = analysis.spread_rationality;
+          const isPositiveVerdict =
+            rat.verdict_code === "DOUBLE_POSITIVE"
+            || rat.verdict_code === "TAILWIND"
+            || rat.verdict_code === "NEUTRAL_SAFE";
+          const steadyHrColor = isFiniteNum(rat.steady_net_hourly_pct)
+            ? rat.steady_net_hourly_pct > 0.01
+              ? "#10b981"
+              : rat.steady_net_hourly_pct < -0.01
+                ? "#ef4444"
+                : undefined
+            : undefined;
+          const netSpreadColor = isFiniteNum(rat.net_tradable_spread_pct)
+            ? rat.net_tradable_spread_pct > 0
+              ? "#10b981"
+              : "#ef4444"
+            : undefined;
+          const tipLines: string[] = [
+            `扣费净价差 ${fmtPct(rat.net_tradable_spread_pct)} = 开仓价差 ${fmtPct(rat.open_spread_pct)} - 往返费 ${rat.round_trip_fee_pct.toFixed(2)}% - 0.5×盘口宽(${(0.5 * rat.book_width_pct).toFixed(2)}%)`,
+            `本期推算净资费 ${fmtPct(rat.projected_net_hourly_pct, 3)}/h ｜ 稳态净资费 ${fmtPct(rat.steady_net_hourly_pct, 3)}/h`
+          ];
+          if (isFiniteNum(rat.next_settlement_minutes) && isFiniteNum(rat.next_settlement_net_cf_pct)) {
+            tipLines.push(
+              `下次结算：约 ${Math.round(rat.next_settlement_minutes)}m 后，预计净收支 ${fmtPct(rat.next_settlement_net_cf_pct, 3)}`
+            );
+          }
+          if (rat.includes_interval_switch && rat.interval_switch_note) {
+            tipLines.push(`已计入周期切换：${rat.interval_switch_note}`);
+          }
+          if (rat.index_divergence_dir === "positive" && isFiniteNum(rat.index_diff_pct)) {
+            tipLines.push(
+              `正指数劈叉 ${fmtPct(rat.index_diff_pct)}，扣除指数差后纯合约净价差 ${fmtPct(rat.pure_contract_net_spread_pct)}`
+            );
+          }
+          return (
+            <Tooltip title={tipLines.join(" ｜ ")}>
+              <div
+                className="triage-rationality-strip triage-mono"
+                data-testid="triage-rationality-strip"
+              >
+                <div className="triage-decomp-formula">
+                  <strong>价差合理性</strong>
+                  <span>
+                    稳态净资费{" "}
+                    <strong style={{ color: steadyHrColor }}>
+                      {isFiniteNum(rat.steady_net_hourly_pct) ? `${fmtPct(rat.steady_net_hourly_pct, 2)}/h` : "—"}
+                    </strong>
+                  </span>
+                  <span className="triage-decomp-op">·</span>
+                  <span>
+                    扣费净价差{" "}
+                    <strong style={{ color: netSpreadColor }}>
+                      {fmtPct(rat.net_tradable_spread_pct, 2)}
+                    </strong>
+                  </span>
+                  {!isPositiveVerdict ? (
+                    <>
+                      <span className="triage-decomp-op">·</span>
+                      <span>
+                        可扛{" "}
+                        <strong>
+                          {rat.verdict_code === "NEGATIVE_NET_SPREAD"
+                            ? "0.0h"
+                            : isFiniteNum(rat.runway_hours)
+                              ? rat.runway_capped
+                                ? "72h+"
+                                : `${rat.runway_hours.toFixed(1)}h`
+                              : "—"}
+                        </strong>
+                        {rat.verdict_code !== "NEGATIVE_NET_SPREAD" && isFiniteNum(rat.runway_settlements)
+                          ? `（${rat.runway_settlements}次结算）`
+                          : ""}
+                      </span>
+                      {rat.includes_interval_switch && rat.interval_switch_note ? (
+                        <Tag color="purple" style={{ marginInlineEnd: 0 }}>
+                          {rat.interval_switch_note}
+                        </Tag>
+                      ) : null}
+                      {rat.index_divergence_dir === "positive" &&
+                      ((isFiniteNum(rat.pure_contract_net_spread_pct) && rat.pure_contract_net_spread_pct <= 0) ||
+                        (isFiniteNum(rat.pure_contract_net_spread_pct) &&
+                          (rat.runway_pure_capped || isFiniteNum(rat.runway_pure_hours)))) ? (
+                        <>
+                          <span className="triage-decomp-op">｜</span>
+                          {isFiniteNum(rat.pure_contract_net_spread_pct) && rat.pure_contract_net_spread_pct <= 0 ? (
+                            <Typography.Text type="danger" strong>
+                              纯合约倒挂·赌指数回归
+                            </Typography.Text>
+                          ) : (
+                            <span>
+                              扣指数差：仅扛{" "}
+                              <strong
+                                style={{
+                                  color:
+                                    !rat.runway_pure_capped && (rat.runway_pure_hours ?? 0) < 4
+                                      ? "#ef4444"
+                                      : "#f59e0b",
+                                }}
+                              >
+                                {rat.runway_pure_capped ? "72h+" : `${rat.runway_pure_hours!.toFixed(1)}h`}
+                              </strong>
+                            </span>
+                          )}
+                        </>
+                      ) : null}
+                    </>
+                  ) : null}
+                </div>
+                <Tag
+                  color={rat.verdict_tone === "default" ? undefined : rat.verdict_tone}
+                  style={{ marginInlineEnd: 0 }}
+                >
+                  {rat.verdict_label}
+                </Tag>
+              </div>
+            </Tooltip>
+          );
+        })() : null}
 
         {ramping ? (
           <Alert

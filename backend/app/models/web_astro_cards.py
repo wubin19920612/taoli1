@@ -12,6 +12,22 @@ CardState = Literal["running", "open_disabled", "close_disabled", "paused"]
 PremiumSource = Literal["native", "mark_index_calc", "spot_zero", "missing"]
 LiqLevel = Literal["safe", "warn", "danger", "breached", "unknown"]
 AdlLevel = Literal["LOW", "MEDIUM", "HIGH", "BLOCKED", "UNKNOWN"]
+RationalityBasis = Literal["open_entry", "holding_close"]
+FundingRegime = Literal["TAILWIND", "TURNING_TAILWIND", "TURNING_HEADWIND", "HEADWIND", "NEUTRAL"]
+IndexDivergenceDir = Literal["none", "positive", "negative", "spot_basis"]
+RationalityVerdictCode = Literal[
+    "DOUBLE_POSITIVE",
+    "TAILWIND",
+    "NEUTRAL_SAFE",
+    "BUFFER_AMPLE",
+    "BUFFER_MODERATE",
+    "BUFFER_THIN",
+    "BREAKEVEN_FIRST_SETTLE",
+    "NEGATIVE_NET_SPREAD",
+    "TARGET_CLOSE_REACHED",
+    "UNAVAILABLE",
+]
+RationalityVerdictTone = Literal["green", "blue", "orange", "red", "default"]
 OpStatus = Literal[
     "submitting",
     "confirmed",
@@ -48,6 +64,44 @@ class WebAstroCardRiskMetrics(BaseModel):
     adl_proxy_level: AdlLevel = "UNKNOWN"
     adl_proxy_drivers: list[str] = Field(default_factory=list)
     adl_proxy_note: str = "市场级被减仓风险启发式（代入卡面杠杆），非交易所账户实际 ADL 队列档位。"
+
+
+class WebAstroSpreadRationality(BaseModel):
+    """Web / Desktop Astro 卡片系统化费率推算与价差合理性账本（与 SpreadRationalityReport 同构）。"""
+
+    status: Literal["ok", "unavailable"]
+    basis: RationalityBasis
+    funding_regime: FundingRegime
+    projected_funding_rate_a: float | None = None
+    projected_funding_rate_b: float | None = None
+    steady_funding_rate_a: float | None = None
+    steady_funding_rate_b: float | None = None
+    projected_net_hourly_pct: float | None = None
+    steady_net_hourly_pct: float | None = None
+    funding_drift_warning: bool = False
+    next_settlement_net_cf_pct: float | None = None
+    next_settlement_minutes: float | None = None
+    open_spread_pct: float | None = None
+    close_spread_pct: float | None = None
+    target_close_pct: float | None = None
+    book_width_pct: float = 0.0
+    round_trip_fee_pct: float = 0.0
+    net_tradable_spread_pct: float | None = None
+    holding_unrealized_loss: bool = False
+    locked_open_net_spread_pct: float | None = None
+    index_diff_pct: float | None = None
+    index_divergence_dir: IndexDivergenceDir = "none"
+    pure_contract_net_spread_pct: float | None = None
+    runway_hours: float | None = None
+    runway_capped: bool = False
+    runway_settlements: int | None = None
+    runway_pure_hours: float | None = None
+    runway_pure_capped: bool = False
+    includes_interval_switch: bool = False
+    interval_switch_note: str = ""
+    verdict_code: RationalityVerdictCode = "UNAVAILABLE"
+    verdict_label: str = ""
+    verdict_tone: RationalityVerdictTone = "default"
 
 
 class WebAstroCard(BaseModel):
@@ -119,9 +173,11 @@ class WebAstroCard(BaseModel):
     astro_profit: float | None = None
     realized_profit: float | None = None
 
-    # 溢价指数
+    # 溢价指数（premium_pct_a/b 直接输出去噪有效值，raw 仅在该腿降噪生效时非 None）
     premium_pct_a: float | None = None
     premium_pct_b: float | None = None
+    premium_raw_pct_a: float | None = None
+    premium_raw_pct_b: float | None = None
     premium_source_a: PremiumSource = "missing"
     premium_source_b: PremiumSource = "missing"
 
@@ -139,6 +195,7 @@ class WebAstroCard(BaseModel):
     next_funding_at_a: datetime | None = None
     next_funding_at_b: datetime | None = None
     next_settlement_in_s: int | None = None
+    rationality: WebAstroSpreadRationality | None = None
 
     # 风险与并发状态
     risk: WebAstroCardRiskMetrics = Field(default_factory=WebAstroCardRiskMetrics)

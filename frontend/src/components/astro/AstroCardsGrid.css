@@ -583,6 +583,19 @@
   min-width: 0;
 }
 
+.astro-prem-denoised-sup {
+  font-size: 9.5px;
+  line-height: 1;
+  font-weight: 700;
+  color: var(--ac-primary, #2563eb);
+  margin-left: 1px;
+  vertical-align: super;
+}
+
+.astro-rationality-val {
+  cursor: help;
+}
+
 .astro-row-right {
   color: var(--ac-text, #0f172a);
   font-weight: 600;

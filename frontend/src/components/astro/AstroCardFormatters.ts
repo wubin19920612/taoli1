@@ -468,3 +468,147 @@ export function toUnknownAstroCard(card: WebAstroCard, opId?: string | null): We
     delete_block_reason: "该卡片存在未决写操作，请先同步对账",
   };
 }
+
+export type RationalityTone = "green" | "blue" | "orange" | "red" | "default";
+
+export interface CompactRationalityDisplay {
+  text: string;
+  tone: RationalityTone;
+}
+
+function fmtCompactHourlyRate(val: number | null | undefined): string {
+  if (val === null || val === undefined || !Number.isFinite(val)) return "--";
+  if (Math.abs(val) < 0.005) return "0.00%/h";
+  return `${val > 0 ? "+" : ""}${val.toFixed(2)}%/h`;
+}
+
+function fmtCompactRunwayHours(hours: number | null | undefined, capped: boolean): string {
+  if (capped) return "72h+";
+  if (hours === null || hours === undefined || !Number.isFinite(hours)) return "--";
+  if (hours < 1) return `${hours.toFixed(1)}h`;
+  return `${Math.round(hours)}h`;
+}
+
+function normalizeRationalityTone(raw: string | null | undefined): RationalityTone {
+  if (raw === "green" || raw === "blue" || raw === "orange" || raw === "red") return raw;
+  return "default";
+}
+
+/** Astro 265px 极简卡片「稳态/缓冲:」紧凑单行摘要（严格 <=16 字符，不折行）。 */
+export function formatAstroRationalityCompact(card: WebAstroCard): CompactRationalityDisplay | null {
+  const rat = card.rationality;
+  if (!rat) return null;
+  if (card.leg_imbalance || (rat.status !== "ok" && rat.verdict_code === "UNAVAILABLE")) {
+    if (card.leg_imbalance) {
+      return { text: "单腿失衡", tone: "red" };
+    }
+    return null;
+  }
+
+  const tone = normalizeRationalityTone(rat.verdict_tone);
+  const hr = fmtCompactHourlyRate(rat.steady_net_hourly_pct);
+
+  if (rat.verdict_code === "TARGET_CLOSE_REACHED") {
+    if (tone === "green") return { text: "已达清仓·顺风", tone: "green" };
+    if (tone === "blue") return { text: "已达清仓·平稳", tone: "blue" };
+    return { text: "已达清仓·勿扛", tone: "red" };
+  }
+  if (rat.verdict_code === "DOUBLE_POSITIVE" || rat.verdict_code === "TAILWIND") {
+    return { text: `${hr} · 顺风`, tone: tone === "blue" ? "blue" : "green" };
+  }
+  if (rat.verdict_code === "NEUTRAL_SAFE") {
+    return { text: `${hr} · 平稳`, tone: "default" };
+  }
+  if (rat.verdict_code === "NEGATIVE_NET_SPREAD") {
+    return { text: `${hr} · 负净差`, tone: "red" };
+  }
+  if (rat.verdict_code === "BREAKEVEN_FIRST_SETTLE") {
+    return { text: `${hr} · 下期扣穿`, tone: "red" };
+  }
+
+  const hStr = fmtCompactRunwayHours(rat.runway_hours, rat.runway_capped);
+  if (rat.basis === "holding_close") {
+    const candidate = `${hr} · 距清扛${hStr}`;
+    if (candidate.length <= 16) return { text: candidate, tone };
+    const tight = `${hr}·距清扛${hStr}`;
+    return {
+      text: tight.length <= 16 ? tight : `${hr}·清扛${hStr}`,
+      tone,
+    };
+  }
+  if (
+    rat.index_divergence_dir === "positive" &&
+    rat.pure_contract_net_spread_pct !== null &&
+    rat.pure_contract_net_spread_pct <= 0
+  ) {
+    return { text: `${hr}·劈扛${hStr}`, tone };
+  }
+  if (rat.funding_regime === "TURNING_HEADWIND") {
+    const candidate = `→逆 ${hr}·扛${hStr}`;
+    if (candidate.length <= 16) return { text: candidate, tone };
+    const tight = `→逆${hr}·扛${hStr}`;
+    return {
+      text: tight.length <= 16 ? tight : `逆${hr}·扛${hStr}`,
+      tone,
+    };
+  }
+  const candidate = `${hr} · 扛${hStr}`;
+  return {
+    text: candidate.length <= 16 ? candidate : `${hr}·扛${hStr}`,
+    tone,
+  };
+}
+
+/** Astro 卡片「稳态/缓冲:」完整 Hover 说明。 */
+export function formatAstroRationalityTooltip(card: WebAstroCard): string {
+  const rat = card.rationality;
+  if (!rat) return "暂无稳态费率与价差缓冲推算";
+  if (card.leg_imbalance) {
+    return "单腿持仓失衡，请先人工处理敞口后再评估资费缓冲";
+  }
+  const parts: string[] = [
+    `结论：${rat.verdict_label || rat.verdict_code}`,
+    `本期推算 ${formatPct(rat.projected_net_hourly_pct, 3, true)}/h ｜ 稳态 ${formatPct(rat.steady_net_hourly_pct, 3, true)}/h`,
+  ];
+  if (rat.funding_drift_warning) {
+    parts.push("提醒：实时费率与稳态推算存在显著偏差/变脸");
+  }
+  if (rat.basis === "holding_close") {
+    parts.push(
+      `待回归空间 ${formatPct(rat.net_tradable_spread_pct, 2, true)}（实清 ${formatPct(rat.close_spread_pct, 2)} - 目标 ${formatPct(rat.target_close_pct, 2)}）`
+    );
+    if (rat.holding_unrealized_loss) {
+      parts.push("当前持仓浮亏，已禁止标绿");
+    }
+    if (rat.locked_open_net_spread_pct !== null && rat.locked_open_net_spread_pct !== undefined) {
+      parts.push(`已锁实开净空间 ${formatPct(rat.locked_open_net_spread_pct, 2, true)}`);
+    }
+  } else {
+    parts.push(
+      `扣费净价差 ${formatPct(rat.net_tradable_spread_pct, 2, true)}（开仓 ${formatPct(rat.open_spread_pct, 2)} - 费 ${rat.round_trip_fee_pct.toFixed(2)}% - 0.5×盘口宽 ${(0.5 * rat.book_width_pct).toFixed(2)}%）`
+    );
+  }
+  if (rat.runway_hours !== null) {
+    const rw = rat.runway_capped ? "72h+" : `${rat.runway_hours.toFixed(1)}h`;
+    const settles = rat.runway_settlements !== null ? `（${rat.runway_settlements}次结算）` : "";
+    parts.push(`72h无衰减可扛：${rw}${settles}`);
+  }
+  if (rat.next_settlement_minutes !== null && rat.next_settlement_net_cf_pct !== null) {
+    parts.push(
+      `下次结算：约 ${Math.round(rat.next_settlement_minutes)}m 后，预计净收支 ${formatPct(rat.next_settlement_net_cf_pct, 3, true)}`
+    );
+  }
+  if (rat.index_divergence_dir === "positive" && rat.index_diff_pct !== null) {
+    let pureText = "正指数劈叉";
+    if (rat.pure_contract_net_spread_pct !== null && rat.pure_contract_net_spread_pct <= 0) {
+      pureText = "纯合约倒挂·赌指数回归";
+    } else if (
+      rat.pure_contract_net_spread_pct !== null &&
+      (rat.runway_pure_capped || rat.runway_pure_hours !== null)
+    ) {
+      pureText = `扣指数差仅扛 ${rat.runway_pure_capped ? "72h+" : `${rat.runway_pure_hours!.toFixed(1)}h`}`;
+    }
+    parts.push(`两所指数差 ${formatPct(rat.index_diff_pct, 2, true)}（${pureText}）`);
+  }
+  return parts.join(" ｜ ");
+}

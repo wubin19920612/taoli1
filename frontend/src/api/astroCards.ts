@@ -36,6 +36,53 @@ export interface WebAstroCardRiskMetrics {
   adl_proxy_note: string;
 }
 
+export interface WebAstroSpreadRationality {
+  status: "ok" | "unavailable";
+  basis: "open_entry" | "holding_close";
+  funding_regime: "TAILWIND" | "TURNING_TAILWIND" | "TURNING_HEADWIND" | "HEADWIND" | "NEUTRAL" | string;
+  projected_funding_rate_a: number | null;
+  projected_funding_rate_b: number | null;
+  steady_funding_rate_a: number | null;
+  steady_funding_rate_b: number | null;
+  projected_net_hourly_pct: number | null;
+  steady_net_hourly_pct: number | null;
+  funding_drift_warning: boolean;
+  next_settlement_net_cf_pct: number | null;
+  next_settlement_minutes: number | null;
+  open_spread_pct: number | null;
+  close_spread_pct: number | null;
+  target_close_pct: number | null;
+  book_width_pct: number;
+  round_trip_fee_pct: number;
+  net_tradable_spread_pct: number | null;
+  holding_unrealized_loss: boolean;
+  locked_open_net_spread_pct?: number | null;
+  index_diff_pct: number | null;
+  index_divergence_dir: "none" | "positive" | "negative" | "spot_basis" | string;
+  pure_contract_net_spread_pct: number | null;
+  runway_hours: number | null;
+  runway_capped: boolean;
+  runway_settlements: number | null;
+  runway_pure_hours: number | null;
+  runway_pure_capped: boolean;
+  includes_interval_switch: boolean;
+  interval_switch_note: string;
+  verdict_code:
+    | "DOUBLE_POSITIVE"
+    | "TAILWIND"
+    | "NEUTRAL_SAFE"
+    | "BUFFER_AMPLE"
+    | "BUFFER_MODERATE"
+    | "BUFFER_THIN"
+    | "BREAKEVEN_FIRST_SETTLE"
+    | "NEGATIVE_NET_SPREAD"
+    | "TARGET_CLOSE_REACHED"
+    | "UNAVAILABLE"
+    | string;
+  verdict_label: string;
+  verdict_tone: "green" | "blue" | "orange" | "red" | "default" | string;
+}
+
 export interface WebAstroCard {
   id: string | null;
   name: string;
@@ -99,6 +146,8 @@ export interface WebAstroCard {
 
   premium_pct_a: number | null;
   premium_pct_b: number | null;
+  premium_raw_pct_a?: number | null;
+  premium_raw_pct_b?: number | null;
   premium_source_a: PremiumSource;
   premium_source_b: PremiumSource;
 
@@ -115,6 +164,7 @@ export interface WebAstroCard {
   next_funding_at_a: string | null;
   next_funding_at_b: string | null;
   next_settlement_in_s: number | null;
+  rationality?: WebAstroSpreadRationality | null;
 
   risk: WebAstroCardRiskMetrics;
   config_fingerprint: string;

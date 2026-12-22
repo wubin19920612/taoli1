@@ -43,6 +43,8 @@ import {
   formatAstroPremium,
   formatAstroPrice,
   formatAstroQty,
+  formatAstroRationalityCompact,
+  formatAstroRationalityTooltip,
   formatCardDisplayTitle,
   formatHmsCountdown,
   formatPct,
@@ -518,6 +520,28 @@ export function AstroCardsGrid({
     const adlMeta = adlLevelMeta(card.risk.adl_proxy_level);
     const adlColor = adlDotColor(card.risk.adl_proxy_level);
     const triageUrl = buildTriageUrlForCard(card);
+    const ratCompact = formatAstroRationalityCompact(card);
+    const ratColor =
+      ratCompact?.tone === "green"
+        ? token.colorSuccess
+        : ratCompact?.tone === "red"
+          ? token.colorError
+          : ratCompact?.tone === "orange"
+            ? token.colorWarning
+            : ratCompact?.tone === "blue"
+              ? token.colorPrimary
+              : token.colorText;
+    const denoisedA = card.premium_raw_pct_a !== null && card.premium_raw_pct_a !== undefined;
+    const denoisedB = card.premium_raw_pct_b !== null && card.premium_raw_pct_b !== undefined;
+    const premTipA = denoisedA
+      ? `腿A：2m去噪中位 ${formatPct(card.premium_pct_a, 2, true)}（瞬时 ${formatPct(card.premium_raw_pct_a, 2, true)}）`
+      : `腿A：${premiumSourceLabel(card.premium_source_a)}`;
+    const premTipB = denoisedB
+      ? `腿B：2m去噪中位 ${formatPct(card.premium_pct_b, 2, true)}（瞬时 ${formatPct(card.premium_raw_pct_b, 2, true)}）`
+      : `腿B：${premiumSourceLabel(card.premium_source_b)}`;
+    const fundingTip = card.rationality?.funding_drift_warning
+      ? `实时费率差 ${formatPct(card.funding_diff_pct, 4, true)} ｜ 净小时费率 ${formatPct(card.net_funding_hourly_pct, 4, true)}/h ｜ ⚠️ 稳态净资费 ${formatPct(card.rationality.steady_net_hourly_pct, 3, true)}/h 与实时费率存在显著偏差/变脸`
+      : `实时费率差 ${formatPct(card.funding_diff_pct, 4, true)} ｜ 净小时费率 ${formatPct(card.net_funding_hourly_pct, 4, true)}/h`;
 
     const moreMenuItems: MenuProps["items"] = [
       {
@@ -961,11 +985,25 @@ export function AstroCardsGrid({
           <div className="astro-card-row">
             <div className="astro-card-row-main">
               <span className="astro-row-label">溢价指数:</span>
-              <Tooltip
-                title={`腿A：${premiumSourceLabel(card.premium_source_a)} ｜ 腿B：${premiumSourceLabel(card.premium_source_b)}`}
-              >
+              <Tooltip title={`${premTipA} ｜ ${premTipB}`}>
                 <span className="astro-row-value">
-                  {formatAstroPremium(card.premium_pct_a)} | {formatAstroPremium(card.premium_pct_b)}
+                  <span>
+                    {formatAstroPremium(card.premium_pct_a)}
+                    {denoisedA ? (
+                      <sup className="astro-prem-denoised-sup" data-testid="astro-prem-denoised-a">
+                        稳
+                      </sup>
+                    ) : null}
+                  </span>
+                  {" | "}
+                  <span>
+                    {formatAstroPremium(card.premium_pct_b)}
+                    {denoisedB ? (
+                      <sup className="astro-prem-denoised-sup" data-testid="astro-prem-denoised-b">
+                        稳
+                      </sup>
+                    ) : null}
+                  </span>
                 </span>
               </Tooltip>
             </div>
@@ -975,9 +1013,7 @@ export function AstroCardsGrid({
           <div className="astro-card-row">
             <div className="astro-card-row-main">
               <span className="astro-row-label">实时费率:</span>
-              <Tooltip
-                title={`实时费率差 ${formatPct(card.funding_diff_pct, 4, true)} ｜ 净小时费率 ${formatPct(card.net_funding_hourly_pct, 4, true)}/h`}
-              >
+              <Tooltip title={fundingTip}>
                 <span className="astro-row-value">
                   {card.funding_diff_pct !== null ? (
                     <span
@@ -1026,6 +1062,22 @@ export function AstroCardsGrid({
                       </span>
                     </>
                   ) : null}
+                </span>
+              </Tooltip>
+            </div>
+          </div>
+
+          {/* 10.2 稳态/缓冲：系统化费率推算与 72h 无衰减价差合理性单行摘要（严守 <=16 字符不折行） */}
+          <div className="astro-card-row" data-testid="astro-rationality-row">
+            <div className="astro-card-row-main">
+              <span className="astro-row-label">稳态/缓冲:</span>
+              <Tooltip title={formatAstroRationalityTooltip(card)}>
+                <span
+                  className="astro-row-value astro-rationality-val"
+                  data-testid="astro-rationality-val"
+                  style={ratCompact ? { color: ratColor, fontWeight: 600 } : undefined}
+                >
+                  {ratCompact ? ratCompact.text : "--"}
                 </span>
               </Tooltip>
             </div>

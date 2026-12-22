@@ -21,6 +21,8 @@ import {
   adlLevelMeta,
   cardTypeMeta,
   formatAstroFundingCap,
+  formatAstroRationalityCompact,
+  formatAstroRationalityTooltip,
   formatCardDisplayTitle,
   formatCompactNum,
   formatCountdown,
@@ -507,20 +509,38 @@ export function AstroCardsTable({
             title: "溢价指数",
             key: "premium",
             width: 125,
-            render: (_: unknown, card: WebAstroCard) => (
-              <Space direction="vertical" size={2}>
-                <Tooltip title={`A腿来源：${premiumSourceLabel(card.premium_source_a)}`}>
-                  <Typography.Text style={{ fontSize: 12 }}>
-                    A: {formatPct(card.premium_pct_a, 3, true)}
-                  </Typography.Text>
-                </Tooltip>
-                <Tooltip title={`B腿来源：${premiumSourceLabel(card.premium_source_b)}`}>
-                  <Typography.Text style={{ fontSize: 12 }}>
-                    B: {formatPct(card.premium_pct_b, 3, true)}
-                  </Typography.Text>
-                </Tooltip>
-              </Space>
-            ),
+            render: (_: unknown, card: WebAstroCard) => {
+              const denoisedA = card.premium_raw_pct_a !== null && card.premium_raw_pct_a !== undefined;
+              const denoisedB = card.premium_raw_pct_b !== null && card.premium_raw_pct_b !== undefined;
+              return (
+                <Space direction="vertical" size={2}>
+                  <Tooltip
+                    title={
+                      denoisedA
+                        ? `A腿 2m去噪中位 ${formatPct(card.premium_pct_a, 2, true)}（瞬时 ${formatPct(card.premium_raw_pct_a, 2, true)}）`
+                        : `A腿来源：${premiumSourceLabel(card.premium_source_a)}`
+                    }
+                  >
+                    <Typography.Text style={{ fontSize: 12 }}>
+                      A: {formatPct(card.premium_pct_a, 3, true)}
+                      {denoisedA ? <sup style={{ fontSize: 9.5, color: token.colorPrimary, marginLeft: 1 }}>稳</sup> : null}
+                    </Typography.Text>
+                  </Tooltip>
+                  <Tooltip
+                    title={
+                      denoisedB
+                        ? `B腿 2m去噪中位 ${formatPct(card.premium_pct_b, 2, true)}（瞬时 ${formatPct(card.premium_raw_pct_b, 2, true)}）`
+                        : `B腿来源：${premiumSourceLabel(card.premium_source_b)}`
+                    }
+                  >
+                    <Typography.Text style={{ fontSize: 12 }}>
+                      B: {formatPct(card.premium_pct_b, 3, true)}
+                      {denoisedB ? <sup style={{ fontSize: 9.5, color: token.colorPrimary, marginLeft: 1 }}>稳</sup> : null}
+                    </Typography.Text>
+                  </Tooltip>
+                </Space>
+              );
+            },
           },
         ]
       : []),
@@ -539,6 +559,17 @@ export function AstroCardsTable({
         const capB = formatAstroFundingCap(card.funding_cap_pct_b, card.funding_floor_pct_b, isSpotB);
         const nearCapA = isNearFundingCap(card.funding_rate_a, card.funding_cap_pct_a, card.funding_floor_pct_a, isSpotA);
         const nearCapB = isNearFundingCap(card.funding_rate_b, card.funding_cap_pct_b, card.funding_floor_pct_b, isSpotB);
+        const ratCompact = formatAstroRationalityCompact(card);
+        const ratColor =
+          ratCompact?.tone === "green"
+            ? token.colorSuccess
+            : ratCompact?.tone === "red"
+              ? token.colorError
+              : ratCompact?.tone === "orange"
+                ? token.colorWarning
+                : ratCompact?.tone === "blue"
+                  ? token.colorPrimary
+                  : undefined;
         return (
           <Space direction="vertical" size={2}>
             <div style={{ fontSize: 12 }}>
@@ -561,6 +592,16 @@ export function AstroCardsTable({
               A {formatPct(card.funding_rate_a, 3, true)}({card.funding_interval_h_a ?? "—"}h) / B{" "}
               {formatPct(card.funding_rate_b, 3, true)}({card.funding_interval_h_b ?? "—"}h)
             </Typography.Text>
+            {ratCompact ? (
+              <Tooltip title={formatAstroRationalityTooltip(card)}>
+                <Typography.Text
+                  style={{ fontSize: 11, color: ratColor, fontWeight: 600, cursor: "help" }}
+                  data-testid="astro-table-rationality"
+                >
+                  稳态：{ratCompact.text}
+                </Typography.Text>
+              </Tooltip>
+            ) : null}
             <Typography.Text type="secondary" style={{ fontSize: 11 }}>
               上限：
               <span style={nearCapA ? { color: token.colorError, fontWeight: 600 } : undefined}>{capA}</span>

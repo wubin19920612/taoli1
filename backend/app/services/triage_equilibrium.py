@@ -13,7 +13,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from math import ceil, floor, gcd, isfinite, log, sqrt
-from typing import Any, Callable, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Literal, Sequence
+
+if TYPE_CHECKING:
+    from app.services.arb_regime_analyzer import RollingPremiumFundingMemory
 
 from app.exchanges.base import next_aligned_funding_time
 from app.models.market import MarketSnapshot, MarketType
@@ -248,6 +251,155 @@ class EquilibriumPreset:
 
 
 @dataclass(frozen=True)
+class SpreadRationalityReport:
+    """大白话价差合理性账本：无衰减 72h 单遍离散结算模拟结果。"""
+
+    status: Literal["ok", "unavailable"]
+    basis: Literal["open_entry", "holding_close"]
+    funding_regime: Literal["TAILWIND", "TURNING_TAILWIND", "TURNING_HEADWIND", "HEADWIND", "NEUTRAL"]
+    projected_funding_rate_a: float | None
+    projected_funding_rate_b: float | None
+    steady_funding_rate_a: float | None
+    steady_funding_rate_b: float | None
+    projected_net_hourly_pct: float | None
+    steady_net_hourly_pct: float | None
+    funding_drift_warning: bool
+    next_settlement_net_cf_pct: float | None
+    next_settlement_minutes: float | None
+    open_spread_pct: float | None
+    close_spread_pct: float | None
+    target_close_pct: float | None
+    book_width_pct: float
+    round_trip_fee_pct: float
+    net_tradable_spread_pct: float | None
+    holding_unrealized_loss: bool
+    index_diff_pct: float | None
+    index_divergence_dir: Literal["none", "positive", "negative", "spot_basis"]
+    pure_contract_net_spread_pct: float | None
+    runway_hours: float | None
+    runway_capped: bool
+    runway_settlements: int | None
+    runway_pure_hours: float | None
+    runway_pure_capped: bool
+    includes_interval_switch: bool
+    interval_switch_note: str
+    verdict_code: Literal[
+        "DOUBLE_POSITIVE",
+        "TAILWIND",
+        "NEUTRAL_SAFE",
+        "BUFFER_AMPLE",
+        "BUFFER_MODERATE",
+        "BUFFER_THIN",
+        "BREAKEVEN_FIRST_SETTLE",
+        "NEGATIVE_NET_SPREAD",
+        "TARGET_CLOSE_REACHED",
+        "UNAVAILABLE",
+    ]
+    verdict_label: str
+    verdict_tone: Literal["green", "blue", "orange", "red", "default"]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "status": self.status,
+            "basis": self.basis,
+            "funding_regime": self.funding_regime,
+            "projected_funding_rate_a": (
+                round(self.projected_funding_rate_a, 4)
+                if (self.projected_funding_rate_a is not None and isfinite(self.projected_funding_rate_a))
+                else None
+            ),
+            "projected_funding_rate_b": (
+                round(self.projected_funding_rate_b, 4)
+                if (self.projected_funding_rate_b is not None and isfinite(self.projected_funding_rate_b))
+                else None
+            ),
+            "steady_funding_rate_a": (
+                round(self.steady_funding_rate_a, 4)
+                if (self.steady_funding_rate_a is not None and isfinite(self.steady_funding_rate_a))
+                else None
+            ),
+            "steady_funding_rate_b": (
+                round(self.steady_funding_rate_b, 4)
+                if (self.steady_funding_rate_b is not None and isfinite(self.steady_funding_rate_b))
+                else None
+            ),
+            "projected_net_hourly_pct": (
+                round(self.projected_net_hourly_pct, 4)
+                if (self.projected_net_hourly_pct is not None and isfinite(self.projected_net_hourly_pct))
+                else None
+            ),
+            "steady_net_hourly_pct": (
+                round(self.steady_net_hourly_pct, 4)
+                if (self.steady_net_hourly_pct is not None and isfinite(self.steady_net_hourly_pct))
+                else None
+            ),
+            "funding_drift_warning": self.funding_drift_warning,
+            "next_settlement_net_cf_pct": (
+                round(self.next_settlement_net_cf_pct, 4)
+                if (self.next_settlement_net_cf_pct is not None and isfinite(self.next_settlement_net_cf_pct))
+                else None
+            ),
+            "next_settlement_minutes": (
+                round(self.next_settlement_minutes, 1)
+                if (self.next_settlement_minutes is not None and isfinite(self.next_settlement_minutes))
+                else None
+            ),
+            "open_spread_pct": (
+                round(self.open_spread_pct, 4)
+                if (self.open_spread_pct is not None and isfinite(self.open_spread_pct))
+                else None
+            ),
+            "close_spread_pct": (
+                round(self.close_spread_pct, 4)
+                if (self.close_spread_pct is not None and isfinite(self.close_spread_pct))
+                else None
+            ),
+            "target_close_pct": (
+                round(self.target_close_pct, 4)
+                if (self.target_close_pct is not None and isfinite(self.target_close_pct))
+                else None
+            ),
+            "book_width_pct": round(self.book_width_pct, 4),
+            "round_trip_fee_pct": round(self.round_trip_fee_pct, 4),
+            "net_tradable_spread_pct": (
+                round(self.net_tradable_spread_pct, 4)
+                if (self.net_tradable_spread_pct is not None and isfinite(self.net_tradable_spread_pct))
+                else None
+            ),
+            "holding_unrealized_loss": self.holding_unrealized_loss,
+            "index_diff_pct": (
+                round(self.index_diff_pct, 4)
+                if (self.index_diff_pct is not None and isfinite(self.index_diff_pct))
+                else None
+            ),
+            "index_divergence_dir": self.index_divergence_dir,
+            "pure_contract_net_spread_pct": (
+                round(self.pure_contract_net_spread_pct, 4)
+                if (self.pure_contract_net_spread_pct is not None and isfinite(self.pure_contract_net_spread_pct))
+                else None
+            ),
+            "runway_hours": (
+                round(self.runway_hours, 1)
+                if (self.runway_hours is not None and isfinite(self.runway_hours))
+                else None
+            ),
+            "runway_capped": self.runway_capped,
+            "runway_settlements": self.runway_settlements,
+            "runway_pure_hours": (
+                round(self.runway_pure_hours, 1)
+                if (self.runway_pure_hours is not None and isfinite(self.runway_pure_hours))
+                else None
+            ),
+            "runway_pure_capped": self.runway_pure_capped,
+            "includes_interval_switch": self.includes_interval_switch,
+            "interval_switch_note": self.interval_switch_note,
+            "verdict_code": self.verdict_code,
+            "verdict_label": self.verdict_label,
+            "verdict_tone": self.verdict_tone,
+        }
+
+
+@dataclass(frozen=True)
 class EquilibriumAnalysis:
     """供推荐器、API 与双端 UI 消费的完整平衡点分析结果。"""
 
@@ -296,6 +448,7 @@ class EquilibriumAnalysis:
     rationale: tuple[str, ...]
     error: str = ""
     transition_comparison: dict[str, Any] | None = None
+    spread_rationality: SpreadRationalityReport | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -351,6 +504,7 @@ class EquilibriumAnalysis:
             "rationale": list(self.rationale),
             "error": self.error,
             "transition_comparison": dict(self.transition_comparison) if self.transition_comparison is not None else None,
+            "spread_rationality": self.spread_rationality.to_dict() if self.spread_rationality is not None else None,
         }
 
 
@@ -486,6 +640,7 @@ def project_leg_funding(
     notional_weight: float = 1.0,
     peer_index_median: float | None = None,
     trading_schedule: BinanceTradingScheduleSnapshot | None = None,
+    override_premium_pct: float | None = None,
 ) -> LegFundingProjection:
     """推算单腿本周期终值费率（分所口径 + 平滑连续包络 + 非对称保守上下限）。"""
     ex = leg.exchange.strip().lower()
@@ -538,10 +693,24 @@ def project_leg_funding(
     else:
         reported = None
 
-    # 溢价指数与诚实来源标注（P1-8）
+    # 溢价指数与诚实来源标注（P1-8）；若上游已做 HL 短窗中位数去噪则以 override_premium_pct 同源覆盖
     premium_pct: float | None = None
     premium_source = "reported_only"
-    if leg.premium_index_pct is not None and isfinite(leg.premium_index_pct):
+    if override_premium_pct is not None and isfinite(override_premium_pct):
+        premium_pct = float(override_premium_pct)
+        if leg.premium_index_pct is not None and isfinite(leg.premium_index_pct):
+            premium_source = "exchange_premium"
+        elif (
+            leg.mark_price is not None
+            and leg.index_price is not None
+            and isfinite(leg.mark_price)
+            and isfinite(leg.index_price)
+            and leg.index_price > 0
+        ):
+            premium_source = "approx_mark_index"
+        else:
+            premium_source = "exchange_premium"
+    elif leg.premium_index_pct is not None and isfinite(leg.premium_index_pct):
         premium_pct = float(leg.premium_index_pct)
         premium_source = "exchange_premium"
     elif (
@@ -1038,6 +1207,672 @@ def simulate_transition_aware_timeline(
         )
         i = j
     return tuple(merged)
+
+
+def _post_switch_steady_rate_pct(
+    proj: LegFundingProjection,
+    leg: MarketSnapshot | None,
+    *,
+    target_interval_hours: int,
+) -> float:
+    """周期切换后的无衰减稳态单次费率（供 72h 价差合理性账本离散模拟使用，cap/floor 严格不缩放）。"""
+    if proj.market_type == MarketType.SPOT.value or target_interval_hours <= 0:
+        return 0.0
+    floor_pct = proj.floor_pct if proj.floor_pct is not None else -2.0
+    cap_pct = proj.cap_pct if proj.cap_pct is not None else 2.0
+    old_iv = max(1, int(proj.interval_hours or 8))
+    new_iv = max(1, int(target_interval_hours))
+    if proj.premium_index_pct is not None and isfinite(proj.premium_index_pct):
+        return _formula_steady_rate_pct(
+            proj.exchange,
+            premium_pct=proj.premium_index_pct,
+            interval_hours=new_iv,
+            floor_pct=floor_pct,
+            cap_pct=cap_pct,
+            formula_type=leg.funding_formula_type if leg is not None else None,
+        )
+    base_steady = float(proj.steady_rate_pct)
+    cap_mag = max(abs(cap_pct), abs(floor_pct), 0.1)
+    was_capped = abs(base_steady) >= 0.95 * cap_mag
+    is_receiving = _cashflow_for_side(base_steady, proj.side) > 0
+    if not is_receiving and was_capped:
+        return _clamp(base_steady, floor_pct, cap_pct)
+    return _clamp(base_steady * (float(new_iv) / float(old_iv)), floor_pct, cap_pct)
+
+
+def _fx_aligned_index_diff_pct(
+    buy_leg: MarketSnapshot,
+    sell_leg: MarketSnapshot,
+    *,
+    now: datetime,
+) -> float | None:
+    """对同币永续双腿执行 FX 同单位对齐并计算两所现货指数差（MarketSnapshot.index_price 已含别名倍率）。"""
+    if buy_leg.market_type != MarketType.FUTURE or sell_leg.market_type != MarketType.FUTURE:
+        return None
+    if (
+        buy_leg.index_price is None
+        or sell_leg.index_price is None
+        or not isfinite(buy_leg.index_price)
+        or not isfinite(sell_leg.index_price)
+        or buy_leg.index_price <= 0
+        or sell_leg.index_price <= 0
+    ):
+        return None
+    now_u = _as_utc(now)
+
+    def _fx_mid(m: MarketSnapshot) -> float | None:
+        orig_q = (m.original_quote_currency or "").strip().upper()
+        requires_fx = orig_q not in ("", "USDT")
+        if requires_fx and not m.quote_conversion_source:
+            return None
+        if m.quote_conversion_source:
+            if m.quote_conversion_valid_until is not None and _as_utc(m.quote_conversion_valid_until) <= now_u:
+                return None
+            fb = float(m.quote_conversion_bid)
+            fa = float(m.quote_conversion_ask)
+            if not (isfinite(fb) and isfinite(fa) and 0.5 < fb <= fa < 1.5):
+                return None
+            return 0.5 * (fb + fa)
+        return 1.0
+
+    fx_b = _fx_mid(buy_leg)
+    fx_s = _fx_mid(sell_leg)
+    if fx_b is None or fx_s is None:
+        return None
+    idx_b = float(buy_leg.index_price) * fx_b
+    idx_s = float(sell_leg.index_price) * fx_s
+    if idx_b <= 0 or idx_s <= 0 or max(idx_b, idx_s) / min(idx_b, idx_s) > 5.0:
+        return None
+    return 2.0 * (idx_s - idx_b) / (idx_s + idx_b) * 100.0
+
+
+def compute_spread_rationality(
+    *,
+    buy_proj: LegFundingProjection,
+    sell_proj: LegFundingProjection,
+    buy_leg: MarketSnapshot | None = None,
+    sell_leg: MarketSnapshot | None = None,
+    now: datetime,
+    open_spread_pct: float | None,
+    close_spread_pct: float | None,
+    round_trip_fee_pct: float = 0.0,
+    basis: Literal["open_entry", "holding_close"] = "open_entry",
+    close_condition_pct: float | None = None,
+    holding_unrealized_loss: bool = False,
+    leg_imbalance: bool = False,
+    index_diff_pct: float | None = None,
+    ratio_mode: bool = False,
+    buy_switch_spec: tuple[datetime, int, str] | None = None,
+    sell_switch_spec: tuple[datetime, int, str] | None = None,
+    horizon_hours: int = 72,
+) -> SpreadRationalityReport:
+    """无衰减 72h 单遍纯数值离散结算模拟（零 datetime/dataclass 热路径分配，支持 06d6b53 周期切换联动）。"""
+    now_u = _as_utc(now)
+    now_ts = now_u.timestamp()
+    horizon_h = max(1, int(horizon_hours))
+    horizon_min = float(horizon_h * 60)
+
+    is_spot_buy = buy_proj.market_type == MarketType.SPOT.value
+    is_spot_sell = sell_proj.market_type == MarketType.SPOT.value
+    has_spot_leg = is_spot_buy or is_spot_sell
+
+    # 校验可选周期切换规范是否在 (now, now + horizon_hours] 内且周期确有变化
+    valid_buy_sw: tuple[datetime, int, str] | None = None
+    if buy_switch_spec is not None and not is_spot_buy and buy_proj.interval_hours:
+        sw_dt, sw_iv, sw_phase = buy_switch_spec
+        sw_u = _as_utc(sw_dt)
+        sw_min = (sw_u.timestamp() - now_ts) / 60.0
+        if 0.0 < sw_min <= horizon_min and int(sw_iv) > 0 and int(sw_iv) != int(buy_proj.interval_hours):
+            valid_buy_sw = (sw_u, int(sw_iv), str(sw_phase))
+
+    valid_sell_sw: tuple[datetime, int, str] | None = None
+    if sell_switch_spec is not None and not is_spot_sell and sell_proj.interval_hours:
+        sw_dt, sw_iv, sw_phase = sell_switch_spec
+        sw_u = _as_utc(sw_dt)
+        sw_min = (sw_u.timestamp() - now_ts) / 60.0
+        if 0.0 < sw_min <= horizon_min and int(sw_iv) > 0 and int(sw_iv) != int(sell_proj.interval_hours):
+            valid_sell_sw = (sw_u, int(sw_iv), str(sw_phase))
+
+    includes_switch = (valid_buy_sw is not None) or (valid_sell_sw is not None)
+    sw_note_parts: list[str] = []
+    if valid_buy_sw is not None:
+        sw_note_parts.append(f"{buy_proj.exchange} {buy_proj.interval_hours}h→{valid_buy_sw[1]}h")
+    if valid_sell_sw is not None:
+        sw_note_parts.append(f"{sell_proj.exchange} {sell_proj.interval_hours}h→{valid_sell_sw[1]}h")
+    interval_switch_note = f"含 {'、'.join(sw_note_parts)}" if sw_note_parts else ""
+
+    # 1) 本期推算、稳态与交易所实时已报小时净费率（均带统一 notional_weight）
+    def _leg_hourly_metrics(
+        proj: LegFundingProjection,
+        leg: MarketSnapshot | None,
+        sw_spec: tuple[datetime, int, str] | None,
+    ) -> tuple[float | None, float | None, float, float, float | None]:
+        if proj.market_type == MarketType.SPOT.value or not proj.interval_hours:
+            return 0.0, 0.0, 0.0, 0.0, 0.0
+        iv_f = float(proj.interval_hours)
+        proj_rate = float(proj.projected_current_rate_pct)
+        steady_rate = float(proj.steady_rate_pct)
+        proj_hr = _cashflow_for_side(proj_rate, proj.side) * proj.notional_weight / iv_f
+        if sw_spec is not None:
+            post_iv = sw_spec[1]
+            post_rate = _post_switch_steady_rate_pct(proj, leg, target_interval_hours=post_iv)
+            steady_hr = _cashflow_for_side(post_rate, proj.side) * proj.notional_weight / float(post_iv)
+        else:
+            steady_hr = _cashflow_for_side(steady_rate, proj.side) * proj.notional_weight / iv_f
+        rep_hr = (
+            _cashflow_for_side(float(proj.reported_rate_pct), proj.side) * proj.notional_weight / iv_f
+            if (proj.reported_rate_pct is not None and isfinite(proj.reported_rate_pct))
+            else None
+        )
+        return proj_rate, steady_rate, proj_hr, steady_hr, rep_hr
+
+    proj_rate_a, steady_rate_a, proj_hr_a, steady_hr_a, rep_hr_a = _leg_hourly_metrics(
+        buy_proj, buy_leg, valid_buy_sw
+    )
+    proj_rate_b, steady_rate_b, proj_hr_b, steady_hr_b, rep_hr_b = _leg_hourly_metrics(
+        sell_proj, sell_leg, valid_sell_sw
+    )
+
+    projected_net_hourly = proj_hr_a + proj_hr_b
+    steady_net_hourly = steady_hr_a + steady_hr_b
+    reported_net_hourly: float | None = (
+        (rep_hr_a + rep_hr_b) if (rep_hr_a is not None and rep_hr_b is not None) else None
+    )
+
+    # 漂移/变脸告警：|steady - reported| >= 0.03%/h 或二者跨 ±0.01%/h 符号反转
+    funding_drift_warning = False
+    if reported_net_hourly is not None:
+        if abs(steady_net_hourly - reported_net_hourly) >= 0.03:
+            funding_drift_warning = True
+        elif (
+            (reported_net_hourly > 0.01 and steady_net_hourly < -0.01)
+            or (reported_net_hourly < -0.01 and steady_net_hourly > 0.01)
+        ):
+            funding_drift_warning = True
+
+    # 资费方向状态机（±0.01%/h 中性带）
+    eps_hr = 0.01
+    if steady_net_hourly > eps_hr:
+        if projected_net_hourly < -eps_hr or (reported_net_hourly is not None and reported_net_hourly < -eps_hr):
+            funding_regime: Literal["TAILWIND", "TURNING_TAILWIND", "TURNING_HEADWIND", "HEADWIND", "NEUTRAL"] = "TURNING_TAILWIND"
+        else:
+            funding_regime = "TAILWIND"
+    elif steady_net_hourly < -eps_hr:
+        if projected_net_hourly > eps_hr or (reported_net_hourly is not None and reported_net_hourly > eps_hr):
+            funding_regime = "TURNING_HEADWIND"
+        else:
+            funding_regime = "HEADWIND"
+    else:
+        if projected_net_hourly < -eps_hr:
+            funding_regime = "HEADWIND"
+        elif projected_net_hourly > eps_hr:
+            funding_regime = "TAILWIND"
+        else:
+            funding_regime = "NEUTRAL"
+
+    # 2) 生成两条腿的纯 float (offset_min, weighted_cf) 序列（零 datetime/dataclass 分配）
+    def _build_leg_offsets(
+        proj: LegFundingProjection,
+        leg: MarketSnapshot | None,
+        sw_spec: tuple[datetime, int, str] | None,
+    ) -> list[tuple[float, float]]:
+        if proj.market_type == MarketType.SPOT.value or proj.next_settlement_at is None or not proj.interval_hours:
+            return []
+        old_iv = int(proj.interval_hours)
+        step_min = float(old_iv * 60)
+        first_min = max(0.0, (_as_utc(proj.next_settlement_at).timestamp() - now_ts) / 60.0)
+        first_cf = _cashflow_for_side(proj.projected_current_rate_pct, proj.side) * proj.notional_weight
+        steady_cf = _cashflow_for_side(proj.steady_rate_pct, proj.side) * proj.notional_weight
+        out: list[tuple[float, float]] = []
+        if sw_spec is None:
+            t = first_min
+            k = 0
+            while t <= horizon_min + 1e-6:
+                out.append((t, first_cf if k == 0 else steady_cf))
+                t += step_min
+                k += 1
+            return out
+
+        sw_u, target_iv, _phase = sw_spec
+        sw_min = (sw_u.timestamp() - now_ts) / 60.0
+        t = first_min
+        k = 0
+        last_t: float | None = None
+        while t <= sw_min + (1.0 / 60.0) and t <= horizon_min + 1e-6:
+            out.append((t, first_cf if k == 0 else steady_cf))
+            last_t = t
+            t += step_min
+            k += 1
+        t_post_dt = next_aligned_funding_time(sw_u, target_iv)
+        t_post = (t_post_dt.timestamp() - now_ts) / 60.0
+        post_step_min = float(target_iv * 60)
+        while last_t is not None and (t_post - last_t) <= 1.0:
+            t_post += post_step_min
+        post_rate = _post_switch_steady_rate_pct(proj, leg, target_interval_hours=target_iv)
+        post_cf = _cashflow_for_side(post_rate, proj.side) * proj.notional_weight
+        while t_post <= horizon_min + 1e-6:
+            out.append((t_post, post_cf))
+            t_post += post_step_min
+        return out
+
+    ev_a = _build_leg_offsets(buy_proj, buy_leg, valid_buy_sw)
+    ev_b = _build_leg_offsets(sell_proj, sell_leg, valid_sell_sw)
+
+    # 先快速读取首期事件（即使后续 unavailable 也能展示下次结算信息）
+    def _peek_first_merged() -> tuple[float | None, float | None]:
+        if not ev_a and not ev_b:
+            return None, None
+        if ev_a and ev_b:
+            if abs(ev_a[0][0] - ev_b[0][0]) <= 1.0:
+                return min(ev_a[0][0], ev_b[0][0]), ev_a[0][1] + ev_b[0][1]
+            return ev_a[0] if ev_a[0][0] < ev_b[0][0] else ev_b[0]
+        return ev_a[0] if ev_a else ev_b[0]
+
+    first_min_peek, first_cf_peek = _peek_first_merged()
+
+    # 3) 口径核算：盘口宽、空仓开单 vs 持仓待清、指数劈叉与期现区分
+    open_val = float(open_spread_pct) if (open_spread_pct is not None and isfinite(open_spread_pct)) else None
+    close_val = float(close_spread_pct) if (close_spread_pct is not None and isfinite(close_spread_pct)) else None
+    rt_fee = max(0.0, float(round_trip_fee_pct)) if isfinite(round_trip_fee_pct) else 0.0
+    book_width = max(0.0, close_val - open_val) if (open_val is not None and close_val is not None) else 0.0
+    target_close = (
+        float(close_condition_pct)
+        if (basis == "holding_close" and close_condition_pct is not None and isfinite(close_condition_pct))
+        else (0.0 if basis == "holding_close" else None)
+    )
+
+    clean_idx_diff: float | None = (
+        float(index_diff_pct)
+        if (not ratio_mode and index_diff_pct is not None and isfinite(index_diff_pct))
+        else None
+    )
+    if has_spot_leg:
+        index_divergence_dir: Literal["none", "positive", "negative", "spot_basis"] = "spot_basis"
+    elif clean_idx_diff is not None and clean_idx_diff >= 0.5:
+        index_divergence_dir = "positive"
+    elif clean_idx_diff is not None and clean_idx_diff <= -0.5:
+        index_divergence_dir = "negative"
+    else:
+        index_divergence_dir = "none"
+
+    # 持仓单腿失衡或行情缺失 → unavailable
+    if basis == "holding_close" and leg_imbalance:
+        return SpreadRationalityReport(
+            status="unavailable",
+            basis=basis,
+            funding_regime=funding_regime,
+            projected_funding_rate_a=proj_rate_a,
+            projected_funding_rate_b=proj_rate_b,
+            steady_funding_rate_a=steady_rate_a,
+            steady_funding_rate_b=steady_rate_b,
+            projected_net_hourly_pct=projected_net_hourly,
+            steady_net_hourly_pct=steady_net_hourly,
+            funding_drift_warning=funding_drift_warning,
+            next_settlement_net_cf_pct=first_cf_peek,
+            next_settlement_minutes=first_min_peek,
+            open_spread_pct=open_val,
+            close_spread_pct=close_val,
+            target_close_pct=target_close,
+            book_width_pct=book_width,
+            round_trip_fee_pct=rt_fee,
+            net_tradable_spread_pct=None,
+            holding_unrealized_loss=bool(holding_unrealized_loss),
+            index_diff_pct=clean_idx_diff,
+            index_divergence_dir=index_divergence_dir,
+            pure_contract_net_spread_pct=None,
+            runway_hours=None,
+            runway_capped=False,
+            runway_settlements=None,
+            runway_pure_hours=None,
+            runway_pure_capped=False,
+            includes_interval_switch=includes_switch,
+            interval_switch_note=interval_switch_note,
+            verdict_code="UNAVAILABLE",
+            verdict_label="单腿失衡·先处理",
+            verdict_tone="red",
+        )
+
+    if basis == "open_entry":
+        if open_val is None:
+            return SpreadRationalityReport(
+                status="unavailable",
+                basis=basis,
+                funding_regime=funding_regime,
+                projected_funding_rate_a=proj_rate_a,
+                projected_funding_rate_b=proj_rate_b,
+                steady_funding_rate_a=steady_rate_a,
+                steady_funding_rate_b=steady_rate_b,
+                projected_net_hourly_pct=projected_net_hourly,
+                steady_net_hourly_pct=steady_net_hourly,
+                funding_drift_warning=funding_drift_warning,
+                next_settlement_net_cf_pct=first_cf_peek,
+                next_settlement_minutes=first_min_peek,
+                open_spread_pct=open_val,
+                close_spread_pct=close_val,
+                target_close_pct=None,
+                book_width_pct=book_width,
+                round_trip_fee_pct=rt_fee,
+                net_tradable_spread_pct=None,
+                holding_unrealized_loss=False,
+                index_diff_pct=clean_idx_diff,
+                index_divergence_dir=index_divergence_dir,
+                pure_contract_net_spread_pct=None,
+                runway_hours=None,
+                runway_capped=False,
+                runway_settlements=None,
+                runway_pure_hours=None,
+                runway_pure_capped=False,
+                includes_interval_switch=includes_switch,
+                interval_switch_note=interval_switch_note,
+                verdict_code="UNAVAILABLE",
+                verdict_label="行情暂缺",
+                verdict_tone="default",
+            )
+        # open_spread 已扣开仓半点差，平水吃单仅再扣 0.5 * book_width
+        net_spread = open_val - rt_fee - 0.5 * book_width
+        pure_net_spread: float | None = (
+            (open_val - clean_idx_diff) - rt_fee - 0.5 * book_width
+            if (index_divergence_dir == "positive" and clean_idx_diff is not None)
+            else None
+        )
+    else:
+        if close_val is None:
+            return SpreadRationalityReport(
+                status="unavailable",
+                basis=basis,
+                funding_regime=funding_regime,
+                projected_funding_rate_a=proj_rate_a,
+                projected_funding_rate_b=proj_rate_b,
+                steady_funding_rate_a=steady_rate_a,
+                steady_funding_rate_b=steady_rate_b,
+                projected_net_hourly_pct=projected_net_hourly,
+                steady_net_hourly_pct=steady_net_hourly,
+                funding_drift_warning=funding_drift_warning,
+                next_settlement_net_cf_pct=first_cf_peek,
+                next_settlement_minutes=first_min_peek,
+                open_spread_pct=open_val,
+                close_spread_pct=close_val,
+                target_close_pct=target_close,
+                book_width_pct=book_width,
+                round_trip_fee_pct=rt_fee,
+                net_tradable_spread_pct=None,
+                holding_unrealized_loss=bool(holding_unrealized_loss),
+                index_diff_pct=clean_idx_diff,
+                index_divergence_dir=index_divergence_dir,
+                pure_contract_net_spread_pct=None,
+                runway_hours=None,
+                runway_capped=False,
+                runway_settlements=None,
+                runway_pure_hours=None,
+                runway_pure_capped=False,
+                includes_interval_switch=includes_switch,
+                interval_switch_note=interval_switch_note,
+                verdict_code="UNAVAILABLE",
+                verdict_label="行情暂缺",
+                verdict_tone="default",
+            )
+        assert target_close is not None
+        net_spread = close_val - target_close
+        pure_net_spread = None
+
+    # 持仓已达清仓线：直接给明确清仓指令
+    if basis == "holding_close" and net_spread <= 0.0:
+        if funding_regime == "TAILWIND":
+            tc_label, tc_tone = "已达清仓·顺风收息", "green"
+        elif funding_regime == "NEUTRAL":
+            tc_label, tc_tone = "已达清仓·资费平稳", "blue"
+        else:
+            tc_label, tc_tone = "已达清仓·勿扛逆风", "red"
+        return SpreadRationalityReport(
+            status="ok",
+            basis=basis,
+            funding_regime=funding_regime,
+            projected_funding_rate_a=proj_rate_a,
+            projected_funding_rate_b=proj_rate_b,
+            steady_funding_rate_a=steady_rate_a,
+            steady_funding_rate_b=steady_rate_b,
+            projected_net_hourly_pct=projected_net_hourly,
+            steady_net_hourly_pct=steady_net_hourly,
+            funding_drift_warning=funding_drift_warning,
+            next_settlement_net_cf_pct=first_cf_peek,
+            next_settlement_minutes=first_min_peek,
+            open_spread_pct=open_val,
+            close_spread_pct=close_val,
+            target_close_pct=target_close,
+            book_width_pct=book_width,
+            round_trip_fee_pct=rt_fee,
+            net_tradable_spread_pct=net_spread,
+            holding_unrealized_loss=bool(holding_unrealized_loss),
+            index_diff_pct=clean_idx_diff,
+            index_divergence_dir=index_divergence_dir,
+            pure_contract_net_spread_pct=None,
+            runway_hours=0.0,
+            runway_capped=False,
+            runway_settlements=0,
+            runway_pure_hours=None,
+            runway_pure_capped=False,
+            includes_interval_switch=includes_switch,
+            interval_switch_note=interval_switch_note,
+            verdict_code="TARGET_CLOSE_REACHED",
+            verdict_label=tc_label,
+            verdict_tone=tc_tone,  # type: ignore[arg-type]
+        )
+
+    # 4) 单遍双指针合并扫描：同步推进全价差 bal_full 与纯合约 bal_pure（72h 全程无衰减）
+    bal_full = net_spread
+    full_done = False
+    full_breached = False
+    negative_entry_no_rescue = False
+    survived_full = 0
+    runway_hours: float | None = None
+    runway_capped = False
+    runway_settlements: int | None = None
+
+    track_pure = pure_net_spread is not None
+    bal_pure = pure_net_spread if pure_net_spread is not None else 0.0
+    pure_done = not track_pure
+    runway_pure_hours: float | None = None
+    runway_pure_capped = False
+    if track_pure and bal_pure <= 0.0:
+        pure_done = True
+        runway_pure_hours = 0.0
+        runway_pure_capped = False
+
+    ia = 0
+    ib = 0
+    na = len(ev_a)
+    nb = len(ev_b)
+    event_idx = 0
+    next_settle_min: float | None = None
+    next_settle_cf: float | None = None
+
+    if na == 0 and nb == 0:
+        if bal_full <= 0.0:
+            full_done = True
+            full_breached = True
+            negative_entry_no_rescue = True
+            runway_hours = 0.0
+            runway_settlements = 0
+        else:
+            full_done = True
+            runway_hours = float(horizon_h)
+            runway_capped = True
+            runway_settlements = 0
+        if track_pure and not pure_done:
+            pure_done = True
+            runway_pure_hours = float(horizon_h)
+            runway_pure_capped = True
+
+    while ia < na or ib < nb:
+        if ia < na and ib < nb:
+            ta, cfa = ev_a[ia]
+            tb, cfb = ev_b[ib]
+            if abs(ta - tb) <= 1.0:
+                t_ev = ta if ta <= tb else tb
+                net_cf = cfa + cfb
+                ia += 1
+                ib += 1
+            elif ta < tb:
+                t_ev = ta
+                net_cf = cfa
+                ia += 1
+            else:
+                t_ev = tb
+                net_cf = cfb
+                ib += 1
+        elif ia < na:
+            t_ev, net_cf = ev_a[ia]
+            ia += 1
+        else:
+            t_ev, net_cf = ev_b[ib]
+            ib += 1
+
+        if event_idx == 0:
+            next_settle_min = t_ev
+            next_settle_cf = net_cf
+            if not full_done and bal_full <= 0.0:
+                # 边界防跳变（P1-1）：首期事件 < 60m 且正向拉正 bal_full + first_net_cf > 0，放行继续模拟
+                if t_ev < 60.0 and net_cf > 0.0 and (bal_full + net_cf) > 0.0:
+                    bal_full += net_cf
+                    survived_full += 1
+                else:
+                    full_done = True
+                    full_breached = True
+                    negative_entry_no_rescue = True
+                    runway_hours = 0.0
+                    runway_capped = False
+                    runway_settlements = 0
+            elif not full_done:
+                bal_full += net_cf
+                if bal_full <= 0.0:
+                    full_done = True
+                    full_breached = True
+                    runway_hours = t_ev / 60.0
+                    runway_capped = False
+                    runway_settlements = survived_full
+                else:
+                    survived_full += 1
+        elif not full_done:
+            bal_full += net_cf
+            if bal_full <= 0.0:
+                full_done = True
+                full_breached = True
+                runway_hours = t_ev / 60.0
+                runway_capped = False
+                runway_settlements = survived_full
+            else:
+                survived_full += 1
+
+        if not pure_done:
+            bal_pure += net_cf
+            if bal_pure <= 0.0:
+                pure_done = True
+                runway_pure_hours = t_ev / 60.0
+                runway_pure_capped = False
+
+        event_idx += 1
+        if full_done and pure_done:
+            break
+
+    if not full_done:
+        runway_hours = float(horizon_h)
+        runway_capped = True
+        runway_settlements = survived_full
+    if track_pure and not pure_done:
+        runway_pure_hours = float(horizon_h)
+        runway_pure_capped = True
+
+    # 5) 零死枚举结论裁决
+    verdict_code: Literal[
+        "DOUBLE_POSITIVE",
+        "TAILWIND",
+        "NEUTRAL_SAFE",
+        "BUFFER_AMPLE",
+        "BUFFER_MODERATE",
+        "BUFFER_THIN",
+        "BREAKEVEN_FIRST_SETTLE",
+        "NEGATIVE_NET_SPREAD",
+        "TARGET_CLOSE_REACHED",
+        "UNAVAILABLE",
+    ]
+    verdict_tone: Literal["green", "blue", "orange", "red", "default"]
+
+    if funding_regime == "TAILWIND" and not full_breached:
+        if net_spread > 0.0:
+            if basis == "holding_close" and holding_unrealized_loss:
+                verdict_code, verdict_label, verdict_tone = "TAILWIND", "浮亏待清·顺风收息", "blue"
+            else:
+                verdict_code, verdict_label, verdict_tone = "DOUBLE_POSITIVE", "双正顺风", "green"
+        else:
+            verdict_code, verdict_label, verdict_tone = "TAILWIND", "顺风吃息", "blue"
+    elif funding_regime == "TURNING_TAILWIND" and not full_breached:
+        if net_spread > 0.0:
+            if basis == "holding_close" and holding_unrealized_loss:
+                verdict_code, verdict_label, verdict_tone = "TAILWIND", "浮亏待清·转顺风", "blue"
+            else:
+                verdict_code, verdict_label, verdict_tone = "DOUBLE_POSITIVE", "双正顺风", "green"
+        else:
+            verdict_code, verdict_label, verdict_tone = "TAILWIND", "顺风吃息", "blue"
+    elif funding_regime == "NEUTRAL" and not full_breached and net_spread > 0.0:
+        verdict_code, verdict_label, verdict_tone = "NEUTRAL_SAFE", "资费平稳", "default"
+    else:
+        # 逆风 / 转逆风 / 72h 内被扣穿（含 TURNING_TAILWIND 异步 1h vs 8h 后续大刀扣穿）
+        if negative_entry_no_rescue:
+            verdict_code, verdict_label, verdict_tone = "NEGATIVE_NET_SPREAD", "扣费负价差", "red"
+        elif runway_settlements == 0 and runway_hours is not None and runway_hours < 4.0:
+            verdict_code, verdict_label, verdict_tone = "BREAKEVEN_FIRST_SETTLE", "下期即扣穿", "red"
+        elif runway_hours is not None and runway_hours < 4.0:
+            verdict_code = "BUFFER_THIN"
+            verdict_label = "距清缓冲薄" if basis == "holding_close" else "缓冲偏薄"
+            verdict_tone = "red"
+        elif runway_hours is not None and runway_hours < 12.0:
+            verdict_code = "BUFFER_MODERATE"
+            verdict_label = f"距清扛{runway_hours:.0f}h" if (basis == "holding_close" and holding_unrealized_loss) else "缓冲一般"
+            verdict_tone = "orange"
+        else:
+            verdict_code = "BUFFER_AMPLE"
+            if basis == "holding_close" and holding_unrealized_loss:
+                h_txt = f"{horizon_h}h+" if runway_capped else f"{(runway_hours or 0.0):.0f}h"
+                verdict_label = f"距清扛{h_txt}"
+                verdict_tone = "orange"
+            else:
+                verdict_label = "缓冲充足"
+                verdict_tone = "green"
+
+    return SpreadRationalityReport(
+        status="ok",
+        basis=basis,
+        funding_regime=funding_regime,
+        projected_funding_rate_a=proj_rate_a,
+        projected_funding_rate_b=proj_rate_b,
+        steady_funding_rate_a=steady_rate_a,
+        steady_funding_rate_b=steady_rate_b,
+        projected_net_hourly_pct=projected_net_hourly,
+        steady_net_hourly_pct=steady_net_hourly,
+        funding_drift_warning=funding_drift_warning,
+        next_settlement_net_cf_pct=next_settle_cf,
+        next_settlement_minutes=next_settle_min,
+        open_spread_pct=open_val,
+        close_spread_pct=close_val,
+        target_close_pct=target_close,
+        book_width_pct=book_width,
+        round_trip_fee_pct=rt_fee,
+        net_tradable_spread_pct=net_spread,
+        holding_unrealized_loss=bool(holding_unrealized_loss),
+        index_diff_pct=clean_idx_diff,
+        index_divergence_dir=index_divergence_dir,
+        pure_contract_net_spread_pct=pure_net_spread,
+        runway_hours=runway_hours,
+        runway_capped=runway_capped,
+        runway_settlements=runway_settlements,
+        runway_pure_hours=runway_pure_hours,
+        runway_pure_capped=runway_pure_capped,
+        includes_interval_switch=includes_switch,
+        interval_switch_note=interval_switch_note,
+        verdict_code=verdict_code,
+        verdict_label=verdict_label,
+        verdict_tone=verdict_tone,
+    )
 
 
 def _timeline_cumulative_cf(events: Sequence[SettlementEvent], hold_minutes: float) -> float:
@@ -1564,6 +2399,7 @@ def _evaluate_reverse_direction(
     non_convergent_reason: str,
     trading_schedule: BinanceTradingScheduleSnapshot | None,
     transitions_by_leg_key: dict[tuple[str, str], Any] | None = None,
+    premium_funding_memory: RollingPremiumFundingMemory | None = None,
 ) -> dict[str, Any]:
     """反手综合博弈独立闭式评估（P0-3 原坐标统一 + P1-6 真实反向盘口 + SF 护栏）。"""
     is_sf = opp.type == OpportunityType.SF or buy_leg.market_type == MarketType.SPOT or sell_leg.market_type == MarketType.SPOT
@@ -1618,6 +2454,19 @@ def _evaluate_reverse_direction(
     w_rev_buy, w_rev_sell = _notional_weights(sell_leg, buy_leg)
     peer_med_sell = _peer_index_median(peer_markets, target_leg=sell_leg)
     peer_med_buy = _peer_index_median(peer_markets, target_leg=buy_leg)
+    rev_buy_ov: float | None = None
+    rev_sell_ov: float | None = None
+    if premium_funding_memory is not None:
+        from app.services.arb_regime_analyzer import resolve_effective_leg_premium
+
+        rb_res = resolve_effective_leg_premium(
+            sell_leg, memory=premium_funding_memory, now=now, denoise_instant=True
+        )
+        rs_res = resolve_effective_leg_premium(
+            buy_leg, memory=premium_funding_memory, now=now, denoise_instant=True
+        )
+        rev_buy_ov = rb_res.effective_pct if rb_res.is_denoised else None
+        rev_sell_ov = rs_res.effective_pct if rs_res.is_denoised else None
     rev_buy_proj = project_leg_funding(
         sell_leg,
         side="long",
@@ -1625,6 +2474,7 @@ def _evaluate_reverse_direction(
         notional_weight=w_rev_buy,
         peer_index_median=peer_med_sell,
         trading_schedule=trading_schedule,
+        override_premium_pct=rev_buy_ov,
     )
     rev_sell_proj = project_leg_funding(
         buy_leg,
@@ -1633,6 +2483,7 @@ def _evaluate_reverse_direction(
         notional_weight=w_rev_sell,
         peer_index_median=peer_med_buy,
         trading_schedule=trading_schedule,
+        override_premium_pct=rev_sell_ov,
     )
     rev_static_events = simulate_funding_timeline(rev_buy_proj, rev_sell_proj, sell_leg, buy_leg, now=now)
     rev_buy_tr = _lookup_leg_transition(transitions_by_leg_key, sell_leg)
@@ -1774,6 +2625,7 @@ def _build_peer_comparison(
     current_row: dict[str, Any],
     trading_schedule: BinanceTradingScheduleSnapshot | None,
     transitions_by_leg_key: dict[tuple[str, str], Any] | None = None,
+    premium_funding_memory: RollingPremiumFundingMemory | None = None,
 ) -> tuple[dict[str, Any], ...]:
     """零额外网络开销生成同币 Top-6 合法合约路线横向 PK（复现同币多所对比）。"""
     if buy_leg.market_type != MarketType.FUTURE or sell_leg.market_type != MarketType.FUTURE:
@@ -1860,8 +2712,33 @@ def _build_peer_comparison(
         wb, ws = _notional_weights(a, b)
         med_a = _peer_index_median(peer_markets, target_leg=a)
         med_b = _peer_index_median(peer_markets, target_leg=b)
-        bp = project_leg_funding(a, side="long", now=now, notional_weight=wb, peer_index_median=med_a, trading_schedule=trading_schedule)
-        sp_leg = project_leg_funding(b, side="short", now=now, notional_weight=ws, peer_index_median=med_b, trading_schedule=trading_schedule)
+        pa_ov: float | None = None
+        pb_ov: float | None = None
+        if premium_funding_memory is not None:
+            from app.services.arb_regime_analyzer import resolve_effective_leg_premium
+
+            ra = resolve_effective_leg_premium(a, memory=premium_funding_memory, now=now, denoise_instant=True)
+            rb = resolve_effective_leg_premium(b, memory=premium_funding_memory, now=now, denoise_instant=True)
+            pa_ov = ra.effective_pct if ra.is_denoised else None
+            pb_ov = rb.effective_pct if rb.is_denoised else None
+        bp = project_leg_funding(
+            a,
+            side="long",
+            now=now,
+            notional_weight=wb,
+            peer_index_median=med_a,
+            trading_schedule=trading_schedule,
+            override_premium_pct=pa_ov,
+        )
+        sp_leg = project_leg_funding(
+            b,
+            side="short",
+            now=now,
+            notional_weight=ws,
+            peer_index_median=med_b,
+            trading_schedule=trading_schedule,
+            override_premium_pct=pb_ov,
+        )
         evs_static = simulate_funding_timeline(bp, sp_leg, a, b, now=now)
         a_tr = _lookup_leg_transition(transitions_by_leg_key, a)
         b_tr = _lookup_leg_transition(transitions_by_leg_key, b)
@@ -2017,6 +2894,7 @@ def analyze_route_equilibrium(
     trading_schedule: BinanceTradingScheduleSnapshot | None = None,
     strategy_type: str = "SPREAD_REVERSION",
     transitions_by_leg_key: dict[tuple[str, str], Any] | None = None,
+    premium_funding_memory: RollingPremiumFundingMemory | None = None,
 ) -> EquilibriumAnalysis:
     """核心入口：计算单路线终值资费时间轴、保本线、最优平衡开仓点、三档预设、反手博弈与同币 PK。"""
     current = _as_utc(now or datetime.now(UTC))
@@ -2030,10 +2908,23 @@ def analyze_route_equilibrium(
     live_close_bbo = _finite_or(opp.close_spread_pct, live_open_bbo)
     live_book_width = max(0.0, live_close_bbo - live_open_bbo)
 
-    # 1) 双腿终值资费推算与离散时间轴
+    # 1) 双腿终值资费推算与离散时间轴（可选接入 HL 短窗去噪记忆确保双腿表溢价与预计结算 100% 同源）
     w_buy, w_sell = _notional_weights(buy_leg, sell_leg)
     peer_med_buy = _peer_index_median(peer_markets, target_leg=buy_leg)
     peer_med_sell = _peer_index_median(peer_markets, target_leg=sell_leg)
+    buy_ov: float | None = None
+    sell_ov: float | None = None
+    if premium_funding_memory is not None:
+        from app.services.arb_regime_analyzer import resolve_effective_leg_premium
+
+        res_b = resolve_effective_leg_premium(
+            buy_leg, memory=premium_funding_memory, now=current, denoise_instant=True
+        )
+        res_s = resolve_effective_leg_premium(
+            sell_leg, memory=premium_funding_memory, now=current, denoise_instant=True
+        )
+        buy_ov = res_b.effective_pct if res_b.is_denoised else None
+        sell_ov = res_s.effective_pct if res_s.is_denoised else None
     buy_proj = project_leg_funding(
         buy_leg,
         side="long",
@@ -2041,6 +2932,7 @@ def analyze_route_equilibrium(
         notional_weight=w_buy,
         peer_index_median=peer_med_buy,
         trading_schedule=trading_schedule,
+        override_premium_pct=buy_ov,
     )
     sell_proj = project_leg_funding(
         sell_leg,
@@ -2049,6 +2941,7 @@ def analyze_route_equilibrium(
         notional_weight=w_sell,
         peer_index_median=peer_med_sell,
         trading_schedule=trading_schedule,
+        override_premium_pct=sell_ov,
     )
     static_timeline = simulate_funding_timeline(buy_proj, sell_proj, buy_leg, sell_leg, now=current)
     buy_tr = _lookup_leg_transition(transitions_by_leg_key, buy_leg)
@@ -2535,6 +3428,7 @@ def analyze_route_equilibrium(
         non_convergent_reason=non_convergent_reason,
         trading_schedule=trading_schedule,
         transitions_by_leg_key=transitions_by_leg_key,
+        premium_funding_memory=premium_funding_memory,
     )
     rev_rr = reverse_eval.get("rr_ratio")
     rev_reward = reverse_eval.get("reward_pct")
@@ -2595,6 +3489,25 @@ def analyze_route_equilibrium(
         current_row=current_pk_row,
         trading_schedule=trading_schedule,
         transitions_by_leg_key=transitions_by_leg_key,
+        premium_funding_memory=premium_funding_memory,
+    )
+
+    # 9) 大白话价差合理性账本（无衰减 72h 离散模拟，复用已算好的 buy_sw_spec / sell_sw_spec）
+    rat_idx_diff = _fx_aligned_index_diff_pct(buy_leg, sell_leg, now=current)
+    spread_rationality = compute_spread_rationality(
+        buy_proj=buy_proj,
+        sell_proj=sell_proj,
+        buy_leg=buy_leg,
+        sell_leg=sell_leg,
+        now=current,
+        open_spread_pct=live_open_bbo,
+        close_spread_pct=live_close_bbo,
+        round_trip_fee_pct=round_trip_fee,
+        basis="open_entry",
+        index_diff_pct=rat_idx_diff,
+        ratio_mode=False,
+        buy_switch_spec=buy_sw_spec,
+        sell_switch_spec=sell_sw_spec,
     )
 
     overall_status = "ok" if (hist.reliable and (ladder is not None and ladder.ok)) else "degraded"
@@ -2644,4 +3557,5 @@ def analyze_route_equilibrium(
         warnings=tuple(dict.fromkeys(warnings)),
         rationale=tuple(dict.fromkeys(rationale)),
         transition_comparison=transition_comparison,
+        spread_rationality=spread_rationality,
     )

@@ -19,17 +19,30 @@ from typing import Any
 from app.api.routes_instruments import _market_age_seconds, _risk_settings
 from app.models.funding_arbitrage import FundingArbitrageSettings
 from app.models.market import MarketSnapshot, MarketType
+from app.models.settings import FeeSettings
 from app.models.web_astro_cards import (
     AdlLevel,
     LiqLevel,
     PremiumSource,
     WebAstroCard,
     WebAstroCardRiskMetrics,
+    WebAstroSpreadRationality,
+)
+from app.services.arb_regime_analyzer import (
+    RollingPremiumFundingMemory,
+    resolve_effective_leg_premium,
 )
 from app.services.astro_card_core import check_delete_eligibility, config_fingerprint, is_infinity_raw
 from app.services.astro_card_live_bbo import SUPPORTED_EXCHANGES as LIVE_BBO_EXCHANGES
 from app.services.astro_thresholds import effective_ratio_scale
+from app.services.binance_tradfi_schedule import BinanceTradingScheduleSnapshot
 from app.services.funding_arbitrage import _adl_level, _adl_risk_score
+from app.services.triage_equilibrium import (
+    _leg_fee_pct,
+    _notional_weights,
+    compute_spread_rationality,
+    project_leg_funding,
+)
 from app.services.mobile_summary import (
     EXCHANGE_LABELS,
     _card_leg_dex,
@@ -338,6 +351,85 @@ async def load_risk_settings_from_state(app_state: Any):
     return await _risk_settings(fake_request)
 
 
+def _premium_metric_with_denoise(
+    market: MarketSnapshot | None,
+    *,
+    memory: RollingPremiumFundingMemory | None,
+    now: datetime,
+) -> tuple[float | None, float | None, PremiumSource, bool]:
+    """返回 `(effective_pct, raw_pct_if_denoised, premium_source, is_denoised)`。"""
+    if market is None:
+        return None, None, "missing", False
+    if market.market_type == MarketType.SPOT:
+        return 0.0, None, "spot_zero", False
+    resolved = resolve_effective_leg_premium(
+        market,
+        memory=memory,
+        now=now,
+        denoise_instant=True,
+    )
+    if resolved.source == "exchange_premium":
+        src: PremiumSource = "native"
+    elif resolved.source == "mark_index":
+        src = "mark_index_calc"
+    elif resolved.source == "spot":
+        src = "spot_zero"
+    else:
+        src = "missing"
+    eff = round(float(resolved.effective_pct), 4) if (resolved.effective_pct is not None and isfinite(resolved.effective_pct)) else None
+    raw = (
+        round(float(resolved.raw_pct), 4)
+        if (resolved.is_denoised and resolved.raw_pct is not None and isfinite(resolved.raw_pct))
+        else None
+    )
+    return eff, raw, src, resolved.is_denoised
+
+
+def _normalized_base_symbol(market: MarketSnapshot) -> str:
+    sym = (market.symbol or "").strip().upper()
+    for quote in ("USDT", "USDC", "USD"):
+        if sym.endswith(quote) and len(sym) > len(quote):
+            sym = sym[: -len(quote)]
+            break
+    for prefix in ("1000000", "100000", "10000", "1000"):
+        if sym.startswith(prefix) and len(sym) > len(prefix):
+            return sym[len(prefix) :]
+    return sym
+
+
+def _is_same_underlying_pair(a: MarketSnapshot, b: MarketSnapshot) -> bool:
+    """判断两腿是否同底层标的（识别 asset_id 与常见 1000x 等价别名，异币对返回 False）。"""
+    if a.asset_id and b.asset_id:
+        return a.asset_id == b.asset_id
+    if (a.symbol or "").strip().upper() == (b.symbol or "").strip().upper():
+        return True
+    return _normalized_base_symbol(a) == _normalized_base_symbol(b)
+
+
+def _aligned_index_diff_pct(
+    a: MarketSnapshot,
+    b: MarketSnapshot,
+    *,
+    current_now: datetime,
+) -> float | None:
+    """同币永续双腿经 FX 同单位对齐后的两所现货指数差（MarketSnapshot.index_price 已含别名倍率）。"""
+    if a.market_type != MarketType.FUTURE or b.market_type != MarketType.FUTURE:
+        return None
+    raw_idx_a = positive(a.index_price)
+    raw_idx_b = positive(b.index_price)
+    if raw_idx_a is None or raw_idx_b is None:
+        return None
+    fx_a = _fx_factors_for_overlay(a, current_now)
+    fx_b = _fx_factors_for_overlay(b, current_now)
+    if fx_a is None or fx_b is None:
+        return None
+    idx_a = raw_idx_a * 0.5 * (fx_a[0] + fx_a[1])
+    idx_b = raw_idx_b * 0.5 * (fx_b[0] + fx_b[1])
+    if idx_a <= 0 or idx_b <= 0 or max(idx_a, idx_b) / min(idx_a, idx_b) > 5.0:
+        return None
+    return 2.0 * (idx_b - idx_a) / (idx_b + idx_a) * 100.0
+
+
 def _premium_metric(market: MarketSnapshot | None) -> tuple[float | None, PremiumSource]:
     if market is None:
         return None, "missing"
@@ -522,9 +614,12 @@ def project_web_astro_card(
     cache_age_ms: int | None = None,
     unresolved_op_id: str | None = None,
     upstream_order: int | None = None,
+    premium_funding_memory: RollingPremiumFundingMemory | None = None,
+    trading_schedule: BinanceTradingScheduleSnapshot | None = None,
+    fee_settings: FeeSettings | None = None,
 ) -> WebAstroCard:
     """将单张 Astro pair 与当前内存快照投影为完整 WebAstroCard。"""
-    current_now = now or datetime.now(UTC)
+    current_now = _ensure_utc(now) if now is not None else datetime.now(UTC)
     legs = legs_for(pair)
     markets: list[MarketSnapshot | None] = []
     fallback_markets: list[MarketSnapshot | None] = []
@@ -639,8 +734,12 @@ def project_web_astro_card(
     open_auto = open_cond is not None and abs(open_cond) < 100
     close_auto = close_cond is not None and abs(close_cond) < 100
 
-    prem_a, prem_src_a = _premium_metric(a)
-    prem_b, prem_src_b = _premium_metric(b)
+    prem_a, prem_raw_a, prem_src_a, denoised_a = _premium_metric_with_denoise(
+        a, memory=premium_funding_memory, now=current_now
+    )
+    prem_b, prem_raw_b, prem_src_b, denoised_b = _premium_metric_with_denoise(
+        b, memory=premium_funding_memory, now=current_now
+    )
     if prem_src_a == "missing" or prem_src_b == "missing":
         missing_fields.append("premium_index")
 
@@ -659,16 +758,109 @@ def project_web_astro_card(
     hourly_b = _hourly_funding_pct(b)
     net_hourly = round(hourly_b - hourly_a, 6) if (hourly_a is not None and hourly_b is not None) else None
 
+    # 系统化费率推算 + 价差合理性账本 + HL/HIP-3 倒计时 00:00:00 回填（P0-1 / P1-4）
+    is_ratio_card = ratio_mode(pair)
+    skip_index_and_weight = is_ratio_card or (a is not None and b is not None and not _is_same_underlying_pair(a, b))
+    if a is not None and b is not None and not skip_index_and_weight:
+        w_a, w_b = _notional_weights(a, b)
+    else:
+        w_a, w_b = 1.0, 1.0
+
+    proj_a = (
+        project_leg_funding(
+            a,
+            side="long",
+            now=current_now,
+            notional_weight=w_a,
+            trading_schedule=trading_schedule,
+            override_premium_pct=prem_a if denoised_a else None,
+        )
+        if a is not None
+        else None
+    )
+    proj_b = (
+        project_leg_funding(
+            b,
+            side="short",
+            now=current_now,
+            notional_weight=w_b,
+            trading_schedule=trading_schedule,
+            override_premium_pct=prem_b if denoised_b else None,
+        )
+        if b is not None
+        else None
+    )
+
     next_at_a = a.funding_next_time if a else None
     next_at_b = b.funding_next_time if b else None
+    if a is not None and a.market_type == MarketType.FUTURE and proj_a is not None and proj_a.next_settlement_at is not None:
+        if next_at_a is None or _ensure_utc(next_at_a) <= current_now:
+            next_at_a = proj_a.next_settlement_at
+    if b is not None and b.market_type == MarketType.FUTURE and proj_b is not None and proj_b.next_settlement_at is not None:
+        if next_at_b is None or _ensure_utc(next_at_b) <= current_now:
+            next_at_b = proj_b.next_settlement_at
+
     settlement_candidates: list[int] = []
     for dt in (next_at_a, next_at_b):
         if dt is not None:
-            dt_utc = dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+            dt_utc = _ensure_utc(dt)
             delta = int((dt_utc - current_now).total_seconds())
             if delta >= 0:
                 settlement_candidates.append(delta)
     next_settlement_in_s = min(settlement_candidates) if settlement_candidates else None
+
+    rationality: WebAstroSpreadRationality | None = None
+    if a is not None and b is not None and proj_a is not None and proj_b is not None:
+        eff_fees = fee_settings or FeeSettings()
+        rt_fee = 2.0 * (
+            _leg_fee_pct(eff_fees, a.exchange, a.market_type)
+            + _leg_fee_pct(eff_fees, b.exchange, b.market_type)
+        )
+        idx_diff_pct = (
+            None
+            if skip_index_and_weight
+            else _aligned_index_diff_pct(a, b, current_now=current_now)
+        )
+        real_open_spread: float | None = None
+        if holding and avg_a is not None and avg_b is not None:
+            if is_ratio_card:
+                if scale_dec is not None:
+                    real_open_spread = spread_pct(avg_a, avg_b * float(scale_dec))
+            else:
+                real_open_spread = spread_pct(avg_a, avg_b)
+        holding_unrealized_loss = bool(
+            holding
+            and (
+                (unrealized is not None and unrealized < 0.0)
+                or (close_now is not None and real_open_spread is not None and close_now > real_open_spread)
+            )
+        )
+        target_close_ref = close_cond if close_cond is not None else 0.0
+        locked_open_net: float | None = (
+            round(real_open_spread - target_close_ref - rt_fee, 4)
+            if (holding and real_open_spread is not None and isfinite(real_open_spread))
+            else None
+        )
+        rat_report = compute_spread_rationality(
+            buy_proj=proj_a,
+            sell_proj=proj_b,
+            buy_leg=a,
+            sell_leg=b,
+            now=current_now,
+            open_spread_pct=open_now,
+            close_spread_pct=close_now,
+            round_trip_fee_pct=rt_fee,
+            basis="holding_close" if holding else "open_entry",
+            close_condition_pct=close_cond,
+            holding_unrealized_loss=holding_unrealized_loss,
+            leg_imbalance=leg_imbalance,
+            index_diff_pct=idx_diff_pct,
+            ratio_mode=skip_index_and_weight,
+        )
+        rationality = WebAstroSpreadRationality(
+            **rat_report.to_dict(),
+            locked_open_net_spread_pct=locked_open_net,
+        )
 
     snapshot_age_s = max(ages) if ages and None not in ages else None
     stale = bool(error) or (snapshot_age_s is not None and snapshot_age_s > stale_after)
@@ -763,6 +955,8 @@ def project_web_astro_card(
         realized_profit=realized,
         premium_pct_a=prem_a,
         premium_pct_b=prem_b,
+        premium_raw_pct_a=prem_raw_a,
+        premium_raw_pct_b=prem_raw_b,
         premium_source_a=prem_src_a,
         premium_source_b=prem_src_b,
         funding_rate_a=funding_a,
@@ -778,6 +972,7 @@ def project_web_astro_card(
         next_funding_at_a=next_at_a,
         next_funding_at_b=next_at_b,
         next_settlement_in_s=next_settlement_in_s,
+        rationality=rationality,
         risk=risk,
         config_fingerprint=config_fingerprint(pair),
         has_unresolved_op=bool(unresolved_op_id),

@@ -321,6 +321,7 @@ class _DossierBaseEvidence:
     premium_series_60m: dict[str, Any] | None = None
     spot_transfers_dict: dict[str, Any] | None = None
     transitions_items: tuple[tuple[tuple[str, str], LegIntervalTransitionState], ...] = ()
+    premium_funding_memory: Any = None
 
 
 @dataclass
@@ -751,6 +752,7 @@ class TriageDossierService:
             funding_rule_index=fr_idx,
             excluded_exchanges=ignored | self.excluded_signal_exchanges,
             now=now,
+            denoise_instant_premium=True,
         )
 
         initial_ladder_funding_override = regime.ladder_funding_override_pct
@@ -1401,6 +1403,7 @@ class TriageDossierService:
                 buy_transition=buy_transition,
                 sell_transition=sell_transition,
                 now=now,
+                denoise_instant_premium=True,
             )
             if ladder is not None:
                 if regime.ladder_funding_override_pct is not None:
@@ -1618,6 +1621,9 @@ class TriageDossierService:
                             stale_after=stale_after_s,
                             est_mmr_pct=est_mmr_pct,
                             cache_age_ms=cache_age_ms,
+                            premium_funding_memory=pf_mem,
+                            trading_schedule=trading_schedule,
+                            fee_settings=fee_settings,
                         ).model_dump(mode="json")
                         same_symbol_cards.append({
                             "id": card.get("id"),
@@ -2041,6 +2047,7 @@ class TriageDossierService:
             premium_series_60m=premium_series_60m,
             spot_transfers_dict=spot_transfers_dict,
             transitions_items=tuple(transitions_by_leg_key.items()),
+            premium_funding_memory=pf_mem,
         )
 
     def _project_dossier(
@@ -2092,6 +2099,7 @@ class TriageDossierService:
                     trading_schedule=ev.trading_schedule,
                     strategy_type=ev.spec.strategy_type,
                     transitions_by_leg_key=dict(ev.transitions_items) if ev.transitions_items else None,
+                    premium_funding_memory=ev.premium_funding_memory or self.premium_funding_memory,
                 )
                 eq_dict = eq_analysis.to_dict()
                 # 双向互补联动：将 60m 动态溢价轨迹与 72h 规则变更公告同步注入平衡点解释层，不篡改 L3 数学内核

@@ -288,13 +288,93 @@ export function AstroCardDetailDrawer({
             {formatUsdt(card.unrealized_usdt, 2)} / {formatUsdt(card.astro_profit, 2)}
           </Descriptions.Item>
           <Descriptions.Item label="溢价指数 (A / B)">
-            {formatPct(card.premium_pct_a, 3, true)} ({premiumSourceLabel(card.premium_source_a)}) /{" "}
-            {formatPct(card.premium_pct_b, 3, true)} ({premiumSourceLabel(card.premium_source_b)})
+            {formatPct(card.premium_pct_a, 3, true)} ({premiumSourceLabel(card.premium_source_a)}
+            {card.premium_raw_pct_a !== null && card.premium_raw_pct_a !== undefined
+              ? ` · 2m稳/瞬时 ${formatPct(card.premium_raw_pct_a, 2, true)}`
+              : ""}
+            ) / {formatPct(card.premium_pct_b, 3, true)} ({premiumSourceLabel(card.premium_source_b)}
+            {card.premium_raw_pct_b !== null && card.premium_raw_pct_b !== undefined
+              ? ` · 2m稳/瞬时 ${formatPct(card.premium_raw_pct_b, 2, true)}`
+              : ""}
+            )
           </Descriptions.Item>
           <Descriptions.Item label="费率差 / 最近结算">
             {formatPct(card.funding_diff_pct, 4, true)}（净时 {formatPct(card.net_funding_hourly_pct, 4, true)}）· 倒计时{" "}
             {formatCountdown(card.next_settlement_in_s)}
           </Descriptions.Item>
+          {card.rationality ? (
+            <Descriptions.Item label="稳态费率与价差缓冲" span={2}>
+              {(() => {
+                const rat = card.rationality;
+                const tagColor = rat.verdict_tone === "default" ? undefined : rat.verdict_tone;
+                const rwText =
+                  rat.runway_hours !== null
+                    ? `${rat.runway_capped ? "72h+" : `${rat.runway_hours.toFixed(1)}h`}${
+                        rat.runway_settlements !== null ? `（${rat.runway_settlements}次结算）` : ""
+                      }`
+                    : "—";
+                return (
+                  <Space direction="vertical" size={4} data-testid="astro-drawer-rationality">
+                    <Space size={6} wrap>
+                      <Tag color={tagColor} style={{ margin: 0 }}>
+                        {rat.verdict_label || rat.verdict_code}
+                      </Tag>
+                      {rat.funding_drift_warning ? (
+                        <Tag color="orange" style={{ margin: 0 }}>
+                          稳态变脸提醒
+                        </Tag>
+                      ) : null}
+                      {rat.holding_unrealized_loss ? (
+                        <Tag color="orange" style={{ margin: 0 }}>
+                          持仓浮亏
+                        </Tag>
+                      ) : null}
+                      <Typography.Text style={{ fontSize: 12 }}>
+                        本期净时 <strong>{formatPct(rat.projected_net_hourly_pct, 3, true)}/h</strong> ｜ 稳态净时{" "}
+                        <strong>{formatPct(rat.steady_net_hourly_pct, 3, true)}/h</strong>
+                      </Typography.Text>
+                    </Space>
+                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                      双腿推算费率：A 本期 {formatPct(rat.projected_funding_rate_a, 3, true)} / 稳态{" "}
+                      {formatPct(rat.steady_funding_rate_a, 3, true)} ｜ B 本期{" "}
+                      {formatPct(rat.projected_funding_rate_b, 3, true)} / 稳态{" "}
+                      {formatPct(rat.steady_funding_rate_b, 3, true)}
+                    </Typography.Text>
+                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                      {rat.basis === "holding_close"
+                        ? `待回归空间 ${formatPct(rat.net_tradable_spread_pct, 2, true)}（实清 ${formatPct(rat.close_spread_pct, 2)} - 目标 ${formatPct(rat.target_close_pct, 2)}）`
+                        : `扣费净价差 ${formatPct(rat.net_tradable_spread_pct, 2, true)}（开仓 ${formatPct(rat.open_spread_pct, 2)} - 费 ${rat.round_trip_fee_pct.toFixed(2)}% - 0.5×宽 ${(0.5 * rat.book_width_pct).toFixed(2)}%）`}
+                      {" · "}可扛 <strong>{rwText}</strong>
+                      {rat.basis === "holding_close" &&
+                      rat.locked_open_net_spread_pct !== null &&
+                      rat.locked_open_net_spread_pct !== undefined
+                        ? ` ｜ 已锁实开净空间 ${formatPct(rat.locked_open_net_spread_pct, 2, true)}`
+                        : ""}
+                    </Typography.Text>
+                    {rat.index_diff_pct !== null ? (
+                      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                        两所指数差 {formatPct(rat.index_diff_pct, 2, true)}
+                        {rat.index_divergence_dir === "positive"
+                          ? rat.pure_contract_net_spread_pct !== null && rat.pure_contract_net_spread_pct <= 0
+                            ? "（纯合约倒挂·赌指数回归）"
+                            : rat.pure_contract_net_spread_pct !== null &&
+                                (rat.runway_pure_capped || rat.runway_pure_hours !== null)
+                              ? `（扣指数差净空间 ${formatPct(rat.pure_contract_net_spread_pct, 2, true)}，仅扛 ${
+                                  rat.runway_pure_capped ? "72h+" : `${rat.runway_pure_hours!.toFixed(1)}h`
+                                }）`
+                              : "（正指数劈叉）"
+                          : rat.index_divergence_dir === "negative"
+                            ? "（负指数差，非虚增）"
+                            : rat.index_divergence_dir === "spot_basis"
+                              ? "（现指偏离）"
+                              : ""}
+                      </Typography.Text>
+                    ) : null}
+                  </Space>
+                );
+              })()}
+            </Descriptions.Item>
+          ) : null}
           <Descriptions.Item label="费率上限 (A / B)" span={2}>
             {(() => {
               const isSpotA = isSpotBuyLeg(card.type);

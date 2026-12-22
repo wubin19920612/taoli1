@@ -30,6 +30,8 @@ import {
   buildTriageUrlForCard,
   cardTypeMeta,
   computeRealOpenSpreadPct,
+  formatAstroRationalityCompact,
+  formatAstroRationalityTooltip,
   formatCardDisplayTitle,
   isSpotBuyLeg,
   isSpotSellLeg,
@@ -2074,5 +2076,130 @@ describe("AstroCardsStore & AstroCardsPage", () => {
     fireEvent.click(screen.getByText("表格"));
     expect(await screen.findByText("±2%")).toBeTruthy();
     expect(screen.getByText("-0.5%~+0.75%")).toBeTruthy();
+  });
+
+  it("Astro 卡片网格、表格与详情抽屉渲染 2m 去噪上标与稳态/缓冲单行（严格 <=16 字符）", async () => {
+    const baseRat = {
+      status: "ok" as const,
+      basis: "open_entry" as const,
+      funding_regime: "HEADWIND",
+      projected_funding_rate_a: -0.25,
+      projected_funding_rate_b: -0.1,
+      steady_funding_rate_a: -0.24,
+      steady_funding_rate_b: -0.1,
+      projected_net_hourly_pct: -0.22,
+      steady_net_hourly_pct: -0.24,
+      funding_drift_warning: true,
+      next_settlement_net_cf_pct: -0.24,
+      next_settlement_minutes: 25,
+      open_spread_pct: 2.2,
+      close_spread_pct: 2.6,
+      target_close_pct: null,
+      book_width_pct: 0.4,
+      round_trip_fee_pct: 0.2,
+      net_tradable_spread_pct: 1.8,
+      holding_unrealized_loss: false,
+      locked_open_net_spread_pct: null,
+      index_diff_pct: 0.1,
+      index_divergence_dir: "none",
+      pure_contract_net_spread_pct: null,
+      runway_hours: 11.0,
+      runway_capped: false,
+      runway_settlements: 11,
+      runway_pure_hours: null,
+      runway_pure_capped: false,
+      includes_interval_switch: false,
+      interval_switch_note: "",
+      verdict_code: "BUFFER_MODERATE",
+      verdict_label: "缓冲一般",
+      verdict_tone: "orange",
+    };
+
+    // 验证全场景紧凑文案均 <= 16 字符（含两位数小时、小数小时、72h+ 封顶与极端 -10.00%/h）
+    const variants = [
+      makeCard({ rationality: { ...baseRat, verdict_code: "DOUBLE_POSITIVE", verdict_tone: "green", steady_net_hourly_pct: 0.08 } }),
+      makeCard({ rationality: { ...baseRat, verdict_code: "BUFFER_MODERATE", verdict_tone: "orange", runway_hours: 11 } }),
+      makeCard({ rationality: { ...baseRat, funding_regime: "TURNING_HEADWIND", steady_net_hourly_pct: -0.18, runway_hours: 5 } }),
+      makeCard({ rationality: { ...baseRat, funding_regime: "TURNING_HEADWIND", steady_net_hourly_pct: -10.0, runway_hours: 72, runway_capped: true } }),
+      makeCard({ rationality: { ...baseRat, verdict_code: "BREAKEVEN_FIRST_SETTLE", verdict_tone: "red", steady_net_hourly_pct: -0.35 } }),
+      makeCard({ rationality: { ...baseRat, index_divergence_dir: "positive", pure_contract_net_spread_pct: -0.2, runway_hours: 8, steady_net_hourly_pct: -0.2 } }),
+      makeCard({ rationality: { ...baseRat, index_divergence_dir: "positive", pure_contract_net_spread_pct: -0.2, runway_hours: 12, steady_net_hourly_pct: -0.2 } }),
+      makeCard({ rationality: { ...baseRat, index_divergence_dir: "positive", pure_contract_net_spread_pct: -0.2, runway_hours: 0.5, steady_net_hourly_pct: -0.2 } }),
+      makeCard({ rationality: { ...baseRat, index_divergence_dir: "positive", pure_contract_net_spread_pct: -0.2, runway_hours: 72, runway_capped: true, steady_net_hourly_pct: -0.2 } }),
+      makeCard({ rationality: { ...baseRat, index_divergence_dir: "positive", pure_contract_net_spread_pct: -0.2, runway_hours: 72, runway_capped: true, steady_net_hourly_pct: -10.0 } }),
+      makeCard({ holding: true, rationality: { ...baseRat, basis: "holding_close", runway_hours: 6, holding_unrealized_loss: true } }),
+      makeCard({ holding: true, rationality: { ...baseRat, basis: "holding_close", runway_hours: 72, runway_capped: true, steady_net_hourly_pct: -10.0, holding_unrealized_loss: true } }),
+      makeCard({ holding: true, rationality: { ...baseRat, basis: "holding_close", verdict_code: "TARGET_CLOSE_REACHED", verdict_tone: "red" } }),
+      makeCard({ holding: true, leg_imbalance: true, rationality: { ...baseRat, status: "unavailable", verdict_code: "UNAVAILABLE", verdict_tone: "red" } }),
+    ];
+    for (const c of variants) {
+      const compact = formatAstroRationalityCompact(c);
+      expect(compact).not.toBeNull();
+      expect(compact!.text.length).toBeLessThanOrEqual(16);
+    }
+
+    const cardLive = makeCard({
+      id: "c-hl-rat",
+      name: "INIT",
+      buy_ex: "hl",
+      sell_ex: "binance",
+      holding: true,
+      qty_a: 100,
+      qty_b: 100,
+      avg_open_a: 1.0,
+      avg_open_b: 1.03,
+      premium_pct_a: -1.97,
+      premium_raw_pct_a: -2.71,
+      premium_pct_b: -0.1,
+      premium_raw_pct_b: null,
+      rationality: {
+        ...baseRat,
+        basis: "holding_close",
+        target_close_pct: 0.2,
+        runway_hours: 6.0,
+        runway_settlements: 6,
+        holding_unrealized_loss: true,
+        locked_open_net_spread_pct: 2.55,
+        index_diff_pct: 1.2,
+        index_divergence_dir: "positive",
+        pure_contract_net_spread_pct: null,
+        runway_pure_hours: null,
+        runway_pure_capped: false,
+      },
+    });
+    // 红队回归：持仓正指数劈叉（pure_contract_net_spread_pct/runway_pure_hours 均为 null）严禁静默 ?? 0 输出虚假「仅扛 0.0h」
+    const holdingTip = formatAstroRationalityTooltip(cardLive);
+    expect(holdingTip).toContain("两所指数差 +1.20%（正指数劈叉）");
+    expect(holdingTip).not.toContain("仅扛 0.0h");
+
+    vi.mocked(fetchWebAstroCards).mockResolvedValue({
+      cards: [cardLive],
+      total_count: 1,
+      filtered_count: 1,
+      fetched_at_ms: Date.now(),
+      cache_age_ms: 200,
+      switch: makeSwitch(),
+      unknown_card_ids: [],
+    });
+
+    render(<AstroCardsPage />);
+    const cardEl = await screen.findByTestId("astro-card-c-hl-rat");
+    expect(within(cardEl).getByTestId("astro-prem-denoised-a").textContent).toBe("稳");
+    expect(within(cardEl).queryByTestId("astro-prem-denoised-b")).toBeNull();
+    const ratVal = within(cardEl).getByTestId("astro-rationality-val");
+    expect(ratVal.textContent).toBe("-0.24%/h · 距清扛6h");
+    expect(ratVal.textContent!.length).toBeLessThanOrEqual(16);
+
+    // 打开详情抽屉验证「稳态费率与价差缓冲」、持仓「已锁实开净空间」及正指数劈叉不误报 0.0h
+    fireEvent.click(screen.getByRole("button", { name: "查看详情 INIT" }));
+    const drawerRat = await screen.findByTestId("astro-drawer-rationality");
+    expect(drawerRat.textContent).toContain("稳态变脸提醒");
+    expect(drawerRat.textContent).toContain("已锁实开净空间 +2.55%");
+    expect(drawerRat.textContent).toContain("两所指数差 +1.20%（正指数劈叉）");
+    expect(drawerRat.textContent).not.toContain("仅扛 0.0h");
+
+    // 切换表格视图验证「稳态：」次行
+    fireEvent.click(screen.getByText("表格"));
+    expect((await screen.findByTestId("astro-table-rationality")).textContent).toContain("-0.24%/h · 距清扛6h");
   });
 });

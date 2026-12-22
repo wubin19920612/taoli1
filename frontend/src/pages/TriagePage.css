@@ -296,6 +296,18 @@
   border-color: var(--triage-border);
 }
 
+.triage-prem-src-badge.is-denoised {
+  color: #2563eb;
+  background: rgba(37, 99, 235, 0.10);
+  border-color: rgba(37, 99, 235, 0.35);
+}
+
+.taoli-theme-dark .triage-prem-src-badge.is-denoised {
+  color: #60a5fa;
+  background: rgba(96, 165, 250, 0.14);
+  border-color: rgba(96, 165, 250, 0.40);
+}
+
 .triage-brake-reasons-list {
   margin: 0;
   padding-left: 18px;
@@ -348,6 +360,20 @@
 .triage-decomp-op {
   color: var(--triage-muted);
   font-weight: 600;
+}
+
+.triage-rationality-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 8px 12px;
+  border-radius: 6px;
+  background: var(--triage-subtle);
+  border: 1px solid var(--triage-border);
+  font-size: 12px;
+  cursor: help;
 }
 
 .triage-reverse-strip {

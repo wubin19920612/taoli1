@@ -3260,4 +3260,207 @@ describe("TriagePage & AstroDraftDrawer (Phase 2)", () => {
       expect(window.location.search).toContain("trigger_mode=INTERVAL_REVERT_ARB");
     });
   });
+
+  it("renders HL 2m denoised badge, steady rate diff, approx decomp strip and spread rationality ledger", async () => {
+    const ratDossier = makeDossier({
+      route: {
+        ...makeDossier().route,
+        symbol: "INITUSDT",
+        buy_exchange: "hyperliquid",
+        buy_market_type: "future",
+        sell_exchange: "bybit",
+        sell_market_type: "future",
+        open_spread_pct: 2.2,
+        close_spread_pct: 2.6
+      },
+      regime_analysis: {
+        code: "MANUAL_REVIEW",
+        label: "指标复杂·人工研判",
+        direction_advice: "MANUAL_REVIEW",
+        confidence: "low",
+        headline: "人工复核",
+        reasons: [],
+        rule_change_active: false,
+        funding_rule_changes: [],
+        buy_leg: {
+          exchange: "hyperliquid",
+          market_type: "future",
+          premium_pct: -1.97,
+          raw_premium_pct: -2.71,
+          premium_source: "exchange_premium",
+          premium_peak_60m_pct: -2.1,
+          raw_funding_rate_pct: -0.25,
+          effective_funding_rate_pct: -0.25,
+          interval_hours: 1,
+          minutes_to_settlement: 25,
+          cap_pct: 4.0,
+          floor_pct: -4.0,
+          is_capped: false,
+          cap_source: "exchange",
+          reset_suspected: false,
+          index_price: 1.0
+        },
+        sell_leg: {
+          exchange: "bybit",
+          market_type: "future",
+          premium_pct: -0.3,
+          raw_premium_pct: null,
+          premium_source: "exchange_premium",
+          premium_peak_60m_pct: -0.4,
+          raw_funding_rate_pct: -0.1,
+          effective_funding_rate_pct: -0.1,
+          interval_hours: 4,
+          minutes_to_settlement: 85,
+          cap_pct: 0.75,
+          floor_pct: -0.75,
+          is_capped: false,
+          cap_source: "exchange",
+          reset_suspected: false,
+          index_price: 1.008
+        },
+        premium_gap_pct: 1.67,
+        premium_trend: "normal",
+        spot_spread_pct: null,
+        futures_minus_spot_basis_pct: null,
+        interval_mismatch: "1h vs 4h",
+        hourly_net_funding_pct: -0.25,
+        expected_1h_net_funding_pct: -0.25,
+        expected_4h_net_funding_pct: -1.0,
+        expected_8h_net_funding_pct: -2.0,
+        ladder_funding_override_pct: -1.0,
+        ladder_funding_label: "4h错配保守",
+        below_baseline_p50: false,
+        structural_high_p50: false
+      },
+      equilibrium_analysis: {
+        status: "ok",
+        target_rr: 2.0,
+        action_zone: "WAIT_FOR_EQUILIBRIUM",
+        direction_verdict: "CURRENT_BETTER",
+        live_open_spread_pct: 2.2,
+        live_close_spread_pct: 2.6,
+        buy_leg_funding: {
+          exchange: "hyperliquid",
+          market_type: "future",
+          side: "long",
+          interval_hours: 1,
+          next_settlement_ms: NOW_MS + 25 * 60_000,
+          minutes_to_settlement: 25,
+          progress_ratio: 0.58,
+          reported_rate_pct: -0.25,
+          projected_current_rate_pct: -0.24,
+          steady_rate_pct: -0.12,
+          premium_index_pct: -1.97,
+          premium_source: "exchange_premium",
+          cap_pct: 4.0,
+          floor_pct: -4.0,
+          cap_source: "protocol_default",
+          formula_family: "hl",
+          current_locked: false,
+          twap_ramping_warning: false,
+          offhours_half_premium: false,
+          near_cap_squeeze: false,
+          interval_rebound_warning: false,
+          notional_weight: 1.0,
+          index_price: 1.0
+        },
+        sell_leg_funding: {
+          exchange: "bybit",
+          market_type: "future",
+          side: "short",
+          interval_hours: 4,
+          next_settlement_ms: NOW_MS + 85 * 60_000,
+          minutes_to_settlement: 85,
+          progress_ratio: 0.65,
+          reported_rate_pct: -0.1,
+          projected_current_rate_pct: -0.15,
+          steady_rate_pct: -0.16,
+          premium_index_pct: -0.3,
+          premium_source: "exchange_premium",
+          cap_pct: 0.75,
+          floor_pct: -0.75,
+          cap_source: "exchange",
+          formula_family: "cex",
+          current_locked: false,
+          twap_ramping_warning: false,
+          offhours_half_premium: false,
+          near_cap_squeeze: false,
+          interval_rebound_warning: false,
+          notional_weight: 1.0,
+          index_price: 1.008
+        },
+        funding_timeline: [
+          {
+            offset_minutes: 25,
+            at_ms: NOW_MS + 25 * 60_000,
+            buy_leg_settled: true,
+            sell_leg_settled: false,
+            buy_leg_rate_pct: -0.24,
+            sell_leg_rate_pct: null,
+            buy_leg_cf_pct: 0.24,
+            sell_leg_cf_pct: 0,
+            net_cf_pct: 0.24,
+            cumulative_net_cf_pct: 0.24
+          }
+        ],
+        spread_rationality: {
+          status: "ok",
+          basis: "open_entry",
+          funding_regime: "HEADWIND",
+          projected_funding_rate_a: -0.24,
+          projected_funding_rate_b: -0.15,
+          steady_funding_rate_a: -0.12,
+          steady_funding_rate_b: -0.16,
+          projected_net_hourly_pct: -0.2,
+          steady_net_hourly_pct: -0.25,
+          funding_drift_warning: true,
+          next_settlement_net_cf_pct: -0.25,
+          next_settlement_minutes: 25,
+          open_spread_pct: 2.2,
+          close_spread_pct: 2.6,
+          target_close_pct: null,
+          book_width_pct: 0.4,
+          round_trip_fee_pct: 0.2,
+          net_tradable_spread_pct: 1.8,
+          holding_unrealized_loss: false,
+          index_diff_pct: 2.1,
+          index_divergence_dir: "positive",
+          pure_contract_net_spread_pct: -0.3,
+          runway_hours: 7.0,
+          runway_capped: false,
+          runway_settlements: 7,
+          runway_pure_hours: 0.0,
+          runway_pure_capped: false,
+          includes_interval_switch: true,
+          interval_switch_note: "含 bybit 4h→1h",
+          verdict_code: "BUFFER_MODERATE",
+          verdict_label: "缓冲一般",
+          verdict_tone: "orange"
+        }
+      }
+    });
+    vi.mocked(listTriageSignals).mockResolvedValue(makeSignalsResp());
+    vi.mocked(getTriageDossier).mockResolvedValue(ratDossier);
+
+    render(<TriagePage />);
+    expect(await screen.findByTestId("triage-prem-denoised-buy")).toBeTruthy();
+    expect(screen.getByTestId("triage-prem-denoised-buy").textContent).toBe("2m稳");
+    expect(screen.queryByTestId("triage-prem-denoised-sell")).toBeNull();
+    expect(screen.getByTestId("triage-proj-steady-buy").textContent).toContain("下期稳态 -0.120%");
+
+    const decompStrip = screen.getByTestId("triage-decomp-strip");
+    expect(decompStrip.textContent).toContain("≈");
+    expect(decompStrip.textContent).toContain("指数劈叉 · 属成分博弈");
+    // 右上角 quickSummary 不再重复输出「两所指数差」
+    expect(screen.queryByText(/两所指数差 \+0\.80%/)).toBeNull();
+
+    const ratStrip = screen.getByTestId("triage-rationality-strip");
+    expect(ratStrip.textContent).toContain("价差合理性");
+    expect(ratStrip.textContent).toContain("-0.25%/h");
+    expect(ratStrip.textContent).toContain("+1.80%");
+    expect(ratStrip.textContent).toContain("可扛 7.0h（7次结算）");
+    expect(ratStrip.textContent).toContain("含 bybit 4h→1h");
+    expect(ratStrip.textContent).toContain("纯合约倒挂·赌指数回归");
+    expect(ratStrip.textContent).toContain("缓冲一般");
+  });
 });
