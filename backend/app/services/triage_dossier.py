@@ -53,6 +53,7 @@ from app.services.event_intel_context import EventIntelContextReader
 from app.services.exchange_open_gate import (
     ExchangeOpenGateIndex,
     LivePriceLimitSnapshot,
+    RouteMaxLeverage,
     RouteOpenGateReport,
 )
 from app.services.fake_opportunity import FakeOpportunityScorer, opportunity_keys
@@ -322,6 +323,7 @@ class _DossierBaseEvidence:
     spot_transfers_dict: dict[str, Any] | None = None
     transitions_items: tuple[tuple[tuple[str, str], LegIntervalTransitionState], ...] = ()
     premium_funding_memory: Any = None
+    route_max_leverage: RouteMaxLeverage | None = None
 
 
 @dataclass
@@ -1546,6 +1548,11 @@ class TriageDossierService:
         conflict_preview: dict[str, Any] | None = None
         same_symbol_cards: list[dict[str, Any]] = []
         max_lev = getattr(getattr(app_state, "settings", None), "mobile_max_leverage", 10)
+        route_max_lev = (
+            open_gate_idx.resolve_opportunity_max_leverage(opp, now=now)
+            if (open_gate_idx is not None and opp is not None)
+            else None
+        )
         if opp is not None:
             base_rec = recommend_astro_params(
                 opp,
@@ -1556,6 +1563,7 @@ class TriageDossierService:
                 hl_gc_supported=hl_gc_supported,
                 max_leverage_limit=max_lev,
                 trigger_mode=spec.trigger_mode,
+                route_max_leverage=route_max_lev,
             )
             eq_bases = build_equivalent_bases(
                 base_rec.pair_name,
@@ -2048,6 +2056,7 @@ class TriageDossierService:
             spot_transfers_dict=spot_transfers_dict,
             transitions_items=tuple(transitions_by_leg_key.items()),
             premium_funding_memory=pf_mem,
+            route_max_leverage=route_max_lev,
         )
 
     def _project_dossier(
@@ -2212,6 +2221,7 @@ class TriageDossierService:
                 unbiased_p10_pct=unbiased_p10,
                 unbiased_p25_pct=unbiased_p25,
                 history_unbiased=history_unbiased,
+                route_max_leverage=ev.route_max_leverage,
             )
 
         quote_age_ms = max(0, int((ev.now - opp.last_seen_at).total_seconds() * 1000)) if opp else None

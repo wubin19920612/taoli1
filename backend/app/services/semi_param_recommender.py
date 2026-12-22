@@ -6,6 +6,7 @@ from math import floor, isfinite
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from app.services.exchange_open_gate import RouteMaxLeverage
     from app.services.triage_equilibrium import EquilibriumAnalysis
 
 from app.models.astro import AstroFuturesCardType
@@ -215,6 +216,7 @@ def recommend_astro_params(
     unbiased_p10_pct: float | None = None,
     unbiased_p25_pct: float | None = None,
     history_unbiased: bool = False,
+    route_max_leverage: RouteMaxLeverage | None = None,
 ) -> RecommendedAstroParams:
     """结合策略类型、实时多档深度、24h 基线与资费方向计算安全合理的 Astro 起步推荐参数。"""
     settings = card_settings or AstroCardSettings()
@@ -502,10 +504,17 @@ def recommend_astro_params(
     # 严格自顶向下单调钳位，100% 保证 0 < min_notional <= max_notional <= max_trade_usdt
     semi_conservative_lev_cap = 2 if (is_confluence or is_interval_accel or is_interval_revert) else 3
     lev_ceiling = max(1, int(max_leverage_limit))
-    global_leverage = max(1, min(int(settings.leverage), lev_ceiling))
+    ex_cap = route_max_leverage.effective_max_leverage if route_max_leverage is not None else None
+    raw_global_leverage = max(1, min(int(settings.leverage), lev_ceiling))
+    global_leverage = max(1, min(raw_global_leverage, ex_cap)) if ex_cap is not None else raw_global_leverage
     leverage = max(1, min(global_leverage, semi_conservative_lev_cap))
+    if ex_cap is not None and route_max_leverage is not None and raw_global_leverage > global_leverage:
+        ex_clamp_msg = route_max_leverage.format_clamp_warning(raw_global_leverage, global_leverage)
+        rationale.append(ex_clamp_msg)
+        warnings.append(ex_clamp_msg)
     if global_leverage > leverage:
-        rationale.append(f"半自动默认杠杆已从全局 {global_leverage}x 保守收紧至 {leverage}x（可按需手动调高）")
+        cap_hint = f"，交易所上限 {ex_cap}x" if ex_cap is not None else ""
+        rationale.append(f"半自动默认杠杆已从全局 {global_leverage}x 保守收紧至 {leverage}x（可按需手动调高{cap_hint}）")
     if is_confluence:
         rationale.append("中线跨所吃息持仓（4h~24h）默认上限 2x 杠杆，请重点关注双所隔离保证金水位防单边急拉强平/ADL")
     elif is_interval_accel or is_interval_revert:
@@ -564,6 +573,7 @@ def recommend_astro_params(
         "min_notional": round(g_mn, 2),
         "max_notional": round(g_mx, 2),
         "leverage": global_leverage,
+        "exchange_max_leverage": ex_cap,
         "card_variant": chosen_variant,
         "normalized": (
             raw_g_mt != g_mt

@@ -1,4 +1,5 @@
 import asyncio
+from dataclasses import replace
 import logging
 from time import monotonic
 
@@ -16,12 +17,22 @@ from app.exchanges.base import (
 )
 from app.models.market import MarketSnapshot, MarketType
 from app.models.orderbook import OrderBookSnapshot
-from app.services.exchange_open_gate import ContractOpenRule, parse_aster_open_rule
+from app.services.exchange_open_gate import (
+    ContractOpenRule,
+    OPEN_GATE_MAX_LEVERAGE_MAX_AGE_MS,
+    parse_aster_brackets_max_leverage,
+    parse_aster_open_rule,
+)
 
 logger = logging.getLogger(__name__)
 ASTER_OPEN_RULES_REFRESH_SECONDS = 60.0
 ASTER_OPEN_RULES_TIMEOUT_SECONDS = 3.0
 ASTER_OPEN_RULES_FAILURE_BACKOFF_SECONDS = 20.0
+ASTER_BRACKETS_URL = "https://www.asterdex.com/bapi/futures/v1/public/future/common/brackets"
+ASTER_BRACKETS_REFRESH_SECONDS = 300.0
+ASTER_BRACKETS_TIMEOUT_SECONDS = 3.0
+ASTER_BRACKETS_FAILURE_BACKOFF_SECONDS = 60.0
+ASTER_BRACKETS_MAX_AGE_MS = OPEN_GATE_MAX_LEVERAGE_MAX_AGE_MS
 
 
 class AsterAdapter(ExchangeAdapter):
@@ -29,12 +40,23 @@ class AsterAdapter(ExchangeAdapter):
     spot_base_url = "https://sapi.asterdex.com"
     futures_base_url = "https://fapi.asterdex.com"
 
-    def __init__(self, *args, open_rules_refresh_seconds: float = ASTER_OPEN_RULES_REFRESH_SECONDS, **kwargs) -> None:
+    def __init__(
+        self,
+        *args,
+        open_rules_refresh_seconds: float = ASTER_OPEN_RULES_REFRESH_SECONDS,
+        brackets_refresh_seconds: float = ASTER_BRACKETS_REFRESH_SECONDS,
+        **kwargs,
+    ) -> None:
         super().__init__(*args, **kwargs)
         self._open_rules: dict[tuple[str, str], ContractOpenRule] = {}
         self._open_rules_refreshed_at: float | None = None
         self._open_rules_retry_after: float = 0.0
         self._open_rules_refresh_seconds = max(open_rules_refresh_seconds, 0.0)
+        self._max_leverage_by_symbol: dict[str, int] = {}
+        self._brackets_observed_at_ms: int | None = None
+        self._brackets_refreshed_at: float | None = None
+        self._brackets_retry_after: float = 0.0
+        self._brackets_refresh_seconds = max(brackets_refresh_seconds, 0.0)
         self._last_known_funding_meta: dict[str, tuple[int | None, float | None, float | None]] = {}
 
     async def fetch_spot_tickers(self) -> list[MarketSnapshot]:
@@ -206,7 +228,20 @@ class AsterAdapter(ExchangeAdapter):
                 volumes[symbol] = volume
         return volumes
 
+    def _fresh_max_leverage_context(self, now_ms: int) -> tuple[dict[str, int], int | None]:
+        obs_ms = self._brackets_observed_at_ms
+        if obs_ms is None or not self._max_leverage_by_symbol or (now_ms - obs_ms) > ASTER_BRACKETS_MAX_AGE_MS:
+            return {}, None
+        return self._max_leverage_by_symbol, obs_ms
+
     async def _refresh_open_rules_if_stale(self) -> None:
+        # 并发独立刷新 exchangeInfo 与 brackets，互不串行阻塞 5s 主行情拍周期，且各自维护真实 observed_at_ms。
+        await asyncio.gather(
+            self._refresh_exchange_info_if_stale(),
+            self._refresh_brackets_if_stale(),
+        )
+
+    async def _refresh_exchange_info_if_stale(self) -> None:
         now_mono = monotonic()
         if now_mono < self._open_rules_retry_after:
             return
@@ -223,10 +258,18 @@ class AsterAdapter(ExchangeAdapter):
             rows = payload.get("symbols", []) if isinstance(payload, dict) else []
             rules: dict[tuple[str, str], ContractOpenRule] = {}
             now_ms = int(utc_now().timestamp() * 1000)
+            lev_map, lev_obs_ms = self._fresh_max_leverage_context(now_ms)
             for item in rows if isinstance(rows, list) else ():
                 if not isinstance(item, dict) or not item.get("symbol"):
                     continue
-                rule = parse_aster_open_rule(item, market_type=MarketType.FUTURE, now_ms=now_ms)
+                sym_up = str(item["symbol"]).strip().upper()
+                rule = parse_aster_open_rule(
+                    item,
+                    market_type=MarketType.FUTURE,
+                    now_ms=now_ms,
+                    max_leverage=lev_map.get(sym_up),
+                    max_leverage_observed_at_ms=lev_obs_ms,
+                )
                 if rule.raw_symbol:
                     rules[(MarketType.FUTURE.value, rule.raw_symbol)] = rule
             if rules:
@@ -240,3 +283,46 @@ class AsterAdapter(ExchangeAdapter):
         except Exception as exc:  # noqa: BLE001 - 低频规则补拉失败设 20s 退避，严禁每拍拖慢主 ticker
             self._open_rules_retry_after = monotonic() + ASTER_OPEN_RULES_FAILURE_BACKOFF_SECONDS
             logger.debug("Aster open rules refresh skipped: %s", type(exc).__name__)
+
+    async def _refresh_brackets_if_stale(self) -> None:
+        now_mono = monotonic()
+        if now_mono < self._brackets_retry_after:
+            return
+        if (
+            self._brackets_refreshed_at is not None
+            and (now_mono - self._brackets_refreshed_at) < self._brackets_refresh_seconds
+        ):
+            return
+        try:
+            payload = await asyncio.wait_for(
+                self.post_json(ASTER_BRACKETS_URL, {}),
+                timeout=ASTER_BRACKETS_TIMEOUT_SECONDS,
+            )
+            lev_map = parse_aster_brackets_max_leverage(payload)
+            if lev_map:
+                obs_ms = int(utc_now().timestamp() * 1000)
+                self._max_leverage_by_symbol = lev_map
+                self._brackets_observed_at_ms = obs_ms
+                self._brackets_refreshed_at = monotonic()
+                self._brackets_retry_after = 0.0
+                # 仅原地更新杠杆字段与 brackets 真实观测时间，严禁修改 rule.observed_at_ms 洗白陈旧限价规则。
+                if self._open_rules:
+                    self._open_rules = {
+                        key: (
+                            replace(
+                                rule,
+                                max_leverage=lev_map.get(rule.raw_symbol),
+                                max_leverage_observed_at_ms=obs_ms if rule.raw_symbol in lev_map else None,
+                            )
+                            if key[0] == MarketType.FUTURE.value
+                            else rule
+                        )
+                        for key, rule in self._open_rules.items()
+                    }
+            else:
+                self._brackets_retry_after = monotonic() + ASTER_BRACKETS_FAILURE_BACKOFF_SECONDS
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - 失败静默留旧并设退避，严禁影响主行情或限价规则
+            self._brackets_retry_after = monotonic() + ASTER_BRACKETS_FAILURE_BACKOFF_SECONDS
+            logger.debug("Aster brackets refresh skipped: %s", type(exc).__name__)

@@ -345,6 +345,7 @@ export interface RecommendedGlobalDefaults {
   min_notional: number;
   max_notional: number;
   leverage: number;
+  exchange_max_leverage?: number | null;
   card_variant: TriageCardVariant;
   normalized?: boolean;
 }

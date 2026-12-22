@@ -1,7 +1,10 @@
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from app.services.exchange_open_gate import RouteMaxLeverage
 
 from app.models.astro import AstroFieldAssumption, AstroFuturesCardType, AstroPairPlan, AstroThresholdOverrides
 from app.models.market import MarketType
@@ -305,6 +308,8 @@ class AstroPairPlanner:
         allow_manual_override: bool = False,
         allow_negative_open: bool = False,
         thresholds: AstroThresholdOverrides | None = None,
+        route_max_leverage: "RouteMaxLeverage | None" = None,
+        requested_leverage: int | None = None,
     ) -> AstroPairPlan:
         is_reverse_sf = (
             opportunity.type == OpportunityType.SF
@@ -380,6 +385,15 @@ class AstroPairPlanner:
         ):
             blockers.append("Lighter 仅支持与已知 GC 交易所、Aster 或 Bitget 配对，未提交未知路由。")
 
+        ex_max_lev = route_max_leverage.effective_max_leverage if route_max_leverage is not None else None
+        req_lev = max(1, int(self.config.default_leverage if requested_leverage is None else requested_leverage))
+        applied_lev = max(1, min(req_lev, ex_max_lev)) if ex_max_lev is not None else req_lev
+        leverage_clamp_warning = (
+            route_max_leverage.format_clamp_warning(req_lev, applied_lev)
+            if (route_max_leverage is not None and applied_lev < req_lev)
+            else None
+        )
+
         plan = AstroPairPlan(
             opportunity_id=opportunity.id,
             symbol=opportunity.symbol,
@@ -388,11 +402,13 @@ class AstroPairPlanner:
             futures_card_type=futures_card_type,
             can_use_ff=can_use_ff,
             can_submit=False,
+            exchange_max_leverage=ex_max_lev,
             blockers=blockers,
             warnings=[
                 "Dry-run only: this plan does not call Astro add/update/delete and cannot open positions.",
                 "Astro SDK add action restarts astro-core; existing pairs are skipped instead of updated.",
                 *manual_risk_warnings,
+                *([leverage_clamp_warning] if leverage_clamp_warning else []),
             ],
         )
         ref = _fr_regression_value(opportunity) if pair_type == "FR" else None
@@ -475,7 +491,7 @@ class AstroPairPlanner:
             "closePosition": close_position,
             "disableClose": False,
             "maxTradeUSDT": compact_decimal(self.config.default_max_trade_usdt),
-            "leverage": compact_decimal(self.config.default_leverage),
+            "leverage": compact_decimal(applied_lev),
             "buyEx": buy_astro_exchange,
             "sellEx": sell_astro_exchange,
             "startTime": "0",

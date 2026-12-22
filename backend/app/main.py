@@ -1402,6 +1402,9 @@ def create_app(
         app.state.premium_funding_memory = RollingPremiumFundingMemory()
         app.state.funding_rule_index = FundingRuleChangeIndex()
         app.state.exchange_open_gate = ExchangeOpenGateIndex()
+        # astro_alert_service 在 create_app() 同步阶段创建，须在此处后置注入避免构造期倒挂。
+        if getattr(app.state, "astro_alert_service", None) is not None:
+            app.state.astro_alert_service.open_gate_index = app.state.exchange_open_gate
         app.state.interval_transition_tracker = FundingIntervalTransitionTracker(
             store=store,
             premium_funding_memory=app.state.premium_funding_memory,

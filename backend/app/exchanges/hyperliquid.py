@@ -20,7 +20,7 @@ from app.exchanges.base import (
 from app.exchanges.hyperliquid_bbo import HyperliquidBboStream
 from app.models.market import MarketSnapshot, MarketType
 from app.models.orderbook import OrderBookSnapshot
-from app.services.exchange_open_gate import ContractOpenRule, parse_hyperliquid_open_rule
+from app.services.exchange_open_gate import ContractOpenRule, _parse_max_leverage, parse_hyperliquid_open_rule
 
 logger = logging.getLogger(__name__)
 HL_SPOT_REFRESH_SECONDS = 20.0
@@ -64,9 +64,9 @@ class HyperliquidAdapter(ExchangeAdapter):
         self._oi_cap_retry_after_by_dex: dict[str, float] = {}
         self._oi_cap_cold_start_done: bool = False
         self._oi_cap_poll_cursor: int = 0
-        self._perp_universe_flags: dict[str, tuple[str, bool]] = {}
+        self._perp_universe_flags: dict[str, tuple[str, bool] | tuple[str, bool, int | None]] = {}
         # 单 DEX 记录 (observed_at_ms, flags)，确保 _rebuild_open_rules 保留真实观测时间绝不每拍洗白
-        self._perp_universe_flags_by_dex: dict[str, tuple[int, dict[str, tuple[str, bool]]]] = {}
+        self._perp_universe_flags_by_dex: dict[str, tuple[int, dict[str, tuple[str, bool] | tuple[str, bool, int | None]]]] = {}
         self._spot_cache: tuple[float, list[MarketSnapshot]] | None = None
         self._spot_retry_after: float = 0.0
         self._perp_dex_names_cache: tuple[float, list[str]] | None = None
@@ -271,7 +271,7 @@ class HyperliquidAdapter(ExchangeAdapter):
                     rows.extend(cached[1])
 
         if self._perp_universe_flags_by_dex:
-            merged_flags: dict[str, tuple[str, bool]] = {}
+            merged_flags: dict[str, tuple[str, bool] | tuple[str, bool, int | None]] = {}
             for _, dex_flags in self._perp_universe_flags_by_dex.values():
                 merged_flags.update(dex_flags)
             self._perp_universe_flags = merged_flags
@@ -382,7 +382,9 @@ class HyperliquidAdapter(ExchangeAdapter):
             for dex_key, (obs_ms, _) in self._perp_universe_flags_by_dex.items()
         }
         rules: dict[tuple[str, str], ContractOpenRule] = {}
-        for raw_up, (dex, is_delisted) in self._perp_universe_flags.items():
+        for raw_up, flags in self._perp_universe_flags.items():
+            dex, is_delisted = flags[0], flags[1]
+            max_lev = flags[2] if len(flags) > 2 else None
             entry = self._oi_cap_by_dex.get(dex)
             if entry is not None and (now_mono - entry[0]) <= HL_OI_CAP_MAX_AGE_SECONDS:
                 capped = entry[1]
@@ -397,6 +399,7 @@ class HyperliquidAdapter(ExchangeAdapter):
                 is_delisted=is_delisted,
                 at_oi_cap=at_cap,
                 now_ms=dex_observed_ms,
+                max_leverage=max_lev,
             )
             rules[(MarketType.FUTURE.value, rule.raw_symbol)] = rule
         if rules:
@@ -794,17 +797,18 @@ class HyperliquidAdapter(ExchangeAdapter):
         dex_bucket: str | None = None,
     ) -> list[MarketSnapshot]:
         rows: list[MarketSnapshot] = []
-        dex_flags: dict[str, tuple[str, bool]] = {}
+        dex_flags: dict[str, tuple[str, bool] | tuple[str, bool, int | None]] = {}
         now = utc_now()
         for asset, item in zip(universe, contexts):
             if not isinstance(asset, dict):
                 continue
             raw_coin = str(asset.get("name", "")).strip()
             is_delisted = asset.get("isDelisted") is True
+            max_lev = _parse_max_leverage(asset.get("maxLeverage"))
             if raw_coin and not raw_coin.startswith("@") and "/" not in raw_coin:
                 dex_for_rule = raw_coin.split(":", 1)[0].strip().lower() if ":" in raw_coin else "main"
-                dex_flags[raw_coin.upper()] = (dex_for_rule, is_delisted)
-                self._perp_universe_flags[raw_coin.upper()] = (dex_for_rule, is_delisted)
+                dex_flags[raw_coin.upper()] = (dex_for_rule, is_delisted, max_lev)
+                self._perp_universe_flags[raw_coin.upper()] = (dex_for_rule, is_delisted, max_lev)
             if is_delisted:
                 continue
             if not raw_coin or raw_coin.startswith("@") or "/" in raw_coin:

@@ -55,6 +55,7 @@ from app.services.astro_drafts import (
     compute_pair_diff,
 )
 from app.services.astro_fr import verify_upstream_fr_cards
+from app.services.exchange_open_gate import _normalize_leverage_exchange
 from app.services.astro_planner import (
     AstroPairPlanner,
     AstroPlannerConfig,
@@ -387,7 +388,18 @@ async def _build_astro_preview_reviewed(
     if futures_card_type is not None:
         settings = settings.model_copy(update={"futures_card_type": futures_card_type})
     planner = AstroPairPlanner(AstroPlannerConfig.from_card_settings(settings))
-    plan = planner.plan(opportunity, allow_manual_override=True, thresholds=thresholds)
+    open_gate = getattr(request.app.state, "exchange_open_gate", None)
+    route_max_lev = (
+        open_gate.resolve_opportunity_max_leverage(opportunity)
+        if open_gate is not None
+        else None
+    )
+    plan = planner.plan(
+        opportunity,
+        allow_manual_override=True,
+        thresholds=thresholds,
+        route_max_leverage=route_max_lev,
+    )
     if futures_card_type == "FF" and plan.futures_card_type == "FR" and not plan.can_use_ff:
         plan.warnings.append("当前双腿标的或价格倍率要求比值卡，已强制使用 FR。")
     hl_gc_supported = await request.app.state.astro_hl_gc_catalog.supports_opportunity(opportunity)
@@ -697,6 +709,22 @@ async def _create_astro_card_reviewed(
     settings_for_service = saved_settings if not settings_warnings else None
     if card_request is not None and card_request.save_as_default:
         requested_default_settings = effective_settings
+        open_gate = getattr(request.app.state, "exchange_open_gate", None)
+        ex_cap = (
+            open_gate.resolve_opportunity_max_leverage(opportunity).effective_max_leverage
+            if open_gate is not None
+            else None
+        )
+        # 前端建卡弹窗会用预览返回的钳位后 leverage 回填表单；避免勾选「保存为默认」时把单币低上限覆写全局设置。
+        if (
+            ex_cap is not None
+            and card_request.leverage is not None
+            and saved_settings.leverage > ex_cap
+            and card_request.leverage == ex_cap
+        ):
+            requested_default_settings = effective_settings.model_copy(
+                update={"leverage": saved_settings.leverage}
+            )
         if settings_repo is not None:
             try:
                 await settings_repo.set_astro_card_settings(requested_default_settings)
@@ -996,12 +1024,7 @@ def _admit_draft_rate(request: Request, bucket: str, limit: int = 30) -> None:
 
 
 def _norm_exchange_for_lookup(raw_ex: str) -> str:
-    val = str(raw_ex or "").strip().lower()
-    if val.startswith("gc-"):
-        val = val[3:]
-    if val == "hl":
-        return "hyperliquid"
-    return val
+    return _normalize_leverage_exchange(raw_ex)
 
 
 def _has_multiplier_prefix_mismatch(pair_name: str, buy_raw: str | None, sell_raw: str | None) -> bool:
@@ -1070,8 +1093,39 @@ async def preview_paused_draft(
     expected_buy_mt = MarketType.SPOT if body.pair_type == "SF" else MarketType.FUTURE
     expected_sell_mt = MarketType.FUTURE
     matched_opp: Opportunity | None = None
+    buy_mkt = None
+    sell_mkt = None
     if snapshot_store is not None:
-        sym_up = body.symbol.strip().upper()
+        try:
+            sym_up = normalize_pair_spread_symbol(body.symbol)
+        except ValueError:
+            sym_up = body.symbol.strip().upper()
+        req_buy_hl_dex = (
+            (
+                body.buy_hl_dex.strip().lower()
+                if (body.buy_hl_dex and body.buy_hl_dex.strip())
+                else (
+                    body.buy_raw_symbol.split(":", 1)[0].strip().lower()
+                    if (body.buy_raw_symbol and ":" in body.buy_raw_symbol)
+                    else "main"
+                )
+            )
+            if buy_ex_norm == "hyperliquid"
+            else None
+        )
+        req_sell_hl_dex = (
+            (
+                body.sell_hl_dex.strip().lower()
+                if (body.sell_hl_dex and body.sell_hl_dex.strip())
+                else (
+                    body.sell_raw_symbol.split(":", 1)[0].strip().lower()
+                    if (body.sell_raw_symbol and ":" in body.sell_raw_symbol)
+                    else "main"
+                )
+            )
+            if sell_ex_norm == "hyperliquid"
+            else None
+        )
         for opp in snapshot_store.get_opportunities():
             if opp.symbol.upper() != sym_up:
                 continue
@@ -1083,10 +1137,30 @@ async def preview_paused_draft(
                 continue
             if body.sell_raw_symbol and opp.sell_raw_symbol and opp.sell_raw_symbol != body.sell_raw_symbol:
                 continue
-            if body.buy_hl_dex and opp.buy_dex and opp.buy_dex.lower() != body.buy_hl_dex.strip().lower():
-                continue
-            if body.sell_hl_dex and opp.sell_dex and opp.sell_dex.lower() != body.sell_hl_dex.strip().lower():
-                continue
+            if req_buy_hl_dex is not None:
+                opp_buy_dex = (
+                    opp.buy_dex.strip().lower()
+                    if (opp.buy_dex and opp.buy_dex.strip())
+                    else (
+                        opp.buy_raw_symbol.split(":", 1)[0].strip().lower()
+                        if (opp.buy_raw_symbol and ":" in opp.buy_raw_symbol)
+                        else "main"
+                    )
+                )
+                if opp_buy_dex != req_buy_hl_dex:
+                    continue
+            if req_sell_hl_dex is not None:
+                opp_sell_dex = (
+                    opp.sell_dex.strip().lower()
+                    if (opp.sell_dex and opp.sell_dex.strip())
+                    else (
+                        opp.sell_raw_symbol.split(":", 1)[0].strip().lower()
+                        if (opp.sell_raw_symbol and ":" in opp.sell_raw_symbol)
+                        else "main"
+                    )
+                )
+                if opp_sell_dex != req_sell_hl_dex:
+                    continue
             matched_opp = opp
             break
 
@@ -1130,7 +1204,10 @@ async def preview_paused_draft(
                     and m.exchange.lower() == buy_ex_norm
                     and m.market_type == expected_buy_mt
                     and (not body.buy_raw_symbol or m.raw_symbol == body.buy_raw_symbol)
-                    and (not body.buy_hl_dex or (m.dex or "main").lower() == body.buy_hl_dex.strip().lower())
+                    and (
+                        req_buy_hl_dex is None
+                        or (m.dex.strip().lower() if (m.dex and m.dex.strip()) else "main") == req_buy_hl_dex
+                    )
                 ),
                 None,
             )
@@ -1142,7 +1219,10 @@ async def preview_paused_draft(
                     and m.exchange.lower() == sell_ex_norm
                     and m.market_type == expected_sell_mt
                     and (not body.sell_raw_symbol or m.raw_symbol == body.sell_raw_symbol)
-                    and (not body.sell_hl_dex or (m.dex or "main").lower() == body.sell_hl_dex.strip().lower())
+                    and (
+                        req_sell_hl_dex is None
+                        or (m.dex.strip().lower() if (m.dex and m.dex.strip()) else "main") == req_sell_hl_dex
+                    )
                 ),
                 None,
             )
@@ -1207,6 +1287,64 @@ async def preview_paused_draft(
                         except Exception:  # noqa: BLE001
                             hl_gc_supported = True
 
+    # 先校验全局硬顶 mobile_max_leverage（防止先按单币 ex_cap 钳位而绕过 10x 硬顶 422）
+    if body.leverage > max_lev:
+        raise HTTPException(
+            status_code=422,
+            detail={"errors": [f"杠杆必须是 1 至 {max_lev} 的整数"]},
+        )
+
+    open_gate = getattr(request.app.state, "exchange_open_gate", None)
+    route_max_lev = None
+    if open_gate is not None:
+        eff_buy_raw = (
+            body.buy_raw_symbol
+            or (matched_opp.buy_raw_symbol if matched_opp is not None else None)
+            or (buy_mkt.raw_symbol if buy_mkt is not None else None)
+        )
+        eff_sell_raw = (
+            body.sell_raw_symbol
+            or (matched_opp.sell_raw_symbol if matched_opp is not None else None)
+            or (sell_mkt.raw_symbol if sell_mkt is not None else None)
+        )
+        eff_buy_dex = (
+            body.buy_hl_dex
+            or (matched_opp.buy_dex if matched_opp is not None else None)
+            or (buy_mkt.dex if buy_mkt is not None else None)
+            or (
+                eff_buy_raw.split(":", 1)[0].strip().lower()
+                if isinstance(eff_buy_raw, str) and ":" in eff_buy_raw
+                else None
+            )
+        )
+        eff_sell_dex = (
+            body.sell_hl_dex
+            or (matched_opp.sell_dex if matched_opp is not None else None)
+            or (sell_mkt.dex if sell_mkt is not None else None)
+            or (
+                eff_sell_raw.split(":", 1)[0].strip().lower()
+                if isinstance(eff_sell_raw, str) and ":" in eff_sell_raw
+                else None
+            )
+        )
+        route_max_lev = open_gate.resolve_route_max_leverage(
+            buy_exchange=buy_ex_norm,
+            buy_market_type=expected_buy_mt,
+            buy_raw_symbol=eff_buy_raw,
+            sell_exchange=sell_ex_norm,
+            sell_market_type=expected_sell_mt,
+            sell_raw_symbol=eff_sell_raw,
+            buy_dex=eff_buy_dex,
+            sell_dex=eff_sell_dex,
+        )
+    ex_cap = route_max_lev.effective_max_leverage if route_max_lev is not None else None
+    applied_leverage = max(1, min(body.leverage, ex_cap)) if ex_cap is not None else body.leverage
+    leverage_clamp_warning = (
+        route_max_lev.format_clamp_warning(body.leverage, applied_leverage)
+        if (route_max_lev is not None and applied_leverage < body.leverage)
+        else None
+    )
+
     pair, errors = build_authoritative_paused_pair(
         pair_type=body.pair_type,
         pair_name=body.pair_name,
@@ -1218,7 +1356,7 @@ async def preview_paused_draft(
         max_trade_usdt=body.max_trade_usdt,
         min_notional=body.min_notional,
         max_notional=body.max_notional,
-        leverage=body.leverage,
+        leverage=applied_leverage,
         disable_close=body.disable_close,
         strategy_intent=body.strategy_intent,
         buy_raw_symbol=body.buy_raw_symbol,
@@ -1257,7 +1395,7 @@ async def preview_paused_draft(
         )
 
     diff: list[dict[str, Any]] = []
-    warnings: list[str] = []
+    warnings: list[str] = [leverage_clamp_warning] if leverage_clamp_warning else []
     effective_reg = initial_reg or "1"
     effective_mult = body.rate_multiply or "1"
 
@@ -1290,7 +1428,7 @@ async def preview_paused_draft(
                 max_trade_usdt=body.max_trade_usdt,
                 min_notional=body.min_notional,
                 max_notional=body.max_notional,
-                leverage=body.leverage,
+                leverage=applied_leverage,
                 disable_close=body.disable_close,
                 strategy_intent=body.strategy_intent,
                 buy_raw_symbol=body.buy_raw_symbol,
@@ -1807,6 +1945,34 @@ async def create_astro_draft(payload: AstroDraftCreateRequest, request: Request)
     rec, errors = store.create(plan_obj, hmac_secret=hmac_secret, source="event_intel_hmac")
     if rec is None:
         raise HTTPException(status_code=422, detail={"errors": list(errors)})
+    open_gate = getattr(request.app.state, "exchange_open_gate", None)
+    if open_gate is not None:
+        req_lev_raw = rec.authoritative_pair.get("leverage")
+        try:
+            req_lev = int(float(req_lev_raw)) if req_lev_raw is not None else 1
+        except (TypeError, ValueError):
+            req_lev = 1
+        ptype_u = str(rec.plan.get("pair_type") or rec.authoritative_pair.get("type") or "FR").upper()
+        buy_mt = MarketType.SPOT if ptype_u == "SF" else MarketType.FUTURE
+        def _opt_str(val: Any) -> str | None:
+            return val.strip() if isinstance(val, str) and val.strip() else None
+
+        route_max_lev = open_gate.resolve_route_max_leverage(
+            buy_exchange=str(rec.plan.get("buy_exchange") or rec.authoritative_pair.get("buyEx") or ""),
+            buy_market_type=buy_mt,
+            buy_raw_symbol=_opt_str(rec.plan.get("buy_raw_symbol")),
+            sell_exchange=str(rec.plan.get("sell_exchange") or rec.authoritative_pair.get("sellEx") or ""),
+            sell_market_type=MarketType.FUTURE,
+            sell_raw_symbol=_opt_str(rec.plan.get("sell_raw_symbol")),
+            buy_dex=_opt_str(rec.plan.get("buy_hl_dex")),
+            sell_dex=_opt_str(rec.plan.get("sell_hl_dex")),
+        )
+        ex_cap = route_max_lev.effective_max_leverage
+        if ex_cap is not None and req_lev > ex_cap:
+            # 静态 HMAC 草案不可篡改签名载荷，仅附加只读警告提醒人工确认者。
+            rec.warnings.append(
+                f"静态草案杠杆 {req_lev}x 超过单标的上限（{'；'.join(route_max_lev.limiting_legs(req_lev))}），请人工核实后再提交"
+            )
     await store.persist(rec)
     out = rec.to_public_dict()
     out["review_path"] = f"/api/astro/drafts/{rec.draft_id}"

@@ -15,7 +15,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 import logging
-from math import isfinite
+from math import floor, isfinite
 from time import monotonic
 from typing import Any, Literal
 from urllib.parse import quote
@@ -65,6 +65,8 @@ OPEN_GATE_DELIST_WARN_WINDOW_MS: int = 24 * 60 * 60 * 1000  # 24 小时
 
 # 缓存上限与过期守卫（适配首尔 1.9 GiB 内存）
 OPEN_GATE_RULE_MAX_AGE_MS: int = 600_000  # 10 分钟单向超龄降级
+OPEN_GATE_MAX_LEVERAGE_MAX_AGE_MS: int = 3_600_000  # max_leverage 变化极低频，允许 1 小时缓存防短暂抖动放行高杠杆
+ASTER_BRACKETS_MAX_ENTRIES: int = 2_000
 OPEN_GATE_MAX_RULES: int = 6_000
 OPEN_GATE_PROBE_TTL_SECONDS: float = 5.0
 OPEN_GATE_PROBE_MAX_ENTRIES: int = 256
@@ -148,16 +150,17 @@ def _safe_price_multiplier(value: float | None) -> float:
 
 def _canonical_rule_raw(exchange: str, raw_symbol: str, dex: str | None = None) -> str:
     """统一规范规则与探针缓存的 raw_symbol 键；Hyperliquid 严格按规范化 DEX 隔离，绝不跨 DEX 串台。"""
-    ex_low = exchange.strip().lower()
-    raw_up = raw_symbol.strip().upper()
+    ex_low = str(exchange or "").strip().lower()
+    raw_up = str(raw_symbol or "").strip().upper()
     if ex_low != "hyperliquid" or not raw_up:
         return raw_up
+    dex_str = dex.strip().lower() if isinstance(dex, str) and dex.strip() else None
     if ":" in raw_up:
         prefix, bare = raw_up.split(":", 1)
-        norm_dex = (dex or prefix).strip().lower() or "main"
+        norm_dex = dex_str or prefix.strip().lower() or "main"
     else:
         bare = raw_up
-        norm_dex = (dex or "main").strip().lower() or "main"
+        norm_dex = dex_str or "main"
     return f"{norm_dex.upper()}:{bare}" if norm_dex != "main" else bare
 
 
@@ -179,6 +182,101 @@ def _is_truthy_enabled(value: Any) -> bool:
     if isinstance(value, str):
         return value.strip().lower() == "true"
     return False
+
+
+def _normalize_leverage_exchange(exchange: str) -> str:
+    """将 Astro 路线别名（如 gc-aster / gc-hl / hl / hyper）归一为开放门禁标准交易所名。"""
+    val = str(exchange or "").strip().lower()
+    if val.startswith("gc-"):
+        val = val[3:]
+    if val in {"hl", "hyper"}:
+        return "hyperliquid"
+    return val
+
+
+def _parse_max_leverage(value: Any) -> int | None:
+    """解析单标的真实最大杠杆（向下取整防超限，拒绝 bool/非有限数/<=0/>1000）。"""
+    if value is None or isinstance(value, bool):
+        return None
+    num = parse_float(value)
+    if num is None or not isfinite(num) or num < 1.0 or num > 1000.0:
+        return None
+    lev = int(floor(num))
+    return lev if 1 <= lev <= 1000 else None
+
+
+def parse_aster_brackets_max_leverage(payload: Any) -> dict[str, int]:
+    """解析 Aster 免密 common/brackets 返回的 Tier-1 maxOpenPosLeverage（有界防异常包撑爆内存）。"""
+    if not isinstance(payload, dict) or payload.get("success") is False:
+        return {}
+    code = payload.get("code")
+    if code is not None and str(code).strip() not in {"000000", "0"}:
+        return {}
+    data = payload.get("data")
+    brackets = data.get("brackets") if isinstance(data, dict) else None
+    if not isinstance(brackets, list):
+        return {}
+    result: dict[str, int] = {}
+    for row in brackets:
+        if len(result) >= ASTER_BRACKETS_MAX_ENTRIES:
+            break
+        if not isinstance(row, dict):
+            continue
+        sym = str(row.get("symbol", "")).strip().upper()
+        if not sym:
+            continue
+        tiers = row.get("riskBrackets")
+        if not isinstance(tiers, list):
+            continue
+        tier1_lev: int | None = None
+        max_lev: int | None = None
+        for tier in tiers:
+            if not isinstance(tier, dict):
+                continue
+            lev = _parse_max_leverage(tier.get("maxOpenPosLeverage"))
+            if lev is None:
+                continue
+            if str(tier.get("bracketSeq", "")).strip() == "1":
+                tier1_lev = lev if tier1_lev is None else max(tier1_lev, lev)
+            max_lev = lev if max_lev is None else max(max_lev, lev)
+        resolved = tier1_lev if tier1_lev is not None else max_lev
+        if resolved is not None:
+            result[sym] = resolved
+    return result
+
+
+@dataclass(frozen=True, slots=True)
+class RouteMaxLeverage:
+    """双腿路由单标的交易所最大杠杆汇总（仅约束合约腿，现货腿恒为 None）。"""
+
+    buy_exchange: str = ""
+    buy_raw_symbol: str = ""
+    buy_max_leverage: int | None = None
+    sell_exchange: str = ""
+    sell_raw_symbol: str = ""
+    sell_max_leverage: int | None = None
+
+    @property
+    def effective_max_leverage(self) -> int | None:
+        caps = [v for v in (self.buy_max_leverage, self.sell_max_leverage) if v is not None and v >= 1]
+        return min(caps) if caps else None
+
+    def limiting_legs(self, requested_leverage: int) -> tuple[str, ...]:
+        req = int(requested_leverage)
+        out: list[str] = []
+        for prefix, ex, raw, cap in (
+            ("买腿", self.buy_exchange, self.buy_raw_symbol, self.buy_max_leverage),
+            ("卖腿", self.sell_exchange, self.sell_raw_symbol, self.sell_max_leverage),
+        ):
+            if cap is not None and cap >= 1 and cap < req:
+                sym_label = f" {raw}" if raw else ""
+                out.append(f"{prefix} {ex}{sym_label} 上限 {cap}x")
+        return tuple(out)
+
+    def format_clamp_warning(self, requested_leverage: int, applied_leverage: int) -> str:
+        legs = self.limiting_legs(requested_leverage)
+        detail = "；".join(legs) if legs else f"交易所上限 {int(applied_leverage)}x"
+        return f"杠杆已从 {int(requested_leverage)}x 自动收紧至 {int(applied_leverage)}x（{detail}）"
 
 
 @dataclass(frozen=True, slots=True)
@@ -211,6 +309,8 @@ class ContractOpenRule:
     at_oi_cap: bool = False
     oi_ratio_pct: float | None = None  # 已按同量纲归一的平台 OI 占比（%）
     max_platform_oi_usd: float | None = None  # 供 OKX 单币探针补算 oiUsd / maxPlatOILmt
+    max_leverage: int | None = None  # 合约单标的真实 Tier-1 最大杠杆（现货恒为 None）
+    max_leverage_observed_at_ms: int | None = None  # 仅双缓存源（如 Aster brackets）独立记录真实观测时间
     restrictions: tuple[str, ...] = ()
 
 
@@ -491,10 +591,14 @@ def parse_bybit_open_rule(
     price_limit_mode = ""
     limit_x: float | None = None
     limit_y: float | None = None
+    max_leverage: int | None = None
     if market_type == MarketType.FUTURE:
         contract_type = str(row.get("contractType", "")).strip()
         if not contract_type or contract_type == "LinearPerpetual":
             delist_cutoff_ms = _parse_valid_future_epoch_ms(row.get("deliveryTime"))
+        lev_filter = row.get("leverageFilter")
+        if isinstance(lev_filter, dict):
+            max_leverage = _parse_max_leverage(lev_filter.get("maxLeverage"))
         risk_params = row.get("riskParameters")
         if isinstance(risk_params, dict):
             x = parse_float(risk_params.get("priceLimitRatioX"))
@@ -527,6 +631,7 @@ def parse_bybit_open_rule(
         price_limit_mode=price_limit_mode,
         limit_x=limit_x,
         limit_y=limit_y,
+        max_leverage=max_leverage,
         restrictions=tuple(restrictions_list),
     )
 
@@ -556,7 +661,9 @@ def parse_okx_open_rule(
     price_limit_mode = ""
     buy_mult: float | None = None
     sell_mult: float | None = None
+    max_leverage: int | None = None
     if market_type == MarketType.FUTURE:
+        max_leverage = _parse_max_leverage(row.get("lever"))
         raw_max_oi = parse_float(row.get("maxPlatOILmt"))
         if raw_max_oi is not None and isfinite(raw_max_oi) and raw_max_oi > 0:
             max_oi_usd = raw_max_oi
@@ -585,6 +692,7 @@ def parse_okx_open_rule(
         sell_mult=sell_mult,
         oi_ratio_pct=oi_ratio_pct,
         max_platform_oi_usd=max_oi_usd,
+        max_leverage=max_leverage,
         restrictions=tuple(restrictions_list),
     )
 
@@ -667,6 +775,7 @@ def parse_bitget_open_rule(
         price_limit_mode=price_limit_mode,
         buy_mult=buy_mult,
         sell_mult=sell_mult,
+        max_leverage=_parse_max_leverage(row.get("maxLever")),
         restrictions=tuple(restrictions_list),
     )
 
@@ -755,6 +864,7 @@ def parse_gate_open_rule(
         price_limit_mode=price_limit_mode,
         buy_mult=buy_mult,
         sell_mult=sell_mult,
+        max_leverage=_parse_max_leverage(row.get("leverage_max")),
         restrictions=tuple(restrictions_list),
     )
 
@@ -788,6 +898,7 @@ def parse_lighter_open_rule(
         else None
     )
     oi_ratio_pct: float | None = None
+    max_leverage: int | None = None
     if market_type == MarketType.FUTURE:
         # Lighter open_interest 与 open_interest_limit 同为 Base Coin 量纲，且无上限返回 2^56 (>=1e15) 哨兵
         oi_base = parse_float(row.get("open_interest"))
@@ -801,6 +912,9 @@ def parse_lighter_open_rule(
             and 0.0 < oi_limit_base < LIGHTER_UNLIMITED_OI_SENTINEL
         ):
             oi_ratio_pct = (oi_base / oi_limit_base) * 100.0
+        min_imf = parse_float(row.get("min_initial_margin_fraction"))
+        if min_imf is not None and isfinite(min_imf) and min_imf > 0.0:
+            max_leverage = _parse_max_leverage(floor((10000.0 + 1e-9) / min_imf))
 
     ex_low = exchange.strip().lower()
     source = (
@@ -825,6 +939,7 @@ def parse_lighter_open_rule(
         open_block_reason=open_block_reason,
         delist_cutoff_ms=delist_cutoff_ms,
         oi_ratio_pct=oi_ratio_pct,
+        max_leverage=max_leverage,
         restrictions=tuple(restrictions_list),
     )
 
@@ -836,6 +951,7 @@ def parse_hyperliquid_open_rule(
     is_delisted: bool,
     at_oi_cap: bool,
     now_ms: int,
+    max_leverage: int | None = None,
 ) -> ContractOpenRule:
     raw_up = raw_symbol.strip().upper()
     norm_dex = (dex or ("main" if ":" not in raw_up else raw_up.split(":", 1)[0])).strip().lower() or "main"
@@ -866,6 +982,7 @@ def parse_hyperliquid_open_rule(
         open_block_reason_code=open_block_code,
         open_block_reason=open_block_reason,
         at_oi_cap=bool(at_oi_cap),
+        max_leverage=_parse_max_leverage(max_leverage),
         restrictions=tuple(restrictions_list),
     )
 
@@ -875,6 +992,8 @@ def parse_aster_open_rule(
     *,
     market_type: MarketType,
     now_ms: int,
+    max_leverage: int | None = None,
+    max_leverage_observed_at_ms: int | None = None,
 ) -> ContractOpenRule:
     raw_symbol = str(row.get("symbol", "")).strip().upper()
     status = str(row.get("status", "UNKNOWN"))
@@ -930,6 +1049,13 @@ def parse_aster_open_rule(
         if market_type == MarketType.FUTURE
         else None
     )
+    resolved_max_lev = _parse_max_leverage(max_leverage) if market_type == MarketType.FUTURE else None
+    resolved_max_lev_ts = (
+        max_leverage_observed_at_ms
+        if (resolved_max_lev is not None and max_leverage_observed_at_ms is not None)
+        else None
+    )
+    # 注意：不采信 fapi/v1/exchangeInfo 的 requiredMarginPercent 冒充 Tier-1 maxLeverage（如 BTCUSDT 仅 20x）。
     return ContractOpenRule(
         exchange="aster",
         market_type=market_type.value,
@@ -949,6 +1075,8 @@ def parse_aster_open_rule(
         price_limit_mode=price_limit_mode,
         buy_mult=buy_mult,
         sell_mult=sell_mult,
+        max_leverage=resolved_max_lev,
+        max_leverage_observed_at_ms=resolved_max_lev_ts,
         restrictions=tuple(restrictions_list),
     )
 
@@ -1564,6 +1692,93 @@ class ExchangeOpenGateIndex:
             return None
         key = _rule_key(ex_low, market_type, raw_symbol, dex=dex)
         return self._rules.get(key)
+
+    def get_max_leverage(
+        self,
+        exchange: str,
+        market_type: MarketType | str,
+        raw_symbol: str | None,
+        *,
+        dex: str | None = None,
+        max_age_ms: int = OPEN_GATE_MAX_LEVERAGE_MAX_AGE_MS,
+        now: datetime | None = None,
+    ) -> int | None:
+        """读取合约单标的真实最大杠杆（自动归一 gc-*/hl 别名与 HL 子 DEX，现货恒返回 None）。"""
+        ex_low = _normalize_leverage_exchange(exchange)
+        mt_str = market_type.value if isinstance(market_type, MarketType) else str(market_type).lower()
+        if mt_str != MarketType.FUTURE.value or not isinstance(raw_symbol, str) or not raw_symbol.strip():
+            return None
+        rule = self.get_rule(ex_low, MarketType.FUTURE, raw_symbol, dex=dex)
+        if rule is None or rule.max_leverage is None:
+            return None
+        obs_ms = (
+            rule.max_leverage_observed_at_ms
+            if rule.max_leverage_observed_at_ms is not None
+            else rule.observed_at_ms
+        )
+        ts = _now_ms(now)
+        if obs_ms > 0 and (ts - obs_ms) > max_age_ms:
+            return None
+        return rule.max_leverage
+
+    def resolve_route_max_leverage(
+        self,
+        *,
+        buy_exchange: str,
+        buy_market_type: MarketType | str,
+        buy_raw_symbol: str | None,
+        sell_exchange: str,
+        sell_market_type: MarketType | str,
+        sell_raw_symbol: str | None,
+        buy_dex: str | None = None,
+        sell_dex: str | None = None,
+        max_age_ms: int = OPEN_GATE_MAX_LEVERAGE_MAX_AGE_MS,
+        now: datetime | None = None,
+    ) -> RouteMaxLeverage:
+        b_ex = _normalize_leverage_exchange(buy_exchange)
+        s_ex = _normalize_leverage_exchange(sell_exchange)
+        b_raw = _canonical_rule_raw(b_ex, buy_raw_symbol or "", buy_dex) if buy_raw_symbol else ""
+        s_raw = _canonical_rule_raw(s_ex, sell_raw_symbol or "", sell_dex) if sell_raw_symbol else ""
+        return RouteMaxLeverage(
+            buy_exchange=b_ex,
+            buy_raw_symbol=b_raw,
+            buy_max_leverage=self.get_max_leverage(
+                b_ex, buy_market_type, buy_raw_symbol, dex=buy_dex, max_age_ms=max_age_ms, now=now,
+            ),
+            sell_exchange=s_ex,
+            sell_raw_symbol=s_raw,
+            sell_max_leverage=self.get_max_leverage(
+                s_ex, sell_market_type, sell_raw_symbol, dex=sell_dex, max_age_ms=max_age_ms, now=now,
+            ),
+        )
+
+    def resolve_opportunity_max_leverage(
+        self,
+        opportunity: Any,
+        *,
+        max_age_ms: int = OPEN_GATE_MAX_LEVERAGE_MAX_AGE_MS,
+        now: datetime | None = None,
+    ) -> RouteMaxLeverage:
+        buy_raw = getattr(opportunity, "buy_raw_symbol", None)
+        sell_raw = getattr(opportunity, "sell_raw_symbol", None)
+        buy_dex = getattr(opportunity, "buy_dex", None) or (
+            buy_raw.split(":", 1)[0].strip().lower() if isinstance(buy_raw, str) and ":" in buy_raw else None
+        )
+        sell_dex = getattr(opportunity, "sell_dex", None) or (
+            sell_raw.split(":", 1)[0].strip().lower() if isinstance(sell_raw, str) and ":" in sell_raw else None
+        )
+        return self.resolve_route_max_leverage(
+            buy_exchange=str(getattr(opportunity, "buy_exchange", "") or ""),
+            buy_market_type=getattr(opportunity, "buy_market_type", MarketType.FUTURE),
+            buy_raw_symbol=buy_raw,
+            sell_exchange=str(getattr(opportunity, "sell_exchange", "") or ""),
+            sell_market_type=getattr(opportunity, "sell_market_type", MarketType.FUTURE),
+            sell_raw_symbol=sell_raw,
+            buy_dex=buy_dex,
+            sell_dex=sell_dex,
+            max_age_ms=max_age_ms,
+            now=now,
+        )
 
     def _peek_fresh_probe(
         self,

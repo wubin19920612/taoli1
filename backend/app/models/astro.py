@@ -36,6 +36,7 @@ class AstroPairPlan(BaseModel):
     pair: dict[str, Any] | None = None
     sdk_payload: dict[str, Any] | None = None
     card_variant: AstroCardVariant = "both"
+    exchange_max_leverage: int | None = None
     route_variants: list[AstroCardRouteVariant] = Field(default_factory=list)
     blockers: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)

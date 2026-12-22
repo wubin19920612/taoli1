@@ -4,7 +4,10 @@ from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
+
+if TYPE_CHECKING:
+    from app.services.exchange_open_gate import ExchangeOpenGateIndex
 
 import httpx
 
@@ -237,6 +240,7 @@ class AstroAlertService:
         risk_settings_loader: Callable[[], Awaitable[RiskSettings]] | None = None,
         hl_gc_catalog: GateCrossExHyperliquidCatalog | None = None,
         attempts: AstroCardAttemptRepository | None = None,
+        open_gate_index: "ExchangeOpenGateIndex | None" = None,
     ):
         self.client = client
         self.settings = settings
@@ -251,6 +255,7 @@ class AstroAlertService:
         self.hl_gc_catalog = hl_gc_catalog or GateCrossExHyperliquidCatalog()
         self.market_validation = None
         self.attempts = attempts
+        self.open_gate_index = open_gate_index
         # Names come from the finite market catalog; keep locks for this service's
         # lifetime so waiting callers always share the same lock.
         self._pair_locks: dict[str, asyncio.Lock] = {}
@@ -444,6 +449,18 @@ class AstroAlertService:
             else self.card_settings
         )
         effective_card_settings = settings_with_create_overrides(base_card_settings, card_request)
+        route_max_lev = (
+            self.open_gate_index.resolve_opportunity_max_leverage(opportunity)
+            if self.open_gate_index is not None
+            else None
+        )
+        req_lev = max(1, int(effective_card_settings.leverage))
+        ex_cap = route_max_lev.effective_max_leverage if route_max_lev is not None else None
+        leverage_clamp_warning = (
+            route_max_lev.format_clamp_warning(req_lev, max(1, ex_cap))
+            if (route_max_lev is not None and ex_cap is not None and ex_cap < req_lev)
+            else None
+        )
         planner = self.planner or AstroPairPlanner(
             AstroPlannerConfig.from_card_settings(effective_card_settings)
         )
@@ -451,6 +468,8 @@ class AstroAlertService:
             opportunity,
             allow_manual_override=manual_override,
             allow_negative_open=allow_reverse_entry,
+            route_max_leverage=route_max_lev,
+            requested_leverage=req_lev,
             **({"thresholds": card_request} if card_request and card_request.open_spread_pct is not None else {}),
         )
         if manual_override:
@@ -459,6 +478,9 @@ class AstroAlertService:
                 for warning in plan.warnings
                 if warning.startswith(("人工建卡风险提示：", "当前价差已达到开仓线"))
             )
+        if leverage_clamp_warning is not None:
+            # 绕过上方旧前缀白名单，保证人工/告警自动/预建全路径均透出杠杆钳位提醒。
+            manual_warnings.append(leverage_clamp_warning)
         if not plan.can_submit or plan.pair is None:
             reason = "；".join(plan.blockers) if plan.blockers else "当前机会无法提交 Astro"
             return with_manual_warnings(
@@ -780,6 +802,8 @@ class AstroAlertService:
                 message += f"；{existing_summary}"
             if not hl_gc_supported:
                 message += "；Gate 未确认支持此 HL 市场，使用原始 HL 路线"
+            if leverage_clamp_warning is not None:
+                message += f"；{leverage_clamp_warning}"
             return with_manual_warnings(
                 AstroAlertActionResult(
                     enabled=True,
