@@ -120,6 +120,7 @@ from app.services.announcements import (
 )
 from app.services.arb_sentinel import ArbSentinelService, SENTINEL_TASK_NAME
 from app.services.astro_alerts import AstroAlertService
+from app.services.astro_card_gate_monitor import ASTRO_CARD_GATE_TASK_NAME, AstroCardGateMonitor
 from app.services.astro_client import AstroClientError, AstroSdkClient, AstroSdkConfig
 from app.services.astro_drafts import AstroDraftStore
 from app.services.arb_regime_analyzer import FundingRuleChangeIndex, RollingPremiumFundingMemory
@@ -2103,6 +2104,12 @@ def create_app(
                 lambda: app.state.arb_sentinel_service.run_loop(stop_event),
                 name=SENTINEL_TASK_NAME,
             )
+            if app_settings.astro_card_gate_monitor_enabled:
+                _start_background_task(
+                    supervisor,
+                    lambda: app.state.astro_card_gate_monitor.run_loop(stop_event),
+                    name=ASTRO_CARD_GATE_TASK_NAME,
+                )
         if start_background_workers and app_settings.memory_probe_enabled:
             from app.runtime.memory_probe import MemoryProbe
 
@@ -2159,6 +2166,7 @@ def create_app(
                     app,
                     "astro_client",
                     "astro_card_live_bbo",
+                    "astro_card_gate_monitor",
                     "service_controller",
                     # The manager owns client shutdown when present.
                     "gate_twap_manager" if app.state.gate_twap_manager is not None else "gate_twap_client",
@@ -2283,6 +2291,7 @@ def create_app(
     app.state.astro_preadd_service = None
     app.state.arb_sentinel_service = None
     app.state.astro_card_live_bbo = AstroCardLiveBboService()
+    app.state.astro_card_gate_monitor = AstroCardGateMonitor(app.state, settings=app_settings)
     app.state.web_astro_card_service = None
     app.state.service_controller = DockerServiceController(
         ServiceControlConfig(
@@ -2323,10 +2332,15 @@ def create_app(
             phone_user_id_type=app_settings.feishu_phone_user_id_type,
             phone_enabled=app_settings.feishu_live_send_enabled and app_settings.feishu_phone_enabled,
             journal_only=feishu_journal_only,
-            redact_secrets=(
-                tuple(s for s in (app_settings.feishu_webhook_url, app_settings.feishu_secret) if s)
-                if app_settings.feishu_live_send_enabled
-                else ()
+            redact_secrets=tuple(
+                s
+                for s in (
+                    app_settings.feishu_webhook_url if app_settings.feishu_live_send_enabled else "",
+                    app_settings.feishu_secret if app_settings.feishu_live_send_enabled else "",
+                    app_settings.gate_crossex_readonly_api_key,
+                    app_settings.gate_crossex_readonly_api_secret,
+                )
+                if s
             ),
         )
     )

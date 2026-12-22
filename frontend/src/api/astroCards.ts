@@ -8,6 +8,137 @@ export type CardState = "running" | "open_disabled" | "close_disabled" | "paused
 export type PremiumSource = "native" | "mark_index_calc" | "spot_zero" | "missing";
 export type LiqLevel = "safe" | "warn" | "danger" | "breached" | "unknown";
 export type AdlLevel = "LOW" | "MEDIUM" | "HIGH" | "BLOCKED" | "UNKNOWN";
+export type GateSeverity = "ok" | "warning" | "blocked" | "unknown";
+export type GateLayer2State =
+  | "ok"
+  | "unconfigured"
+  | "auth_error"
+  | "ambiguous_account"
+  | "misconfigured"
+  | "error";
+export type GateLookupStatus =
+  | "matched"
+  | "unmatched"
+  | "unsupported_venue"
+  | "not_applicable"
+  | "error";
+
+export interface WebAstroCardGateIssue {
+  code: string;
+  severity: "warning" | "blocked";
+  layer: "L1_EXCHANGE" | "L1_CROSSEX" | "L2_CROSSEX_LIVE";
+  scope: "open" | "close" | "holding" | "account";
+  leg: "A" | "B" | "ACCOUNT";
+  title: string;
+  detail: string;
+  action_hint: string;
+}
+
+export interface WebAstroCardLegGate {
+  leg: "A" | "B";
+  exchange: string;
+  route_exchange: string;
+  market_type: string;
+  raw_symbol: string | null;
+  is_gc: boolean;
+  open_side: "buy" | "sell";
+  open_state: GateSeverity;
+  open_reason_code: string;
+  open_title: string;
+  open_headroom_pct: number | null;
+  open_limit_price: number | null;
+  close_side: "buy" | "sell";
+  close_state: GateSeverity;
+  close_reason_code: string;
+  close_headroom_pct: number | null;
+  close_limit_price: number | null;
+  oi_ratio_pct: number | null;
+  native_max_leverage: number | null;
+  gc_lookup_status: GateLookupStatus;
+  gc_symbol: string | null;
+  gc_state: string | null;
+  gc_support_cross: boolean | null;
+  gc_delist_time_ms: number | null;
+  gc_default_leverage: number | null;
+  gc_tier1_leverage_max: number | null;
+  gc_effective_tier: number | null;
+  gc_effective_leverage_max: number | null;
+  gc_effective_mmr_pct: number | null;
+  gc_max_risk_limit_usdt: number | null;
+  gc_target_notional_usdt: number | null;
+  gc_account_leverage: number | null;
+  gc_account_leverage_source: "explicit" | "default" | "position" | "unknown";
+  gc_margin_mode: string | null;
+  gc_position_qty: number | null;
+  gc_position_notional_usdt: number | null;
+  gc_position_liq_price: number | null;
+  issues: WebAstroCardGateIssue[];
+}
+
+export interface WebAstroCardOpenGate {
+  overall_state: GateSeverity;
+  open_blocked: boolean;
+  close_blocked: boolean;
+  wants_auto_open: boolean;
+  summary: string;
+  action_hint: string;
+  checked_at: string | null;
+  leg_a: WebAstroCardLegGate | null;
+  leg_b: WebAstroCardLegGate | null;
+  issues: WebAstroCardGateIssue[];
+}
+
+export interface WebAstroCrossExAccountHealth {
+  account_mode: string | null;
+  position_mode: string | null;
+  margin_balance_usdt: number | null;
+  maintenance_margin_usdt: number | null;
+  maintenance_margin_rate: number | null;
+  available_margin_usdt: number | null;
+  active_positions_count: number;
+  checked_at: string | null;
+}
+
+export interface WebAstroGateMonitorStatus {
+  enabled: boolean;
+  last_checked_at: string | null;
+  poll_seconds: number;
+  layer2_configured: boolean;
+  layer2_source: "env" | "account_connection" | "none";
+  layer2_state: GateLayer2State;
+  layer2_message: string;
+  layer2_account_label: string;
+  layer2_credential_hint: string;
+  total_cards: number;
+  blocked_cards: number;
+  warning_cards: number;
+  ok_cards: number;
+  gc_cards: number;
+  crossex_account: WebAstroCrossExAccountHealth | null;
+  account_issues: WebAstroCardGateIssue[];
+}
+
+export interface WebAstroGateHealthCardItem {
+  card_id: string | null;
+  snapshot_key: string;
+  name: string;
+  type: string;
+  buy_ex: string;
+  sell_ex: string;
+  state: CardState;
+  holding: boolean;
+  wants_auto_open: boolean;
+  leverage: number | null;
+  max_trade_usdt: number | null;
+  open_gate: WebAstroCardOpenGate;
+}
+
+export interface WebAstroGateHealthResponse {
+  fetched_at_ms: number;
+  refreshed: boolean;
+  monitor_status: WebAstroGateMonitorStatus;
+  cards: WebAstroGateHealthCardItem[];
+}
 export type OpStatus =
   | "submitting"
   | "confirmed"
@@ -167,6 +298,7 @@ export interface WebAstroCard {
   rationality?: WebAstroSpreadRationality | null;
 
   risk: WebAstroCardRiskMetrics;
+  open_gate?: WebAstroCardOpenGate | null;
   config_fingerprint: string;
   has_unresolved_op: boolean;
   unresolved_op_id: string | null;
@@ -209,6 +341,7 @@ export interface WebAstroCardsListResponse {
   cache_age_ms: number | null;
   switch: WebAstroSwitchStatus;
   unknown_card_ids: string[];
+  gate_monitor_status?: WebAstroGateMonitorStatus | null;
 }
 
 export interface WebAstroCardDetailResponse {
@@ -498,4 +631,18 @@ export async function updateWebAstroPreferences(patch: {
     body: JSON.stringify(patch),
   });
   return parseJsonOrThrow<WebAstroSwitchStatus>(res);
+}
+
+export async function fetchWebAstroGateHealth(): Promise<WebAstroGateHealthResponse> {
+  const res = await sessionFetch(`${API_BASE}/gate-health`);
+  return parseJsonOrThrow<WebAstroGateHealthResponse>(res);
+}
+
+export async function refreshWebAstroGateHealth(): Promise<WebAstroGateHealthResponse> {
+  const res = await sessionFetch(`${API_BASE}/gate-refresh`, {
+    method: "POST",
+    headers: writeHeaders(),
+    body: "{}",
+  });
+  return parseJsonOrThrow<WebAstroGateHealthResponse>(res);
 }

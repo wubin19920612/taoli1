@@ -292,6 +292,12 @@ SERVICE_PATHS = (
     "arb_sentinel_service._states",
     "arb_sentinel_service._watch_cache",
     "arb_sentinel_service._unsupported_comp_until",
+    "astro_card_gate_monitor._card_snapshots",
+    "astro_card_gate_monitor._issue_states",
+    "astro_card_gate_monitor._gc_symbol_cache",
+    "astro_card_gate_monitor._gc_risk_limit_cache",
+    "astro_card_gate_monitor._gc_live_cache",
+    "astro_card_gate_monitor._auth_backoff_until",
 )
 
 _QUERY_ATTRIBUTES = (

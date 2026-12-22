@@ -1201,6 +1201,181 @@ def _fmt_price(value: float | None) -> str:
     return f"{value:.7f}"
 
 
+def evaluate_rule_close_gate(
+    *,
+    exchange: str,
+    market_type: MarketType | str,
+    raw_symbol: str,
+    side: Literal["buy", "sell"],
+    rule: ContractOpenRule | None,
+    reference_price: float | None,
+    mark_price: float | None = None,
+    index_price: float | None = None,
+    live_probe: LivePriceLimitSnapshot | None = None,
+    price_multiplier: float = 1.0,
+    now_ms: int | None = None,
+    block_headroom_pct: float = OPEN_GATE_BLOCK_HEADROOM_PCT,
+    approx_block_headroom_pct: float = OPEN_GATE_APPROX_BLOCK_HEADROOM_PCT,
+    tight_headroom_pct: float = OPEN_GATE_TIGHT_HEADROOM_PCT,
+) -> LegOpenGateVerdict:
+    """核心纯函数：评估持仓单腿在平仓方向（Reduce-Only）的可执行性与限价保护带。
+
+    与 `evaluate_rule_open_gate` 的关键差异：
+    - `force_reduce_only`、单边禁开、OI 触顶、停开仓截止时间与临近下架窗均允许减仓平仓，绝不误判为禁平仓；
+    - 仅当合约完全停盘（`not trading` 或平仓侧 `side_allowed == False`）或平仓方向盘口撞限价保护带时才判为 `blocked`；
+    - 保持与 `evaluate_rule_open_gate` 相同的价格空间与 `price_multiplier` 缩放契约。
+    """
+    ex_low = exchange.strip().lower()
+    mt_str = market_type.value if isinstance(market_type, MarketType) else str(market_type).lower()
+    raw_up = raw_symbol.strip().upper()
+    ts = now_ms if now_ms is not None else _now_ms()
+    mult = _safe_price_multiplier(price_multiplier)
+
+    effective_rule = rule
+    if (
+        effective_rule is not None
+        and effective_rule.observed_at_ms > 0
+        and (ts - effective_rule.observed_at_ms) > OPEN_GATE_RULE_MAX_AGE_MS
+    ):
+        effective_rule = None
+
+    if effective_rule is not None:
+        side_allowed = effective_rule.buy_allowed if side == "buy" else effective_rule.sell_allowed
+        if not effective_rule.trading or not side_allowed:
+            return LegOpenGateVerdict(
+                exchange=ex_low,
+                market_type=mt_str,
+                raw_symbol=raw_up,
+                side=side,
+                state="blocked",
+                reason_code=CODE_PUBLIC_RESTRICTED,
+                title=f"平仓停盘不可{'买平' if side == 'buy' else '卖平'}({effective_rule.status})",
+                detail="；".join(effective_rule.restrictions) or f"公开状态为 {effective_rule.status}，平仓亦受阻",
+                reference_price=reference_price,
+                is_reduce_only_only=False,
+                source=effective_rule.source,
+            )
+
+    if mt_str == MarketType.SPOT.value:
+        return LegOpenGateVerdict(
+            exchange=ex_low,
+            market_type=mt_str,
+            raw_symbol=raw_up,
+            side=side,
+            state="available",
+            reason_code=CODE_PUBLIC_AVAILABLE,
+            title="现货平仓可交易",
+            detail=f"公开状态 {effective_rule.status}" if effective_rule is not None else "未检出公开停盘限制",
+            reference_price=reference_price,
+            source=effective_rule.source if effective_rule is not None else "",
+        )
+
+    limit_price: float | None = None
+    limit_source = ""
+    authoritative = False
+    is_exact_limit = False
+
+    if live_probe is not None:
+        raw_lim = live_probe.buy_limit if side == "buy" else live_probe.sell_limit
+        if raw_lim is not None and isfinite(raw_lim) and raw_lim > 0:
+            limit_price = raw_lim * mult
+            limit_source = live_probe.source
+            authoritative = live_probe.authoritative
+            is_exact_limit = True
+
+    if limit_price is None and effective_rule is not None:
+        buy_lmt, sell_lmt, is_exact, formula_src = compute_rule_price_limits(
+            effective_rule,
+            mark_price=mark_price,
+            index_price=index_price,
+        )
+        cand_lim = buy_lmt if side == "buy" else sell_lmt
+        if cand_lim is not None and isfinite(cand_lim) and cand_lim > 0:
+            limit_price = cand_lim
+            limit_source = formula_src
+            is_exact_limit = is_exact
+
+    headroom_pct = compute_price_headroom_pct(
+        side=side,
+        reference_price=reference_price,
+        limit_price=limit_price,
+    )
+    if headroom_pct is not None and limit_price is not None:
+        eff_block_th = block_headroom_pct if (authoritative or is_exact_limit) else approx_block_headroom_pct
+        lim_label = "buyLmt" if side == "buy" else "sellLmt"
+        px_label = "卖一" if side == "buy" else "买一"
+        if headroom_pct <= eff_block_th:
+            if headroom_pct <= 0.0:
+                title = f"平仓盘口已越限价墙({headroom_pct:+.2f}%)"
+                detail = (
+                    f"平仓方向 {px_label} {_fmt_price(reference_price)} 已越过 {lim_label} {_fmt_price(limit_price)}"
+                    f"（余量 {headroom_pct:+.2f}%），平仓吃单将触发限价拒单"
+                )
+            else:
+                title = f"平仓紧贴限价墙(余量 {headroom_pct:.2f}%)"
+                detail = (
+                    f"平仓方向 {px_label} {_fmt_price(reference_price)} 距 {lim_label} {_fmt_price(limit_price)}"
+                    f" 余量仅 {headroom_pct:.2f}%（<= {eff_block_th:.2f}%），平仓极易触发限价拒单"
+                )
+            return LegOpenGateVerdict(
+                exchange=ex_low,
+                market_type=mt_str,
+                raw_symbol=raw_up,
+                side=side,
+                state="blocked",
+                reason_code=CODE_PRICE_LIMIT_BLOCKED,
+                title=title,
+                detail=detail,
+                reference_price=reference_price,
+                limit_price=limit_price,
+                headroom_pct=headroom_pct,
+                is_reduce_only_only=False,
+                authoritative=authoritative,
+                source=limit_source,
+            )
+        if headroom_pct < tight_headroom_pct:
+            return LegOpenGateVerdict(
+                exchange=ex_low,
+                market_type=mt_str,
+                raw_symbol=raw_up,
+                side=side,
+                state="tight",
+                reason_code=CODE_PRICE_LIMIT_TIGHT,
+                title=f"平仓贴近限价墙(余量 {headroom_pct:.2f}%)",
+                detail=(
+                    f"平仓方向 {px_label} {_fmt_price(reference_price)} 距 {lim_label} {_fmt_price(limit_price)}"
+                    f" 仅剩 {headroom_pct:.2f}% 安全缓冲（< {tight_headroom_pct:.1f}%）"
+                ),
+                reference_price=reference_price,
+                limit_price=limit_price,
+                headroom_pct=headroom_pct,
+                is_reduce_only_only=False,
+                authoritative=authoritative,
+                source=limit_source,
+            )
+
+    return LegOpenGateVerdict(
+        exchange=ex_low,
+        market_type=mt_str,
+        raw_symbol=raw_up,
+        side=side,
+        state="available",
+        reason_code=CODE_PUBLIC_AVAILABLE,
+        title="平仓门禁正常",
+        detail=(
+            f"平仓方向距限价墙缓冲 {headroom_pct:.2f}%"
+            if headroom_pct is not None
+            else "未检出平仓停盘或限价阻断"
+        ),
+        reference_price=reference_price,
+        limit_price=limit_price,
+        headroom_pct=headroom_pct,
+        is_reduce_only_only=False,
+        authoritative=authoritative,
+        source=limit_source or (effective_rule.source if effective_rule is not None else ""),
+    )
+
+
 def evaluate_rule_open_gate(
     *,
     exchange: str,
@@ -1960,6 +2135,48 @@ class ExchangeOpenGateIndex:
             source="Hyperliquid perpsAtOpenInterestCap",
             observed_at_ms=now_ms,
             authoritative=True,
+        )
+
+    def evaluate_close_leg(
+        self,
+        *,
+        exchange: str,
+        market_type: MarketType | str,
+        raw_symbol: str | None,
+        side: Literal["buy", "sell"],
+        reference_price: float | None,
+        mark_price: float | None = None,
+        index_price: float | None = None,
+        dex: str | None = None,
+        live_probe: LivePriceLimitSnapshot | None = None,
+        price_multiplier: float = 1.0,
+        now: datetime | None = None,
+        block_headroom_pct: float = OPEN_GATE_BLOCK_HEADROOM_PCT,
+        approx_block_headroom_pct: float = OPEN_GATE_APPROX_BLOCK_HEADROOM_PCT,
+        tight_headroom_pct: float = OPEN_GATE_TIGHT_HEADROOM_PCT,
+    ) -> LegOpenGateVerdict:
+        """评估持仓单腿平仓（Reduce-Only）方向的可执行性与限价保护带。"""
+        rule = self.get_rule(exchange, market_type, raw_symbol, dex=dex)
+        effective_probe = (
+            live_probe
+            if live_probe is not None
+            else self._peek_fresh_probe(exchange, market_type, raw_symbol, dex=dex)
+        )
+        return evaluate_rule_close_gate(
+            exchange=exchange,
+            market_type=market_type,
+            raw_symbol=raw_symbol or "",
+            side=side,
+            rule=rule,
+            reference_price=reference_price,
+            mark_price=mark_price,
+            index_price=index_price,
+            live_probe=effective_probe,
+            price_multiplier=price_multiplier,
+            now_ms=_now_ms(now),
+            block_headroom_pct=block_headroom_pct,
+            approx_block_headroom_pct=approx_block_headroom_pct,
+            tight_headroom_pct=tight_headroom_pct,
         )
 
     def evaluate_leg(

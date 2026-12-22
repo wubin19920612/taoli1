@@ -36,6 +36,7 @@ import {
   commitWebAstroCard,
   createIdempotencyKey,
   previewWebAstroCard,
+  refreshWebAstroGateHealth,
   updateWebAstroPreferences,
   updateWebAstroSwitch,
   type WebAstroCard,
@@ -67,6 +68,7 @@ type StateFilter =
   | "open_disabled"
   | "paused"
   | "risk_imbalance"
+  | "gate_issue"
   | "unresolved";
 
 type SortMode = "newest" | "risk" | "state" | "venues";
@@ -181,6 +183,8 @@ export function AstroCardsPage() {
   const toggleBusyRef = useRef(false);
   const [opsOpen, setOpsOpen] = useState(false);
   const [switchBusy, setSwitchBusy] = useState(false);
+  const [gateRefreshBusy, setGateRefreshBusy] = useState(false);
+  const gateRefreshBusyRef = useRef(false);
   const [prefBusyKey, setPrefBusyKey] = useState<"confirm_delete" | "confirm_toggle" | null>(null);
   const prefBusyRef = useRef(false);
   const [enableSwitchModalOpen, setEnableSwitchModalOpen] = useState(false);
@@ -377,6 +381,8 @@ export function AstroCardsPage() {
     let holding = 0;
     let imbalance = 0;
     let riskImbalance = 0;
+    let gateBlocked = 0;
+    let gateWarning = 0;
     let runningLive = 0;
     let openDisabled = 0;
     let paused = 0;
@@ -386,6 +392,8 @@ export function AstroCardsPage() {
       if (c.leg_imbalance || c.risk.liq_level === "danger" || c.risk.liq_level === "breached") {
         riskImbalance += 1;
       }
+      if (c.open_gate?.overall_state === "blocked") gateBlocked += 1;
+      else if (c.open_gate?.overall_state === "warning") gateWarning += 1;
       if (c.status && !c.disable_open) runningLive += 1;
       else if (c.status && c.disable_open) openDisabled += 1;
       else paused += 1;
@@ -395,6 +403,9 @@ export function AstroCardsPage() {
       holding,
       imbalance,
       riskImbalance,
+      gateBlocked,
+      gateWarning,
+      gateIssue: gateBlocked + gateWarning,
       runningLive,
       openDisabled,
       paused,
@@ -444,6 +455,8 @@ export function AstroCardsPage() {
             return !c.status;
           case "risk_imbalance":
             return c.leg_imbalance || c.risk.liq_level === "danger" || c.risk.liq_level === "breached";
+          case "gate_issue":
+            return c.open_gate?.overall_state === "blocked" || c.open_gate?.overall_state === "warning";
           case "unresolved":
             return c.has_unresolved_op;
           default:
@@ -462,6 +475,9 @@ export function AstroCardsPage() {
         const ia = a.card.leg_imbalance ? 0 : 1;
         const ib = b.card.leg_imbalance ? 0 : 1;
         if (ia !== ib) return ia - ib;
+        const ga = a.card.open_gate?.overall_state === "blocked" ? 0 : a.card.open_gate?.overall_state === "warning" ? 1 : 2;
+        const gb = b.card.open_gate?.overall_state === "blocked" ? 0 : b.card.open_gate?.overall_state === "warning" ? 1 : 2;
+        if (ga !== gb) return ga - gb;
         const la = LIQ_LEVEL_RANK[a.card.risk.liq_level] ?? 9;
         const lb = LIQ_LEVEL_RANK[b.card.risk.liq_level] ?? 9;
         if (la !== lb) return la - lb;
@@ -593,6 +609,69 @@ export function AstroCardsPage() {
     }
   };
 
+  const handleGateRefresh = async () => {
+    if (gateRefreshBusyRef.current) return;
+    gateRefreshBusyRef.current = true;
+    setGateRefreshBusy(true);
+    try {
+      const res = await refreshWebAstroGateHealth();
+      astroCardsStore.setGateMonitorStatus(res.monitor_status);
+      await astroCardsStore.refresh({ silent: true, force: true, afterInflight: true });
+      const st = res.monitor_status;
+      message.success(
+        `实盘只读体检完成：阻断 ${st.blocked_cards} · 预警 ${st.warning_cards} · 正常 ${st.ok_cards}`
+      );
+    } catch (err: unknown) {
+      message.error(err instanceof Error ? err.message : "实盘只读复检失败");
+    } finally {
+      gateRefreshBusyRef.current = false;
+      setGateRefreshBusy(false);
+    }
+  };
+
+  const renderGateMonitorCapsule = () => {
+    const gm = snap.gateMonitorStatus;
+    if (!gm || !gm.enabled) return null;
+    const acct = gm.crossex_account;
+    const labelMap: Record<string, { color: string; text: string }> = {
+      ok: { color: "success", text: "GC 实盘体检: 已连" },
+      unconfigured: { color: "default", text: "GC 实盘体检: 未配Key" },
+      auth_error: { color: "error", text: "GC 实盘体检: 鉴权失败" },
+      ambiguous_account: { color: "warning", text: "GC 实盘体检: 多账号冲突" },
+      misconfigured: { color: "warning", text: "GC 实盘体检: 配置异常" },
+      error: { color: "warning", text: "GC 实盘体检: 请求异常" },
+    };
+    const meta = labelMap[gm.layer2_state] ?? { color: "default", text: "GC 实盘体检" };
+    return (
+      <Tooltip
+        title={
+          <div>
+            <div>{gm.layer2_message || "第一层免密钥门禁运行中"}</div>
+            {gm.layer2_account_label || gm.layer2_credential_hint ? (
+              <div style={{ fontSize: 12 }}>
+                绑定账号：{gm.layer2_account_label || "—"}
+                {gm.layer2_credential_hint ? ` (${gm.layer2_credential_hint})` : ""}
+              </div>
+            ) : null}
+            {acct ? (
+              <div style={{ fontSize: 12 }}>
+                实盘账户：{acct.account_mode ?? "—"} / {acct.position_mode ?? "—"} · 余额{" "}
+                {acct.margin_balance_usdt !== null ? `${acct.margin_balance_usdt.toFixed(2)} U` : "—"} · 维持率{" "}
+                {acct.maintenance_margin_rate !== null ? acct.maintenance_margin_rate.toFixed(2) : "—"} · 持仓{" "}
+                {acct.active_positions_count}
+              </div>
+            ) : null}
+          </div>
+        }
+      >
+        <Tag color={meta.color} data-testid="astro-gate-monitor-capsule" style={{ margin: 0 }}>
+          {meta.text}
+          {acct && acct.maintenance_margin_rate !== null ? ` (维持率 ${acct.maintenance_margin_rate.toFixed(2)})` : ""}
+        </Tag>
+      </Tooltip>
+    );
+  };
+
   const renderSwitchCapsule = () => {
     if (!sw) return <Tag>状态加载中</Tag>;
     if (!sw.single_worker_ok) {
@@ -656,6 +735,7 @@ export function AstroCardsPage() {
             <ControlOutlined />
             <span>Astro 卡片管控</span>
             {renderSwitchCapsule()}
+            {renderGateMonitorCapsule()}
             <Tag color="blue">持仓 {kpi.holding} / {kpi.total}</Tag>
             <Tag color="green">运行可开 {kpi.runningLive}</Tag>
             {kpi.imbalance > 0 ? <Tag color="red">单腿失衡 {kpi.imbalance}</Tag> : null}
@@ -784,6 +864,19 @@ export function AstroCardsPage() {
                 />
               </span>
             </Tooltip>
+            {snap.gateMonitorStatus?.enabled ? (
+              <Tooltip title="触发一次实盘只读复检（穿透 L1 公开规则与 L2 Gate CrossEx 账户体检缓存，5s 单飞节流）">
+                <Button
+                  size="small"
+                  data-testid="astro-gate-refresh-btn"
+                  icon={<SafetyOutlined />}
+                  loading={gateRefreshBusy}
+                  onClick={() => void handleGateRefresh()}
+                >
+                  实盘复检
+                </Button>
+              </Tooltip>
+            ) : null}
             <Button
               size="small"
               icon={<ReloadOutlined />}
@@ -797,6 +890,17 @@ export function AstroCardsPage() {
       >
         <Space direction="vertical" size={10} style={{ width: "100%" }}>
           {snap.error ? <Alert type="error" showIcon message={snap.error} /> : null}
+          {snap.gateMonitorStatus && snap.gateMonitorStatus.account_issues.length > 0 ? (
+            <Alert
+              type={
+                snap.gateMonitorStatus.account_issues.some((i) => i.severity === "blocked")
+                  ? "error"
+                  : "warning"
+              }
+              showIcon
+              message={snap.gateMonitorStatus.account_issues.map((i) => `${i.title}：${i.detail}`).join(" ｜ ")}
+            />
+          ) : null}
           {kpi.unknown > 0 ? (
             <Alert
               type="error"
@@ -976,6 +1080,20 @@ export function AstroCardsPage() {
               >
                 <span className="astro-pill-dot" style={{ background: "#ef4444" }} />
                 <span>风险失衡 ({kpi.riskImbalance})</span>
+              </button>
+            ) : null}
+            {kpi.gateIssue > 0 || stateFilter === "gate_issue" ? (
+              <button
+                type="button"
+                data-testid="astro-pill-gate-issue"
+                className={`astro-quick-pill ${stateFilter === "gate_issue" ? "astro-quick-pill--active" : ""}`}
+                onClick={() => setStateFilter((prev) => (prev === "gate_issue" ? "all" : "gate_issue"))}
+              >
+                <span
+                  className="astro-pill-dot"
+                  style={{ background: kpi.gateBlocked > 0 ? "#ef4444" : "#f59e0b" }}
+                />
+                <span>门禁异常 ({kpi.gateIssue})</span>
               </button>
             ) : null}
             {kpi.unknown > 0 || stateFilter === "unresolved" ? (

@@ -720,7 +720,11 @@ export function AstroCardsGrid({
         </div>
 
         {/* 仅异常时出现的微警徽条 */}
-        {card.has_unresolved_op || card.leg_imbalance || card.stale ? (
+        {card.has_unresolved_op ||
+        card.leg_imbalance ||
+        card.stale ||
+        card.open_gate?.overall_state === "blocked" ||
+        card.open_gate?.overall_state === "warning" ? (
           <div className="astro-card-alert-strip">
             {card.has_unresolved_op ? (
               <Tag icon={<ExclamationCircleOutlined />} color="error" style={{ margin: 0, fontSize: 11 }}>
@@ -731,6 +735,36 @@ export function AstroCardsGrid({
               <Tag color="red" style={{ margin: 0, fontSize: 11 }}>
                 单腿失衡
               </Tag>
+            ) : null}
+            {card.open_gate && (card.open_gate.overall_state === "blocked" || card.open_gate.overall_state === "warning") ? (
+              <Tooltip
+                title={
+                  <div>
+                    <div style={{ fontWeight: 600, marginBottom: 4 }}>{card.open_gate.summary}</div>
+                    {card.open_gate.issues.slice(0, 4).map((iss, idx) => (
+                      <div key={idx} style={{ fontSize: 12 }}>
+                        [{iss.severity === "blocked" ? "P0" : "P1"}] {iss.detail}
+                      </div>
+                    ))}
+                    {card.open_gate.action_hint ? (
+                      <div style={{ marginTop: 4, fontSize: 12 }}>建议：{card.open_gate.action_hint}</div>
+                    ) : null}
+                  </div>
+                }
+              >
+                <Tag
+                  color={card.open_gate.overall_state === "blocked" ? "error" : "warning"}
+                  data-testid={`astro-gate-tag-${card.id ?? card.name}`}
+                  style={{ margin: 0, fontSize: 11, maxWidth: "100%", overflow: "hidden", textOverflow: "ellipsis" }}
+                >
+                  {card.open_gate.overall_state === "blocked"
+                    ? card.open_gate.close_blocked
+                      ? "平仓阻断"
+                      : "禁开/限杠"
+                    : "门禁预警"}
+                  {card.open_gate.issues.length > 1 ? `(${card.open_gate.issues.length})` : ""}
+                </Tag>
+              </Tooltip>
             ) : null}
             {card.stale ? (
               <Tooltip title={card.metric_error || "行情快照已过期"}>

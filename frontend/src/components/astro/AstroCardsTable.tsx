@@ -357,7 +357,11 @@ export function AstroCardsTable({
                 </Tag>
               ) : null}
             </Space>
-            {card.has_unresolved_op || card.leg_imbalance || card.stale ? (
+            {card.has_unresolved_op ||
+            card.leg_imbalance ||
+            card.stale ||
+            card.open_gate?.overall_state === "blocked" ||
+            card.open_gate?.overall_state === "warning" ? (
               <Space size={4} wrap>
                 {card.has_unresolved_op ? (
                   <Tag icon={<ExclamationCircleOutlined />} color="error" style={{ margin: 0, fontSize: 10 }}>
@@ -368,6 +372,16 @@ export function AstroCardsTable({
                   <Tag color="red" style={{ margin: 0, fontSize: 10 }}>
                     单腿失衡
                   </Tag>
+                ) : null}
+                {card.open_gate && (card.open_gate.overall_state === "blocked" || card.open_gate.overall_state === "warning") ? (
+                  <Tooltip title={`${card.open_gate.summary}${card.open_gate.action_hint ? ` · ${card.open_gate.action_hint}` : ""}`}>
+                    <Tag
+                      color={card.open_gate.overall_state === "blocked" ? "error" : "warning"}
+                      style={{ margin: 0, fontSize: 10 }}
+                    >
+                      {card.open_gate.overall_state === "blocked" ? "门禁阻断" : "门禁预警"}
+                    </Tag>
+                  </Tooltip>
                 ) : null}
                 {card.stale ? (
                   <Tooltip title={card.metric_error || "行情快照已过期"}>

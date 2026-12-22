@@ -3,6 +3,7 @@ import { useEffect, useSyncExternalStore } from "react";
 import {
   fetchWebAstroCards,
   type WebAstroCard,
+  type WebAstroGateMonitorStatus,
   type WebAstroSwitchStatus,
 } from "../api/astroCards";
 import { startAdaptivePoll } from "../utils/pageVisibility";
@@ -51,6 +52,7 @@ export interface AstroCardsStoreSnapshot {
   fetchedAtMs: number | null;
   cacheAgeMs: number | null;
   switchStatus: WebAstroSwitchStatus | null;
+  gateMonitorStatus: WebAstroGateMonitorStatus | null;
   unknownCardIds: string[];
   loading: boolean;
   refreshing: boolean;
@@ -65,6 +67,7 @@ const INITIAL_SNAPSHOT: AstroCardsStoreSnapshot = {
   fetchedAtMs: null,
   cacheAgeMs: null,
   switchStatus: null,
+  gateMonitorStatus: null,
   unknownCardIds: [],
   loading: false,
   refreshing: false,
@@ -108,7 +111,15 @@ class AstroCardsStore {
     return this.listeners.size > 0;
   }
 
-  refresh = async (options?: { silent?: boolean; force?: boolean }): Promise<void> => {
+  refresh = async (options?: { silent?: boolean; force?: boolean; afterInflight?: boolean }): Promise<void> => {
+    if (this.inflight) {
+      if (options?.afterInflight) {
+        // 强刷（如实盘复检后）：等在途旧轮询落地后再补发一次新拉取，防旧快照倒盖（P2-2）
+        await this.inflight.catch(() => undefined);
+      } else {
+        return this.inflight;
+      }
+    }
     if (this.inflight) {
       return this.inflight;
     }
@@ -132,6 +143,7 @@ class AstroCardsStore {
           fetchedAtMs: res.fetched_at_ms,
           cacheAgeMs: res.cache_age_ms,
           switchStatus,
+          gateMonitorStatus: res.gate_monitor_status ?? null,
           unknownCardIds: res.unknown_card_ids,
           loading: false,
           refreshing: false,
@@ -231,6 +243,10 @@ class AstroCardsStore {
   setSwitchStatus = (sw: WebAstroSwitchStatus): void => {
     this.switchMutationSeq += 1;
     this.emit({ switchStatus: sw });
+  };
+
+  setGateMonitorStatus = (status: WebAstroGateMonitorStatus | null): void => {
+    this.emit({ gateMonitorStatus: status });
   };
 
   private startPollTimer(): void {

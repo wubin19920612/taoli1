@@ -39,6 +39,7 @@ from app.models.web_astro_cards import (
     WebAstroCardReconcileResponse,
     WebAstroCardsListResponse,
     WebAstroDiffItem,
+    WebAstroGateHealthResponse,
     WebAstroSwitchStatus,
 )
 from app.services.astro_alerts import _same_logical_route
@@ -526,6 +527,29 @@ class WebAstroCardService:
         fee_settings = getattr(getattr(self.state, "market_collector", None), "fee_settings", None) or FeeSettings()
         return pf_mem, trading_schedule, fee_settings
 
+    def _attach_open_gate(self, pair: dict[str, Any], card: WebAstroCard) -> WebAstroCard:
+        monitor = getattr(self.state, "astro_card_gate_monitor", None)
+        if monitor is not None:
+            getter = getattr(monitor, "get_projected_open_gate", None)
+            if callable(getter):
+                card.open_gate = getter(pair, card)
+        return card
+
+    async def get_gate_health(self) -> WebAstroGateHealthResponse:
+        monitor = getattr(self.state, "astro_card_gate_monitor", None)
+        if monitor is None:
+            raise HTTPException(503, "卡片门禁巡检服务尚未就绪")
+        return monitor.build_health_response(refreshed=False)
+
+    async def refresh_gate_health(self) -> WebAstroGateHealthResponse:
+        monitor = getattr(self.state, "astro_card_gate_monitor", None)
+        if monitor is None:
+            raise HTTPException(503, "卡片门禁巡检服务尚未就绪")
+        resp, limited = await monitor.refresh_now(enforce_min_interval=True)
+        if limited:
+            raise HTTPException(429, "实盘只读复检过于频繁，请 5 秒后再试")
+        return resp
+
     async def _project_single(
         self,
         pair: dict[str, Any],
@@ -543,7 +567,7 @@ class WebAstroCardService:
             stale_after=stale_after,
         )
         pf_mem, trading_schedule, fee_settings = self._projection_deps()
-        return project_web_astro_card(
+        card = project_web_astro_card(
             pair,
             lookup,
             now=now,
@@ -555,6 +579,7 @@ class WebAstroCardService:
             trading_schedule=trading_schedule,
             fee_settings=fee_settings,
         )
+        return self._attach_open_gate(pair, card)
 
     async def list_cards(
         self,
@@ -585,18 +610,21 @@ class WebAstroCardService:
         pf_mem, trading_schedule, fee_settings = self._projection_deps()
 
         cards = [
-            project_web_astro_card(
+            self._attach_open_gate(
                 pair,
-                lookup,
-                now=now,
-                stale_after=stale_after,
-                est_mmr_pct=est_mmr,
-                cache_age_ms=cache_age_ms,
-                unresolved_op_id=unresolved.get(str(pair.get("id") or "")),
-                upstream_order=idx,
-                premium_funding_memory=pf_mem,
-                trading_schedule=trading_schedule,
-                fee_settings=fee_settings,
+                project_web_astro_card(
+                    pair,
+                    lookup,
+                    now=now,
+                    stale_after=stale_after,
+                    est_mmr_pct=est_mmr,
+                    cache_age_ms=cache_age_ms,
+                    unresolved_op_id=unresolved.get(str(pair.get("id") or "")),
+                    upstream_order=idx,
+                    premium_funding_memory=pf_mem,
+                    trading_schedule=trading_schedule,
+                    fee_settings=fee_settings,
+                ),
             )
             for idx, pair in enumerate(pairs)
         ]
@@ -655,6 +683,11 @@ class WebAstroCardService:
                     continue
                 elif state_norm == "unresolved" and not card.has_unresolved_op:
                     continue
+                elif state_norm == "gate_issue" and not (
+                    card.open_gate is not None
+                    and card.open_gate.overall_state in ("blocked", "warning")
+                ):
+                    continue
                 elif state_norm in ("running", "paused", "close_disabled") and card.state != state_norm:
                     continue
             if type_norm and type_norm != "ALL" and card.type.upper() != type_norm:
@@ -662,6 +695,13 @@ class WebAstroCardService:
             if route_norm in ("gc", "native") and card.route_variant != route_norm:
                 continue
             filtered.append(card)
+
+        gate_monitor = getattr(self.state, "astro_card_gate_monitor", None)
+        gate_monitor_status = (
+            gate_monitor.get_monitor_status()
+            if (gate_monitor is not None and callable(getattr(gate_monitor, "get_monitor_status", None)))
+            else None
+        )
 
         # 默认严格保留 Astro 上游原生顺位（最新新增在前），不再按卡名字母排序打乱新增顺序
         return WebAstroCardsListResponse(
@@ -672,6 +712,7 @@ class WebAstroCardService:
             cache_age_ms=cache_age_ms,
             switch=await self.switch_status(),
             unknown_card_ids=sorted(unresolved.keys()),
+            gate_monitor_status=gate_monitor_status,
         )
 
     async def get_card(

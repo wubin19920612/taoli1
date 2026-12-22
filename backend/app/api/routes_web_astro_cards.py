@@ -21,6 +21,7 @@ from app.models.web_astro_cards import (
     WebAstroCardPreviewResponse,
     WebAstroCardReconcileResponse,
     WebAstroCardsListResponse,
+    WebAstroGateHealthResponse,
     WebAstroPreferencesUpdateRequest,
     WebAstroSwitchStatus,
     WebAstroSwitchUpdateRequest,
@@ -204,6 +205,22 @@ async def reconcile_web_astro_op(
         return await _service(request).reconcile_op(op_id, session_hash=session_hash)
     except WebAstroConflictError as exc:
         return _conflict_response(exc)
+
+
+@router.get("/gate-health", response_model=WebAstroGateHealthResponse)
+async def get_web_astro_gate_health(request: Request):
+    """纯只读无副作用实盘体检汇总接口（零模拟/Mock；强刷请走带 CSRF 校验的 POST /gate-refresh）。"""
+    return await _service(request).get_gate_health()
+
+
+@router.post(
+    "/gate-refresh",
+    response_model=WebAstroGateHealthResponse,
+    dependencies=[Depends(_verify_same_origin_intent)],
+)
+async def refresh_web_astro_gate_health(request: Request):
+    """触发一次单飞、5s 最小间隔节流的实盘只读复检（穿透 L1/L2 缓存）。"""
+    return await _service(request).refresh_gate_health()
 
 
 @router.get("/{card_id}", response_model=WebAstroCardDetailResponse)
