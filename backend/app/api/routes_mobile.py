@@ -22,6 +22,7 @@ from fastapi.routing import APIRoute
 from pydantic import ValidationError
 
 from app.api import (
+    mobile_index_components,
     mobile_query_utils,
     routes_mobile_app,
     routes_mobile_funding,
@@ -72,6 +73,7 @@ from app.models.mobile import (
     MobileRangeBacktestRequest,
     MobileRangeBacktestResult,
     MobileSummary,
+    MobileTriageIndexComponentsResponse,
     OpsDevice,
     PushRegistration,
     PushToken,
@@ -596,6 +598,30 @@ async def mobile_triage_dossier(
         hours=hours,
         target_rr=target_rr,
         force_refresh=force_refresh,
+    )
+
+
+@router.get(
+    "/triage/index-components",
+    response_model=MobileTriageIndexComponentsResponse,
+    dependencies=[Depends(require_session)],
+)
+async def mobile_triage_index_components(
+    request: Request,
+    symbol: str = Query(..., min_length=1, max_length=40),
+    buy_exchange: str | None = Query(default=None),
+    sell_exchange: str | None = Query(default=None),
+    refresh: bool = Query(default=False),
+) -> MobileTriageIndexComponentsResponse:
+    """只读查询 5 所现货指数成分权重与近期变更（优先库内精确快照，缺失所按需实抓并分级缓存）。"""
+    cache = mobile_index_components.get_mobile_index_component_cache(request.app.state)
+    return await cache.get(
+        request.app.state,
+        session_hash=request.state.auth_session_hash,
+        symbol=symbol,
+        buy_exchange=buy_exchange,
+        sell_exchange=sell_exchange,
+        refresh=refresh,
     )
 
 

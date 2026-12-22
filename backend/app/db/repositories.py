@@ -6,6 +6,7 @@ import logging
 import re
 import time
 import unicodedata
+from collections.abc import Sequence
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
@@ -928,6 +929,49 @@ class IndexComponentRepository:
             (alert_status, change_id),
         )
         await self.db.commit()
+
+    async def list_snapshots_exact(
+        self,
+        symbols: Sequence[str],
+    ) -> list[IndexComponentSnapshot]:
+        normalized = list(dict.fromkeys(s.strip().upper() for s in symbols if s and s.strip()))
+        if not normalized:
+            return []
+        placeholders = ",".join("?" for _ in normalized)
+        cursor = await self.db.execute(
+            f"""
+            SELECT * FROM index_component_snapshots
+            WHERE symbol IN ({placeholders})
+            ORDER BY observed_at DESC
+            """,
+            normalized,
+        )
+        rows = await cursor.fetchall()
+        return [self._snapshot_from_db(row) for row in rows]
+
+    async def list_changes_exact(
+        self,
+        symbols: Sequence[str],
+        *,
+        since_iso: str,
+        limit: int = 20,
+    ) -> list[IndexComponentChange]:
+        normalized = list(dict.fromkeys(s.strip().upper() for s in symbols if s and s.strip()))
+        if not normalized:
+            return []
+        bounded_limit = max(1, min(int(limit), 100))
+        placeholders = ",".join("?" for _ in normalized)
+        cursor = await self.db.execute(
+            f"""
+            SELECT * FROM index_component_changes
+            WHERE symbol IN ({placeholders}) AND created_at >= ?
+            ORDER BY created_at DESC
+            LIMIT ?
+            """,
+            [*normalized, since_iso, bounded_limit],
+        )
+        rows = await cursor.fetchall()
+        return [self._change_from_db(row) for row in rows]
 
     async def list_changes(
         self,

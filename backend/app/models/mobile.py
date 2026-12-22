@@ -662,3 +662,47 @@ class MobileAlert(BaseModel):
     level: Literal["normal", "urgent"]
     symbol: str | None
     card_name: str | None
+
+
+class MobileTriageIndexComponentItem(BaseModel):
+    source: str
+    symbol: str
+    weight_pct: float | None = None
+    price: float | None = None
+
+
+class MobileTriageIndexComponentSnapshot(BaseModel):
+    exchange: str
+    symbol: str
+    raw_symbol: str | None = None
+    observed_at: datetime
+    index_price: float | None = None
+    source: str
+    from_cache: bool = False
+    components: list[MobileTriageIndexComponentItem]
+
+
+class MobileTriageComponentWeightDiff(BaseModel):
+    source: str
+    symbol: str
+    old_weight_pct: float | None = None
+    new_weight_pct: float | None = None
+
+
+class MobileTriageIndexComponentChange(BaseModel):
+    exchange: str
+    symbol: str
+    created_at: datetime
+    added_sources: list[str]
+    removed_sources: list[str]
+    weight_changes: list[MobileTriageComponentWeightDiff]
+
+
+class MobileTriageIndexComponentsResponse(BaseModel):
+    symbol: str
+    fetched_at: datetime
+    source_mode: Literal["db", "live", "db_plus_live", "empty"]
+    supported_exchanges: list[str]
+    snapshots: list[MobileTriageIndexComponentSnapshot]
+    recent_changes: list[MobileTriageIndexComponentChange]
+    missing_exchanges: list[str]
