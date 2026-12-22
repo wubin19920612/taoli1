@@ -1,8 +1,10 @@
 import {
+  AudioMutedOutlined,
   CaretDownOutlined,
   CaretRightOutlined,
   DeleteOutlined,
   PlusOutlined,
+  RadarChartOutlined,
   ReloadOutlined,
   SyncOutlined
 } from "@ant-design/icons";
@@ -15,6 +17,7 @@ import {
   Input,
   InputNumber,
   Space,
+  Switch,
   Tag,
   Typography
 } from "antd";
@@ -22,6 +25,7 @@ import { useMemo, useState } from "react";
 import type {
   ArbSentinelDwVenueRuntime,
   ArbSentinelItem,
+  ArbSentinelRadarStatus,
   ArbSentinelUpsertRequest
 } from "../../api/triage";
 
@@ -32,9 +36,13 @@ interface ArbSentinelDrawerProps {
   notifierReady: boolean;
   currentSymbol: string;
   busySymbol: string | null;
+  radar?: ArbSentinelRadarStatus | null;
+  radarBusy?: boolean;
   onClose: () => void;
   onUpsert: (payload: ArbSentinelUpsertRequest) => Promise<boolean>;
   onDelete: (symbol: string) => Promise<boolean>;
+  onToggleRadar?: (enabled: boolean) => Promise<boolean>;
+  onMuteRadarSymbol?: (symbol: string) => Promise<boolean>;
   onRefresh: () => void;
 }
 
@@ -105,6 +113,14 @@ function formatShortTime(isoText: string): string {
   return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}:${String(d.getSeconds()).padStart(2, "0")}`;
 }
 
+function radarReasonTagColor(reason: string): string {
+  if (reason.includes("雷达实锤")) return "red";
+  if (reason.startsWith("现货")) return "orange";
+  if (reason.startsWith("指数差")) return "gold";
+  if (reason.startsWith("溢价")) return "purple";
+  return "default";
+}
+
 export function ArbSentinelDrawer({
   open,
   items,
@@ -112,9 +128,13 @@ export function ArbSentinelDrawer({
   notifierReady,
   currentSymbol,
   busySymbol,
+  radar = null,
+  radarBusy = false,
   onClose,
   onUpsert,
   onDelete,
+  onToggleRadar,
+  onMuteRadarSymbol,
   onRefresh
 }: ArbSentinelDrawerProps) {
   // 独立草稿状态：轮询更新 items（只读运行态）绝不覆写未保存表单草稿
@@ -229,6 +249,11 @@ export function ArbSentinelDrawer({
           <Tag color={activeCount > 0 ? "red" : "default"}>
             {activeCount} / {maxSymbols} 在盯
           </Tag>
+          {radar ? (
+            <Tag color={radar.enabled ? "blue" : "default"} data-testid="sentinel-drawer-hotlist-tag">
+              热池 {radar.hotlist.length}/{radar.hotlist_max}
+            </Tag>
+          ) : null}
         </Space>
       }
       open={open}
@@ -274,6 +299,127 @@ export function ArbSentinelDrawer({
             </Button>
           </Space.Compact>
         </Card>
+
+        {radar ? (
+          <Card
+            size="small"
+            data-testid="sentinel-radar-card"
+            title={
+              <Space size={6}>
+                <RadarChartOutlined />
+                <span>全市场改表雷达 · 自动热池</span>
+              </Space>
+            }
+            extra={
+              <Space size={8}>
+                <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                  {radar.enabled ? `扫描 ${radar.tracked_symbol_count} 币` : "已关闭"}
+                </Typography.Text>
+                <Switch
+                  size="small"
+                  aria-label="全市场指数改表雷达总开关"
+                  data-testid="sentinel-radar-switch"
+                  checked={radar.enabled}
+                  loading={radarBusy}
+                  disabled={radarBusy || busySymbol !== null}
+                  onChange={(checked) => void onToggleRadar?.(checked)}
+                />
+              </Space>
+            }
+          >
+            {!radar.enabled ? (
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                已关闭全市场 5s 指数阶跃雷达与 30s 自动热池留底；开启后自动捕获冷门/突袭改表起爆点。
+              </Typography.Text>
+            ) : (
+              <Space direction="vertical" size={8} style={{ width: "100%" }}>
+                {radar.storm_paused_exchanges.length > 0 ? (
+                  <Tag color="orange" style={{ marginInlineEnd: 0 }}>
+                    风暴熔断暂停：{radar.storm_paused_exchanges.map(exShort).join(" / ")}
+                  </Tag>
+                ) : null}
+
+                {radar.hotlist.length === 0 ? (
+                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                    全市场 5s 指数阶跃扫描中（当前无满足孤岛/高溢价前兆的自动热池标的）。
+                  </Typography.Text>
+                ) : (
+                  <div className="triage-radar-hotlist">
+                    {radar.hotlist.map((entry) => {
+                      const rowBusy = busySymbol === entry.symbol;
+                      return (
+                        <div
+                          key={entry.symbol}
+                          className="triage-radar-hotlist-row"
+                          data-testid={`sentinel-hotlist-row-${entry.symbol}`}
+                        >
+                          <div className="triage-radar-hotlist-main">
+                            <Space size={4} wrap>
+                              <strong>{entry.symbol}</strong>
+                              {entry.reasons.slice(0, 3).map((r) => (
+                                <Tag
+                                  key={r}
+                                  color={radarReasonTagColor(r)}
+                                  style={{ marginInlineEnd: 0, fontSize: 11 }}
+                                >
+                                  {r}
+                                </Tag>
+                              ))}
+                              <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                                留底 {entry.constituents_ready_count}所
+                              </Typography.Text>
+                            </Space>
+                          </div>
+                          <div className="triage-radar-hotlist-actions">
+                            <Button
+                              size="small"
+                              type="link"
+                              style={{ paddingInline: 4, height: "auto", fontSize: 12 }}
+                              data-testid={`sentinel-hotlist-promote-${entry.symbol}`}
+                              loading={rowBusy}
+                              disabled={busySymbol !== null || radarBusy || activeCount >= maxSymbols}
+                              onClick={() => void onUpsert({ symbol: entry.symbol, enabled: true })}
+                            >
+                              转固定
+                            </Button>
+                            <Button
+                              size="small"
+                              type="link"
+                              danger
+                              icon={<AudioMutedOutlined />}
+                              style={{ paddingInline: 4, height: "auto", fontSize: 12 }}
+                              data-testid={`sentinel-hotlist-mute-${entry.symbol}`}
+                              loading={rowBusy}
+                              disabled={busySymbol !== null || radarBusy}
+                              onClick={() => void onMuteRadarSymbol?.(entry.symbol)}
+                            >
+                              静音24h
+                            </Button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {radar.recent_alerts.length > 0 ? (
+                  <div className="triage-radar-last-line" data-testid="sentinel-radar-last-alert">
+                    <Tag
+                      color={radar.recent_alerts[0].level === "urgent" ? "red" : "blue"}
+                      style={{ marginInlineEnd: 4 }}
+                    >
+                      {radar.recent_alerts[0].level === "urgent" ? "P0" : "P1"}
+                    </Tag>
+                    <span className="triage-mono" style={{ marginRight: 4 }}>
+                      {formatShortTime(radar.recent_alerts[0].sent_at)}
+                    </span>
+                    <span>{radar.recent_alerts[0].title}</span>
+                  </div>
+                ) : null}
+              </Space>
+            )}
+          </Card>
+        ) : null}
 
         {sortedItems.length === 0 ? (
           <Empty

@@ -56,6 +56,15 @@ def extract_multiplier_base(raw_base: str) -> tuple[str, float]:
     return cleaned, 1.0
 
 
+def strip_quote_suffix(raw: str) -> str:
+    """剥离常见 USDT/USDC 永续或现货报价后缀，保留原始倍率前缀（如 1000PEPE-USDT-SWAP -> 1000PEPE）。"""
+    text = raw.strip().upper()
+    for sep in _QUOTE_SUFFIXES:
+        if text.endswith(sep) and len(text) > len(sep):
+            return text[: -len(sep)]
+    return text
+
+
 def normalize_sentinel_symbol(raw: str) -> str:
     """将任意用户输入（如 INIT / INITUSDT / 1000PEPE-USDT-SWAP / kPEPE）归一为单币基础符号。"""
     if not isinstance(raw, str):
@@ -63,10 +72,7 @@ def normalize_sentinel_symbol(raw: str) -> str:
     text = raw.strip().upper()
     if not text or any(ch in text for ch in ("*", ":", " ", "\t", "\n", "\r")):
         raise ValueError(f"非法币种符号: {raw!r}")
-    for sep in _QUOTE_SUFFIXES:
-        if text.endswith(sep) and len(text) > len(sep):
-            text = text[: -len(sep)]
-            break
+    text = strip_quote_suffix(text)
     # 剥离常见分隔符后若仍含非法字符直接拒收
     if any(ch in text for ch in ("-", "_", "/")):
         raise ValueError(f"非法币种符号: {raw!r}")
@@ -137,9 +143,10 @@ class ArbSentinelWatchItem(BaseModel):
 
 
 class ArbSentinelWatchStore(BaseModel):
-    """落库于 app_settings['arb_sentinel_watch_v1'] 的全部哨兵盯盘集合。"""
+    """落库于 app_settings['arb_sentinel_watch_v1'] 的全部哨兵盯盘集合（向后兼容 v1 JSON）。"""
 
     version: int = 1
+    radar_enabled: bool = True
     items: dict[str, ArbSentinelWatchItem] = Field(default_factory=dict)
 
     @field_validator("items", mode="before")
@@ -193,3 +200,9 @@ class ArbSentinelUpsertRequest(BaseModel):
             if val is not None:
                 base[field_name] = val
         return ArbSentinelConfig.model_validate(base)
+
+
+class ArbSentinelRadarSettingsRequest(BaseModel):
+    """POST /api/triage/sentinels/radar/settings 请求体。"""
+
+    enabled: bool

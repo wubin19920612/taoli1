@@ -2214,6 +2214,16 @@ class SettingsRepository:
             await self._save_arb_sentinel_store_unlocked(store)
             return True
 
+    async def set_arb_sentinel_radar_enabled(self, enabled: bool) -> ArbSentinelWatchStore:
+        """持连接级锁原子更新全市场指数改表雷达总开关（复用 app_settings，零迁移）。"""
+        flag = bool(enabled)
+        async with self._arb_sentinel_lock:
+            store = await self._get_arb_sentinel_store_unlocked()
+            if store.radar_enabled != flag:
+                store = store.model_copy(update={"radar_enabled": flag})
+                await self._save_arb_sentinel_store_unlocked(store)
+            return store.model_copy(deep=True)
+
     async def get_liq_risk_config(self) -> LiqRiskMonitorConfig:
         """读取爆仓风控监控配置（零 SQLite Schema 迁移，存 app_settings）。"""
         async with self._liq_risk_config_lock:

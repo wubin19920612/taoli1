@@ -33,6 +33,24 @@ from app.models.arb_sentinel import (
 from app.models.index_component import IndexComponent
 from app.models.market import MarketSnapshot, MarketType
 from app.runtime.supervisor import beat
+from app.services.arb_sentinel_radar import (
+    ArbSentinelRadarEngine,
+    CONSTITUENT_SOURCE_ALIASES as _CONSTITUENT_SOURCE_ALIASES,
+    FetchedComponentInfo,
+    RADAR_CEX_EXCHANGES,
+    RADAR_MANUAL_S1_MUTEX_SECONDS,
+    RADAR_POLL_INTERVAL_SECONDS,
+    RADAR_SINGLEFLIGHT_TIMEOUT_SECONDS,
+    RadarAlertPlan,
+    RadarSymbolSnapshot,
+    extract_active_triage_mutes,
+    extract_active_triage_symbol_mutes,
+    extract_constituent_pair_signature,
+    extract_radar_market_snapshots,
+    normalize_constituent_source,
+    normalize_constituent_weights,
+    prepare_component_query_market,
+)
 from app.services.pair_validation import same_asset_eligible
 from app.services.snapshot_store import SnapshotStore
 from app.services.trade_availability import TRIAGE_TRANSFER_EXCHANGES
@@ -61,15 +79,6 @@ EXCHANGE_SHORT: dict[str, str] = {
     "gate": "Gate",
     "bitget": "Bitget",
     "hyperliquid": "HL",
-}
-_CONSTITUENT_SOURCE_ALIASES: dict[str, str] = {
-    "gate.io": "gate",
-    "gateio": "gate",
-    "gate_io": "gate",
-    "huobi": "htx",
-    "huobipro": "htx",
-    "huobi_pro": "htx",
-    "huobi.pro": "htx",
 }
 
 DEFAULT_POLL_INTERVAL_SECONDS = 8.0
@@ -154,39 +163,6 @@ def _extract_http_status(exc: BaseException) -> int | None:
         nxt = getattr(cur, "error", None) or getattr(cur, "cause", None) or cur.__cause__ or cur.__context__
         cur = nxt if isinstance(nxt, BaseException) else None
     return None
-
-
-def normalize_constituent_source(source: str) -> str:
-    raw = source.strip().lower()
-    return _CONSTITUENT_SOURCE_ALIASES.get(raw, raw)
-
-
-def normalize_constituent_weights(components: list[IndexComponent]) -> dict[str, float]:
-    """将单所指数成分权重归一化至 0~100 百分点并按标准化来源名累加。"""
-    items: list[tuple[str, float | None]] = []
-    for item in components:
-        src = normalize_constituent_source(item.source or "")
-        if not src:
-            continue
-        w = item.weight
-        if w is not None and (not isfinite(w) or w < 0):
-            w = None
-        items.append((src, w))
-    if not items:
-        return {}
-
-    non_null_weights = [w for _, w in items if w is not None]
-    out: dict[str, float] = {}
-    if not non_null_weights:
-        equal_w = 100.0 / len(items)
-        for src, _ in items:
-            out[src] = out.get(src, 0.0) + equal_w
-    else:
-        total_raw = sum(non_null_weights)
-        scale = 100.0 if (0.0 < total_raw <= 1.5) else 1.0
-        for src, w in items:
-            out[src] = out.get(src, 0.0) + ((w * scale) if w is not None else 0.0)
-    return {k: round(v, 2) for k, v in out.items()}
 
 
 @dataclass(slots=True)
@@ -324,6 +300,7 @@ class SentinelAlertEvent:
     kind: str  # "arb_sentinel" (P0) | "price_watch" (P1)
     level: str  # "urgent" (P0) | "normal" (P1)
     commit: Callable[[], None] | None = None
+    custom_kvs: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(slots=True)
@@ -532,7 +509,7 @@ def extract_symbol_views_batch(
             elif raw_mark is not None and raw_index is not None and raw_index > 0:
                 prem_pct = (raw_mark - raw_index) / raw_index * 100.0
 
-            orig_q = (m.original_quote_currency or "").strip().upper()
+            orig_q = (m.original_quote_currency or m.quote or "").strip().upper()
             fx_rate = (
                 float(m.quote_conversion_rate)
                 if (
@@ -566,7 +543,7 @@ def extract_symbol_views_batch(
                 fr_pct=fr_pct,
                 interval_h=iv_h,
             )
-            if ex in _SENTINEL_SPOT_SET:
+            if ex in _SENTINEL_SPOT_SET and orig_q != "USDC":
                 sym_comp_markets[ex] = m
 
         spots: dict[str, float] = {}
@@ -597,53 +574,61 @@ def _sanitize_kv(key: str, val: str) -> str:
 def format_sentinel_alert_text(
     ev: SentinelAlertEvent,
     view: SentinelMarketView,
-    state: SymbolSentinelState,
+    state: SymbolSentinelState | None,
 ) -> str:
     """按 PingDeck taoli1_bridge.py 卡片排版契约生成纯文本：1行标题 + <=4行KV网格 + 详情与行动指引(<=1800字)。"""
     title_line = " ".join(ev.title.splitlines()).strip()[:MAX_ALERT_TITLE_CHARS]
 
     kv_lines: list[str] = []
-    # KV 1: 孤岛现货或合约中位价
-    if state.isolated_spots:
-        iso_ex = next(iter(state.isolated_spots))
-        base_px = state.isolated_spots[iso_ex]
-        iso_px = view.spots.get(iso_ex)
-        if iso_px is not None and base_px > 0:
-            delta_pct = (iso_px - base_px) / base_px * 100.0
-            kv_lines.append(_sanitize_kv(f"{_ex_short(iso_ex)}孤岛现货", f"{_fmt_px(iso_px)} ({delta_pct:+.1f}%)"))
-        else:
-            kv_lines.append(_sanitize_kv(f"{_ex_short(iso_ex)}孤岛基线", _fmt_px(base_px)))
+    if ev.custom_kvs:
+        for k, v in ev.custom_kvs[:4]:
+            kv_lines.append(_sanitize_kv(k, v))
     else:
-        kv_lines.append(_sanitize_kv("合约中位价", f"{_fmt_px(view.perp_median_price())} ({len(view.perps)}所)"))
+        # KV 1: 孤岛现货或合约中位价
+        if state is not None and state.isolated_spots:
+            iso_ex = next(iter(state.isolated_spots))
+            base_px = state.isolated_spots[iso_ex]
+            iso_px = view.spots.get(iso_ex)
+            if iso_px is not None and base_px > 0:
+                delta_pct = (iso_px - base_px) / base_px * 100.0
+                kv_lines.append(_sanitize_kv(f"{_ex_short(iso_ex)}孤岛现货", f"{_fmt_px(iso_px)} ({delta_pct:+.1f}%)"))
+            else:
+                kv_lines.append(_sanitize_kv(f"{_ex_short(iso_ex)}孤岛基线", _fmt_px(base_px)))
+        else:
+            kv_lines.append(_sanitize_kv("合约中位价", f"{_fmt_px(view.perp_median_price())} ({len(view.perps)}所)"))
 
-    # KV 2 & 3: Top-2 回归价差对
-    top2 = view.top_regression_pairs(2)
-    for idx, (lo, hi, sp, _) in enumerate(top2, start=1):
-        kv_lines.append(_sanitize_kv(f"回归Top{idx}", f"多{_ex_short(lo)}/空{_ex_short(hi)} {sp:+.2f}%"))
+        # KV 2 & 3: Top-2 回归价差对
+        top2 = view.top_regression_pairs(2)
+        for idx, (lo, hi, sp, _) in enumerate(top2, start=1):
+            kv_lines.append(_sanitize_kv(f"回归Top{idx}", f"多{_ex_short(lo)}/空{_ex_short(hi)} {sp:+.2f}%"))
 
-    # KV 4: 若不足 4 行，优先填最优吃息对或充提概览
-    if len(kv_lines) < 4:
-        snipe = view.best_funding_snipe_pair()
-        if snipe is not None:
-            kv_lines.append(
-                _sanitize_kv("整点吃息对", f"多{_ex_short(snipe[0])}/空{_ex_short(snipe[1])} {snipe[2]:.2f}%")
-            )
-    if len(kv_lines) < 4:
-        dw_short_parts = [
-            f"{_ex_short(ex)}{_dw_char(v.deposit_state)}/{_dw_char(v.withdraw_state)}"
-            for ex in TRIAGE_TRANSFER_EXCHANGES
-            if (v := view.dw_venues.get(ex)) is not None and v.query_status == "ok"
-        ]
-        if dw_short_parts:
-            kv_lines.append(_sanitize_kv("充提概览", " ".join(dw_short_parts)))
-    kv_lines = kv_lines[:4]
+        # KV 4: 若不足 4 行，优先填最优吃息对或充提概览
+        if len(kv_lines) < 4:
+            snipe = view.best_funding_snipe_pair()
+            if snipe is not None:
+                kv_lines.append(
+                    _sanitize_kv("整点吃息对", f"多{_ex_short(snipe[0])}/空{_ex_short(snipe[1])} {snipe[2]:.2f}%")
+                )
+        if len(kv_lines) < 4:
+            dw_short_parts = [
+                f"{_ex_short(ex)}{_dw_char(v.deposit_state)}/{_dw_char(v.withdraw_state)}"
+                for ex in TRIAGE_TRANSFER_EXCHANGES
+                if (v := view.dw_venues.get(ex)) is not None and v.query_status == "ok"
+            ]
+            if dw_short_parts:
+                kv_lines.append(_sanitize_kv("充提概览", " ".join(dw_short_parts)))
+        kv_lines = kv_lines[:4]
 
     # 第 6 行起：触发详情 + 成分/充提/费率速览 + 行动指引
     body_lines: list[str] = [f"触发详情：{ev.detail}"]
     comp_parts: list[str] = []
     for ex in TRIAGE_TRANSFER_EXCHANGES:
         q = view.perps.get(ex)
-        cmap = (q.constituents if q and q.constituents else state.latest_constituents.get(ex))
+        cmap = (
+            q.constituents
+            if (q and q.constituents)
+            else (state.latest_constituents.get(ex) if state is not None else None)
+        )
         if cmap:
             top_c = sorted(cmap.items(), key=lambda x: x[1], reverse=True)[:3]
             comp_parts.append(f"{_ex_short(ex)}(" + "/".join(f"{k}:{v:.0f}%" for k, v in top_c) + ")")
@@ -704,16 +689,27 @@ class ArbSentinelService:
         self._now_fn = now_fn or (lambda: datetime.now(UTC))
         self._mono_fn = mono_fn or time.monotonic
 
-        # 以下 3 个容器均已登记于 cache_census.py:SERVICE_PATHS
+        # 以下 3 个主容器 + radar 内 5 个容器均已登记于 cache_census.py:SERVICE_PATHS
         self._states: dict[str, SymbolSentinelState] = {}
         self._watch_cache: dict[str, ArbSentinelWatchItem] = {}
         self._unsupported_comp_until: dict[tuple[str, str], float] = {}
+        self.radar = ArbSentinelRadarEngine()
 
         self._watch_revisions: dict[str, int] = {}
         self._wakeup_event = asyncio.Event()
         self._comp_sem = asyncio.Semaphore(COMP_CONCURRENCY)
         self._dw_sem = asyncio.Semaphore(DW_CONCURRENCY)
         self._cache_loaded = False
+        self._last_radar_markets_version: int = -1
+        self._next_manual_due_mono: float = 0.0
+        self._manual_needs_retry: bool = False
+        self._radar_needs_retry: bool = False
+        # P1：缓存上次成功读取的风控静音集合，供 get_risk_settings() 瞬时异常时 Fail-Closed 回退
+        self._cached_ignored_exchanges: frozenset[str] = frozenset()
+        self._cached_triage_muted_exchanges: frozenset[str] = frozenset()
+        self._cached_excluded_symbols: frozenset[str] = frozenset()
+        self._cached_muted_symbols: frozenset[str] = frozenset()
+        self._cached_muted_symbol_exchanges: frozenset[tuple[str, str]] = frozenset()
 
     def notify_wakeup(self) -> None:
         self._wakeup_event.set()
@@ -733,6 +729,7 @@ class ArbSentinelService:
         active_syms = [sym for sym, item in store.items.items() if item.enabled]
         n = max(1, len(active_syms))
         self._watch_cache = {sym: item.model_copy(deep=True) for sym, item in store.items.items()}
+        self.radar.set_enabled(store.radar_enabled)
         for sym in list(self._states):
             if sym not in self._watch_cache:
                 del self._states[sym]
@@ -769,15 +766,21 @@ class ArbSentinelService:
 
         if is_new or re_enabled or reset_baseline or sym not in self._states:
             prev_alerts = self._states[sym].recent_alerts if sym in self._states else deque(maxlen=15)
+            # P1-5：[转固定] 时从自动热池无缝继承已留底的 5 所旧成分基线（零盲窗接力）
+            seeded_comps = self.radar.pop_hotlist_constituents(sym)
             st = SymbolSentinelState(
                 symbol=sym,
                 initialized=False,
                 pending_startup_alert=True,
                 next_comp_poll_at=0.0,
                 next_dw_poll_at=0.0,
+                comp_ref={ex: dict(w) for ex, w in seeded_comps.items()} if (not reset_baseline) else {},
+                latest_constituents={ex: dict(w) for ex, w in seeded_comps.items()},
                 recent_alerts=prev_alerts,
             )
             self._states[sym] = st
+        else:
+            self.radar.pop_hotlist_constituents(sym)
         self.notify_wakeup()
 
     def on_watch_deleted(self, symbol: str) -> None:
@@ -785,6 +788,46 @@ class ArbSentinelService:
         self._next_revision(sym)
         self._watch_cache.pop(sym, None)
         self._states.pop(sym, None)
+
+    def on_radar_enabled_changed(self, enabled: bool) -> None:
+        """由 POST /api/triage/sentinels/radar/settings 写库后立即同步内存态。"""
+        self.radar.set_enabled(enabled)
+        self._cache_loaded = True
+        if enabled:
+            self._last_radar_markets_version = -1
+            self.notify_wakeup()
+
+    def sync_runtime_mutes(
+        self,
+        big_spread_mutes: list[Any],
+        *,
+        muted_exchanges: list[str] | None = None,
+        excluded_symbols: list[str] | None = None,
+    ) -> None:
+        """P1-3 / YAGNI-3：研判台静音/全局黑名单变更后即时同步移出雷达热池与瞬态追踪。"""
+        if excluded_symbols is not None:
+            excl_syms, _ = extract_active_triage_mutes(
+                [],
+                self._now_fn(),
+                excluded_symbols=excluded_symbols,
+            )
+            self._cached_excluded_symbols = excl_syms
+        muted_syms, muted_sym_ex = extract_active_triage_mutes(
+            big_spread_mutes,
+            self._now_fn(),
+        )
+        effective_muted_syms = muted_syms | self._cached_excluded_symbols
+        self._cached_muted_symbols = effective_muted_syms
+        self._cached_muted_symbol_exchanges = muted_sym_ex
+        if effective_muted_syms:
+            self.radar.evict_symbols(effective_muted_syms)
+        if muted_sym_ex:
+            self.radar.evict_symbol_exchanges(muted_sym_ex)
+        if muted_exchanges is not None:
+            muted_ex_set = frozenset(ex.strip().lower() for ex in muted_exchanges if ex and ex.strip())
+            self._cached_triage_muted_exchanges = muted_ex_set
+            if muted_ex_set:
+                self.radar.evict_exchanges(muted_ex_set)
 
     def serialize_item(self, item: ArbSentinelWatchItem) -> dict[str, Any]:
         st = self._states.get(item.symbol)
@@ -862,6 +905,8 @@ class ArbSentinelService:
 
     async def list_serialized(self) -> dict[str, Any]:
         store = await self.settings_repo.get_arb_sentinel_store()
+        if not self._cache_loaded:
+            self.radar.set_enabled(store.radar_enabled)
         # 与内存状态合并，不强行重置运行态，仅同步新落库项
         items_sorted = sorted(
             store.items.values(),
@@ -875,6 +920,7 @@ class ArbSentinelService:
             "active_count": sum(1 for it in items_sorted if it.enabled),
             "notifier_ready": notifier_ready,
             "items": [self.serialize_item(it) for it in items_sorted],
+            "radar": self.radar.serialize_status(now_m=self._mono_fn()),
         }
 
     def _extract_comp_providers(self) -> dict[str, Any]:
@@ -896,13 +942,14 @@ class ArbSentinelService:
             for k, _ in ordered[: len(ordered) - COMP_NEGATIVE_CACHE_MAX_ENTRIES]:
                 self._unsupported_comp_until.pop(k, None)
 
-    async def _poll_components_for_symbols(
+    async def _poll_components_detailed(
         self,
         due_symbols: list[str],
         comp_markets_by_sym: dict[str, dict[str, MarketSnapshot]],
         *,
         ignored_exchanges: frozenset[str],
-    ) -> dict[str, dict[str, dict[str, float]]]:
+        per_call_timeout: float = COMP_PER_CALL_TIMEOUT_SECONDS,
+    ) -> dict[str, dict[str, FetchedComponentInfo]]:
         providers = self._extract_comp_providers()
         if not providers or not due_symbols:
             return {}
@@ -926,17 +973,30 @@ class ArbSentinelService:
         if not tasks:
             return {}
 
-        results: dict[str, dict[str, dict[str, float]]] = {}
+        results: dict[str, dict[str, FetchedComponentInfo]] = {}
 
         async def _fetch_one(sym: str, ex: str, market: MarketSnapshot, provider: Any) -> None:
+            query_market = prepare_component_query_market(market)
             async with self._comp_sem:
                 try:
                     snap = await asyncio.wait_for(
-                        provider.fetch_market_component(market),
-                        timeout=COMP_PER_CALL_TIMEOUT_SECONDS,
+                        provider.fetch_market_component(query_market),
+                        timeout=per_call_timeout,
                     )
                 except TimeoutError:
                     logger.debug("arb_sentinel comp timeout: %s %s", sym, ex)
+                    return
+                except ValueError as exc:
+                    # P0-2：非 USDT 合约在 OKX/Gate 抛 ValueError 时同样写入 30m 负缓存，防无限重试
+                    self._unsupported_comp_until[(ex, market.raw_symbol)] = (
+                        self._mono_fn() + COMP_NEGATIVE_CACHE_SECONDS
+                    )
+                    logger.debug(
+                        "arb_sentinel comp value-error negative-cached for %s %s: %s",
+                        ex,
+                        market.raw_symbol,
+                        exc,
+                    )
                     return
                 except Exception as exc:  # noqa: BLE001
                     status = _extract_http_status(exc)
@@ -956,11 +1016,35 @@ class ArbSentinelService:
                 if snap is None or not getattr(snap, "components", None):
                     return
                 weights = normalize_constituent_weights(snap.components)
+                pair_sig = extract_constituent_pair_signature(snap.components)
+                raw_idx = getattr(snap, "index_price", None)
+                raw_idx_val = float(raw_idx) if (isinstance(raw_idx, (int, float)) and isfinite(raw_idx) and raw_idx > 0) else None
                 if weights:
-                    results.setdefault(sym, {})[ex] = weights
+                    results.setdefault(sym, {})[ex] = FetchedComponentInfo(
+                        weights=weights,
+                        pair_sig=pair_sig,
+                        raw_index_price=raw_idx_val,
+                    )
 
         await asyncio.gather(*(_fetch_one(sym, ex, m, prov) for sym, ex, m, prov in tasks))
         return results
+
+    async def _poll_components_for_symbols(
+        self,
+        due_symbols: list[str],
+        comp_markets_by_sym: dict[str, dict[str, MarketSnapshot]],
+        *,
+        ignored_exchanges: frozenset[str],
+    ) -> dict[str, dict[str, dict[str, float]]]:
+        detailed = await self._poll_components_detailed(
+            due_symbols,
+            comp_markets_by_sym,
+            ignored_exchanges=ignored_exchanges,
+        )
+        return {
+            sym: {ex: info.weights for ex, info in ex_map.items()}
+            for sym, ex_map in detailed.items()
+        }
 
     async def _poll_dw_for_symbols(
         self,
@@ -1092,7 +1176,8 @@ class ArbSentinelService:
         """首拍建线：保留重启后仍处孤岛的持久化基线、清理已消解陈旧基线，避免重启 16s 假崩盘。"""
         now = view.ts
         for ex, q in view.perps.items():
-            if q.constituents:
+            # P1-5：保留 [转固定] 从自动热池继承的旧成分基线，绝不用首拍新拉结果覆写
+            if q.constituents and ex not in state.comp_ref:
                 state.comp_ref[ex] = dict(q.constituents)
             if q.prem_pct is not None:
                 state.prem_hist.setdefault(ex, deque(maxlen=45)).append((now, q.prem_pct))
@@ -1159,10 +1244,59 @@ class ArbSentinelService:
             # 该币永续行情尚未采集到时暂缓建线，防推送「0 所实时盯盘」残缺上线卡或误删持久化基线
             if not view.perps:
                 return [], {}, []
+            preseeded_comp_exchanges = set(state.comp_ref.keys())
             added, removed = self._seed_baseline(state, view, item)
             events: list[SentinelAlertEvent] = []
             if state.pending_startup_alert and not awaiting_first_dw:
                 events.append(self._build_startup_event(view, state, cfg))
+            # P1-5：[转固定] 若继承了热池旧成分基线，首拍建线后即刻执行 S1 成分 diff，实现零盲窗接力
+            if preseeded_comp_exchanges:
+                for ex in sorted(preseeded_comp_exchanges):
+                    q = view.perps.get(ex)
+                    if q is None or not q.constituents:
+                        continue
+                    prev_map = state.comp_ref.get(ex)
+                    if prev_map is None:
+                        continue
+                    curr_map = dict(q.constituents)
+                    prev_keys, curr_keys = set(prev_map), set(curr_map)
+                    diffs: list[str] = []
+                    for k in sorted(curr_keys - prev_keys):
+                        diffs.append(f"+{k}({curr_map[k]:.1f}%)")
+                    for k in sorted(prev_keys - curr_keys):
+                        diffs.append(f"-{k}({prev_map[k]:.1f}%)")
+                    for k in sorted(prev_keys & curr_keys):
+                        if abs(curr_map[k] - prev_map[k]) >= cfg.weight_drop_pct:
+                            diffs.append(f"{k}: {prev_map[k]:.1f}%→{curr_map[k]:.1f}%")
+                    if diffs:
+                        ck = f"S1_comp_{ex}"
+                        if self._can_fire(state, ck, now, 45.0):
+                            ex_name = _ex_label(ex)
+
+                            def _commit_s1_handoff(
+                                _ex: str = ex,
+                                _cm: dict[str, float] = curr_map,
+                                _ck: str = ck,
+                                _t: float = now,
+                            ) -> None:
+                                state.comp_ref[_ex] = dict(_cm)
+                                state.last_fired[_ck] = _t
+
+                            events.append(
+                                SentinelAlertEvent(
+                                    code=f"S1_COMP_{ex.upper()}",
+                                    title=f"🚨【P0 变盘】[{sym}] {ex_name} 指数成分异动：{'; '.join(diffs[:3])}",
+                                    priority="critical",
+                                    detail=(
+                                        f"{ex_name} 指数成分变化：{', '.join(diffs)}"
+                                        f"（现指数 {_fmt_px(q.index)}，溢价 {_fmt_pct(q.prem_pct)}）。"
+                                    ),
+                                    action=self._recommend_action_for_short(view, ex),
+                                    kind="arb_sentinel",
+                                    level="urgent",
+                                    commit=_commit_s1_handoff,
+                                )
+                            )
             return events, added, removed
 
         events = []
@@ -1727,44 +1861,204 @@ class ArbSentinelService:
             )
         return bool(delivered)
 
-    async def run_once(self) -> bool:
-        """执行单拍监控（供后台循环与单测直接驱动）。0 启用哨兵时严格 0 拷贝。"""
+    def _view_from_radar_snapshot(
+        self,
+        snap: RadarSymbolSnapshot,
+        fetched: dict[str, FetchedComponentInfo],
+        *,
+        manual_state: SymbolSentinelState | None = None,
+    ) -> SentinelMarketView:
+        perps: dict[str, SentinelPerpQuote] = {}
+        for ex, rq in snap.perps.items():
+            f_info = fetched.get(ex)
+            c_map = dict(f_info.weights) if (f_info is not None and f_info.weights) else {}
+            if not c_map and manual_state is not None and ex in manual_state.latest_constituents:
+                c_map = dict(manual_state.latest_constituents[ex])
+            perps[ex] = SentinelPerpQuote(
+                exchange=rq.exchange,
+                raw_symbol=rq.raw_symbol,
+                bid=rq.bid,
+                ask=rq.ask,
+                mark=rq.mark,
+                index=rq.index,
+                prem_pct=rq.prem_pct,
+                fr_pct=rq.fr_pct,
+                interval_h=rq.interval_h,
+                constituents=c_map,
+            )
+        dw = dict(manual_state.latest_dw_venues) if manual_state is not None else {}
+        return SentinelMarketView(
+            symbol=snap.symbol,
+            ts=snap.ts,
+            perps=perps,
+            spots=dict(snap.spots),
+            dw_venues=dw,
+        )
+
+    async def _deliver_radar_plan(
+        self,
+        plan: RadarAlertPlan,
+        snap: RadarSymbolSnapshot,
+        fetched: dict[str, FetchedComponentInfo],
+        *,
+        radar_rev: int,
+        manual_state: SymbolSentinelState | None = None,
+    ) -> bool:
+        notifier = self.feishu_notifier
+        if notifier is None or not getattr(notifier, "can_send_text", False):
+            return False
+        if not self.radar.enabled or self.radar.revision != radar_rev:
+            return False
+        view = self._view_from_radar_snapshot(snap, fetched, manual_state=manual_state)
+        ev = SentinelAlertEvent(
+            code=plan.code,
+            title=plan.title,
+            priority=plan.priority,
+            detail=plan.detail,
+            action=plan.action,
+            kind=plan.kind,
+            level=plan.level,
+            commit=plan.commit,
+            custom_kvs=plan.custom_kvs,
+        )
+        text = format_sentinel_alert_text(ev, view, manual_state)
+        delivered = await notifier.send_text_confirmed(
+            text,
+            kind=ev.kind,
+            symbol=f"{plan.symbol}USDT",
+            level=ev.level,
+            record_timeout=3.0,
+        )
+        if not self.radar.enabled or self.radar.revision != radar_rev:
+            return False
+        if delivered:
+            plan.commit()
+            if manual_state is not None:
+                manual_state.recent_alerts.append(
+                    SentinelAlertRecord(
+                        code=plan.code,
+                        level=plan.level,
+                        title=plan.title,
+                        sent_at=self._now_fn().isoformat(),
+                        delivered=True,
+                    )
+                )
+        else:
+            logger.warning(
+                "arb_sentinel_radar alert delivery unconfirmed for %s [%s]; will retry",
+                plan.symbol,
+                plan.code,
+            )
+        return bool(delivered)
+
+    def _lookup_radar_comp_markets(
+        self,
+        target_symbols: list[str],
+        radar_snapshots: dict[str, RadarSymbolSnapshot],
+    ) -> dict[str, dict[str, MarketSnapshot]]:
+        """P1-4 / P0-2：仅对本拍确定查 REST 的 <=5 个币种按需 O(1) 定位 USDT CEX MarketSnapshot。"""
+        out: dict[str, dict[str, MarketSnapshot]] = {}
+        for sym in target_symbols:
+            snap = radar_snapshots.get(sym)
+            if snap is None:
+                continue
+            sym_mkts: dict[str, MarketSnapshot] = {}
+            for ex in RADAR_CEX_EXCHANGES:
+                rq = snap.perps.get(ex)
+                if rq is None or rq.orig_quote != "USDT":
+                    continue
+                mkt = self.store.find_market(ex, MarketType.FUTURE, rq.raw_symbol)
+                if mkt is not None:
+                    sym_mkts[ex] = mkt
+            if sym_mkts:
+                out[sym] = sym_mkts
+        return out
+
+    async def run_once(self, *, run_manual: bool = True, run_radar: bool = True) -> bool:
+        """执行单拍监控（供后台循环与单测直接驱动）。
+
+        P0-3：默认无参直驱 100% 兼容 v1 全部既有单测（不设 markets_version 或 8s 阻塞）；
+        当无活跃手动哨兵且雷达关闭（或空库无市场）时严格 0 次调用 store.get_all_markets()。
+        """
         if not self._cache_loaded:
             await self.load_watch_cache()
 
-        active_items = {
-            sym: item
-            for sym, item in self._watch_cache.items()
-            if item.enabled
-        }
-        if not active_items:
+        active_items = (
+            {sym: item for sym, item in self._watch_cache.items() if item.enabled}
+            if run_manual
+            else {}
+        )
+        do_radar = bool(run_radar and self.radar.enabled)
+        if not active_items and (not do_radar or self.store.sizes()["all_markets"] == 0):
             return True
 
         revisions = {sym: self._watch_revisions.get(sym, 0) for sym in active_items}
+        radar_rev = self.radar.revision
         now_dt = self._now_fn()
         now_m = self._mono_fn()
 
         try:
             risk = await self.settings_repo.get_risk_settings()
             ignored_exchanges = frozenset(ex.strip().lower() for ex in risk.ignored_exchanges if ex)
-        except Exception:  # noqa: BLE001
-            ignored_exchanges = frozenset()
+            triage_muted_exchanges = frozenset(
+                ex.strip().lower() for ex in getattr(risk, "triage_muted_exchanges", ()) if ex
+            )
+            excl_syms, _ = extract_active_triage_mutes(
+                [],
+                now_dt,
+                excluded_symbols=getattr(risk, "excluded_symbols", ()),
+            )
+            muted_only_syms, muted_symbol_exchanges = extract_active_triage_mutes(
+                getattr(risk, "big_spread_alert_mutes", ()),
+                now_dt,
+            )
+            muted_symbols = muted_only_syms | excl_syms
+            self._cached_ignored_exchanges = ignored_exchanges
+            self._cached_triage_muted_exchanges = triage_muted_exchanges
+            self._cached_excluded_symbols = excl_syms
+            self._cached_muted_symbols = muted_symbols
+            self._cached_muted_symbol_exchanges = muted_symbol_exchanges
+        except Exception:  # noqa: BLE001 - P1 Fail-Closed：异常时保留上次已确认静音/忽略集合，严禁放开黑名单
+            ignored_exchanges = self._cached_ignored_exchanges
+            triage_muted_exchanges = self._cached_triage_muted_exchanges
+            muted_symbols = self._cached_muted_symbols
+            muted_symbol_exchanges = self._cached_muted_symbol_exchanges
 
-        # 从 SnapshotStore 一次性提取轻量视图，随后立即 del all_markets 防止协程帧钉死 12,000 快照
+        radar_ignored_exchanges = ignored_exchanges | triage_muted_exchanges
+        exchange_errors = self.store.get_exchange_errors() if do_radar else {}
+
+        # 单拍最多 1 次读取 SnapshotStore，提取轻量视图/纯标量快照后立刻 del all_markets
         all_markets = self.store.get_all_markets()
         store_has_markets = bool(all_markets)
-        views, ref_markets_by_sym, comp_markets_by_sym = extract_symbol_views_batch(
-            all_markets,
-            set(active_items.keys()),
-            now_dt=now_dt,
-            ignored_exchanges=ignored_exchanges,
-        )
+        views: dict[str, SentinelMarketView] = {}
+        ref_markets_by_sym: dict[str, MarketSnapshot | None] = {}
+        comp_markets_by_sym: dict[str, dict[str, MarketSnapshot]] = {}
+        radar_snapshots: dict[str, RadarSymbolSnapshot] = {}
+
+        if store_has_markets:
+            if active_items:
+                views, ref_markets_by_sym, comp_markets_by_sym = extract_symbol_views_batch(
+                    all_markets,
+                    set(active_items.keys()),
+                    now_dt=now_dt,
+                    ignored_exchanges=ignored_exchanges,
+                )
+            if do_radar:
+                radar_snapshots = extract_radar_market_snapshots(
+                    all_markets,
+                    now_dt=now_dt,
+                    ignored_exchanges=radar_ignored_exchanges,
+                    muted_symbols=muted_symbols,
+                    muted_symbol_exchanges=muted_symbol_exchanges,
+                    exchange_errors=exchange_errors,
+                )
         del all_markets
 
         if not store_has_markets:
             del ref_markets_by_sym, comp_markets_by_sym
             return True
 
+        # 手动哨兵到期调度
         due_comp_syms: list[str] = []
         due_dw_syms: list[str] = []
         for sym in active_items:
@@ -1774,7 +2068,6 @@ class ArbSentinelService:
             if now_m >= st.next_dw_poll_at:
                 due_dw_syms.append(sym)
 
-        # 新开启等待上线确认卡的币种优先排入本拍充提窗口
         due_dw_syms.sort(
             key=lambda s: (
                 not self._states[s].pending_startup_alert,
@@ -1784,28 +2077,88 @@ class ArbSentinelService:
         )
         dispatched_dw_syms = due_dw_syms[:MAX_DW_POLLS_PER_TICK]
 
-        comp_results, dw_results = await asyncio.gather(
-            self._poll_components_for_symbols(
-                due_comp_syms,
-                comp_markets_by_sym,
-                ignored_exchanges=ignored_exchanges,
-            ),
-            self._poll_dw_for_symbols(
-                dispatched_dw_syms,
-                ref_markets_by_sym,
-                ignored_exchanges=ignored_exchanges,
-            ),
+        # 全市场雷达 + 自动热池纯内存扫描与选币
+        all_manual_active_syms = frozenset(
+            sym for sym, item in self._watch_cache.items() if item.enabled
         )
-        del ref_markets_by_sym, comp_markets_by_sym
+        sf_candidates = []
+        due_hotlist_syms: list[str] = []
+        all_idx_devs: dict[str, dict[str, float]] = {}
+        if do_radar and radar_snapshots:
+            def _manual_s1_recent(sym: str, ex: str, ts_now: float) -> bool:
+                st = self._states.get(sym)
+                if st is None:
+                    return False
+                prev_ts = st.last_fired.get(f"S1_comp_{ex}")
+                return prev_ts is not None and (ts_now - prev_ts) < RADAR_MANUAL_S1_MUTEX_SECONDS
+
+            sf_candidates, due_hotlist_syms, all_idx_devs = self.radar.scan_and_select(
+                radar_snapshots,
+                now_dt=now_dt,
+                now_m=now_m,
+                manual_active_symbols=all_manual_active_syms,
+                muted_symbols=muted_symbols,
+                manual_s1_recent_fn=_manual_s1_recent,
+            )
+
+        sf_syms = [c.symbol for c in sf_candidates]
+        radar_comp_targets = list(dict.fromkeys([*sf_syms, *due_hotlist_syms]))
+        radar_comp_markets = (
+            self._lookup_radar_comp_markets(radar_comp_targets, radar_snapshots)
+            if radar_comp_targets
+            else {}
+        )
+        # 若雷达单飞命中某活跃手动哨兵币且同拍手动也到期，避免重复拉 2 份同币成分
+        sf_sym_set = set(sf_syms)
+        manual_only_comp_syms = [s for s in due_comp_syms if s not in sf_sym_set]
+
+        manual_comp_coro = self._poll_components_for_symbols(
+            manual_only_comp_syms,
+            comp_markets_by_sym,
+            ignored_exchanges=ignored_exchanges,
+        )
+        manual_dw_coro = self._poll_dw_for_symbols(
+            dispatched_dw_syms,
+            ref_markets_by_sym,
+            ignored_exchanges=ignored_exchanges,
+        )
+        radar_sf_coro = self._poll_components_detailed(
+            sf_syms,
+            radar_comp_markets,
+            ignored_exchanges=radar_ignored_exchanges,
+            per_call_timeout=RADAR_SINGLEFLIGHT_TIMEOUT_SECONDS,
+        )
+        radar_hot_coro = self._poll_components_detailed(
+            due_hotlist_syms,
+            radar_comp_markets,
+            ignored_exchanges=radar_ignored_exchanges,
+        )
+
+        comp_results, dw_results, sf_comp_results, hot_comp_results = await asyncio.gather(
+            manual_comp_coro,
+            manual_dw_coro,
+            radar_sf_coro,
+            radar_hot_coro,
+        )
+        del ref_markets_by_sym, comp_markets_by_sym, radar_comp_markets
+
+        # 将雷达单飞顺带拉回的成分也合入手动到期币视图（零重复 HTTP）
+        for sym in due_comp_syms:
+            if sym in sf_comp_results and sym not in comp_results:
+                comp_results[sym] = {
+                    ex: info.weights for ex, info in sf_comp_results[sym].items()
+                }
 
         has_dw_service = (
             self.trade_availability_service is not None
             and any(ex not in ignored_exchanges for ex in TRIAGE_TRANSFER_EXCHANGES)
         )
         post_m = self._mono_fn()
+        any_manual_delivery_failed = False
+
+        # === 1. 推进手动哨兵状态机 ===
         for sym, item in active_items.items():
             rev = revisions[sym]
-            # 网络 await 返回后核对修订号与在盯状态，防僵尸复活或覆写用户新配置
             if not self._is_active_revision(sym, rev):
                 continue
             st = self._states.get(sym)
@@ -1861,16 +2214,110 @@ class ArbSentinelService:
             for ev in events:
                 if not self._is_active_revision(sym, rev):
                     break
-                await self._deliver_event(ev, view, st, rev=rev, now_dt=now_dt)
+                delivered = await self._deliver_event(ev, view, st, rev=rev, now_dt=now_dt)
+                if not delivered:
+                    any_manual_delivery_failed = True
+
+        if run_manual:
+            self._manual_needs_retry = any_manual_delivery_failed
+
+        # === 2. 推进全市场雷达单飞实锤与自动热池 30s 改表比对 ===
+        any_radar_delivery_failed = False
+        if do_radar and self.radar.enabled and self.radar.revision == radar_rev:
+            now_ts = _as_utc(now_dt).timestamp()
+            for cand in sf_candidates:
+                if not self.radar.enabled or self.radar.revision != radar_rev:
+                    break
+                sym = cand.symbol
+                snap = radar_snapshots.get(sym)
+                if snap is None:
+                    continue
+                is_manual_now = (
+                    sym in self._watch_cache and self._watch_cache[sym].enabled
+                )
+                manual_st = self._states.get(sym) if is_manual_now else None
+                # 若同拍手动哨兵刚发过 S1 告警，二次复核互斥避免连发两条 P0（P1-5）
+                if manual_st is not None:
+                    prev_s1 = manual_st.last_fired.get(f"S1_comp_{cand.exchange}")
+                    if prev_s1 is not None and (now_ts - prev_s1) < RADAR_MANUAL_S1_MUTEX_SECONDS:
+                        continue
+
+                def _on_manual_commit(
+                    _sym: str,
+                    _ex: str,
+                    _weights: dict[str, float],
+                    _ts: float = now_ts,
+                ) -> None:
+                    st_ref = self._states.get(_sym)
+                    if st_ref is not None:
+                        st_ref.comp_ref[_ex] = dict(_weights)
+                        st_ref.latest_constituents[_ex] = dict(_weights)
+                        st_ref.last_fired[f"S1_comp_{_ex}"] = _ts
+
+                fetched = sf_comp_results.get(sym, {})
+                plan = self.radar.evaluate_singleflight_result(
+                    cand,
+                    snap,
+                    fetched,
+                    idx_devs=all_idx_devs.get(sym, {}),
+                    now_dt=now_dt,
+                    now_m=post_m,
+                    manual_comp_ref=manual_st.comp_ref if manual_st is not None else None,
+                    is_manual_active=is_manual_now,
+                    on_manual_commit=_on_manual_commit,
+                )
+                if plan is not None:
+                    ok_sf = await self._deliver_radar_plan(
+                        plan,
+                        snap,
+                        fetched,
+                        radar_rev=radar_rev,
+                        manual_state=manual_st,
+                    )
+                    if not ok_sf:
+                        any_radar_delivery_failed = True
+
+            for sym in due_hotlist_syms:
+                if not self.radar.enabled or self.radar.revision != radar_rev:
+                    break
+                if sym in self._watch_cache and self._watch_cache[sym].enabled:
+                    continue
+                snap = radar_snapshots.get(sym)
+                if snap is None:
+                    continue
+                fetched = hot_comp_results.get(sym, {})
+                plans = self.radar.evaluate_hotlist_poll_result(
+                    sym,
+                    snap,
+                    fetched,
+                    idx_devs=all_idx_devs.get(sym, {}),
+                    now_dt=now_dt,
+                    now_m=post_m,
+                )
+                for plan in plans:
+                    if not self.radar.enabled or self.radar.revision != radar_rev:
+                        break
+                    ok_sent = await self._deliver_radar_plan(
+                        plan,
+                        snap,
+                        fetched,
+                        radar_rev=radar_rev,
+                    )
+                    if not ok_sent:
+                        any_radar_delivery_failed = True
+                        self.radar.reschedule_hotlist_retry(sym, post_m, delay_seconds=8.0)
+
+        if do_radar:
+            self._radar_needs_retry = any_radar_delivery_failed
 
         return True
 
-    async def _sleep_or_wakeup(self, stop_event: asyncio.Event, timeout: float) -> None:
+    async def _sleep_or_wakeup(self, stop_event: asyncio.Event, timeout: float) -> bool:
         if stop_event.is_set():
-            return
+            return False
         if self._wakeup_event.is_set():
             self._wakeup_event.clear()
-            return
+            return True
         stop_task = asyncio.create_task(stop_event.wait())
         wake_task = asyncio.create_task(self._wakeup_event.wait())
         try:
@@ -1885,6 +2332,8 @@ class ArbSentinelService:
                 await asyncio.gather(*pending, return_exceptions=True)
             if wake_task in done:
                 self._wakeup_event.clear()
+                return True
+            return False
         except asyncio.CancelledError:
             stop_task.cancel()
             wake_task.cancel()
@@ -1892,11 +2341,44 @@ class ArbSentinelService:
             raise
 
     async def run_loop(self, stop_event: asyncio.Event) -> None:
+        woke_by_event = False
         while not stop_event.is_set():
             t0 = self._mono_fn()
             ok = True
             try:
-                ok = await self.run_once()
+                if not self._cache_loaded:
+                    await self.load_watch_cache()
+                has_manual = any(item.enabled for item in self._watch_cache.values())
+                has_radar = self.radar.enabled
+                if has_manual or has_radar:
+                    has_pending_startup = any(
+                        st.pending_startup_alert for st in self._states.values()
+                    )
+                    run_manual = bool(
+                        has_manual
+                        and (
+                            woke_by_event
+                            or self._manual_needs_retry
+                            or has_pending_startup
+                            or t0 >= self._next_manual_due_mono
+                        )
+                    )
+                    cur_ver = self.store.markets_version
+                    run_radar = bool(
+                        has_radar
+                        and (
+                            cur_ver != self._last_radar_markets_version
+                            or self._radar_needs_retry
+                            or self.radar.has_due_hotlist(t0)
+                        )
+                    )
+                    if run_manual or run_radar:
+                        ok = await self.run_once(run_manual=run_manual, run_radar=run_radar)
+                        post_m = self._mono_fn()
+                        if run_manual:
+                            self._next_manual_due_mono = post_m + self.poll_interval_seconds
+                        if run_radar:
+                            self._last_radar_markets_version = cur_ver
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001 - 后台循环异常必须隔离且打心跳
@@ -1904,10 +2386,16 @@ class ArbSentinelService:
                 logger.exception("arb_sentinel loop iteration failed")
             beat(SENTINEL_TASK_NAME, ok)
 
-            has_active = any(item.enabled for item in self._watch_cache.values())
-            if not has_active:
-                await self._sleep_or_wakeup(stop_event, IDLE_SLEEP_SECONDS)
+            has_manual = any(item.enabled for item in self._watch_cache.values())
+            has_radar = self.radar.enabled
+            if not has_manual and not has_radar:
+                woke_by_event = await self._sleep_or_wakeup(stop_event, IDLE_SLEEP_SECONDS)
             else:
+                cycle_interval = (
+                    min(RADAR_POLL_INTERVAL_SECONDS, self.poll_interval_seconds)
+                    if has_radar
+                    else self.poll_interval_seconds
+                )
                 elapsed = self._mono_fn() - t0
-                remaining = max(0.5, self.poll_interval_seconds - elapsed)
-                await self._sleep_or_wakeup(stop_event, remaining)
+                remaining = max(0.5, cycle_interval - elapsed)
+                woke_by_event = await self._sleep_or_wakeup(stop_event, remaining)

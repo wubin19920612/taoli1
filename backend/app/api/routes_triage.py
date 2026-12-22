@@ -11,6 +11,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field, ValidationError
 
 from app.models.arb_sentinel import (
+    ArbSentinelRadarSettingsRequest,
     ArbSentinelUpsertRequest,
     MAX_ARB_SENTINEL_SYMBOLS,
     normalize_sentinel_symbol,
@@ -582,6 +583,12 @@ async def mute_triage_route(payload: TriageMuteRequest, request: Request) -> dic
             raise HTTPException(status_code=422, detail="屏蔽交易所数量已达上限（最多 64 个）") from exc
         if engine is not None:
             engine.sync_runtime_muted_exchanges(saved_risk.triage_muted_exchanges)
+        sentinel_svc: ArbSentinelService | None = getattr(request.app.state, "arb_sentinel_service", None)
+        if sentinel_svc is not None:
+            sentinel_svc.sync_runtime_mutes(
+                saved_risk.big_spread_alert_mutes,
+                muted_exchanges=saved_risk.triage_muted_exchanges,
+            )
         reason_text = payload.reason.strip() or "研判台永久拉黑交易所"
         dismissed = 0
         if repo is not None:
@@ -667,6 +674,9 @@ async def mute_triage_route(payload: TriageMuteRequest, request: Request) -> dic
     dismiss_label = f"{reason_text}（永久黑名单）" if is_permanent else f"{reason_text}（{payload.duration_hours}h）"
     if engine is not None:
         engine.sync_runtime_mutes(saved_mutes)
+    sentinel_svc: ArbSentinelService | None = getattr(request.app.state, "arb_sentinel_service", None)
+    if sentinel_svc is not None:
+        sentinel_svc.sync_runtime_mutes(saved_mutes)
     dismissed = 0
     if repo is not None:
         dismissed = await repo.mark_dismiss_matching_symbol(
@@ -726,6 +736,12 @@ async def remove_triage_mute(payload: TriageUnmuteRequest, request: Request) -> 
         saved_risk, existed = await settings_repo.mutate_triage_muted_exchanges_atomic(ex, add=False)
         if engine is not None:
             engine.sync_runtime_muted_exchanges(saved_risk.triage_muted_exchanges)
+        sentinel_svc: ArbSentinelService | None = getattr(request.app.state, "arb_sentinel_service", None)
+        if sentinel_svc is not None:
+            sentinel_svc.sync_runtime_mutes(
+                saved_risk.big_spread_alert_mutes,
+                muted_exchanges=saved_risk.triage_muted_exchanges,
+            )
         items = _serialize_active_triage_mutes(
             saved_risk.big_spread_alert_mutes,
             now,
@@ -763,6 +779,9 @@ async def remove_triage_mute(payload: TriageUnmuteRequest, request: Request) -> 
     )
     if engine is not None:
         engine.sync_runtime_mutes(saved_mutes)
+    sentinel_svc: ArbSentinelService | None = getattr(request.app.state, "arb_sentinel_service", None)
+    if sentinel_svc is not None:
+        sentinel_svc.sync_runtime_mutes(saved_mutes)
     latest_risk = await settings_repo.get_risk_settings()
     items = _serialize_active_triage_mutes(
         saved_mutes,
@@ -843,6 +862,7 @@ async def upsert_triage_sentinel(payload: ArbSentinelUpsertRequest, request: Req
         "active_count": listing["active_count"],
         "notifier_ready": listing["notifier_ready"],
         "items": listing["items"],
+        "radar": listing["radar"],
     }
 
 
@@ -863,6 +883,27 @@ async def delete_triage_sentinel(symbol: str, request: Request) -> dict:
         "removed": removed,
         "symbol": sym,
         "max_symbols": MAX_ARB_SENTINEL_SYMBOLS,
+        "active_count": listing["active_count"],
+        "notifier_ready": listing["notifier_ready"],
+        "items": listing["items"],
+        "radar": listing["radar"],
+    }
+
+
+@router.post("/sentinels/radar/settings")
+async def update_triage_sentinel_radar_settings(
+    payload: ArbSentinelRadarSettingsRequest,
+    request: Request,
+) -> dict:
+    """切换全市场指数改表雷达与自动热池总开关（原子落库并立即同步内存）。"""
+    svc = _sentinel_service_or_503(request)
+    await svc.settings_repo.set_arb_sentinel_radar_enabled(payload.enabled)
+    svc.on_radar_enabled_changed(payload.enabled)
+    listing = await svc.list_serialized()
+    return {
+        "ok": True,
+        "radar": listing["radar"],
+        "max_symbols": listing["max_symbols"],
         "active_count": listing["active_count"],
         "notifier_ready": listing["notifier_ready"],
         "items": listing["items"],

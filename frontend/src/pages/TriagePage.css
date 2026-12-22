@@ -690,6 +690,42 @@
   margin-top: 8px;
 }
 
+.triage-radar-hotlist {
+  display: grid;
+  gap: 6px;
+}
+
+.triage-radar-hotlist-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--triage-border, #e2e8f0);
+  background: var(--triage-subtle, #f8fafc);
+}
+
+.triage-radar-hotlist-main {
+  min-width: 0;
+  flex: 1;
+}
+
+.triage-radar-hotlist-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.triage-radar-last-line {
+  font-size: 11px;
+  line-height: 1.4;
+  padding-top: 4px;
+  border-top: 1px dashed var(--triage-border, #e2e8f0);
+  word-break: break-word;
+}
+
 .triage-comp-change-alert {
   padding: 6px 10px;
   border-radius: 6px;

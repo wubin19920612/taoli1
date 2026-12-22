@@ -80,6 +80,13 @@ async def update_risk_settings(
     if engine is not None:
         engine.sync_runtime_mutes(saved.big_spread_alert_mutes)
         engine.sync_runtime_muted_exchanges(saved.triage_muted_exchanges)
+    sentinel_svc = getattr(request.app.state, "arb_sentinel_service", None)
+    if sentinel_svc is not None:
+        sentinel_svc.sync_runtime_mutes(
+            saved.big_spread_alert_mutes,
+            muted_exchanges=saved.triage_muted_exchanges,
+            excluded_symbols=saved.excluded_symbols,
+        )
     return saved
 
 

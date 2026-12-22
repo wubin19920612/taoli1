@@ -13,8 +13,10 @@ import {
   muteTriageRoute,
   previewWebAstroDraft,
   removeTriageMute,
+  updateTriageSentinelRadarSettings,
   upsertTriageSentinel,
   type ArbSentinelItem,
+  type ArbSentinelRadarStatus,
   type AstroDraftRecord,
   type TriageDossierResponse,
   type TriageSignalsResponse
@@ -47,6 +49,7 @@ vi.mock("../api/triage", async () => {
     listTriageSentinels: vi.fn(),
     upsertTriageSentinel: vi.fn(),
     deleteTriageSentinel: vi.fn(),
+    updateTriageSentinelRadarSettings: vi.fn(),
     getTriageDossier: vi.fn(),
     muteTriageRoute: vi.fn(),
     removeTriageMute: vi.fn(),
@@ -3709,6 +3712,146 @@ describe("TriagePage & AstroDraftDrawer (Phase 2)", () => {
     render(<TriagePage />);
     await waitFor(() => {
       expect(screen.getByTestId("arb-sentinel-toggle-btn").textContent).toContain("开启变盘哨兵");
+    });
+  });
+
+  it("renders Arb Sentinel v2 Auto-Hotlist in Drawer with radar toggle, promote-to-manual and unified 24h mute", async () => {
+    const initialRadar: ArbSentinelRadarStatus = {
+      enabled: true,
+      tracked_symbol_count: 386,
+      hotlist_max: 10,
+      last_scan_at: new Date(NOW_MS).toISOString(),
+      storm_paused_exchanges: [],
+      hotlist: [
+        {
+          symbol: "INIT",
+          reasons: ["雷达实锤晋升", "现货+18.2%(BN)", "指数差14.4%"],
+          score: 157.6,
+          entered_at: new Date(NOW_MS).toISOString(),
+          promoted_by_radar: true,
+          perp_count: 5,
+          max_index_gap_pct: 14.4,
+          max_abs_prem_pct: 12.1,
+          max_spot_dev_pct: 18.2,
+          constituents_ready_count: 5,
+          constituents: { binance: { binance: 50, binance_future: 50 } },
+          last_event: null
+        }
+      ],
+      recent_alerts: [
+        {
+          symbol: "INIT",
+          exchange: "binance",
+          regime: "IGNITION_UP",
+          code: "RADAR_STEP_BINANCE",
+          level: "urgent",
+          title: "🚀 起爆型·前半场【P0 改表雷达】[INIT] Binance 指数骤变 +14.4%",
+          sent_at: new Date(NOW_MS).toISOString(),
+          delivered: true
+        }
+      ]
+    };
+
+    vi.mocked(listTriageSentinels).mockResolvedValue({
+      max_symbols: 20,
+      active_count: 0,
+      notifier_ready: true,
+      items: [],
+      radar: initialRadar
+    });
+
+    render(<TriagePage />);
+    const openBtn = await screen.findByTestId("topbar-sentinel-btn");
+    fireEvent.click(openBtn);
+
+    const radarCard = await screen.findByTestId("sentinel-radar-card");
+    expect(radarCard.textContent).toContain("扫描 386 币");
+    expect(screen.getByTestId("sentinel-drawer-hotlist-tag").textContent).toContain("热池 1/10");
+    const hotRow = await screen.findByTestId("sentinel-hotlist-row-INIT");
+    expect(hotRow.textContent).toContain("INIT");
+    expect(hotRow.textContent).toContain("现货+18.2%(BN)");
+    expect(hotRow.textContent).toContain("留底 5所");
+    expect(screen.getByTestId("sentinel-radar-last-alert").textContent).toContain("起爆型·前半场");
+
+    // 1) 一键 [转固定] -> 复用 upsertTriageSentinel 并把 INIT 从热池移出
+    const initManual = makeSentinelItem("INIT");
+    vi.mocked(upsertTriageSentinel).mockResolvedValueOnce({
+      ok: true,
+      item: initManual,
+      max_symbols: 20,
+      active_count: 1,
+      notifier_ready: true,
+      items: [initManual],
+      radar: { ...initialRadar, hotlist: [] }
+    });
+    fireEvent.click(screen.getByTestId("sentinel-hotlist-promote-INIT"));
+    await waitFor(() => {
+      expect(upsertTriageSentinel).toHaveBeenCalledWith({ symbol: "INIT", enabled: true });
+    });
+    await waitFor(() => {
+      expect(screen.queryByTestId("sentinel-hotlist-row-INIT")).toBeNull();
+    });
+
+    // 2) 放回热池后点击 [静音24h] -> 复用 muteTriageRoute 统一静音并刷新哨兵列表
+    vi.mocked(listTriageSentinels).mockResolvedValueOnce({
+      max_symbols: 20,
+      active_count: 0,
+      notifier_ready: true,
+      items: [],
+      radar: initialRadar
+    });
+    fireEvent.click(screen.getByTestId("sentinel-drawer-refresh-btn"));
+    await screen.findByTestId("sentinel-hotlist-row-INIT");
+
+    vi.mocked(muteTriageRoute).mockResolvedValueOnce({
+      ok: true,
+      symbol: "INITUSDT",
+      buy_exchange: "*",
+      sell_exchange: "*",
+      both_directions: true,
+      permanent: false,
+      expires_at: new Date(NOW_MS + 24 * 3600 * 1000).toISOString(),
+      dismissed_signals: 0,
+      pruned_watch: 0,
+      items: []
+    });
+    vi.mocked(listTriageSentinels).mockResolvedValueOnce({
+      max_symbols: 20,
+      active_count: 0,
+      notifier_ready: true,
+      items: [],
+      radar: { ...initialRadar, hotlist: [] }
+    });
+    fireEvent.click(screen.getByTestId("sentinel-hotlist-mute-INIT"));
+    await waitFor(() => {
+      expect(muteTriageRoute).toHaveBeenCalledWith({
+        symbol: "INITUSDT",
+        buy_exchange: "*",
+        sell_exchange: "*",
+        duration_hours: 24,
+        both_directions: true,
+        reason: "改表雷达一键静音"
+      });
+    });
+    await waitFor(() => {
+      expect(screen.queryByTestId("sentinel-hotlist-row-INIT")).toBeNull();
+    });
+
+    // 3) 关闭全市场改表雷达总开关 -> 调用 updateTriageSentinelRadarSettings(false)
+    vi.mocked(updateTriageSentinelRadarSettings).mockResolvedValueOnce({
+      ok: true,
+      max_symbols: 20,
+      active_count: 0,
+      notifier_ready: true,
+      items: [],
+      radar: { ...initialRadar, enabled: false, tracked_symbol_count: 0, hotlist: [] }
+    });
+    fireEvent.click(screen.getByTestId("sentinel-radar-switch"));
+    await waitFor(() => {
+      expect(updateTriageSentinelRadarSettings).toHaveBeenCalledWith(false);
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("sentinel-radar-card").textContent).toContain("已关闭");
     });
   });
 });

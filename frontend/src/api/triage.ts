@@ -970,11 +970,66 @@ export interface ArbSentinelItem {
   runtime: ArbSentinelRuntime;
 }
 
+export interface ArbSentinelRadarLastEvent {
+  regime: string;
+  badge: string;
+  exchange: string;
+  delta_idx_pct: number;
+  title: string;
+  sent_at: string;
+}
+
+export interface ArbSentinelRadarHotlistItem {
+  symbol: string;
+  reasons: string[];
+  score: number;
+  entered_at: string;
+  promoted_by_radar: boolean;
+  perp_count: number;
+  max_index_gap_pct: number;
+  max_abs_prem_pct: number;
+  max_spot_dev_pct: number;
+  constituents_ready_count: number;
+  constituents: Record<string, Record<string, number>>;
+  last_event: ArbSentinelRadarLastEvent | null;
+}
+
+export interface ArbSentinelRadarAlertRecord {
+  symbol: string;
+  exchange: string;
+  regime: string;
+  code: string;
+  level: string;
+  title: string;
+  sent_at: string;
+  delivered: boolean;
+}
+
+export interface ArbSentinelRadarStatus {
+  enabled: boolean;
+  tracked_symbol_count: number;
+  hotlist_max: number;
+  last_scan_at: string | null;
+  storm_paused_exchanges: string[];
+  hotlist: ArbSentinelRadarHotlistItem[];
+  recent_alerts: ArbSentinelRadarAlertRecord[];
+}
+
+export interface ArbSentinelRadarSettingsResponse {
+  ok: boolean;
+  radar: ArbSentinelRadarStatus;
+  max_symbols: number;
+  active_count: number;
+  notifier_ready: boolean;
+  items: ArbSentinelItem[];
+}
+
 export interface ArbSentinelsListResponse {
   max_symbols: number;
   active_count: number;
   notifier_ready: boolean;
   items: ArbSentinelItem[];
+  radar?: ArbSentinelRadarStatus;
 }
 
 export interface ArbSentinelUpsertRequest {
@@ -997,6 +1052,7 @@ export interface ArbSentinelUpsertResponse {
   active_count: number;
   notifier_ready: boolean;
   items: ArbSentinelItem[];
+  radar?: ArbSentinelRadarStatus;
 }
 
 export interface ArbSentinelDeleteResponse {
@@ -1007,6 +1063,7 @@ export interface ArbSentinelDeleteResponse {
   active_count: number;
   notifier_ready: boolean;
   items: ArbSentinelItem[];
+  radar?: ArbSentinelRadarStatus;
 }
 
 export interface AstroDraftDiffItem {
@@ -1324,6 +1381,15 @@ export function upsertTriageSentinel(payload: ArbSentinelUpsertRequest): Promise
 export function deleteTriageSentinel(symbol: string): Promise<ArbSentinelDeleteResponse> {
   return requestJson<ArbSentinelDeleteResponse>(`/triage/sentinels/${encodeURIComponent(symbol)}`, {
     method: "DELETE"
+  });
+}
+
+export function updateTriageSentinelRadarSettings(
+  enabled: boolean
+): Promise<ArbSentinelRadarSettingsResponse> {
+  return requestJson<ArbSentinelRadarSettingsResponse>("/triage/sentinels/radar/settings", {
+    method: "POST",
+    body: { enabled }
   });
 }
 

@@ -30,6 +30,9 @@ async def create_big_spread_mute(mute: BigSpreadMuteCreate, request: Request) ->
     engine = getattr(request.app.state, "semi_signal_engine", None)
     if engine is not None:
         engine.sync_runtime_mutes(saved)
+    sentinel_svc = getattr(request.app.state, "arb_sentinel_service", None)
+    if sentinel_svc is not None:
+        sentinel_svc.sync_runtime_mutes(saved)
     return saved
 
 
@@ -39,6 +42,9 @@ async def delete_big_spread_mute(route: BigSpreadMuteRoute, request: Request) ->
     engine = getattr(request.app.state, "semi_signal_engine", None)
     if engine is not None:
         engine.sync_runtime_mutes(saved)
+    sentinel_svc = getattr(request.app.state, "arb_sentinel_service", None)
+    if sentinel_svc is not None:
+        sentinel_svc.sync_runtime_mutes(saved)
     return saved
 
 

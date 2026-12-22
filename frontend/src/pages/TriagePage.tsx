@@ -58,8 +58,10 @@ import {
   listTriageSignals,
   muteTriageRoute,
   removeTriageMute,
+  updateTriageSentinelRadarSettings,
   upsertTriageSentinel,
   type ArbSentinelItem,
+  type ArbSentinelRadarStatus,
   type ArbSentinelUpsertRequest,
   type AstroDraftConfirmResponse,
   type AstroDraftRecord,
@@ -594,11 +596,14 @@ export function TriagePage() {
 
   // 跨所变盘哨兵（Arb Sentinel）状态与控制台 Drawer
   const [sentinels, setSentinels] = useState<ArbSentinelItem[]>([]);
+  const [sentinelRadar, setSentinelRadar] = useState<ArbSentinelRadarStatus | null>(null);
+  const [sentinelRadarBusy, setSentinelRadarBusy] = useState(false);
   const [sentinelMaxSymbols, setSentinelMaxSymbols] = useState(20);
   const [sentinelNotifierReady, setSentinelNotifierReady] = useState(true);
   const [sentinelDrawerOpen, setSentinelDrawerOpen] = useState(false);
   const [sentinelBusySymbol, setSentinelBusySymbol] = useState<string | null>(null);
   const sentinelBusyRef = useRef(false);
+  const sentinelRadarBusyRef = useRef(false);
   const sentinelSeqRef = useRef(0);
   const sentinelAbortRef = useRef<AbortController | null>(null);
 
@@ -787,6 +792,9 @@ export function TriagePage() {
         setSentinelMaxSymbols(resp.max_symbols);
       }
       setSentinelNotifierReady(Boolean(resp.notifier_ready));
+      if (resp.radar !== undefined) {
+        setSentinelRadar(resp.radar);
+      }
     } catch {
       // 哨兵状态刷新失败不阻断研判主界面
     }
@@ -836,10 +844,13 @@ export function TriagePage() {
   const handleUpsertSentinel = useCallback(async (payload: ArbSentinelUpsertRequest): Promise<boolean> => {
     if (sentinelBusyRef.current) return false;
     sentinelBusyRef.current = true;
+    sentinelSeqRef.current += 1;
+    sentinelAbortRef.current?.abort();
     const normSym = normalizeSentinelBaseSymbol(payload.symbol) || "__quick__";
     setSentinelBusySymbol(normSym);
     try {
       const resp = await upsertTriageSentinel(payload);
+      sentinelSeqRef.current += 1;
       if (Array.isArray(resp.items)) {
         setSentinels(resp.items);
       }
@@ -847,6 +858,9 @@ export function TriagePage() {
         setSentinelMaxSymbols(resp.max_symbols);
       }
       setSentinelNotifierReady(Boolean(resp.notifier_ready));
+      if (resp.radar !== undefined) {
+        setSentinelRadar(resp.radar);
+      }
       if (payload.reset_baseline) {
         message.success(`已重置 ${resp.item.symbol} 变盘哨兵孤岛基线，正在重新建线`);
       } else if (payload.enabled === false) {
@@ -867,14 +881,20 @@ export function TriagePage() {
   const handleDeleteSentinel = useCallback(async (symbol: string): Promise<boolean> => {
     if (sentinelBusyRef.current) return false;
     sentinelBusyRef.current = true;
+    sentinelSeqRef.current += 1;
+    sentinelAbortRef.current?.abort();
     const normSym = normalizeSentinelBaseSymbol(symbol) || symbol;
     setSentinelBusySymbol(normSym);
     try {
       const resp = await deleteTriageSentinel(normSym);
+      sentinelSeqRef.current += 1;
       if (Array.isArray(resp.items)) {
         setSentinels(resp.items);
       }
       setSentinelNotifierReady(Boolean(resp.notifier_ready));
+      if (resp.radar !== undefined) {
+        setSentinelRadar(resp.radar);
+      }
       message.success(`已关闭 ${resp.symbol} 跨所变盘哨兵`);
       return true;
     } catch (err) {
@@ -885,6 +905,67 @@ export function TriagePage() {
       setSentinelBusySymbol(null);
     }
   }, []);
+
+  const handleToggleSentinelRadar = useCallback(async (enabled: boolean): Promise<boolean> => {
+    if (sentinelRadarBusyRef.current || sentinelBusyRef.current) return false;
+    sentinelRadarBusyRef.current = true;
+    sentinelSeqRef.current += 1;
+    sentinelAbortRef.current?.abort();
+    setSentinelRadarBusy(true);
+    try {
+      const resp = await updateTriageSentinelRadarSettings(enabled);
+      sentinelSeqRef.current += 1;
+      if (Array.isArray(resp.items)) {
+        setSentinels(resp.items);
+      }
+      if (resp.radar !== undefined) {
+        setSentinelRadar(resp.radar);
+      }
+      setSentinelNotifierReady(Boolean(resp.notifier_ready));
+      message.success(enabled ? "已开启全市场指数改表雷达与自动热池" : "已关闭全市场指数改表雷达与自动热池");
+      return true;
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : String(err));
+      return false;
+    } finally {
+      sentinelRadarBusyRef.current = false;
+      setSentinelRadarBusy(false);
+    }
+  }, []);
+
+  const handleMuteRadarSymbol = useCallback(
+    async (symbol: string): Promise<boolean> => {
+      if (sentinelBusyRef.current || sentinelRadarBusyRef.current) return false;
+      sentinelBusyRef.current = true;
+      sentinelSeqRef.current += 1;
+      sentinelAbortRef.current?.abort();
+      const normSym = normalizeSentinelBaseSymbol(symbol) || symbol.trim().toUpperCase();
+      setSentinelBusySymbol(normSym);
+      try {
+        const resp = await muteTriageRoute({
+          symbol: `${normSym}USDT`,
+          buy_exchange: "*",
+          sell_exchange: "*",
+          duration_hours: 24,
+          both_directions: true,
+          reason: "改表雷达一键静音"
+        });
+        if (Array.isArray(resp.items)) {
+          setMutes(resp.items);
+        }
+        await loadSentinels();
+        message.success(`已将 ${normSym} 静音 24 小时（可在「黑名单/屏蔽」解禁）`);
+        return true;
+      } catch (err) {
+        message.error(err instanceof Error ? err.message : String(err));
+        return false;
+      } finally {
+        sentinelBusyRef.current = false;
+        setSentinelBusySymbol(null);
+      }
+    },
+    [loadSentinels]
+  );
 
   const currentWatchSymbol = useMemo(
     () => (dossier?.route.symbol ? normalizeIndexWatchSymbol(dossier.route.symbol) : ""),
@@ -3311,9 +3392,13 @@ export function TriagePage() {
         notifierReady={sentinelNotifierReady}
         currentSymbol={currentSentinelSymbol}
         busySymbol={sentinelBusySymbol}
+        radar={sentinelRadar}
+        radarBusy={sentinelRadarBusy}
         onClose={() => setSentinelDrawerOpen(false)}
         onUpsert={handleUpsertSentinel}
         onDelete={handleDeleteSentinel}
+        onToggleRadar={handleToggleSentinelRadar}
+        onMuteRadarSymbol={handleMuteRadarSymbol}
         onRefresh={() => void loadSentinels()}
       />
 
