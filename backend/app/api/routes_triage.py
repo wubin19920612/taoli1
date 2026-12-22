@@ -10,8 +10,14 @@ from typing import Literal
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field, ValidationError
 
+from app.models.arb_sentinel import (
+    ArbSentinelUpsertRequest,
+    MAX_ARB_SENTINEL_SYMBOLS,
+    normalize_sentinel_symbol,
+)
 from app.models.market import MarketType
 from app.models.settings import BigSpreadMute, BigSpreadMuteRoute, normalize_mute_symbol
+from app.services.arb_sentinel import ArbSentinelService
 from app.services.delisting_context import DELISTING_FLAG_CODE, DelistingContextIndex
 from app.services.event_intel_context import EventIntelContextReader
 from app.services.semi_signal_engine import RollingSpreadBaseline, SemiSignalEngine, SemiSignalRepository
@@ -773,4 +779,91 @@ async def remove_triage_mute(payload: TriageUnmuteRequest, request: Request) -> 
         "muted_exchanges": list(latest_risk.triage_muted_exchanges),
         "default_excluded_exchanges": _default_excluded_exchanges(request),
         "items": items,
+    }
+
+
+def _sentinel_service_or_503(request: Request) -> ArbSentinelService:
+    svc: ArbSentinelService | None = getattr(request.app.state, "arb_sentinel_service", None)
+    if svc is not None:
+        return svc
+    settings_repo = getattr(request.app.state, "settings_repo", None)
+    store = getattr(request.app.state, "snapshot_store", None)
+    if settings_repo is None or store is None:
+        raise HTTPException(status_code=503, detail="Arb sentinel service is not ready")
+    svc = ArbSentinelService(
+        store=store,
+        settings_repo=settings_repo,
+        index_component_provider=getattr(request.app.state, "index_component_provider", None),
+        trade_availability_service=getattr(request.app.state, "trade_availability_service", None),
+        feishu_notifier=getattr(request.app.state, "feishu_notifier", None),
+    )
+    request.app.state.arb_sentinel_service = svc
+    return svc
+
+
+@router.get("/sentinels")
+async def list_triage_sentinels(request: Request) -> dict:
+    """查询全部跨所变盘哨兵配置与实时只读运行态（自动继承鉴权与手机只读会话 403）。"""
+    svc = _sentinel_service_or_503(request)
+    return await svc.list_serialized()
+
+
+@router.post("/sentinels")
+async def upsert_triage_sentinel(payload: ArbSentinelUpsertRequest, request: Request) -> dict:
+    """新增/更新/重置基线跨所变盘哨兵（<50ms 原子锁内合并落库并唤醒首拍，零同步外网调用）。"""
+    svc = _sentinel_service_or_503(request)
+    try:
+        normalize_sentinel_symbol(payload.symbol)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    try:
+        _, saved_item, prev_item = await svc.settings_repo.upsert_arb_sentinel_watch(
+            payload,
+            reset_baseline=bool(payload.reset_baseline),
+        )
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail="变盘哨兵阈值参数无效（崩盘阈值须 ≥ 预警阈值且在允许范围内）",
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    svc.on_watch_upserted(
+        saved_item,
+        prev_item=prev_item,
+        reset_baseline=bool(payload.reset_baseline),
+    )
+    listing = await svc.list_serialized()
+    return {
+        "ok": True,
+        "item": svc.serialize_item(saved_item),
+        "max_symbols": MAX_ARB_SENTINEL_SYMBOLS,
+        "active_count": listing["active_count"],
+        "notifier_ready": listing["notifier_ready"],
+        "items": listing["items"],
+    }
+
+
+@router.delete("/sentinels/{symbol}")
+async def delete_triage_sentinel(symbol: str, request: Request) -> dict:
+    """删除并停止指定标的的跨所变盘哨兵。"""
+    svc = _sentinel_service_or_503(request)
+    try:
+        sym = normalize_sentinel_symbol(symbol)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    _, removed = await svc.settings_repo.delete_arb_sentinel_watch(sym)
+    svc.on_watch_deleted(sym)
+    listing = await svc.list_serialized()
+    return {
+        "ok": True,
+        "removed": removed,
+        "symbol": sym,
+        "max_symbols": MAX_ARB_SENTINEL_SYMBOLS,
+        "active_count": listing["active_count"],
+        "notifier_ready": listing["notifier_ready"],
+        "items": listing["items"],
     }

@@ -883,6 +883,132 @@ export interface TriageUnmuteResponse {
   items: TriageMuteItem[];
 }
 
+export interface ArbSentinelConfig {
+  weight_drop_pct: number;
+  spot_warn_drop_pct: number;
+  spot_crash_drop_pct: number;
+  spot_5m_crash_pct: number;
+  spot_squeeze_pct: number;
+  snipe_max_spread_pct: number;
+  spread_rush_3m_pct: number;
+}
+
+export interface ArbSentinelPerpRuntime {
+  exchange: string;
+  bid: number;
+  ask: number;
+  mark: number | null;
+  index: number | null;
+  prem_pct: number | null;
+  fr_pct: number | null;
+  interval_h: number | null;
+}
+
+export interface ArbSentinelIsolatedSpotRuntime {
+  exchange: string;
+  price: number | null;
+  baseline: number;
+  from_base_pct: number | null;
+  dev_from_perp_pct: number | null;
+}
+
+export interface ArbSentinelTopPairRuntime {
+  long_exchange: string;
+  short_exchange: string;
+  open_spread_pct: number;
+  net_fr_per_h_pct: number | null;
+}
+
+export interface ArbSentinelSnipePairRuntime {
+  long_exchange: string;
+  short_exchange: string;
+  rev_open_cost_pct: number;
+  net_receive_per_h_pct: number;
+}
+
+export interface ArbSentinelDwVenueRuntime {
+  query_status: string;
+  deposit_state: string;
+  withdraw_state: string;
+  has_spot_market: boolean;
+  enabled_deposit_chains: number;
+  enabled_withdraw_chains: number;
+  total_chains: number;
+}
+
+export interface ArbSentinelRecentAlert {
+  code: string;
+  level: string;
+  title: string;
+  sent_at: string;
+  delivered: boolean;
+}
+
+export interface ArbSentinelRuntime {
+  initialized: boolean;
+  pending_startup_alert: boolean;
+  last_tick_at: string | null;
+  perp_count: number;
+  perp_median_price: number | null;
+  perps: ArbSentinelPerpRuntime[];
+  isolated_spots: ArbSentinelIsolatedSpotRuntime[];
+  top_regression_pairs: ArbSentinelTopPairRuntime[];
+  snipe_pair: ArbSentinelSnipePairRuntime | null;
+  constituents: Record<string, Record<string, number>>;
+  dw_status: Record<string, ArbSentinelDwVenueRuntime>;
+  recent_alerts: ArbSentinelRecentAlert[];
+}
+
+export interface ArbSentinelItem {
+  symbol: string;
+  enabled: boolean;
+  config: ArbSentinelConfig;
+  persisted_isolated_spots: Record<string, number>;
+  baseline_epoch: number;
+  created_at: string;
+  updated_at: string;
+  runtime: ArbSentinelRuntime;
+}
+
+export interface ArbSentinelsListResponse {
+  max_symbols: number;
+  active_count: number;
+  notifier_ready: boolean;
+  items: ArbSentinelItem[];
+}
+
+export interface ArbSentinelUpsertRequest {
+  symbol: string;
+  enabled?: boolean;
+  reset_baseline?: boolean;
+  weight_drop_pct?: number;
+  spot_warn_drop_pct?: number;
+  spot_crash_drop_pct?: number;
+  spot_5m_crash_pct?: number;
+  spot_squeeze_pct?: number;
+  snipe_max_spread_pct?: number;
+  spread_rush_3m_pct?: number;
+}
+
+export interface ArbSentinelUpsertResponse {
+  ok: boolean;
+  item: ArbSentinelItem;
+  max_symbols: number;
+  active_count: number;
+  notifier_ready: boolean;
+  items: ArbSentinelItem[];
+}
+
+export interface ArbSentinelDeleteResponse {
+  ok: boolean;
+  removed: boolean;
+  symbol: string;
+  max_symbols: number;
+  active_count: number;
+  notifier_ready: boolean;
+  items: ArbSentinelItem[];
+}
+
 export interface AstroDraftDiffItem {
   field: string;
   label: string;
@@ -1178,6 +1304,26 @@ export function removeTriageMute(payload: TriageUnmuteRequest): Promise<TriageUn
   return requestJson<TriageUnmuteResponse>("/triage/mutes/remove", {
     method: "POST",
     body: payload
+  });
+}
+
+export function listTriageSentinels(signal?: AbortSignal): Promise<ArbSentinelsListResponse> {
+  return requestJson<ArbSentinelsListResponse>("/triage/sentinels", {
+    signal,
+    timeoutMs: DEFAULT_TRIAGE_LIST_TIMEOUT_MS
+  });
+}
+
+export function upsertTriageSentinel(payload: ArbSentinelUpsertRequest): Promise<ArbSentinelUpsertResponse> {
+  return requestJson<ArbSentinelUpsertResponse>("/triage/sentinels", {
+    method: "POST",
+    body: payload
+  });
+}
+
+export function deleteTriageSentinel(symbol: string): Promise<ArbSentinelDeleteResponse> {
+  return requestJson<ArbSentinelDeleteResponse>(`/triage/sentinels/${encodeURIComponent(symbol)}`, {
+    method: "DELETE"
   });
 }
 

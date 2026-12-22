@@ -616,6 +616,80 @@
   background: rgba(16, 185, 129, 0.10) !important;
 }
 
+.triage-sentinel-topbar-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.5;
+  color: #dc2626;
+  background: rgba(239, 68, 68, 0.10);
+  border: 1px solid rgba(239, 68, 68, 0.42);
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.triage-sentinel-topbar-badge:hover {
+  background: rgba(239, 68, 68, 0.18);
+  border-color: #ef4444;
+}
+
+.taoli-theme-dark .triage-sentinel-topbar-badge {
+  color: #f87171;
+  background: rgba(248, 113, 113, 0.14);
+  border-color: rgba(248, 113, 113, 0.45);
+}
+
+.triage-sentinel-btn-active {
+  color: #dc2626 !important;
+  border-color: rgba(239, 68, 68, 0.48) !important;
+  background: rgba(239, 68, 68, 0.10) !important;
+}
+
+.taoli-theme-dark .triage-sentinel-btn-active {
+  color: #f87171 !important;
+  border-color: rgba(248, 113, 113, 0.48) !important;
+  background: rgba(248, 113, 113, 0.14) !important;
+}
+
+.triage-sentinel-card > .ant-card-body {
+  padding: 10px 12px;
+}
+
+.triage-sentinel-meta {
+  display: grid;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.triage-sentinel-alerts {
+  display: grid;
+  gap: 3px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--triage-border, #e2e8f0);
+}
+
+.triage-sentinel-alert-row {
+  font-size: 11px;
+  line-height: 1.4;
+  word-break: break-word;
+}
+
+.triage-sentinel-adv-wrap {
+  padding-top: 4px;
+  border-top: 1px solid var(--triage-border, #e2e8f0);
+}
+
+.triage-sentinel-adv-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 10px;
+  margin-top: 8px;
+}
+
 .triage-comp-change-alert {
   padding: 6px 10px;
   border-radius: 6px;

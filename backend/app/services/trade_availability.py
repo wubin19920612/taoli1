@@ -1358,6 +1358,8 @@ class TradeAvailabilityService:
 
     async def _get_binance_transfer_map(
         self,
+        *,
+        cache_seconds: float = 60.0,
     ) -> dict[str, tuple[tuple[SpotTransferNetworkStatus, ...], bool | None, bool | None, bool | None]]:
         """拉取并仅缓存精简后的 Binance 现货充提索引，立即释放数 MB 原始 JSON 保护 1.9G 内存。"""
         async def _load() -> dict[
@@ -1417,7 +1419,7 @@ class TradeAvailabilityService:
 
         return await self._cached_single_flight(
             "binance:spot:transfer-assets",
-            cache_seconds=60.0,
+            cache_seconds=cache_seconds,
             loader=_load,
         )
 
@@ -1426,9 +1428,10 @@ class TradeAvailabilityService:
         asset: str,
         *,
         has_spot_market: bool,
+        cache_seconds: float = 60.0,
     ) -> tuple[str, SpotTransferAvailability]:
         asset_up = asset.strip().upper()
-        transfer_map = await self._get_binance_transfer_map()
+        transfer_map = await self._get_binance_transfer_map(cache_seconds=cache_seconds)
         entry = transfer_map.get(asset_up)
         if entry is None:
             status = "no_spot" if not has_spot_market else "ok"
@@ -1476,6 +1479,7 @@ class TradeAvailabilityService:
         asset: str,
         *,
         has_spot_market: bool,
+        cache_seconds: float = 60.0,
     ) -> tuple[str, SpotTransferAvailability]:
         asset_up = asset.strip().upper()
         if not _ASCII_ASSET_RE.fullmatch(asset_up) and not has_spot_market:
@@ -1502,7 +1506,7 @@ class TradeAvailabilityService:
 
         kind, payload = await self._cached_single_flight(
             f"gate:spot:transfer:{asset_up}",
-            cache_seconds=60.0,
+            cache_seconds=cache_seconds,
             loader=_load_gate,
         )
         if kind == "missing" or payload is None:
@@ -1576,6 +1580,7 @@ class TradeAvailabilityService:
         asset: str,
         *,
         has_spot_market: bool,
+        cache_seconds: float = 60.0,
     ) -> tuple[str, SpotTransferAvailability]:
         asset_up = asset.strip().upper()
         if not _ASCII_ASSET_RE.fullmatch(asset_up) and not has_spot_market:
@@ -1589,7 +1594,7 @@ class TradeAvailabilityService:
         encoded = quote(asset_up, safe="")
         payload = await self._cached_single_flight(
             f"bitget:spot:transfer:{asset_up}",
-            cache_seconds=60.0,
+            cache_seconds=cache_seconds,
             loader=lambda: self._fetch_public_json(
                 f"https://api.bitget.com/api/v2/spot/public/coins?coin={encoded}"
             ),
@@ -1634,6 +1639,7 @@ class TradeAvailabilityService:
         asset: str,
         *,
         has_spot_market: bool,
+        cache_seconds: float = 60.0,
     ) -> tuple[str, SpotTransferAvailability]:
         asset_up = asset.strip().upper()
         if not _ASCII_ASSET_RE.fullmatch(asset_up) and not has_spot_market:
@@ -1716,7 +1722,7 @@ class TradeAvailabilityService:
             try:
                 kind, networks, note = await self._cached_single_flight(
                     f"okx:spot:transfer:{ver_key}:{asset_up}",
-                    cache_seconds=60.0,
+                    cache_seconds=cache_seconds,
                     loader=_load_okx,
                 )
             except PermissionError:
@@ -1752,6 +1758,7 @@ class TradeAvailabilityService:
         asset: str,
         *,
         has_spot_market: bool,
+        cache_seconds: float = 60.0,
     ) -> tuple[str, SpotTransferAvailability]:
         asset_up = asset.strip().upper()
         if not _ASCII_ASSET_RE.fullmatch(asset_up) and not has_spot_market:
@@ -1826,7 +1833,7 @@ class TradeAvailabilityService:
             try:
                 kind, networks, note = await self._cached_single_flight(
                     f"bybit:spot:transfer:{ver_key}:{asset_up}",
-                    cache_seconds=60.0,
+                    cache_seconds=cache_seconds,
                     loader=_load_bybit,
                 )
             except PermissionError:
@@ -1939,6 +1946,7 @@ class TradeAvailabilityService:
         exchanges: tuple[str, ...] = TRIAGE_TRANSFER_EXCHANGES,
         reference_market: MarketSnapshot | None = None,
         per_exchange_timeout: float = 1.1,
+        cache_seconds: float = 60.0,
     ) -> dict[str, Any]:
         """并发聚合多所现货逐链充提状态（供一屏研判跨所对照与停充提软提醒使用，单所超时/失败独立降级）。"""
         now = datetime.now(UTC)
@@ -2000,12 +2008,16 @@ class TradeAvailabilityService:
             last_obj: SpotTransferAvailability | None = None
             # P1-4：先统一按 has_spot_market=False 探测全部候选（避免首候选未命中钱包名时因 has_spot=True 提前 break/报错导致次候选沦为死代码）
             for cand in candidates:
-                qstatus, obj = await handler(cand, has_spot_market=False)
+                qstatus, obj = await handler(
+                    cand, has_spot_market=False, cache_seconds=cache_seconds,
+                )
                 last_qstatus, last_obj = qstatus, obj
                 if qstatus != "no_spot":
                     break
             if last_qstatus == "no_spot" and has_spot:
-                last_qstatus, last_obj = await handler(candidates[0], has_spot_market=True)
+                last_qstatus, last_obj = await handler(
+                    candidates[0], has_spot_market=True, cache_seconds=cache_seconds,
+                )
             assert last_obj is not None
             nets = list(last_obj.networks)
             en_dep = sum(1 for n in nets if n.deposit_enabled is True)

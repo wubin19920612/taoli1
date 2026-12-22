@@ -3,14 +3,18 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   TriageApiError,
   confirmWebAstroDraft,
+  deleteTriageSentinel,
   getAstroDraft,
   getTriageDossier,
   listAstroDrafts,
   listTriageMutes,
+  listTriageSentinels,
   listTriageSignals,
   muteTriageRoute,
   previewWebAstroDraft,
   removeTriageMute,
+  upsertTriageSentinel,
+  type ArbSentinelItem,
   type AstroDraftRecord,
   type TriageDossierResponse,
   type TriageSignalsResponse
@@ -40,6 +44,9 @@ vi.mock("../api/triage", async () => {
     ...actual,
     listTriageSignals: vi.fn(),
     listTriageMutes: vi.fn(),
+    listTriageSentinels: vi.fn(),
+    upsertTriageSentinel: vi.fn(),
+    deleteTriageSentinel: vi.fn(),
     getTriageDossier: vi.fn(),
     muteTriageRoute: vi.fn(),
     removeTriageMute: vi.fn(),
@@ -404,6 +411,14 @@ describe("TriagePage & AstroDraftDrawer (Phase 2)", () => {
   beforeEach(() => {
     vi.mocked(listTriageSignals).mockReset().mockResolvedValue(makeSignalsResp());
     vi.mocked(listTriageMutes).mockReset().mockResolvedValue({ items: [], total: 0, permanent_count: 0 });
+    vi.mocked(listTriageSentinels).mockReset().mockResolvedValue({
+      max_symbols: 20,
+      active_count: 0,
+      notifier_ready: true,
+      items: []
+    });
+    vi.mocked(upsertTriageSentinel).mockReset();
+    vi.mocked(deleteTriageSentinel).mockReset();
     vi.mocked(listAstroDrafts).mockReset().mockResolvedValue([]);
     vi.mocked(getTriageDossier).mockReset().mockResolvedValue(makeDossier());
     vi.mocked(muteTriageRoute).mockReset();
@@ -3462,5 +3477,238 @@ describe("TriagePage & AstroDraftDrawer (Phase 2)", () => {
     expect(ratStrip.textContent).toContain("含 bybit 4h→1h");
     expect(ratStrip.textContent).toContain("纯合约倒挂·赌指数回归");
     expect(ratStrip.textContent).toContain("缓冲一般");
+  });
+
+  function makeSentinelItem(symbol: string, overrides: Partial<ArbSentinelItem> = {}): ArbSentinelItem {
+    return {
+      symbol,
+      enabled: true,
+      config: {
+        weight_drop_pct: 5.0,
+        spot_warn_drop_pct: 10.0,
+        spot_crash_drop_pct: 17.0,
+        spot_5m_crash_pct: 10.0,
+        spot_squeeze_pct: 15.0,
+        snipe_max_spread_pct: 4.0,
+        spread_rush_3m_pct: 2.5
+      },
+      persisted_isolated_spots: { gate: 0.25 },
+      baseline_epoch: 0,
+      created_at: new Date(NOW_MS).toISOString(),
+      updated_at: new Date(NOW_MS).toISOString(),
+      runtime: {
+        initialized: true,
+        pending_startup_alert: false,
+        last_tick_at: new Date(NOW_MS).toISOString(),
+        perp_count: 6,
+        perp_median_price: 0.16,
+        perps: [],
+        isolated_spots: [
+          {
+            exchange: "gate",
+            price: 0.24,
+            baseline: 0.25,
+            from_base_pct: -4.0,
+            dev_from_perp_pct: 50.0
+          }
+        ],
+        top_regression_pairs: [
+          {
+            long_exchange: "hyperliquid",
+            short_exchange: "gate",
+            open_spread_pct: 26.4,
+            net_fr_per_h_pct: -0.4
+          }
+        ],
+        snipe_pair: null,
+        constituents: { binance: { gate: 40, okx: 60 } },
+        dw_status: {
+          binance: {
+            query_status: "ok",
+            deposit_state: "disabled",
+            withdraw_state: "disabled",
+            has_spot_market: true,
+            enabled_deposit_chains: 0,
+            enabled_withdraw_chains: 0,
+            total_chains: 1
+          },
+          gate: {
+            query_status: "ok",
+            deposit_state: "disabled",
+            withdraw_state: "disabled",
+            has_spot_market: true,
+            enabled_deposit_chains: 0,
+            enabled_withdraw_chains: 0,
+            total_chains: 1
+          }
+        },
+        recent_alerts: [
+          {
+            code: "STARTUP",
+            level: "normal",
+            title: `✅ [${symbol}] 跨所变盘哨兵已上线`,
+            sent_at: new Date(NOW_MS).toISOString(),
+            delivered: true
+          }
+        ]
+      },
+      ...overrides
+    };
+  }
+
+  it("supports one-click Arb Sentinel toggle in Block 3, 1000PEPE alignment, console Drawer, draft isolation and auto-refresh pause", async () => {
+    const solItem = makeSentinelItem("SOL");
+    vi.mocked(upsertTriageSentinel).mockResolvedValueOnce({
+      ok: true,
+      item: solItem,
+      max_symbols: 20,
+      active_count: 1,
+      notifier_ready: true,
+      items: [solItem]
+    });
+
+    render(<TriagePage />);
+    const toggleBtn = await screen.findByTestId("arb-sentinel-toggle-btn");
+    expect(toggleBtn.textContent).toContain("开启变盘哨兵");
+    expect(screen.queryByTestId("topbar-sentinel-badge")).toBeNull();
+
+    // 开启详情 10s 自动刷新
+    fireEvent.click(screen.getByLabelText("详情自动刷新10s"));
+
+    // 1) 一键开启 SOL 变盘哨兵
+    fireEvent.click(toggleBtn);
+    await waitFor(() => {
+      expect(upsertTriageSentinel).toHaveBeenCalledWith({ symbol: "SOL", enabled: true });
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("arb-sentinel-toggle-btn").textContent).toContain("变盘哨兵中 (6路)");
+    });
+    const topBadge = screen.getByTestId("topbar-sentinel-badge");
+    expect(topBadge.textContent).toContain("哨兵中: SOL");
+
+    // 2) 点击顶栏徽章直开「变盘哨兵控制台」Drawer，同时暂停 10s 自动刷新
+    vi.mocked(listTriageSentinels).mockResolvedValue({
+      max_symbols: 20,
+      active_count: 1,
+      notifier_ready: true,
+      items: [solItem]
+    });
+    fireEvent.click(topBadge);
+    expect(await screen.findByText(/自动刷新 10s（暂停）/)).toBeTruthy();
+    const card = await screen.findByTestId("sentinel-card-SOL");
+    expect(card.textContent).toContain("Gate 0.2400");
+    expect(card.textContent).toContain("多HL/空Gate +26.40%");
+    expect(card.textContent).toContain("BN 充停/提停");
+
+    // 3) 默认折叠的高级阈值展开后编辑草稿，在背景轮询刷新 items 后绝不被覆写
+    expect(screen.queryByTestId("sentinel-adv-panel-SOL")).toBeNull();
+    fireEvent.click(screen.getByTestId("sentinel-adv-toggle-SOL"));
+    const advPanel = await screen.findByTestId("sentinel-adv-panel-SOL");
+    const weightInput = within(advPanel).getByLabelText("SOL 指数权重变动阈值") as HTMLInputElement;
+    fireEvent.change(weightInput, { target: { value: "8" } });
+    expect(Number(weightInput.value)).toBe(8);
+
+    // 点击 Drawer 刷新（模拟轮询更新只读运行态）：草稿值仍保持 8 不被覆盖
+    vi.mocked(listTriageSentinels).mockResolvedValueOnce({
+      max_symbols: 20,
+      active_count: 1,
+      notifier_ready: true,
+      items: [makeSentinelItem("SOL", { runtime: { ...solItem.runtime, perp_count: 5 } })]
+    });
+    fireEvent.click(screen.getByTestId("sentinel-drawer-refresh-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("sentinel-card-SOL").textContent).toContain("运行中 (5所)");
+    });
+    expect(Number(weightInput.value)).toBe(8);
+
+    // 保存高级阈值后应携带修改后的 weight_drop_pct=8 提交
+    vi.mocked(upsertTriageSentinel).mockResolvedValueOnce({
+      ok: true,
+      item: { ...solItem, config: { ...solItem.config, weight_drop_pct: 8 } },
+      max_symbols: 20,
+      active_count: 1,
+      notifier_ready: true,
+      items: [{ ...solItem, config: { ...solItem.config, weight_drop_pct: 8 } }]
+    });
+    fireEvent.click(screen.getByTestId("sentinel-save-adv-SOL"));
+    await waitFor(() => {
+      expect(upsertTriageSentinel).toHaveBeenCalledWith(
+        expect.objectContaining({ symbol: "SOL", enabled: true, weight_drop_pct: 8 })
+      );
+    });
+
+    // 4) 重置基线与关闭操作
+    vi.mocked(upsertTriageSentinel).mockResolvedValueOnce({
+      ok: true,
+      item: { ...solItem, baseline_epoch: 1 },
+      max_symbols: 20,
+      active_count: 1,
+      notifier_ready: true,
+      items: [{ ...solItem, baseline_epoch: 1 }]
+    });
+    fireEvent.click(screen.getByTestId("sentinel-reset-SOL"));
+    await waitFor(() => {
+      expect(upsertTriageSentinel).toHaveBeenCalledWith({
+        symbol: "SOL",
+        enabled: true,
+        reset_baseline: true
+      });
+    });
+
+    vi.mocked(deleteTriageSentinel).mockResolvedValueOnce({
+      ok: true,
+      removed: true,
+      symbol: "SOL",
+      max_symbols: 20,
+      active_count: 0,
+      notifier_ready: true,
+      items: []
+    });
+    fireEvent.click(screen.getByTestId("sentinel-delete-SOL"));
+    await waitFor(() => {
+      expect(deleteTriageSentinel).toHaveBeenCalledWith("SOL");
+    });
+    await waitFor(() => {
+      expect(screen.queryByTestId("sentinel-card-SOL")).toBeNull();
+    });
+  });
+
+  it("matches 1000PEPEUSDT dossier with PEPE sentinel without colliding KAVA with AVA", async () => {
+    const pepeItem = makeSentinelItem("PEPE");
+    const avaItem = makeSentinelItem("AVA");
+    vi.mocked(listTriageSentinels).mockResolvedValue({
+      max_symbols: 20,
+      active_count: 2,
+      notifier_ready: true,
+      items: [pepeItem, avaItem]
+    });
+    vi.mocked(getTriageDossier).mockResolvedValue(
+      makeDossier({
+        route: {
+          ...makeDossier().route,
+          symbol: "1000PEPEUSDT"
+        }
+      })
+    );
+
+    const { unmount } = render(<TriagePage />);
+    await waitFor(() => {
+      expect(screen.getByTestId("arb-sentinel-toggle-btn").textContent).toContain("变盘哨兵中 (6路)");
+    });
+    unmount();
+
+    // KAVAUSDT 绝不误命中 AVA 哨兵
+    vi.mocked(getTriageDossier).mockResolvedValue(
+      makeDossier({
+        route: {
+          ...makeDossier().route,
+          symbol: "KAVAUSDT"
+        }
+      })
+    );
+    render(<TriagePage />);
+    await waitFor(() => {
+      expect(screen.getByTestId("arb-sentinel-toggle-btn").textContent).toContain("开启变盘哨兵");
+    });
   });
 });

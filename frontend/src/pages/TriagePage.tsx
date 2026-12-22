@@ -1,4 +1,5 @@
 import {
+  AlertOutlined,
   AudioMutedOutlined,
   CaretDownOutlined,
   CaretRightOutlined,
@@ -48,13 +49,18 @@ import {
   listIndexComponentWatchlist
 } from "../api/client";
 import {
+  deleteTriageSentinel,
   getAstroDraft,
   getTriageDossier,
   listAstroDrafts,
   listTriageMutes,
+  listTriageSentinels,
   listTriageSignals,
   muteTriageRoute,
   removeTriageMute,
+  upsertTriageSentinel,
+  type ArbSentinelItem,
+  type ArbSentinelUpsertRequest,
   type AstroDraftConfirmResponse,
   type AstroDraftRecord,
   type AstroExistingCardBrief,
@@ -86,6 +92,7 @@ import { AstroCardEditModal } from "../components/astro/AstroCardEditModal";
 import { cardConflictBucket } from "../components/astro/AstroCardFormatters";
 import { AstroCardsTable } from "../components/astro/AstroCardsTable";
 import { AstroDraftDrawer } from "../components/triage/AstroDraftDrawer";
+import { ArbSentinelDrawer } from "../components/triage/ArbSentinelDrawer";
 import { TriageEquilibriumCard } from "../components/triage/TriageEquilibriumCard";
 import { TriageSpreadChart } from "../components/triage/TriageSpreadChart";
 import { marketTypeText } from "../constants/marketLabels";
@@ -223,9 +230,42 @@ function normalizeMuteSymbolClient(raw: string): string {
   return raw.trim().toUpperCase().replace(/[-_/]/g, "");
 }
 
+const SENTINEL_EXPLICIT_K_ALIAS_MAP: Record<string, string> = {
+  KPEPE: "PEPE",
+  KBONK: "BONK",
+  KSHIB: "SHIB",
+  KFLOKI: "FLOKI",
+  KLUNC: "LUNC",
+  KNEIRO: "NEIRO",
+  KDOGS: "DOGS"
+};
+
 function stripMultiplierBase(usdtSym: string): string {
   const base = usdtSym.endsWith("USDT") ? usdtSym.slice(0, -4) : usdtSym;
-  return base.replace(/^(1000000|100000|10000|1000|100|10|1M|K)(?=[A-Z])/, "");
+  if (base in SENTINEL_EXPLICIT_K_ALIAS_MAP) {
+    return SENTINEL_EXPLICIT_K_ALIAS_MAP[base];
+  }
+  return base.replace(/^(1000000|100000|10000|1000|100|10|1M)(?=[A-Z]{2,})/, "");
+}
+
+function normalizeSentinelBaseSymbol(raw: string): string {
+  const tail = raw.trim().toUpperCase().split(":").pop() ?? "";
+  const compact = tail
+    .replace(/[_/]/g, "-")
+    .replace(/-USDT-SWAP$/, "")
+    .replace(/-USDC-SWAP$/, "")
+    .replace(/-SWAP$/, "")
+    .replace(/-USDT$/, "")
+    .replace(/-USDC$/, "")
+    .replace(/-/g, "");
+  if (!compact) return "";
+  const noQuote =
+    compact.endsWith("USDT") && compact.length > 4
+      ? compact.slice(0, -4)
+      : compact.endsWith("USDC") && compact.length > 4
+        ? compact.slice(0, -4)
+        : compact;
+  return stripMultiplierBase(noQuote);
 }
 
 function isSameUnderlyingWatchSymbol(primaryUsdtSym: string, candidateUsdtSym: string): boolean {
@@ -552,6 +592,16 @@ export function TriagePage() {
   const [indexCompOpen, setIndexCompOpen] = useState(false);
   const [transferDetailsOpen, setTransferDetailsOpen] = useState(false);
 
+  // 跨所变盘哨兵（Arb Sentinel）状态与控制台 Drawer
+  const [sentinels, setSentinels] = useState<ArbSentinelItem[]>([]);
+  const [sentinelMaxSymbols, setSentinelMaxSymbols] = useState(20);
+  const [sentinelNotifierReady, setSentinelNotifierReady] = useState(true);
+  const [sentinelDrawerOpen, setSentinelDrawerOpen] = useState(false);
+  const [sentinelBusySymbol, setSentinelBusySymbol] = useState<string | null>(null);
+  const sentinelBusyRef = useRef(false);
+  const sentinelSeqRef = useRef(0);
+  const sentinelAbortRef = useRef<AbortController | null>(null);
+
   const signalsSeqRef = useRef(0);
   const signalsAbortRef = useRef<AbortController | null>(null);
   const signalsInFlightSinceRef = useRef(0);
@@ -722,6 +772,120 @@ export function TriagePage() {
     };
   }, []);
 
+  const loadSentinels = useCallback(async () => {
+    const seq = ++sentinelSeqRef.current;
+    sentinelAbortRef.current?.abort();
+    const controller = new AbortController();
+    sentinelAbortRef.current = controller;
+    try {
+      const resp = await listTriageSentinels(controller.signal);
+      if (seq !== sentinelSeqRef.current) return;
+      if (Array.isArray(resp.items)) {
+        setSentinels(resp.items);
+      }
+      if (typeof resp.max_symbols === "number" && resp.max_symbols > 0) {
+        setSentinelMaxSymbols(resp.max_symbols);
+      }
+      setSentinelNotifierReady(Boolean(resp.notifier_ready));
+    } catch {
+      // 哨兵状态刷新失败不阻断研判主界面
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadSentinels();
+    return () => {
+      sentinelAbortRef.current?.abort();
+    };
+  }, [loadSentinels]);
+
+  // 控制台 Drawer 打开期间按 8s 自适应刷新只读运行态（不影响 Drawer 内未保存表单草稿）
+  useEffect(() => {
+    if (!sentinelDrawerOpen) return;
+    void loadSentinels();
+    const stop = startAdaptivePoll(
+      () => {
+        void loadSentinels();
+      },
+      { activeMs: 8_000, blurredMs: 25_000, refreshOnVisible: true }
+    );
+    return () => {
+      stop();
+    };
+  }, [sentinelDrawerOpen, loadSentinels]);
+
+  const currentSentinelSymbol = useMemo(
+    () => (dossier?.route.symbol ? normalizeSentinelBaseSymbol(dossier.route.symbol) : ""),
+    [dossier?.route.symbol]
+  );
+
+  const activeSentinels = useMemo(
+    () => sentinels.filter((item) => item.enabled),
+    [sentinels]
+  );
+
+  const activeCurrentSentinel = useMemo(() => {
+    if (!currentSentinelSymbol) return null;
+    return (
+      activeSentinels.find(
+        (item) => normalizeSentinelBaseSymbol(item.symbol) === currentSentinelSymbol
+      ) ?? null
+    );
+  }, [activeSentinels, currentSentinelSymbol]);
+
+  const handleUpsertSentinel = useCallback(async (payload: ArbSentinelUpsertRequest): Promise<boolean> => {
+    if (sentinelBusyRef.current) return false;
+    sentinelBusyRef.current = true;
+    const normSym = normalizeSentinelBaseSymbol(payload.symbol) || "__quick__";
+    setSentinelBusySymbol(normSym);
+    try {
+      const resp = await upsertTriageSentinel(payload);
+      if (Array.isArray(resp.items)) {
+        setSentinels(resp.items);
+      }
+      if (typeof resp.max_symbols === "number" && resp.max_symbols > 0) {
+        setSentinelMaxSymbols(resp.max_symbols);
+      }
+      setSentinelNotifierReady(Boolean(resp.notifier_ready));
+      if (payload.reset_baseline) {
+        message.success(`已重置 ${resp.item.symbol} 变盘哨兵孤岛基线，正在重新建线`);
+      } else if (payload.enabled === false) {
+        message.success(`已暂停 ${resp.item.symbol} 变盘哨兵`);
+      } else {
+        message.success(`已开启 ${resp.item.symbol} 跨所变盘哨兵（6 路监控），上线确认卡将推送至 PingDeck`);
+      }
+      return true;
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : String(err));
+      return false;
+    } finally {
+      sentinelBusyRef.current = false;
+      setSentinelBusySymbol(null);
+    }
+  }, []);
+
+  const handleDeleteSentinel = useCallback(async (symbol: string): Promise<boolean> => {
+    if (sentinelBusyRef.current) return false;
+    sentinelBusyRef.current = true;
+    const normSym = normalizeSentinelBaseSymbol(symbol) || symbol;
+    setSentinelBusySymbol(normSym);
+    try {
+      const resp = await deleteTriageSentinel(normSym);
+      if (Array.isArray(resp.items)) {
+        setSentinels(resp.items);
+      }
+      setSentinelNotifierReady(Boolean(resp.notifier_ready));
+      message.success(`已关闭 ${resp.symbol} 跨所变盘哨兵`);
+      return true;
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : String(err));
+      return false;
+    } finally {
+      sentinelBusyRef.current = false;
+      setSentinelBusySymbol(null);
+    }
+  }, []);
+
   const currentWatchSymbol = useMemo(
     () => (dossier?.route.symbol ? normalizeIndexWatchSymbol(dossier.route.symbol) : ""),
     [dossier?.route.symbol]
@@ -853,9 +1017,9 @@ export function TriagePage() {
     };
   }, [activeQuery, hours, loadDossier]);
 
-  // 可选详情页 10s 自动刷新（默认关闭；页面隐藏零唤醒、失焦降频 30s；建卡/黑名单抽屉或原地改卡弹窗打开时自动暂停）
+  // 可选详情页 10s 自动刷新（默认关闭；页面隐藏零唤醒、失焦降频 30s；建卡/黑名单/哨兵抽屉或原地改卡弹窗打开时自动暂停）
   useEffect(() => {
-    if (!dossierAutoRefresh || !activeQuery || drawerOpen || mutesDrawerOpen || inlineCardModalActive) return;
+    if (!dossierAutoRefresh || !activeQuery || drawerOpen || mutesDrawerOpen || sentinelDrawerOpen || inlineCardModalActive) return;
     const stop = startAdaptivePoll(
       () => {
         if (dossierInFlightRef.current) return;
@@ -868,7 +1032,7 @@ export function TriagePage() {
     return () => {
       stop();
     };
-  }, [dossierAutoRefresh, activeQuery, drawerOpen, mutesDrawerOpen, inlineCardModalActive, hours, loadDossier]);
+  }, [dossierAutoRefresh, activeQuery, drawerOpen, mutesDrawerOpen, sentinelDrawerOpen, inlineCardModalActive, hours, loadDossier]);
 
   // P1-4：切换反手或同币多所路线时构造纯路由查询，显式清空 signal_id / draft_id / selectedDraft 防止被旧信号劫持
   const selectPureRoute = useCallback((target: TriageEquilibriumReverseTarget) => {
@@ -1773,8 +1937,30 @@ export function TriagePage() {
           </Typography.Title>
           {renderEventIntelHealthTag(intelHealth)}
           <Tag color="blue">执行端：Astro 安全暂停卡（不自动开仓）</Tag>
+          {activeSentinels.length > 0 ? (
+            <button
+              type="button"
+              className="triage-sentinel-topbar-badge"
+              data-testid="topbar-sentinel-badge"
+              onClick={() => setSentinelDrawerOpen(true)}
+            >
+              🚨 哨兵中:{" "}
+              {activeSentinels
+                .slice(0, 3)
+                .map((s) => s.symbol)
+                .join(" / ")}
+              {activeSentinels.length > 3 ? ` +${activeSentinels.length - 3}` : ""}
+            </button>
+          ) : null}
         </div>
         <div className="triage-topbar-right">
+          <Button
+            icon={<AlertOutlined />}
+            data-testid="topbar-sentinel-btn"
+            onClick={() => setSentinelDrawerOpen(true)}
+          >
+            变盘哨兵{activeSentinels.length > 0 ? ` (${activeSentinels.length})` : ""}
+          </Button>
           <Button
             icon={<StopOutlined />}
             onClick={() => setMutesDrawerOpen(true)}
@@ -1799,7 +1985,7 @@ export function TriagePage() {
                     onChange={setDossierAutoRefresh}
                   />
                   <Typography.Text style={{ fontSize: 12 }}>
-                    自动刷新 10s{dossierAutoRefresh && (drawerOpen || mutesDrawerOpen) ? "（暂停）" : ""}
+                    自动刷新 10s{dossierAutoRefresh && (drawerOpen || mutesDrawerOpen || sentinelDrawerOpen) ? "（暂停）" : ""}
                   </Typography.Text>
                 </Space>
               </Tooltip>
@@ -2354,35 +2540,68 @@ export function TriagePage() {
                     </Space>
                   }
                   extra={
-                    currentWatchSymbol ? (
-                      <Tooltip
-                        title={
-                          manualIndexWatchItem
-                            ? "已加入手动订阅（覆盖 Binance / OKX / Bybit / Bitget / Gate 5 所），点击取消"
-                            : autoIndexWatchActive
-                              ? "当前已由浮窗/持仓/运行卡片自动联动监控；点击可固定加入手动订阅列表"
-                              : "订阅后将监控 Binance / OKX / Bybit / Bitget / Gate 5 所现货指数成分权重变动并实时推送"
-                        }
-                      >
-                        <Button
-                          size="small"
-                          data-testid="index-sub-btn"
-                          loading={indexSubBusy}
-                          type={manualIndexWatchItem || autoIndexWatchActive ? "default" : "primary"}
-                          ghost={!manualIndexWatchItem && !autoIndexWatchActive}
-                          icon={manualIndexWatchItem || autoIndexWatchActive ? <CheckOutlined /> : <PlusOutlined />}
-                          className={
-                            manualIndexWatchItem || autoIndexWatchActive ? "triage-index-sub-active" : undefined
-                          }
-                          onClick={() => void handleToggleIndexSubscription()}
-                        >
-                          {manualIndexWatchItem
-                            ? "已订阅指数成分 (5所)"
-                            : autoIndexWatchActive
-                              ? "自动监控指数成分 (5所)"
-                              : "订阅指数成分变动 (5所)"}
-                        </Button>
-                      </Tooltip>
+                    currentWatchSymbol || currentSentinelSymbol ? (
+                      <Space size={6} wrap>
+                        {currentSentinelSymbol ? (
+                          <Tooltip
+                            title={
+                              activeCurrentSentinel
+                                ? "该标的 6 路跨所变盘哨兵运行中，点击打开控制台查看实时状态、重置基线或关闭"
+                                : "一键开启 6 路跨所变盘哨兵（指数改表 / 溢价骤缩 / 充提恢复 / 孤岛现货崩盘 / 周期突变 / 整点吃息），P0 直推 PingDeck 强响铃"
+                            }
+                          >
+                            <Button
+                              size="small"
+                              data-testid="arb-sentinel-toggle-btn"
+                              loading={sentinelBusySymbol === currentSentinelSymbol}
+                              type={activeCurrentSentinel ? "default" : "primary"}
+                              danger={!activeCurrentSentinel}
+                              ghost={!activeCurrentSentinel}
+                              icon={<AlertOutlined />}
+                              className={activeCurrentSentinel ? "triage-sentinel-btn-active" : undefined}
+                              onClick={() => {
+                                if (activeCurrentSentinel) {
+                                  setSentinelDrawerOpen(true);
+                                } else {
+                                  void handleUpsertSentinel({ symbol: currentSentinelSymbol, enabled: true });
+                                }
+                              }}
+                            >
+                              {activeCurrentSentinel ? "变盘哨兵中 (6路)" : "开启变盘哨兵"}
+                            </Button>
+                          </Tooltip>
+                        ) : null}
+                        {currentWatchSymbol ? (
+                          <Tooltip
+                            title={
+                              manualIndexWatchItem
+                                ? "已加入手动订阅（覆盖 Binance / OKX / Bybit / Bitget / Gate 5 所），点击取消"
+                                : autoIndexWatchActive
+                                  ? "当前已由浮窗/持仓/运行卡片自动联动监控；点击可固定加入手动订阅列表"
+                                  : "订阅后将监控 Binance / OKX / Bybit / Bitget / Gate 5 所现货指数成分权重变动并实时推送"
+                            }
+                          >
+                            <Button
+                              size="small"
+                              data-testid="index-sub-btn"
+                              loading={indexSubBusy}
+                              type={manualIndexWatchItem || autoIndexWatchActive ? "default" : "primary"}
+                              ghost={!manualIndexWatchItem && !autoIndexWatchActive}
+                              icon={manualIndexWatchItem || autoIndexWatchActive ? <CheckOutlined /> : <PlusOutlined />}
+                              className={
+                                manualIndexWatchItem || autoIndexWatchActive ? "triage-index-sub-active" : undefined
+                              }
+                              onClick={() => void handleToggleIndexSubscription()}
+                            >
+                              {manualIndexWatchItem
+                                ? "已订阅指数成分 (5所)"
+                                : autoIndexWatchActive
+                                  ? "自动监控指数成分 (5所)"
+                                  : "订阅指数成分变动 (5所)"}
+                            </Button>
+                          </Tooltip>
+                        ) : null}
+                      </Space>
                     ) : null
                   }
                 >
@@ -3084,6 +3303,19 @@ export function TriagePage() {
           )}
         </Space>
       </Drawer>
+
+      <ArbSentinelDrawer
+        open={sentinelDrawerOpen}
+        items={sentinels}
+        maxSymbols={sentinelMaxSymbols}
+        notifierReady={sentinelNotifierReady}
+        currentSymbol={currentSentinelSymbol}
+        busySymbol={sentinelBusySymbol}
+        onClose={() => setSentinelDrawerOpen(false)}
+        onUpsert={handleUpsertSentinel}
+        onDelete={handleDeleteSentinel}
+        onRefresh={() => void loadSentinels()}
+      />
 
       <AstroCardDetailDrawer
         open={inlineDetailCard !== null}

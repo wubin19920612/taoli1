@@ -118,6 +118,7 @@ from app.services.announcements import (
     run_announcement_enrichment_loop,
     run_announcement_loop,
 )
+from app.services.arb_sentinel import ArbSentinelService, SENTINEL_TASK_NAME
 from app.services.astro_alerts import AstroAlertService
 from app.services.astro_client import AstroClientError, AstroSdkClient, AstroSdkConfig
 from app.services.astro_drafts import AstroDraftStore
@@ -2089,6 +2090,19 @@ def create_app(
                 ),
                 name="announcement-enrichment-loop",
             )
+        app.state.arb_sentinel_service = ArbSentinelService(
+            store=store,
+            settings_repo=app.state.settings_repo,
+            index_component_provider=getattr(app.state, "index_component_provider", None),
+            trade_availability_service=getattr(app.state, "trade_availability_service", None),
+            feishu_notifier=getattr(app.state, "feishu_notifier", None),
+        )
+        if start_background_workers:
+            _start_background_task(
+                supervisor,
+                lambda: app.state.arb_sentinel_service.run_loop(stop_event),
+                name=SENTINEL_TASK_NAME,
+            )
         if start_background_workers and app_settings.memory_probe_enabled:
             from app.runtime.memory_probe import MemoryProbe
 
@@ -2267,6 +2281,7 @@ def create_app(
         app.state.astro_client, app_settings, hl_gc_catalog=app.state.astro_hl_gc_catalog,
     )
     app.state.astro_preadd_service = None
+    app.state.arb_sentinel_service = None
     app.state.astro_card_live_bbo = AstroCardLiveBboService()
     app.state.web_astro_card_service = None
     app.state.service_controller = DockerServiceController(

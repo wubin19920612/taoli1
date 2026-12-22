@@ -98,7 +98,16 @@ class FeishuNotifier:
         self._record_tasks.add(task)
         task.add_done_callback(self._record_tasks.discard)
 
-    async def _record(self, text: str, *, kind, symbol, level):
+    async def _record(
+        self,
+        text: str,
+        *,
+        kind,
+        symbol,
+        level,
+        record_timeout: float = 1.0,
+    ) -> bool:
+        recorded = False
         try:
             secrets = (
                 self.config.webhook_url,
@@ -136,13 +145,14 @@ class FeishuNotifier:
                     await asyncio.wait_for(self.event_repo.record(
                         kind=kind, title=title, body=body, level=level,
                         symbol=_event_text(symbol, secrets) if symbol else None,
-                    ), timeout=1)
+                    ), timeout=record_timeout)
+                    recorded = True
                 except Exception:
                     logger.warning("Failed to record mobile alert event")
                     if kind != "eqn_news":
-                        return
+                        return False
             elif kind != "eqn_news":
-                return
+                return False
             push = getattr(self, "mobile_push", None)
             if push is not None:
                 if kind == "big_spread":
@@ -151,6 +161,7 @@ class FeishuNotifier:
                     push.queue_feishu(kind, title, body, urgent=level == "urgent")
         except Exception:  # noqa: BLE001 - journal failures must never affect delivery.
             logger.warning("Failed to record mobile alert event")
+        return recorded
 
     @property
     def can_send_text(self) -> bool:
@@ -236,6 +247,55 @@ class FeishuNotifier:
         self._checked_webhook_payload(response, "send text")
         if record_mobile:
             self._schedule_record(text, kind=kind, symbol=symbol, level=level)
+
+    async def send_text_confirmed(
+        self,
+        text: str,
+        *,
+        record_mobile: bool = True,
+        kind: str | None = None,
+        symbol: str | None = None,
+        level: str = "normal",
+        record_timeout: float = 3.0,
+    ) -> bool:
+        """确认式文本投递：journal_only 下 await 写库并返回是否写入成功，防止 P0 丢包与误提交冷却。"""
+        if not self.can_send_text:
+            return False
+        if self.config.journal_only:
+            if not record_mobile:
+                return False
+            return await self._record(
+                text,
+                kind=kind,
+                symbol=symbol,
+                level=level,
+                record_timeout=record_timeout,
+            )
+        payload: dict = {
+            "msg_type": "text",
+            "content": {
+                "text": text,
+            },
+        }
+        if self.config.secret:
+            timestamp = str(int(time.time()))
+            payload["timestamp"] = timestamp
+            payload["sign"] = self._sign(timestamp)
+        try:
+            response = await self._post(self.config.webhook_url, "webhook send text", json=payload)
+            self._checked_webhook_payload(response, "send text")
+        except Exception:  # noqa: BLE001 - 调用方依赖布尔返回值决定是否重试
+            logger.warning("Feishu webhook send_text_confirmed failed", exc_info=True)
+            return False
+        if record_mobile:
+            await self._record(
+                text,
+                kind=kind,
+                symbol=symbol,
+                level=level,
+                record_timeout=record_timeout,
+            )
+        return True
 
     async def send_phone_urgent_text(self, text: str) -> None:
         user_ids = self.config.phone_user_ids or []

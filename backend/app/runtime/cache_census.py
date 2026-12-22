@@ -289,7 +289,9 @@ SERVICE_PATHS = (
     "hyperliquid_trade_status_service._cache",
     "pair_spread_shared_cache._metadata",
     "pair_spread_shared_cache._klines",
-
+    "arb_sentinel_service._states",
+    "arb_sentinel_service._watch_cache",
+    "arb_sentinel_service._unsupported_comp_until",
 )
 
 _QUERY_ATTRIBUTES = (

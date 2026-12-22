@@ -43,6 +43,14 @@ from app.models.mobile import EqnNewsSettings
 from app.models.opportunity import Opportunity, OpportunityType
 from app.services.shadow_ledger import STRATEGY_VERSION
 from app.models.astro_preadd import AstroPreaddSettings
+from app.models.arb_sentinel import (
+    ARB_SENTINEL_SETTINGS_KEY,
+    ArbSentinelUpsertRequest,
+    ArbSentinelWatchItem,
+    ArbSentinelWatchStore,
+    MAX_ARB_SENTINEL_SYMBOLS,
+    normalize_sentinel_symbol,
+)
 from app.models.funding_arbitrage import FundingArbitrageSettings
 from app.models.phone_alert import PhonePriceAlertEvent, PhonePriceAlertRule
 from app.models.settings import (
@@ -1605,6 +1613,9 @@ class SettingsRepository:
         if not hasattr(db, "_risk_settings_lock"):
             db._risk_settings_lock = asyncio.Lock()
         self._risk_settings_lock = db._risk_settings_lock
+        if not hasattr(db, "_arb_sentinel_lock"):
+            db._arb_sentinel_lock = asyncio.Lock()
+        self._arb_sentinel_lock = db._arb_sentinel_lock
         self._cached_risk_raw_payload: str | None = None
         self._cached_risk_settings: RiskSettings | None = None
         self._cached_alert_template_raw_payload: str | None = None
@@ -2051,6 +2062,150 @@ class SettingsRepository:
         )
         await self.db.commit()
         return settings
+
+    async def _get_arb_sentinel_store_unlocked(self) -> ArbSentinelWatchStore:
+        cursor = await self.db.execute(
+            "SELECT payload FROM app_settings WHERE key = ?",
+            (ARB_SENTINEL_SETTINGS_KEY,),
+        )
+        row = await cursor.fetchone()
+        if row is None:
+            return ArbSentinelWatchStore()
+        try:
+            return ArbSentinelWatchStore.model_validate(json.loads(row["payload"]))
+        except Exception:  # noqa: BLE001 - 损坏配置兜底为空集防阻塞主服务启动
+            logger.warning("Failed to parse %s payload; falling back to empty store", ARB_SENTINEL_SETTINGS_KEY)
+            return ArbSentinelWatchStore()
+
+    async def _save_arb_sentinel_store_unlocked(self, store: ArbSentinelWatchStore) -> ArbSentinelWatchStore:
+        raw_payload = store.model_dump_json()
+        async with isolated_write_transaction(self.db):
+            await self.db.execute(
+                """
+                INSERT INTO app_settings (key, payload)
+                VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET payload = excluded.payload
+                """,
+                (ARB_SENTINEL_SETTINGS_KEY, raw_payload),
+            )
+        return store
+
+    async def get_arb_sentinel_store(self) -> ArbSentinelWatchStore:
+        """读取跨所变盘哨兵全部持久化配置（零迁移复用 app_settings）。"""
+        async with self._arb_sentinel_lock:
+            return (await self._get_arb_sentinel_store_unlocked()).model_copy(deep=True)
+
+    async def upsert_arb_sentinel_watch(
+        self,
+        item: ArbSentinelWatchItem | ArbSentinelUpsertRequest,
+        *,
+        reset_baseline: bool = False,
+    ) -> tuple[ArbSentinelWatchStore, ArbSentinelWatchItem, ArbSentinelWatchItem | None]:
+        """持连接级锁原子合并配置、强制 20 币上限并落库，返回 (全量Store, 新条目, 旧条目)。"""
+        now = datetime.now(UTC)
+        sym = normalize_sentinel_symbol(item.symbol)
+        async with self._arb_sentinel_lock:
+            store = await self._get_arb_sentinel_store_unlocked()
+            prev = store.items.get(sym)
+            if prev is None and len(store.items) >= MAX_ARB_SENTINEL_SYMBOLS:
+                raise ValueError(f"变盘哨兵最多同时监控 {MAX_ARB_SENTINEL_SYMBOLS} 个标的")
+
+            if isinstance(item, ArbSentinelUpsertRequest):
+                cfg = item.build_config(prev.config if prev is not None else None)
+                eff_reset = bool(reset_baseline or item.reset_baseline)
+                eff_enabled = bool(item.enabled)
+                initial_spots: dict[str, float] = {}
+                initial_epoch = 0
+            else:
+                cfg = item.config.model_copy(deep=True)
+                eff_reset = bool(reset_baseline)
+                eff_enabled = bool(item.enabled)
+                initial_spots = dict(item.persisted_isolated_spots)
+                initial_epoch = item.baseline_epoch
+
+            re_enabled = prev is not None and (not prev.enabled) and eff_enabled
+            should_reset = bool(eff_reset or re_enabled)
+            persisted_spots = (
+                {}
+                if should_reset
+                else (dict(prev.persisted_isolated_spots) if prev is not None else initial_spots)
+            )
+            baseline_epoch = (
+                ((prev.baseline_epoch if prev is not None else 0) + 1)
+                if should_reset
+                else (prev.baseline_epoch if prev is not None else initial_epoch)
+            )
+            saved_item = ArbSentinelWatchItem(
+                symbol=sym,
+                enabled=eff_enabled,
+                config=cfg,
+                persisted_isolated_spots=persisted_spots,
+                baseline_epoch=baseline_epoch,
+                created_at=prev.created_at if prev is not None else now,
+                updated_at=now,
+            )
+            store.items[sym] = saved_item
+            await self._save_arb_sentinel_store_unlocked(store)
+            return (
+                store.model_copy(deep=True),
+                saved_item.model_copy(deep=True),
+                prev.model_copy(deep=True) if prev is not None else None,
+            )
+
+    async def delete_arb_sentinel_watch(self, symbol: str) -> tuple[ArbSentinelWatchStore, bool]:
+        """持连接级锁原子删除指定标的哨兵配置。"""
+        sym = normalize_sentinel_symbol(symbol)
+        async with self._arb_sentinel_lock:
+            store = await self._get_arb_sentinel_store_unlocked()
+            existed = sym in store.items
+            if existed:
+                del store.items[sym]
+                await self._save_arb_sentinel_store_unlocked(store)
+            return store.model_copy(deep=True), existed
+
+    async def patch_sentinel_isolated_spots_if_active(
+        self,
+        symbol: str,
+        added_spots: dict[str, float],
+        *,
+        removed_spots: tuple[str, ...] | list[str] | set[str] = (),
+        expected_baseline_epoch: int | None = None,
+    ) -> bool:
+        """仅当标的仍处于启用且基线代次未变时增量回写孤岛现货基线，绝不复活已删币或覆写新配置。"""
+        if not added_spots and not removed_spots:
+            return False
+        sym = normalize_sentinel_symbol(symbol)
+        async with self._arb_sentinel_lock:
+            store = await self._get_arb_sentinel_store_unlocked()
+            existing = store.items.get(sym)
+            if existing is None or not existing.enabled:
+                return False
+            if expected_baseline_epoch is not None and existing.baseline_epoch != expected_baseline_epoch:
+                return False
+            next_spots = dict(existing.persisted_isolated_spots)
+            changed = False
+            for ex_raw in removed_spots:
+                ex = ex_raw.strip().lower()
+                if ex in next_spots:
+                    del next_spots[ex]
+                    changed = True
+            for ex_raw, px in added_spots.items():
+                ex = ex_raw.strip().lower()
+                if not ex or ex in next_spots:
+                    continue
+                if isinstance(px, (int, float)) and px > 0 and px == px and px != float("inf"):
+                    next_spots[ex] = float(px)
+                    changed = True
+            if not changed:
+                return False
+            store.items[sym] = existing.model_copy(
+                update={
+                    "persisted_isolated_spots": next_spots,
+                    "updated_at": datetime.now(UTC),
+                }
+            )
+            await self._save_arb_sentinel_store_unlocked(store)
+            return True
 
 
 class OpportunityHistoryRepository:

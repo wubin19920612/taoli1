@@ -1,0 +1,1010 @@
+"""taoli1 原生跨所变盘哨兵（Arb Sentinel）全栈后端单测（覆盖 4 P0 + 4 P1 + 3 P2 + 401/403/200 鉴权）。"""
+from __future__ import annotations
+
+import asyncio
+from datetime import UTC, datetime, timedelta
+import time
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from app.core.config import Settings
+from app.core.security import COOKIE_NAME
+from app.db.auth import AuthStore, session_hash
+from app.db.database import connect_database
+from app.db.repositories import SettingsRepository
+from app.db.schema import initialize_schema
+from app.exchanges.base import ExchangeRequestError
+from app.main import create_app
+from app.models.arb_sentinel import (
+    ArbSentinelConfig,
+    ArbSentinelUpsertRequest,
+    ArbSentinelWatchItem,
+    MAX_ARB_SENTINEL_SYMBOLS,
+    normalize_sentinel_symbol,
+)
+from app.models.index_component import IndexComponent, IndexComponentSnapshot
+from app.models.market import MarketSnapshot, MarketType
+from app.models.settings import RiskSettings
+from app.runtime import cache_census
+from app.services.arb_sentinel import (
+    ArbSentinelService,
+    SentinelAlertEvent,
+    SentinelDwVenue,
+    SentinelMarketView,
+    SentinelPerpQuote,
+    SymbolSentinelState,
+    extract_symbol_views_batch,
+    format_sentinel_alert_text,
+    normalize_constituent_weights,
+)
+from app.services.feishu import FeishuConfig, FeishuNotifier
+from app.services.index_components import EmptyIndexComponentProvider, MultiIndexComponentProvider
+from app.services.snapshot_store import SnapshotStore
+
+
+def _mk_market(
+    exchange: str,
+    *,
+    symbol: str = "INITUSDT",
+    base: str = "INIT",
+    quote: str = "USDT",
+    raw_symbol: str | None = None,
+    market_type: MarketType = MarketType.FUTURE,
+    bid: float = 0.1600,
+    ask: float = 0.1604,
+    mark_price: float | None = 0.1602,
+    index_price: float | None = 0.1600,
+    premium_index_pct: float | None = None,
+    funding_rate_pct: float | None = -0.5,
+    funding_interval_hours: int | None = 1,
+    volume_24h_usdt: float = 5_000_000.0,
+    timestamp: datetime | None = None,
+    dex: str | None = None,
+    tradfi_underlying_type: str | None = None,
+    asset_id: str | None = "asset:INIT",
+    identity_status: str = "verified",
+    unit_status: str = "verified",
+    identity_collision: bool = False,
+    identity_enforced: bool = False,
+    symbol_alias_price_multiplier: float = 1.0,
+    original_quote_currency: str | None = None,
+    quote_conversion_rate: float = 1.0,
+    quote_conversion_source: str | None = None,
+    contract_kind: str = "linear",
+) -> MarketSnapshot:
+    ts = timestamp or datetime(2026, 12, 22, 6, 30, 0, tzinfo=UTC)
+    return MarketSnapshot(
+        symbol=symbol,
+        base=base,
+        quote=quote,
+        exchange=exchange,
+        market_type=market_type,
+        bid=bid,
+        ask=ask,
+        volume_24h_usdt=volume_24h_usdt,
+        funding_rate_pct=funding_rate_pct,
+        funding_interval_hours=funding_interval_hours,
+        premium_index_pct=premium_index_pct,
+        mark_price=mark_price,
+        index_price=index_price,
+        timestamp=ts,
+        raw_symbol=raw_symbol or symbol,
+        dex=dex,
+        tradfi_underlying_type=tradfi_underlying_type,
+        asset_id=asset_id,
+        identity_status=identity_status,
+        unit_status=unit_status,
+        identity_collision=identity_collision,
+        identity_enforced=identity_enforced,
+        symbol_alias_price_multiplier=symbol_alias_price_multiplier,
+        original_quote_currency=original_quote_currency,
+        quote_conversion_rate=quote_conversion_rate,
+        quote_conversion_source=quote_conversion_source,
+        contract_kind=contract_kind,
+    )
+
+
+def _mk_view(
+    symbol: str = "INIT",
+    *,
+    ts: float = 1_798_000_000.0,
+    perps: dict[str, SentinelPerpQuote] | None = None,
+    spots: dict[str, float] | None = None,
+    dw_venues: dict[str, SentinelDwVenue] | None = None,
+) -> SentinelMarketView:
+    return SentinelMarketView(
+        symbol=symbol,
+        ts=ts,
+        perps=perps or {},
+        spots=spots or {},
+        dw_venues=dw_venues or {},
+    )
+
+
+# ---------------------------------------------------------------------------
+# P0-1: 跨所行情抽取、防串台、现货 USDT 硬过滤、倍率与 USDC FX 归一
+# ---------------------------------------------------------------------------
+
+
+def test_normalize_sentinel_symbol_and_kava_safety() -> None:
+    assert normalize_sentinel_symbol("init") == "INIT"
+    assert normalize_sentinel_symbol("INITUSDT") == "INIT"
+    assert normalize_sentinel_symbol("INIT-USDT-SWAP") == "INIT"
+    assert normalize_sentinel_symbol("1000PEPEUSDT") == "PEPE"
+    assert normalize_sentinel_symbol("kPEPE") == "PEPE"
+    assert normalize_sentinel_symbol("KAVAUSDT") == "KAVA"
+    assert normalize_sentinel_symbol("1INCHUSDT") == "1INCH"
+    for bad in ("", "*", "xyz:INIT", "INIT BTC", "USDT"):
+        with pytest.raises(ValueError):
+            normalize_sentinel_symbol(bad)
+
+
+def test_p0_1_snapshot_filtering_spot_usdt_only_multiplier_and_usdc_fx() -> None:
+    now = datetime(2026, 12, 22, 6, 30, 0, tzinfo=UTC)
+    markets = [
+        # 主锚定参考永续：Binance INITUSDT
+        _mk_market("binance", bid=0.160, ask=0.161, mark_price=0.1605, index_price=0.1600, volume_24h_usdt=20_000_000, timestamp=now),
+        # 合法 Gate 现货 USDT
+        _mk_market("gate", market_type=MarketType.SPOT, bid=0.240, ask=0.242, mark_price=None, index_price=None, volume_24h_usdt=3_000_000, timestamp=now),
+        # 恶意非 USDT 现货（INIT/BTC，高成交量，绝不可覆写 INIT/USDT 现货！）
+        _mk_market("gate", symbol="INITBTC", base="INIT", quote="BTC", raw_symbol="INIT_BTC", market_type=MarketType.SPOT, bid=0.000002, ask=0.0000021, volume_24h_usdt=99_000_000, timestamp=now),
+        # 过期快照（>30s）应剔除
+        _mk_market("bybit", bid=0.190, ask=0.191, timestamp=now - timedelta(seconds=35)),
+        # TradFi / identity conflict / collision无asset_id / HL非main DEX / 白名单外交易所 均应剔除
+        _mk_market("okx", bid=0.170, ask=0.171, tradfi_underlying_type="stock", timestamp=now),
+        _mk_market("bitget", bid=0.170, ask=0.171, identity_status="conflict", timestamp=now),
+        _mk_market("hyperliquid", bid=0.155, ask=0.156, dex="xyz", timestamp=now),
+        _mk_market("mexc", bid=0.150, ask=0.151, timestamp=now),
+        # Hyperliquid main USDC FX 转换快照（bid/ask 已换算 USDT，mark/index 需乘 quote_conversion_rate=1.005，但 prem 保持原始 USDC 口径）
+        _mk_market(
+            "hyperliquid",
+            symbol="INITUSDT",
+            raw_symbol="INIT",
+            dex="main",
+            bid=0.15075,
+            ask=0.151755,
+            mark_price=0.1500,   # raw USDC
+            index_price=0.1600,  # raw USDC -> raw prem = -6.25%
+            original_quote_currency="USDC",
+            quote_conversion_rate=1.005,
+            quote_conversion_source="Binance public USDCUSDT bookTicker",
+            timestamp=now,
+        ),
+        # 同所不同 asset_id 应被 same_asset_eligible 过滤
+        _mk_market("gate", bid=0.500, ask=0.505, asset_id="asset:FAKE_INIT", timestamp=now),
+        # ignored_exchanges 测试：bitget 有效但被忽略
+        _mk_market("bitget", symbol="INITUSDT", bid=0.165, ask=0.166, identity_status="verified", timestamp=now),
+    ]
+
+    views, refs, comps = extract_symbol_views_batch(
+        markets,
+        {"INIT"},
+        now_dt=now,
+        ignored_exchanges=frozenset({"bitget"}),
+    )
+    view = views["INIT"]
+    assert refs["INIT"] is not None and refs["INIT"].exchange == "binance"
+    assert set(view.perps.keys()) == {"binance", "hyperliquid"}
+    assert "gate" in view.spots and view.spots["gate"] == pytest.approx(0.241, abs=1e-6)
+    hl = view.perps["hyperliquid"]
+    assert hl.mark == pytest.approx(0.1500 * 1.005, abs=1e-6)
+    assert hl.index == pytest.approx(0.1600 * 1.005, abs=1e-6)
+    assert hl.prem_pct == pytest.approx(-6.25, abs=1e-4)
+    assert "binance" in comps["INIT"] and "hyperliquid" not in comps["INIT"]
+
+    # 倍率归一（1000PEPE / kPEPE / 已缩放 alias 绝不二次除 / KAVA 不剥 K）
+    mult_markets = [
+        _mk_market("binance", symbol="1000PEPEUSDT", base="1000PEPE", raw_symbol="1000PEPEUSDT", bid=10.0, ask=10.2, mark_price=10.1, index_price=10.0, asset_id="asset:PEPE", timestamp=now),
+        _mk_market("hyperliquid", symbol="KPEPEUSDT", base="KPEPE", raw_symbol="kPEPE", dex="main", bid=10.5, ask=10.6, mark_price=10.55, index_price=10.0, asset_id="asset:PEPE", timestamp=now),
+        # 已被 alias 缩放至单币（symbol_alias_price_multiplier=0.001），不可再除 1000
+        _mk_market("gate", symbol="PEPEUSDT", base="PEPE", raw_symbol="1000PEPE_USDT", bid=0.0103, ask=0.0104, mark_price=0.01035, index_price=0.0100, symbol_alias_price_multiplier=0.001, asset_id="asset:PEPE", timestamp=now),
+        # KAVA 与 AVA 绝不串台
+        _mk_market("binance", symbol="KAVAUSDT", base="KAVA", raw_symbol="KAVAUSDT", bid=0.50, ask=0.51, asset_id="asset:KAVA", timestamp=now),
+        _mk_market("binance", symbol="AVAUSDT", base="AVA", raw_symbol="AVAUSDT", bid=0.80, ask=0.81, asset_id="asset:AVA", timestamp=now),
+    ]
+    m_views, _, _ = extract_symbol_views_batch(mult_markets, {"PEPE", "KAVA", "AVA"}, now_dt=now)
+    assert m_views["PEPE"].perps["binance"].bid == pytest.approx(0.0100, abs=1e-8)
+    assert m_views["PEPE"].perps["hyperliquid"].bid == pytest.approx(0.0105, abs=1e-8)
+    assert m_views["PEPE"].perps["gate"].bid == pytest.approx(0.0103, abs=1e-8)
+    assert m_views["KAVA"].perps["binance"].bid == pytest.approx(0.50, abs=1e-8)
+    assert m_views["AVA"].perps["binance"].bid == pytest.approx(0.80, abs=1e-8)
+
+
+# ---------------------------------------------------------------------------
+# P0-2 + P1-3: PingDeck 卡片格式契约 + send_text_confirmed 失败不提交冷却且可重试
+# ---------------------------------------------------------------------------
+
+
+def test_p0_2_card_format_contract() -> None:
+    view = _mk_view(
+        "INIT",
+        perps={
+            "gate": SentinelPerpQuote("gate", "INIT_USDT", bid=0.220, ask=0.221, mark=0.2205, index=0.220, prem_pct=0.23, fr_pct=-0.1, interval_h=4.0, constituents={"gate": 50.0, "okx": 50.0}),
+            "hyperliquid": SentinelPerpQuote("hyperliquid", "INIT", bid=0.160, ask=0.161, mark=0.1605, index=0.165, prem_pct=-2.7, fr_pct=-1.8, interval_h=1.0),
+        },
+        spots={"gate": 0.230},
+        dw_venues={
+            "binance": SentinelDwVenue("binance", "ok", "disabled", "disabled", True),
+            "gate": SentinelDwVenue("gate", "ok", "disabled", "disabled", True),
+        },
+    )
+    st = SymbolSentinelState(symbol="INIT", isolated_spots={"gate": 0.250})
+    ev = SentinelAlertEvent(
+        code="S1_COMP_GATE",
+        title="🚨【P0 变盘】[INIT] Gate 指数成分异动：" + "A" * 200,
+        priority="critical",
+        detail="详情文本 " + "X" * 2500,
+        action="立刻点启【多 HL / 空 Gate】！",
+        kind="arb_sentinel",
+        level="urgent",
+    )
+    text = format_sentinel_alert_text(ev, view, st)
+    lines = text.splitlines()
+    assert len(text) <= 1800
+    assert len(lines[0]) <= 160
+    # 第 2~5 行满足 <= 4 行 KV 网格契约
+    kv_lines = [ln for ln in lines[1:5] if "：" in ln and not ln.startswith("触发详情")]
+    assert 1 <= len(kv_lines) <= 4
+    for kv in kv_lines:
+        k, _, v = kv.partition("：")
+        assert " " not in k and len(k) <= 18
+        assert len(v) <= 36 and "http://" not in v and "https://" not in v
+    assert "**行动指引**：" in text
+
+
+@pytest.mark.asyncio
+async def test_p1_3_feishu_send_text_confirmed_and_retry_without_committing_state() -> None:
+    # 1) FeishuNotifier.send_text_confirmed 在 journal_only 下 await 写库并返回布尔结果
+    notifier = FeishuNotifier(FeishuConfig(webhook_url="", journal_only=True))
+    assert notifier.can_send_text is True
+    assert await notifier.send_text_confirmed("no repo", kind="arb_sentinel", level="urgent") is False
+
+    fail_repo = SimpleNamespace(record=AsyncMock(side_effect=RuntimeError("sqlite locked")))
+    notifier.event_repo = fail_repo
+    assert await notifier.send_text_confirmed("fail write", kind="arb_sentinel", level="urgent") is False
+
+    ok_repo = SimpleNamespace(record=AsyncMock(return_value=1))
+    notifier.event_repo = ok_repo
+    assert await notifier.send_text_confirmed("ok write", kind="arb_sentinel", symbol="INITUSDT", level="urgent") is True
+    ok_repo.record.assert_awaited_once()
+    call_kw = ok_repo.record.await_args.kwargs
+    assert call_kw["kind"] == "arb_sentinel" and call_kw["level"] == "urgent"
+
+    # 2) 哨兵在 send_text_confirmed 返回 False 时绝不提交冷却与状态跃迁，下一拍自动重试成功
+    db = await connect_database(":memory:", uri=False)
+    try:
+        await initialize_schema(db)
+        repo = SettingsRepository(db)
+        store = SnapshotStore()
+        now_dt = datetime(2026, 12, 22, 6, 30, 0, tzinfo=UTC)
+        store.set_all_markets([
+            _mk_market("binance", bid=0.160, ask=0.161, mark_price=0.1605, index_price=0.1600, timestamp=now_dt),
+        ])
+        deliver_results = iter([False, True])
+        sent_calls: list[dict] = []
+
+        class _FakeNotifier:
+            can_send_text = True
+
+            async def send_text_confirmed(self, text: str, **kwargs) -> bool:
+                sent_calls.append({"text": text, **kwargs})
+                return next(deliver_results)
+
+        svc = ArbSentinelService(
+            store=store,
+            settings_repo=repo,
+            feishu_notifier=_FakeNotifier(),
+            now_fn=lambda: now_dt,
+        )
+        _, saved, prev = await repo.upsert_arb_sentinel_watch(ArbSentinelWatchItem(symbol="INIT"))
+        svc.on_watch_upserted(saved, prev_item=prev)
+
+        # 首拍：投递失败 -> pending_startup_alert 保持 True
+        await svc.run_once()
+        assert len(sent_calls) == 1
+        assert sent_calls[0]["kind"] == "price_watch" and sent_calls[0]["level"] == "normal"
+        assert svc._states["INIT"].pending_startup_alert is True
+
+        # 次拍：重试投递成功 -> pending_startup_alert 置 False
+        await svc.run_once()
+        assert len(sent_calls) == 2
+        assert svc._states["INIT"].pending_startup_alert is False
+    finally:
+        await db.close()
+
+
+# ---------------------------------------------------------------------------
+# P0-3 + P0-4: 5 所指数权重归一化、400/404 负缓存、Empty 兼容、5 所充提错峰限额
+# ---------------------------------------------------------------------------
+
+
+def test_p0_3_weight_normalization_and_s1_unconditional_set_change() -> None:
+    # 0~1 小数归一化 + 来源别名合并
+    w1 = normalize_constituent_weights([
+        IndexComponent(source="Gate.io", symbol="INIT_USDT", weight=0.35),
+        IndexComponent(source="gateio", symbol="INIT_USDC", weight=0.15),
+        IndexComponent(source="HuobiPro", symbol="initusdt", weight=0.50),
+    ])
+    assert w1 == {"gate": 50.0, "htx": 50.0}
+
+    # 全 None 权重按等权 100 / N
+    w2 = normalize_constituent_weights([
+        IndexComponent(source="binance", symbol="INITUSDT", weight=None),
+        IndexComponent(source="okx", symbol="INIT-USDT", weight=None),
+    ])
+    assert w2 == {"binance": 50.0, "okx": 50.0}
+
+    # 已是 0~100 百分点不再乘 100
+    w3 = normalize_constituent_weights([
+        IndexComponent(source="binance", symbol="INITUSDT", weight=60.0),
+        IndexComponent(source="okx", symbol="INIT-USDT", weight=40.0),
+    ])
+    assert w3 == {"binance": 60.0, "okx": 40.0}
+
+    # S1：成分集合增删无条件触发（即使新增权重仅 2% < weight_drop_pct=5%）
+    svc = ArbSentinelService(store=SnapshotStore(), settings_repo=SimpleNamespace())  # type: ignore[arg-type]
+    item = ArbSentinelWatchItem(symbol="INIT", config=ArbSentinelConfig(weight_drop_pct=5.0))
+    st = SymbolSentinelState(symbol="INIT")
+    v1 = _mk_view("INIT", ts=1000.0, perps={
+        "binance": SentinelPerpQuote("binance", "INITUSDT", 0.16, 0.161, 0.1605, 0.16, 0.3, -0.1, 4.0, {"gate": 50.0, "okx": 50.0}),
+    })
+    svc.evaluate_symbol(st, v1, item)
+
+    v2 = _mk_view("INIT", ts=1030.0, perps={
+        "binance": SentinelPerpQuote("binance", "INITUSDT", 0.16, 0.161, 0.1605, 0.16, 0.3, -0.1, 4.0, {"gate": 48.0, "okx": 50.0, "htx": 2.0}),
+    })
+    evs, _, _ = svc.evaluate_symbol(st, v2, item)
+    assert len(evs) == 1
+    assert evs[0].code == "S1_COMP_BINANCE"
+    assert evs[0].kind == "arb_sentinel" and evs[0].level == "urgent"
+    assert "+htx(2.0%)" in evs[0].title
+
+
+@pytest.mark.asyncio
+async def test_p0_3_and_p0_4_negative_cache_empty_provider_and_dw_stagger() -> None:
+    db = await connect_database(":memory:", uri=False)
+    try:
+        await initialize_schema(db)
+        repo = SettingsRepository(db)
+        store = SnapshotStore()
+        now_dt = datetime(2026, 12, 22, 6, 30, 0, tzinfo=UTC)
+        mono_val = [100.0]
+
+        # 5 个在盯币，测试单拍充提最多调度 3 个、必传 reference_market & cache_seconds=35.0
+        symbols = ["AAA", "BBB", "CCC", "DDD", "EEE"]
+        mkts = [
+            _mk_market("binance", symbol=f"{s}USDT", base=s, raw_symbol=f"{s}USDT", asset_id=f"asset:{s}", timestamp=now_dt)
+            for s in symbols
+        ]
+        store.set_all_markets(mkts)
+
+        # 1) EmptyIndexComponentProvider 兼容不报错
+        svc_empty = ArbSentinelService(
+            store=store,
+            settings_repo=repo,
+            index_component_provider=EmptyIndexComponentProvider(),
+            now_fn=lambda: now_dt,
+            mono_fn=lambda: mono_val[0],
+        )
+        assert svc_empty._extract_comp_providers() == {}
+
+        # 2) 400/404 负缓存（经 ExchangeRequestError 包装）+ 充提限额 3 币/拍
+        comp_calls: list[str] = []
+
+        class _FakeBinanceCompProvider:
+            exchange = "binance"
+
+            async def fetch_market_component(self, market: MarketSnapshot) -> IndexComponentSnapshot | None:
+                comp_calls.append(market.raw_symbol)
+                if market.raw_symbol == "AAAUSDT":
+                    req = httpx.Request("GET", "https://fapi.binance.com/fapi/v1/constituents")
+                    resp = httpx.Response(404, request=req)
+                    err = httpx.HTTPStatusError("404", request=req, response=resp)
+                    raise ExchangeRequestError("GET", str(req.url), err) from err
+                return IndexComponentSnapshot.from_components(
+                    exchange="binance",
+                    symbol=market.symbol,
+                    components=[IndexComponent(source="Gate.io", symbol=market.symbol, weight=0.6)],
+                    source="test",
+                    observed_at=now_dt,
+                )
+
+        dw_calls: list[dict] = []
+
+        class _FakeTaService:
+            async def fetch_spot_transfers_summary(self, symbol: str, **kwargs) -> dict:
+                dw_calls.append({"symbol": symbol, **kwargs})
+                return {
+                    "venues": [
+                        {"exchange": "binance", "query_status": "ok", "deposit_state": "disabled", "withdraw_state": "disabled", "has_spot_market": True},
+                        {"exchange": "okx", "query_status": "error", "deposit_state": "unknown", "withdraw_state": "unknown", "has_spot_market": False},
+                    ]
+                }
+
+        svc = ArbSentinelService(
+            store=store,
+            settings_repo=repo,
+            index_component_provider=MultiIndexComponentProvider([_FakeBinanceCompProvider()]),
+            trade_availability_service=_FakeTaService(),
+            now_fn=lambda: now_dt,
+            mono_fn=lambda: mono_val[0],
+        )
+        for s in symbols:
+            _, saved, prev = await repo.upsert_arb_sentinel_watch(ArbSentinelWatchItem(symbol=s))
+            svc.on_watch_upserted(saved, prev_item=prev)
+
+        await svc.run_once()
+        assert ("binance", "AAAUSDT") in svc._unsupported_comp_until
+        assert len(dw_calls) == 3  # 单 8s 拍上限 3 个币种
+        for c in dw_calls:
+            assert c["cache_seconds"] == 35.0
+            assert c["per_exchange_timeout"] == 4.5
+            assert c["reference_market"] is not None
+
+        # 26s 后再次轮询：AAAUSDT 仍在 30m 负缓存内不再请求，剩余 2 个币种的充提应在本拍调度
+        mono_val[0] += 26.0
+        comp_calls.clear()
+        dw_calls.clear()
+        await svc.run_once()
+        assert "AAAUSDT" not in comp_calls
+        assert len(dw_calls) == 2
+    finally:
+        await db.close()
+
+
+# ---------------------------------------------------------------------------
+# P1-1 + P1-2: 6 路状态机边界（S2/S3/S4/S5/S6a/S6b）+ 20币上限 + 修订号防僵尸 + 0拷贝空转
+# ---------------------------------------------------------------------------
+
+
+def test_p1_2_s2_s3_s4_s5_s6_state_machine_rules() -> None:
+    svc = ArbSentinelService(store=SnapshotStore(), settings_repo=SimpleNamespace())  # type: ignore[arg-type]
+    item = ArbSentinelWatchItem(symbol="INIT")
+
+    # --- S2: 15%->9% 触发 + 15m 重装观察期需 |prem|>=18% 连 6 拍重装 ---
+    st_s2 = SymbolSentinelState(symbol="INIT")
+    base_ts = 1_798_000_000.0
+    svc.evaluate_symbol(st_s2, _mk_view(ts=base_ts, perps={"gate": SentinelPerpQuote("gate", "INIT_USDT", 0.20, 0.201, 0.232, 0.20, 16.0, -0.5, 4.0)}), item)
+    evs, _, _ = svc.evaluate_symbol(st_s2, _mk_view(ts=base_ts + 8, perps={"gate": SentinelPerpQuote("gate", "INIT_USDT", 0.20, 0.201, 0.216, 0.20, 8.0, -0.5, 4.0)}), item)
+    assert len(evs) == 1 and evs[0].code == "S2_PREM_SNAP_GATE" and evs[0].kind == "arb_sentinel"
+    assert evs[0].commit is not None
+    evs[0].commit()
+    assert "gate" in st_s2.s2_rearm_until
+
+    # 15m 观察期内仅 5 拍 >=18% 后回落不应重装触发
+    t = base_ts + 320.0
+    for i in range(5):
+        evs_obs, _, _ = svc.evaluate_symbol(st_s2, _mk_view(ts=t + i * 8, perps={"gate": SentinelPerpQuote("gate", "INIT_USDT", 0.20, 0.201, 0.24, 0.20, 19.0, -0.5, 4.0)}), item)
+        assert evs_obs == []
+    evs_drop, _, _ = svc.evaluate_symbol(st_s2, _mk_view(ts=t + 40, perps={"gate": SentinelPerpQuote("gate", "INIT_USDT", 0.20, 0.201, 0.21, 0.20, 4.0, -0.5, 4.0)}), item)
+    assert evs_drop == []
+    # 连 6 拍 >=18% 完成重装，随后骤缩到 8% 立即再次触发
+    for i in range(6):
+        evs_obs, _, _ = svc.evaluate_symbol(st_s2, _mk_view(ts=t + 50 + i * 8, perps={"gate": SentinelPerpQuote("gate", "INIT_USDT", 0.20, 0.201, 0.24, 0.20, 18.5, -0.5, 4.0)}), item)
+        assert evs_obs == []
+    assert "gate" not in st_s2.s2_rearm_until and "gate" in st_s2.deep_prem_venues
+    evs_re, _, _ = svc.evaluate_symbol(st_s2, _mk_view(ts=t + 110, perps={"gate": SentinelPerpQuote("gate", "INIT_USDT", 0.20, 0.201, 0.216, 0.20, 8.0, -0.5, 4.0)}), item)
+    assert len(evs_re) == 1 and evs_re[0].code == "S2_PREM_SNAP_GATE"
+
+    # --- S3: 严格仅 disabled -> enabled/partial 触发，error/unknown 绝不覆写 dw_prev ---
+    st_s3 = SymbolSentinelState(symbol="INIT")
+    s3_perps = {"gate": SentinelPerpQuote("gate", "INIT_USDT", 0.20, 0.201, 0.20, 0.20)}
+    svc.evaluate_symbol(st_s3, _mk_view(ts=base_ts, perps=s3_perps, dw_venues={"gate": SentinelDwVenue("gate", "ok", "disabled", "disabled", True)}), item)
+    # 遭遇查询报错/unknown 不得覆写 dw_prev
+    evs_err, _, _ = svc.evaluate_symbol(st_s3, _mk_view(ts=base_ts + 8, perps=s3_perps, dw_venues={"gate": SentinelDwVenue("gate", "error", "unknown", "unknown", True)}), item)
+    assert evs_err == [] and st_s3.dw_prev[("gate", "deposit")] == "disabled"
+    # disabled -> partial 触发 S3 P0
+    evs_reopen, _, _ = svc.evaluate_symbol(st_s3, _mk_view(ts=base_ts + 16, perps=s3_perps, dw_venues={"gate": SentinelDwVenue("gate", "ok", "partial", "disabled", True)}), item)
+    assert len(evs_reopen) == 1 and evs_reopen[0].code == "S3_DW_REOPEN" and evs_reopen[0].kind == "arb_sentinel"
+    assert evs_reopen[0].commit is not None
+    evs_reopen[0].commit()
+    assert st_s3.dw_prev[("gate", "deposit")] == "partial"
+
+    # --- S4: >=+15% 连2拍入孤岛 / <+4% 连10拍消解 / 重启陈旧基线不触发假崩盘 ---
+    st_s4_restart = SymbolSentinelState(symbol="INIT")
+    stale_item = ArbSentinelWatchItem(symbol="INIT", persisted_isolated_spots={"gate": 0.30})
+    # 重启首拍已回落至永续附近（0.161 vs 0.160 -> +0.6% < +15%）：应丢弃陈旧基线，不触发 16s 假崩盘
+    _, _, removed_stale = svc.evaluate_symbol(
+        st_s4_restart,
+        _mk_view(ts=base_ts, perps={"binance": SentinelPerpQuote("binance", "INITUSDT", 0.160, 0.160, 0.160, 0.160)}, spots={"gate": 0.161}),
+        stale_item,
+    )
+    assert removed_stale == ["gate"] and "gate" not in st_s4_restart.isolated_spots
+    for k in range(3):
+        evs_no_crash, _, _ = svc.evaluate_symbol(
+            st_s4_restart,
+            _mk_view(ts=base_ts + (k + 1) * 8, perps={"binance": SentinelPerpQuote("binance", "INITUSDT", 0.160, 0.160, 0.160, 0.160)}, spots={"gate": 0.161}),
+            stale_item,
+        )
+        assert evs_no_crash == []
+
+    # 正常 2 拍进入孤岛 -> 预警 -> 崩盘 -> 10 拍消解
+    st_s4 = SymbolSentinelState(symbol="INIT")
+    svc.evaluate_symbol(st_s4, _mk_view(ts=base_ts, perps={"binance": SentinelPerpQuote("binance", "INITUSDT", 0.16, 0.16, 0.16, 0.16)}, spots={"gate": 0.16}), item)
+    # 1 拍跳到 +25% 不入孤岛
+    _, add1, _ = svc.evaluate_symbol(st_s4, _mk_view(ts=base_ts + 8, perps={"binance": SentinelPerpQuote("binance", "INITUSDT", 0.16, 0.16, 0.16, 0.16)}, spots={"gate": 0.20}), item)
+    assert add1 == {} and "gate" not in st_s4.isolated_spots
+    # 第 2 拍仍 >=+15% 入孤岛并锚定基线 0.20
+    _, add2, _ = svc.evaluate_symbol(st_s4, _mk_view(ts=base_ts + 16, perps={"binance": SentinelPerpQuote("binance", "INITUSDT", 0.16, 0.16, 0.16, 0.16)}, spots={"gate": 0.20}), item)
+    assert add2 == {"gate": 0.20} and st_s4.isolated_spots["gate"] == 0.20
+    # 连 2 拍跌破 -10% (0.175 -> -12.5%) 发 P1 预警（须避开 5m 暴跌>=10% 的 P0，设 5m 从 0.19 到 0.178 仅 -6.3%，相对基线 -11%）
+    st_s4.spot_hist["gate"].clear()
+    st_s4.spot_hist["gate"].append((base_ts + 24, 0.185))
+    svc.evaluate_symbol(st_s4, _mk_view(ts=base_ts + 32, perps={"binance": SentinelPerpQuote("binance", "INITUSDT", 0.14, 0.14, 0.14, 0.14)}, spots={"gate": 0.178}), item)
+    evs_warn, _, _ = svc.evaluate_symbol(st_s4, _mk_view(ts=base_ts + 40, perps={"binance": SentinelPerpQuote("binance", "INITUSDT", 0.14, 0.14, 0.14, 0.14)}, spots={"gate": 0.178}), item)
+    assert len(evs_warn) == 1 and evs_warn[0].code == "S4_SPOT_WARN_GATE" and evs_warn[0].kind == "price_watch"
+    # 5m 急跌 >=10% 发 P0 崩盘
+    evs_crash, _, _ = svc.evaluate_symbol(st_s4, _mk_view(ts=base_ts + 48, perps={"binance": SentinelPerpQuote("binance", "INITUSDT", 0.14, 0.14, 0.14, 0.14)}, spots={"gate": 0.160}), item)
+    assert len(evs_crash) == 1 and evs_crash[0].code == "S4_SPOT_CRASH_GATE" and evs_crash[0].kind == "arb_sentinel"
+    # 回落 <+4% 连 10 拍自动消解
+    removed_final: list[str] = []
+    for k in range(10):
+        _, _, rem = svc.evaluate_symbol(st_s4, _mk_view(ts=base_ts + 500 + k * 8, perps={"binance": SentinelPerpQuote("binance", "INITUSDT", 0.16, 0.16, 0.16, 0.16)}, spots={"gate": 0.163}), item)
+        removed_final.extend(rem)
+    assert removed_final == ["gate"] and "gate" not in st_s4.isolated_spots
+
+    # --- S5: 避开 :00:00~:00:25 整点瞬态 + 连2拍间隔>=8s + 低价多腿缩频 P1 / 高价腿缩频 P0 / 扩频 P0 ---
+    st_s5 = SymbolSentinelState(symbol="INIT")
+    t_normal = datetime(2026, 12, 22, 6, 30, 0, tzinfo=UTC).timestamp()
+    svc.evaluate_symbol(st_s5, _mk_view(ts=t_normal, perps={
+        "okx": SentinelPerpQuote("okx", "INIT-USDT-SWAP", 0.160, 0.161, 0.1605, 0.160, 0.3, -0.2, 4.0),
+        "gate": SentinelPerpQuote("gate", "INIT_USDT", 0.200, 0.201, 0.2005, 0.200, 0.2, -0.2, 4.0),
+    }), item)
+    # 整点 :00:10 OKX 瞬态不触发
+    t_blackout = datetime(2026, 12, 22, 7, 0, 10, tzinfo=UTC).timestamp()
+    evs_blk, _, _ = svc.evaluate_symbol(st_s5, _mk_view(ts=t_blackout, perps={
+        "okx": SentinelPerpQuote("okx", "INIT-USDT-SWAP", 0.160, 0.161, 0.1605, 0.160, 0.3, -0.2, 1.0),
+        "gate": SentinelPerpQuote("gate", "INIT_USDT", 0.200, 0.201, 0.2005, 0.200, 0.2, -0.2, 4.0),
+    }), item)
+    assert evs_blk == [] and st_s5.interval_ref["okx"] == 4.0
+    # 正常时段连 2 拍（间隔 <8s 不触发，>=8s 触发）
+    t_ok = datetime(2026, 12, 22, 7, 1, 0, tzinfo=UTC).timestamp()
+    # 低价多腿 OKX 缩频 4h -> 1h => P1 利好
+    evs1, _, _ = svc.evaluate_symbol(st_s5, _mk_view(ts=t_ok, perps={
+        "okx": SentinelPerpQuote("okx", "INIT-USDT-SWAP", 0.160, 0.161, 0.1605, 0.160, 0.3, -0.2, 1.0),
+        "gate": SentinelPerpQuote("gate", "INIT_USDT", 0.200, 0.201, 0.2005, 0.200, 0.2, -0.2, 4.0),
+    }), item)
+    assert evs1 == []
+    evs2, _, _ = svc.evaluate_symbol(st_s5, _mk_view(ts=t_ok + 4.0, perps={
+        "okx": SentinelPerpQuote("okx", "INIT-USDT-SWAP", 0.160, 0.161, 0.1605, 0.160, 0.3, -0.2, 1.0),
+        "gate": SentinelPerpQuote("gate", "INIT_USDT", 0.200, 0.201, 0.2005, 0.200, 0.2, -0.2, 4.0),
+    }), item)
+    assert evs2 == []  # 间隔仅 4s < 8s
+    evs3, _, _ = svc.evaluate_symbol(st_s5, _mk_view(ts=t_ok + 8.5, perps={
+        "okx": SentinelPerpQuote("okx", "INIT-USDT-SWAP", 0.160, 0.161, 0.1605, 0.160, 0.3, -0.2, 1.0),
+        "gate": SentinelPerpQuote("gate", "INIT_USDT", 0.200, 0.201, 0.2005, 0.200, 0.2, -0.2, 4.0),
+    }), item)
+    assert len(evs3) == 1 and evs3[0].code == "S5_INT_SHORT_OKX" and evs3[0].kind == "price_watch" and evs3[0].level == "normal"
+    assert evs3[0].commit is not None
+    evs3[0].commit()
+
+    # 高价腿 Gate 缩频 4h -> 1h => P0 急报；随后 Gate 扩频 1h -> 4h => P0 急报
+    evs_hi1, _, _ = svc.evaluate_symbol(st_s5, _mk_view(ts=t_ok + 20.0, perps={
+        "okx": SentinelPerpQuote("okx", "INIT-USDT-SWAP", 0.160, 0.161, 0.1605, 0.160, 0.3, -0.2, 1.0),
+        "gate": SentinelPerpQuote("gate", "INIT_USDT", 0.200, 0.201, 0.2005, 0.200, 0.2, -0.2, 1.0),
+    }), item)
+    assert evs_hi1 == []
+    evs_hi2, _, _ = svc.evaluate_symbol(st_s5, _mk_view(ts=t_ok + 29.0, perps={
+        "okx": SentinelPerpQuote("okx", "INIT-USDT-SWAP", 0.160, 0.161, 0.1605, 0.160, 0.3, -0.2, 1.0),
+        "gate": SentinelPerpQuote("gate", "INIT_USDT", 0.200, 0.201, 0.2005, 0.200, 0.2, -0.2, 1.0),
+    }), item)
+    assert len(evs_hi2) == 1 and evs_hi2[0].code == "S5_INT_SHORT_GATE" and evs_hi2[0].kind == "arb_sentinel" and evs_hi2[0].level == "urgent"
+    evs_hi2[0].commit()  # type: ignore[misc]
+
+    # Gate 1h 极端负费率 <= -1.3% -> >= -0.8% => P0 失速急报
+    svc.evaluate_symbol(st_s5, _mk_view(ts=t_ok + 40.0, perps={
+        "okx": SentinelPerpQuote("okx", "INIT-USDT-SWAP", 0.160, 0.161, 0.1605, 0.160, 0.3, -0.2, 1.0),
+        "gate": SentinelPerpQuote("gate", "INIT_USDT", 0.200, 0.201, 0.2005, 0.200, 0.2, -1.6, 1.0),
+    }), item)
+    evs_fade, _, _ = svc.evaluate_symbol(st_s5, _mk_view(ts=t_ok + 48.0, perps={
+        "okx": SentinelPerpQuote("okx", "INIT-USDT-SWAP", 0.160, 0.161, 0.1605, 0.160, 0.3, -0.2, 1.0),
+        "gate": SentinelPerpQuote("gate", "INIT_USDT", 0.200, 0.201, 0.2005, 0.200, 0.2, -0.7, 1.0),
+    }), item)
+    assert len(evs_fade) == 1 and evs_fade[0].code == "S5_FR_FADE_GATE" and evs_fade[0].kind == "arb_sentinel"
+
+    # Gate 扩频 1h -> 4h => P0
+    svc.evaluate_symbol(st_s5, _mk_view(ts=t_ok + 60.0, perps={
+        "okx": SentinelPerpQuote("okx", "INIT-USDT-SWAP", 0.160, 0.161, 0.1605, 0.160, 0.3, -0.2, 1.0),
+        "gate": SentinelPerpQuote("gate", "INIT_USDT", 0.200, 0.201, 0.2005, 0.200, 0.2, -0.2, 4.0),
+    }), item)
+    evs_lng, _, _ = svc.evaluate_symbol(st_s5, _mk_view(ts=t_ok + 69.0, perps={
+        "okx": SentinelPerpQuote("okx", "INIT-USDT-SWAP", 0.160, 0.161, 0.1605, 0.160, 0.3, -0.2, 1.0),
+        "gate": SentinelPerpQuote("gate", "INIT_USDT", 0.200, 0.201, 0.2005, 0.200, 0.2, -0.2, 4.0),
+    }), item)
+    assert len(evs_lng) == 1 and evs_lng[0].code == "S5_INT_LONG_GATE" and evs_lng[0].kind == "arb_sentinel"
+
+    # --- S2 路径 B: 3m 内从 >=11% 急缩 >=8% 至 <=5% ---
+    st_s2b = SymbolSentinelState(symbol="INIT")
+    svc.evaluate_symbol(st_s2b, _mk_view(ts=base_ts, perps={"bybit": SentinelPerpQuote("bybit", "INITUSDT", 0.18, 0.181, 0.2016, 0.18, 12.0, -0.5, 4.0)}), item)
+    evs_s2b, _, _ = svc.evaluate_symbol(st_s2b, _mk_view(ts=base_ts + 60.0, perps={"bybit": SentinelPerpQuote("bybit", "INITUSDT", 0.18, 0.181, 0.1854, 0.18, 3.0, -0.5, 4.0)}), item)
+    assert len(evs_s2b) == 1 and evs_s2b[0].code == "S2_PREM_SNAP_BYBIT" and evs_s2b[0].kind == "arb_sentinel"
+
+    # --- S6a Fail-Closed：充提空白/仅1所停/孤岛所未知/任意所开放/虚高空腿 均严禁触发 ---
+    t_snipe = datetime(2026, 12, 22, 6, 52, 0, tzinfo=UTC).timestamp()  # :52 在 :49~:57 内
+    snipe_perps = {
+        "hyperliquid": SentinelPerpQuote("hyperliquid", "INIT", 0.162, 0.163, 0.1625, 0.165, -1.5, -1.8, 1.0),
+        "okx": SentinelPerpQuote("okx", "INIT-USDT-SWAP", 0.160, 0.161, 0.1605, 0.164, -2.1, -0.1, 4.0),
+    }
+    # 1) 空 dw_venues -> Fail-Closed 不发
+    st_s6_1 = SymbolSentinelState(symbol="INIT", initialized=True, isolated_spots={"gate": 0.25})
+    evs_fc1, _, _ = svc.evaluate_symbol(st_s6_1, _mk_view(ts=t_snipe, perps=snipe_perps, spots={"gate": 0.245}, dw_venues={}), item)
+    assert evs_fc1 == []
+    # 2) 仅 2 所停但不含孤岛 gate -> Fail-Closed 不发
+    st_s6_2 = SymbolSentinelState(symbol="INIT", initialized=True, isolated_spots={"gate": 0.25})
+    evs_fc2, _, _ = svc.evaluate_symbol(st_s6_2, _mk_view(ts=t_snipe, perps=snipe_perps, spots={"gate": 0.245}, dw_venues={
+        "binance": SentinelDwVenue("binance", "ok", "disabled", "disabled", True),
+        "bitget": SentinelDwVenue("bitget", "ok", "disabled", "disabled", True),
+    }), item)
+    assert evs_fc2 == []
+    # 3) 含 gate 且 >=2 所停，但有一所 partial -> S6a 绝不触发
+    st_s6_3 = SymbolSentinelState(symbol="INIT", initialized=True, isolated_spots={"gate": 0.25})
+    evs_fc3, _, _ = svc.evaluate_symbol(st_s6_3, _mk_view(ts=t_snipe, perps=snipe_perps, spots={"gate": 0.245}, dw_venues={
+        "binance": SentinelDwVenue("binance", "ok", "disabled", "disabled", True),
+        "gate": SentinelDwVenue("gate", "ok", "disabled", "disabled", True),
+        "bitget": SentinelDwVenue("bitget", "ok", "partial", "disabled", True),
+    }), item)
+    assert evs_fc3 == []
+    # 4) 空腿 mark > bid + 2% 应被剔除 -> 不触发 S6a
+    st_s6_4 = SymbolSentinelState(symbol="INIT", initialized=True, isolated_spots={"gate": 0.25})
+    bad_mark_perps = {
+        "hyperliquid": SentinelPerpQuote("hyperliquid", "INIT", 0.162, 0.163, 0.1625, 0.165, -1.5, -1.8, 1.0),
+        "okx": SentinelPerpQuote("okx", "INIT-USDT-SWAP", 0.160, 0.161, 0.170, 0.164, 3.6, -0.1, 4.0),  # mark/bid=+6.25% > 2%
+    }
+    evs_fc4, _, _ = svc.evaluate_symbol(st_s6_4, _mk_view(ts=t_snipe, perps=bad_mark_perps, spots={"gate": 0.245}, dw_venues={
+        "binance": SentinelDwVenue("binance", "ok", "disabled", "disabled", True),
+        "gate": SentinelDwVenue("gate", "ok", "disabled", "disabled", True),
+    }), item)
+    assert evs_fc4 == []
+    # 5) 全部条件满足 -> 触发 S6a (P1 price_watch/normal)
+    st_s6_ok = SymbolSentinelState(symbol="INIT", initialized=True, isolated_spots={"gate": 0.25})
+    evs_ok, _, _ = svc.evaluate_symbol(st_s6_ok, _mk_view(ts=t_snipe, perps=snipe_perps, spots={"gate": 0.245}, dw_venues={
+        "binance": SentinelDwVenue("binance", "ok", "disabled", "disabled", True),
+        "gate": SentinelDwVenue("gate", "ok", "disabled", "disabled", True),
+    }), item)
+    assert len(evs_ok) == 1 and evs_ok[0].code == "S6_PRE_HOUR_SNIPE" and evs_ok[0].kind == "price_watch"
+
+    # --- S6b: 主回归对 3m 急缩 >= 2.5% -> P1 ---
+    st_s6b = SymbolSentinelState(symbol="INIT")
+    svc.evaluate_symbol(st_s6b, _mk_view(ts=base_ts, perps={
+        "hyperliquid": SentinelPerpQuote("hyperliquid", "INIT", 0.159, 0.160, 0.160, 0.160),
+        "gate": SentinelPerpQuote("gate", "INIT_USDT", 0.200, 0.201, 0.200, 0.200),  # +25.0%
+    }), item)
+    evs_rush, _, _ = svc.evaluate_symbol(st_s6b, _mk_view(ts=base_ts + 90.0, perps={
+        "hyperliquid": SentinelPerpQuote("hyperliquid", "INIT", 0.159, 0.160, 0.160, 0.160),
+        "gate": SentinelPerpQuote("gate", "INIT_USDT", 0.194, 0.195, 0.194, 0.194),  # +21.25% (-3.75%)
+    }), item)
+    assert len(evs_rush) == 1 and evs_rush[0].code == "S6_SPREAD_RUSH" and evs_rush[0].kind == "price_watch"
+
+
+@pytest.mark.asyncio
+async def test_p1_1_lock_20_cap_revision_guard_and_zero_copy_idle() -> None:
+    db = await connect_database(":memory:", uri=False)
+    try:
+        await initialize_schema(db)
+        repo1 = SettingsRepository(db)
+        repo2 = SettingsRepository(db)
+        # 连接级锁跨 Repository 实例共享
+        assert repo1._arb_sentinel_lock is repo2._arb_sentinel_lock
+
+        # 0 启用哨兵时 0 拷贝纯睡眠：不调用 store.get_all_markets()
+        calls = 0
+
+        class _CountingStore(SnapshotStore):
+            def get_all_markets(self):
+                nonlocal calls
+                calls += 1
+                return super().get_all_markets()
+
+        c_store = _CountingStore()
+        svc_idle = ArbSentinelService(store=c_store, settings_repo=repo1)
+        assert await svc_idle.run_once() is True
+        assert calls == 0
+
+        # 原子 20 币上限校验
+        for i in range(MAX_ARB_SENTINEL_SYMBOLS):
+            await repo1.upsert_arb_sentinel_watch(ArbSentinelWatchItem(symbol=f"COIN{i}"))
+        with pytest.raises(ValueError, match="最多同时监控 20 个标的"):
+            await repo2.upsert_arb_sentinel_watch(ArbSentinelWatchItem(symbol="COIN20"))
+
+        # patch_sentinel_isolated_spots_if_active 绝不复活已删币或覆写新代次
+        await repo1.delete_arb_sentinel_watch("COIN0")
+        assert await repo1.patch_sentinel_isolated_spots_if_active("COIN0", {"gate": 0.5}) is False
+        store_after = await repo1.get_arb_sentinel_store()
+        assert "COIN0" not in store_after.items
+
+        # 修订号防在途网络 await 后僵尸写回
+        in_flight_started = asyncio.Event()
+        release_in_flight = asyncio.Event()
+
+        class _SlowTa:
+            async def fetch_spot_transfers_summary(self, symbol: str, **kwargs) -> dict:
+                in_flight_started.set()
+                await release_in_flight.wait()
+                return {"venues": []}
+
+        now_dt = datetime(2026, 12, 22, 6, 30, 0, tzinfo=UTC)
+        store_rev = SnapshotStore()
+        store_rev.set_all_markets([
+            _mk_market("binance", symbol="COIN1USDT", base="COIN1", asset_id="asset:COIN1", timestamp=now_dt),
+        ])
+        notifier_calls: list[str] = []
+
+        class _RecNotifier:
+            can_send_text = True
+
+            async def send_text_confirmed(self, text: str, **kwargs) -> bool:
+                notifier_calls.append(text)
+                return True
+
+        svc_rev = ArbSentinelService(
+            store=store_rev,
+            settings_repo=repo1,
+            trade_availability_service=_SlowTa(),
+            feishu_notifier=_RecNotifier(),
+            now_fn=lambda: now_dt,
+        )
+        # 仅保留 COIN1 启用
+        for i in range(1, MAX_ARB_SENTINEL_SYMBOLS):
+            if i != 1:
+                await repo1.delete_arb_sentinel_watch(f"COIN{i}")
+        await svc_rev.load_watch_cache()
+        svc_rev._states["COIN1"].pending_startup_alert = True
+
+        task = asyncio.create_task(svc_rev.run_once())
+        await asyncio.wait_for(in_flight_started.wait(), timeout=2.0)
+        # 网络在途时用户删除 COIN1
+        await repo1.delete_arb_sentinel_watch("COIN1")
+        svc_rev.on_watch_deleted("COIN1")
+        release_in_flight.set()
+        await task
+
+        assert "COIN1" not in svc_rev._states
+        assert "COIN1" not in svc_rev._watch_cache
+        assert notifier_calls == []  # 严禁为已删币投递告警
+    finally:
+        await db.close()
+
+
+# ---------------------------------------------------------------------------
+# P2-1 + P2-3: 401/403/200 鉴权闭环 + CRUD + cache_census 登记验证
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_p2_1_and_p2_3_routes_auth_401_403_200_and_cache_census(tmp_path) -> None:
+    db_file = tmp_path / "sentinel_auth.db"
+    settings = Settings(
+        database_url=f"sqlite:///{db_file}",
+        environment="production",
+        dashboard_auth_disabled=False,
+        dashboard_password="StrongPassword!123",
+        dashboard_totp_secret="JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP",
+        dashboard_api_token="a" * 64,
+        feishu_live_send_enabled=True,
+        feishu_webhook_enabled=False,
+    )
+    app = create_app(settings=settings, start_background_workers=False)
+
+    with TestClient(app) as client:
+        # 校验 cache_census 完整登记 3 个容器且无错误
+        targets = cache_census.build_census_targets(app.state)
+        target_names = {t.name for t in targets}
+        assert {
+            "arb_sentinel_service._states",
+            "arb_sentinel_service._watch_cache",
+            "arb_sentinel_service._unsupported_comp_until",
+        } <= target_names
+        census_res = cache_census.run_census(targets)
+        assert not census_res.get("census_errors")
+
+        # 1) 未登录：全部严格 401
+        assert client.get("/api/triage/sentinels").status_code == 401
+        assert client.post("/api/triage/sentinels", json={"symbol": "INIT"}).status_code == 401
+        assert client.delete("/api/triage/sentinels/INIT").status_code == 401
+
+        # 签发真实 mobile_readonly 与 full Cookie
+        auth_store: AuthStore = app.state.auth_store
+        mobile_tok = "b2" * 32
+        full_tok = "f1" * 32
+        now_s = time.time()
+        await auth_store.db.execute(
+            "INSERT INTO auth_sessions (id_hash, created_at, expires_at, last_seen_at, ip, user_agent, scope) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (session_hash(mobile_tok), now_s, now_s + 3600, now_s, "127.0.0.1", "astro-mobile", "mobile_readonly"),
+        )
+        await auth_store.db.execute(
+            "INSERT INTO auth_sessions (id_hash, created_at, expires_at, last_seen_at, ip, user_agent, scope) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (session_hash(full_tok), now_s, now_s + 3600, now_s, "127.0.0.1", "Chrome", "full"),
+        )
+        await auth_store.db.commit()
+
+        # 2) 手机只读会话：全部严格 403
+        client.cookies.set(COOKIE_NAME, mobile_tok)
+        for method, path, body in (
+            ("get", "/api/triage/sentinels", None),
+            ("post", "/api/triage/sentinels", {"symbol": "INIT"}),
+            ("delete", "/api/triage/sentinels/INIT", None),
+        ):
+            r = getattr(client, method)(path, **({"json": body} if body is not None else {}))
+            assert r.status_code == 403
+            assert r.json() == {"detail": "手机只读会话无权访问"}
+
+        # 3) 完整 Web 会话：200 CRUD + 倍率符号归一 + 参数校验 + 重置基线
+        client.cookies.set(COOKIE_NAME, full_tok)
+        r_list0 = client.get("/api/triage/sentinels")
+        assert r_list0.status_code == 200
+        assert r_list0.json()["items"] == [] and r_list0.json()["max_symbols"] == 20
+
+        r_add = client.post("/api/triage/sentinels", json={"symbol": "1000PEPEUSDT", "weight_drop_pct": 4.0})
+        assert r_add.status_code == 200, r_add.text
+        body_add = r_add.json()
+        assert body_add["ok"] is True
+        assert body_add["item"]["symbol"] == "PEPE"
+        assert body_add["item"]["config"]["weight_drop_pct"] == 4.0
+        assert body_add["active_count"] == 1
+
+        # 局部更新不覆写已有 weight_drop_pct=4.0
+        r_patch = client.post("/api/triage/sentinels", json={"symbol": "PEPE", "reset_baseline": True})
+        assert r_patch.status_code == 200
+        assert r_patch.json()["item"]["config"]["weight_drop_pct"] == 4.0
+        assert r_patch.json()["item"]["baseline_epoch"] == 1
+
+        # 非法阈值（crash < warn）返回 422
+        r_bad = client.post("/api/triage/sentinels", json={"symbol": "INIT", "spot_warn_drop_pct": 20.0, "spot_crash_drop_pct": 10.0})
+        assert r_bad.status_code == 422
+
+        # 删除返回 200
+        r_del = client.delete("/api/triage/sentinels/1000PEPEUSDT")
+        assert r_del.status_code == 200
+        assert r_del.json()["removed"] is True and r_del.json()["symbol"] == "PEPE"
+        assert r_del.json()["active_count"] == 0
+
+
+# ---------------------------------------------------------------------------
+# Redteam (Carbon High) 4 项回归：P1-1 重启分批采回护基线 / P1-2 S6b 掉线防假收敛 /
+# P2-1 S6a 空腿缺失 mark Fail-Closed / P2-2 >3 币顺延 STARTUP 待充提就绪
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_redteam_p1_p2_fixes_regression() -> None:
+    svc = ArbSentinelService(store=SnapshotStore(), settings_repo=SimpleNamespace())  # type: ignore[arg-type]
+    item = ArbSentinelWatchItem(symbol="INIT", persisted_isolated_spots={"gate": 0.30})
+    base_ts = 1_798_000_000.0
+
+    # 1) [P1-1a] 重启首拍该币 perps 为空：绝不提前 initialized，绝不删 persisted_isolated_spots，绝不发「0所」STARTUP 卡
+    st_empty = SymbolSentinelState(symbol="INIT", pending_startup_alert=True)
+    evs0, _, rem0 = svc.evaluate_symbol(st_empty, _mk_view(ts=base_ts, perps={}, spots={}), item)
+    assert st_empty.initialized is False
+    assert evs0 == [] and rem0 == []
+
+    # 2) [P1-1b] 首拍仅有永续但 gate 现货尚未采回 (cur_px is None)：暂存 pending_persisted_spots，绝不删库
+    evs1, _, rem1 = svc.evaluate_symbol(
+        st_empty,
+        _mk_view(ts=base_ts + 8, perps={"binance": SentinelPerpQuote("binance", "INITUSDT", 0.16, 0.16, 0.16, 0.16)}, spots={}),
+        item,
+    )
+    assert st_empty.initialized is True
+    assert rem1 == [] and "gate" in st_empty.pending_persisted_spots
+    assert len(evs1) == 1 and evs1[0].code == "STARTUP"
+    evs1[0].commit()  # type: ignore[misc]
+
+    # 次拍 gate 现货采回且仍为孤岛（0.24 vs 0.16 = +50% >= +15%）：应完整恢复原持久化峰值基线 0.30（而非按 0.24 重锚！）
+    # 且由于 0.24 较 0.30 已跌 -20% <= -17%，连续 2 拍即正确触发 P0 崩盘告警
+    evs2, _, rem2 = svc.evaluate_symbol(
+        st_empty,
+        _mk_view(ts=base_ts + 16, perps={"binance": SentinelPerpQuote("binance", "INITUSDT", 0.16, 0.16, 0.16, 0.16)}, spots={"gate": 0.24}),
+        item,
+    )
+    assert rem2 == [] and "gate" not in st_empty.pending_persisted_spots
+    assert st_empty.isolated_spots["gate"] == pytest.approx(0.30)
+    evs3, _, _ = svc.evaluate_symbol(
+        st_empty,
+        _mk_view(ts=base_ts + 24, perps={"binance": SentinelPerpQuote("binance", "INITUSDT", 0.16, 0.16, 0.16, 0.16)}, spots={"gate": 0.24}),
+        item,
+    )
+    assert any(e.code == "S4_SPOT_CRASH_GATE" for e in evs3)
+
+    # 3) [P1-2] S6b 当原高价空腿 Gate 单拍超时掉线，top_pair 退化到 HL/OKX (+1.25%) 时绝不误发 S6_SPREAD_RUSH
+    st_s6b = SymbolSentinelState(symbol="INIT")
+    svc.evaluate_symbol(
+        st_s6b,
+        _mk_view(ts=base_ts, perps={
+            "hyperliquid": SentinelPerpQuote("hyperliquid", "INIT", 0.159, 0.160, 0.160, 0.160),
+            "okx": SentinelPerpQuote("okx", "INIT-USDT-SWAP", 0.162, 0.163, 0.162, 0.162),
+            "gate": SentinelPerpQuote("gate", "INIT_USDT", 0.200, 0.201, 0.200, 0.200),  # +25.0%
+        }),
+        item,
+    )
+    # Gate 掉线仅剩 HL & OKX (+1.25%)：严禁跨对误算 -23.75% 触发假抢跑告警
+    evs_drop, _, _ = svc.evaluate_symbol(
+        st_s6b,
+        _mk_view(ts=base_ts + 40, perps={
+            "hyperliquid": SentinelPerpQuote("hyperliquid", "INIT", 0.159, 0.160, 0.160, 0.160),
+            "okx": SentinelPerpQuote("okx", "INIT-USDT-SWAP", 0.162, 0.163, 0.162, 0.162),
+        }),
+        item,
+    )
+    assert evs_drop == []
+
+    # 4) [P2-1] S6a 空腿 mark_price is None 时严格 Fail-Closed 剔除
+    t_snipe = datetime(2026, 12, 22, 6, 52, 0, tzinfo=UTC).timestamp()
+    st_none_mark = SymbolSentinelState(symbol="INIT", initialized=True, isolated_spots={"gate": 0.25})
+    evs_nm, _, _ = svc.evaluate_symbol(
+        st_none_mark,
+        _mk_view(
+            ts=t_snipe,
+            perps={
+                "hyperliquid": SentinelPerpQuote("hyperliquid", "INIT", 0.162, 0.163, 0.1625, 0.165, -1.5, -1.8, 1.0),
+                "okx": SentinelPerpQuote("okx", "INIT-USDT-SWAP", 0.160, 0.161, None, 0.164, -2.1, -0.1, 4.0),
+            },
+            spots={"gate": 0.245},
+            dw_venues={
+                "binance": SentinelDwVenue("binance", "ok", "disabled", "disabled", True),
+                "gate": SentinelDwVenue("gate", "ok", "disabled", "disabled", True),
+            },
+        ),
+        item,
+    )
+    assert evs_nm == []
+
+    # 5) [P2-2] 同拍 >3 个新开标的时，第 4 个标的在首拍未调度充提时不提前发残缺 STARTUP，次拍抓齐充提后再发完整卡
+    db = await connect_database(":memory:", uri=False)
+    try:
+        await initialize_schema(db)
+        repo = SettingsRepository(db)
+        store = SnapshotStore()
+        now_dt = datetime(2026, 12, 22, 6, 30, 0, tzinfo=UTC)
+        mono_val = [100.0]
+        syms = ["S1A", "S2B", "S3C", "S4D"]
+        store.set_all_markets([
+            _mk_market("binance", symbol=f"{s}USDT", base=s, raw_symbol=f"{s}USDT", asset_id=f"asset:{s}", timestamp=now_dt)
+            for s in syms
+        ])
+
+        class _FakeTa:
+            async def fetch_spot_transfers_summary(self, symbol: str, **kwargs) -> dict:
+                return {
+                    "venues": [
+                        {"exchange": "binance", "query_status": "ok", "deposit_state": "disabled", "withdraw_state": "disabled", "has_spot_market": True},
+                    ]
+                }
+
+        sent: list[tuple[str, str]] = []
+
+        class _FakeNotif:
+            can_send_text = True
+
+            async def send_text_confirmed(self, text: str, **kwargs) -> bool:
+                sent.append((str(kwargs.get("symbol")), text))
+                return True
+
+        svc_multi = ArbSentinelService(
+            store=store,
+            settings_repo=repo,
+            trade_availability_service=_FakeTa(),
+            feishu_notifier=_FakeNotif(),
+            now_fn=lambda: now_dt,
+            mono_fn=lambda: mono_val[0],
+        )
+        for s in syms:
+            _, saved, prev = await repo.upsert_arb_sentinel_watch(ArbSentinelWatchItem(symbol=s))
+            svc_multi.on_watch_upserted(saved, prev_item=prev)
+
+        # 第 1 拍：仅前 3 个完成首次充提探测并发完整上线卡（含「5所充提」），第 4 个顺延
+        await svc_multi.run_once()
+        assert len(sent) == 3
+        assert all("5所充提：" in txt for _, txt in sent)
+        assert svc_multi._states["S4D"].pending_startup_alert is True
+
+        # 第 2 拍（8s 后）：第 4 个完成充提探测并补发完整上线卡
+        mono_val[0] += 8.0
+        await svc_multi.run_once()
+        assert len(sent) == 4
+        assert sent[3][0] == "S4DUSDT" and "5所充提：" in sent[3][1]
+        assert svc_multi._states["S4D"].pending_startup_alert is False
+    finally:
+        await db.close()
