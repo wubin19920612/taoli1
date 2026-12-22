@@ -1008,3 +1008,44 @@ async def test_redteam_p1_p2_fixes_regression() -> None:
         assert svc_multi._states["S4D"].pending_startup_alert is False
     finally:
         await db.close()
+
+
+def test_recommend_action_for_short_guards_non_positive_spread() -> None:
+    svc = ArbSentinelService(store=SnapshotStore(), settings_repo=SimpleNamespace())
+
+    # 1) 现裸价差 < 0：严禁喊「立刻点启」，改为观望/核对盘面
+    neg_view = _mk_view(
+        "INIT",
+        perps={
+            "gate": SentinelPerpQuote("gate", "INIT_USDT", bid=0.190, ask=0.191),
+            "hyperliquid": SentinelPerpQuote("hyperliquid", "INIT", bid=0.193, ask=0.194),
+        },
+    )
+    neg_action = svc._recommend_action_for_short(neg_view, "gate")
+    assert "立刻点启" not in neg_action
+    assert "未转正" in neg_action and "暂观望/核对盘面" in neg_action
+    assert "【多 HL / 空 Gate】" in neg_action
+
+    # 2) 现裸价差 == 0：同样不喊「立刻点启」
+    zero_view = _mk_view(
+        "INIT",
+        perps={
+            "gate": SentinelPerpQuote("gate", "INIT_USDT", bid=0.200, ask=0.201),
+            "hyperliquid": SentinelPerpQuote("hyperliquid", "INIT", bid=0.199, ask=0.200),
+        },
+    )
+    zero_action = svc._recommend_action_for_short(zero_view, "gate")
+    assert "立刻点启" not in zero_action
+    assert "未转正" in zero_action
+
+    # 3) 现裸价差 > 0：保留原有「立刻点启」与清仓提示
+    pos_view = _mk_view(
+        "INIT",
+        perps={
+            "gate": SentinelPerpQuote("gate", "INIT_USDT", bid=0.220, ask=0.221),
+            "okx": SentinelPerpQuote("okx", "INIT-USDT-SWAP", bid=0.199, ask=0.200),
+        },
+    )
+    pos_action = svc._recommend_action_for_short(pos_view, "gate")
+    assert "立刻点启【多 OKX / 空 Gate】" in pos_action
+    assert "封顶贴水" in pos_action

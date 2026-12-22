@@ -1029,6 +1029,11 @@ class ArbSentinelService:
         if not best:
             return f"立即切盘面核对 {s_name} 回归方向与深度！"
         l_name = _ex_label(best[0])
+        if best[2] <= 0:
+            return (
+                f"【多 {l_name} / 空 {s_name}】现裸价差 {best[2]:+.2f}% 未转正，"
+                f"暂观望/核对盘面与深度；若未联动其他所，暂勿顺手空其他未改表交易所。"
+            )
         note = "（若多腿为 OKX，清仓留 1.0%~1.5% 封顶贴水）" if best[0] == "okx" else "（清仓可设 0.3%~0.5%）"
         return f"立刻点启【多 {l_name} / 空 {s_name}】（现裸价差 {best[2]:+.2f}%）{note}！若未联动其他所，暂勿顺手空其他未改表交易所。"
 
