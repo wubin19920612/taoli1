@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
 import type { UTCTimestamp } from "lightweight-charts";
 import {
-  chartData, exactAt, historyRates, indexPrices, inferFundingIntervalHours, latestAt, netSettlements,
-  priceFormatFor, sameUnderlyingSymbol, sortedTimed, spreadTurningPoints, thresholdMetric, utcSeconds
+  chartData, exactAt, formatAxisPct, historyRates, indexPrices, inferFundingIntervalHours, latestAt, latestWithin,
+  legPremiumPlainText, netSettlements, priceFormatFor, readoutVerdict, sameUnderlyingSymbol, sortedTimed,
+  spreadTurningPoints, thresholdMetric, utcSeconds
 } from "./data";
 import { binanceBybitFixture, chartFixture, premiumCompareFixture, premiumSideFixture } from "./chartTestUtils";
 
@@ -267,5 +268,42 @@ describe("v2 chart data", () => {
     expect(exactAt(rows, 500)?.value).toBe(5);
     expect(exactAt(rows, 150)).toBeUndefined();
     expect(exactAt(rows, 600)).toBeUndefined();
+  });
+
+  it("builds indexBaseline (exact and estimated), normalizes -0 axis labels, and produces plain-Chinese verdicts", () => {
+    const result = chartFixture();
+    const withIndex = chartData(result, result.points, { premiumCompare: premiumCompareFixture() });
+    expect(withIndex.hasExactBaseline).toBe(true);
+    expect(withIndex.indexBaseline).toHaveLength(3);
+    expect(withIndex.indexBaseline[0].exact).toBe(true);
+    expect(withIndex.indexBaseline[0].value).toBeCloseTo((200 * 0.1) / 200.1, 6);
+
+    const noIndexCompare = {
+      left: premiumSideFixture("binance", "BTCUSDT", [{ offsetSec: 0, premium_pct: -0.2 }]),
+      right: premiumSideFixture("bitget", "BTCUSDT", [{ offsetSec: 0, premium_pct: 0.7 }])
+    };
+    const est = chartData(result, result.points, { premiumCompare: noIndexCompare });
+    expect(est.hasExactBaseline).toBe(false);
+    expect(est.indexBaseline).toHaveLength(1);
+    expect(est.indexBaseline[0].exact).toBe(false);
+    // spread=1.0, premDiff=0.7-(-0.2)=0.9 -> estimated baseline=0.1
+    expect(est.indexBaseline[0].value).toBeCloseTo(0.1, 6);
+
+    expect(formatAxisPct(-0.0001, 2)).toBe("0.00%");
+    expect(formatAxisPct(-0, 0)).toBe("0%");
+    expect(legPremiumPlainText(-3.21, false)).toContain("比自家现货便宜 3.21%（贴水）");
+    expect(legPremiumPlainText(1.5, false)).toContain("比自家现货贵 1.50%（溢价）");
+    expect(legPremiumPlainText(null, true)).toContain("现货基准");
+
+    expect(readoutVerdict(false, 3.09, 3.73, -0.36)?.text).toContain("假价差");
+    expect(readoutVerdict(false, 7.03, 2.4, -0.18)?.text).toContain("有真实偏离 +4.63%");
+    expect(readoutVerdict(false, 2.24, 0.04, 0.043)?.text).toContain("真定价偏离 +2.20%");
+    // 负价差高于负底线时与绿阴影保持一致；反向大幅偏离不误报贴近底线；latestWithin 拦截陈旧值
+    expect(readoutVerdict(false, -3.0, -4.0, 0.01)?.text).toContain("真定价偏离 +1.00%");
+    expect(readoutVerdict(false, -2.5, 0, 0.01)?.text).toContain("反向偏离 -2.50%");
+    expect(readoutVerdict(false, 0.2, 0.05, 0.01)?.text).toContain("贴近回归底线");
+    const timed = [{ time: 100 as UTCTimestamp, value: 1 }, { time: 400 as UTCTimestamp, value: 4 }];
+    expect(latestWithin(timed, 150, 60)?.value).toBe(1);
+    expect(latestWithin(timed, 250, 60)).toBeUndefined();
   });
 });

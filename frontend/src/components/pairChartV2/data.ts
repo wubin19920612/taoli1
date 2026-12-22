@@ -29,6 +29,12 @@ export type PremiumDiffPoint = ValuePoint & {
   rightPremium: number;
   exactIndexDiffPct: number | null;
 };
+export type BaselinePoint = ValuePoint & {
+  exact: boolean;
+  premDiff: number;
+  leftPremium: number;
+  rightPremium: number;
+};
 export type PremiumCompareInput = {
   left: PremiumIndexQueryResult | null;
   right: PremiumIndexQueryResult | null;
@@ -48,32 +54,60 @@ export function fundingSourceLabel(source: NetFundingSource): string {
   return "历史阶梯";
 }
 
+export function formatAxisPct(value: number, digits: number): string {
+  if (!isFiniteNumber(value)) return "—";
+  const rounded = Number(value.toFixed(digits));
+  const normalized = Object.is(rounded, -0) || rounded === 0 ? 0 : rounded;
+  return `${normalized.toFixed(digits)}%`;
+}
+
+export function legPremiumPlainText(value: number | null | undefined, isSpot: boolean): string {
+  if (isSpot) return "现货基准（0.00%）";
+  if (!isFiniteNumber(value)) return "溢价未知";
+  if (value > 0.05) return `比自家现货贵 ${value.toFixed(2)}%（溢价）`;
+  if (value < -0.05) return `比自家现货便宜 ${Math.abs(value).toFixed(2)}%（贴水）`;
+  const rounded = Number(value.toFixed(2));
+  const normalized = Object.is(rounded, -0) || rounded === 0 ? 0 : rounded;
+  return `贴近自家现货（${normalized >= 0 ? "+" : ""}${normalized.toFixed(2)}%）`;
+}
+
 export function readoutVerdict(
   ratioMode: boolean,
   spreadVal: number | null | undefined,
-  premDiffVal: number | null | undefined,
-  divergenceVal: number | null | undefined,
+  baselineVal: number | null | undefined,
   netRateVal: number | null | undefined
-): { text: string; tone: "pos" | "neg" | "warn" } | null {
-  if (ratioMode) return null;
-  if (isFiniteNumber(divergenceVal) && Math.abs(divergenceVal) >= 0.5) {
-    return {
-      text: `价差与溢价差劈叉 ${divergenceVal >= 0 ? "+" : ""}${divergenceVal.toFixed(2)}%`,
-      tone: "warn"
-    };
+): { text: string; tone: "pos" | "neg" | "warn" | "muted" } | null {
+  if (ratioMode || !isFiniteNumber(spreadVal)) return null;
+  if (isFiniteNumber(baselineVal)) {
+    const gap = spreadVal - baselineVal;
+    if (spreadVal > 0.3 && gap <= 0.15) {
+      if (isFiniteNumber(netRateVal) && netRateVal < 0) {
+        return { text: "假价差（指数底线更高）· 且付息，无回归空间", tone: "neg" };
+      }
+      return { text: "假价差（两所指数差占满，无正向回归空间）", tone: "warn" };
+    }
+    if (gap >= 0.35) {
+      const targetNote = Math.abs(baselineVal) >= 0.5
+        ? `（回归看灰线 ${baselineVal >= 0 ? "+" : ""}${baselineVal.toFixed(1)}%）`
+        : "";
+      if (isFiniteNumber(netRateVal) && netRateVal < 0) {
+        return { text: `有真实偏离 +${gap.toFixed(2)}%${targetNote} · 但当前付息`, tone: "warn" };
+      }
+      if (isFiniteNumber(netRateVal) && netRateVal >= 0) {
+        return { text: `真定价偏离 +${gap.toFixed(2)}%${targetNote} · 顺风收息`, tone: "pos" };
+      }
+      return { text: `真定价偏离 +${gap.toFixed(2)}%${targetNote}`, tone: "pos" };
+    }
+    if (gap <= -0.35) {
+      return { text: `反向偏离 ${gap.toFixed(2)}%（多左空右逆向，可切换方向）`, tone: "warn" };
+    }
+    if (spreadVal > 0.3 && isFiniteNumber(netRateVal) && netRateVal < 0) {
+      return { text: "拿单付息（注意结算扣费）", tone: "neg" };
+    }
+    return { text: "贴近回归底线，暂无明显偏离", tone: "muted" };
   }
-  if (isFiniteNumber(spreadVal) && spreadVal > 0.3 && isFiniteNumber(netRateVal) && netRateVal < 0) {
-    return { text: "逆风付息（注意结算扣费）", tone: "neg" };
-  }
-  if (
-    isFiniteNumber(spreadVal) &&
-    isFiniteNumber(premDiffVal) &&
-    Math.abs(spreadVal) >= 0.3 &&
-    Math.sign(spreadVal) === Math.sign(premDiffVal) &&
-    isFiniteNumber(netRateVal) &&
-    netRateVal >= 0
-  ) {
-    return { text: "溢价驱动 · 顺风收息", tone: "pos" };
+  if (spreadVal > 0.3 && isFiniteNumber(netRateVal) && netRateVal < 0) {
+    return { text: "拿单付息（注意结算扣费）", tone: "neg" };
   }
   return null;
 }
@@ -418,6 +452,42 @@ export function chartData(
     ? buildPremiumDiffSeries(leftPremium, rightPremium, leftIsSpot, rightIsSpot)
     : [];
 
+  // 回归底线（两所指数差）：有真实双腿 index_price 时直接算精确指数差；无 index_price 时按「盘面价差 − 两腿溢价差」推算
+  // 高频（5s/10s）采样优先精确匹配整分点，否则取桶内首点对齐整分溢价桶（避免桶末 :55 产生错位）
+  const spreadByBucket = new Map<number, number>();
+  for (const pt of spread) {
+    const bucket = Math.floor(pt.time / bucketSec) * bucketSec;
+    if (!spreadByBucket.has(bucket)) {
+      spreadByBucket.set(bucket, pt.value);
+    }
+  }
+  const indexBaseline: BaselinePoint[] = [];
+  for (const pt of premiumDiff) {
+    if (pt.exactIndexDiffPct !== null) {
+      indexBaseline.push({
+        time: pt.time,
+        value: pt.exactIndexDiffPct,
+        exact: true,
+        premDiff: pt.value,
+        leftPremium: pt.leftPremium,
+        rightPremium: pt.rightPremium
+      });
+    } else {
+      const spreadVal = exactAt(spread, pt.time)?.value ?? spreadByBucket.get(pt.time);
+      if (isFiniteNumber(spreadVal)) {
+        indexBaseline.push({
+          time: pt.time,
+          value: spreadVal - pt.value,
+          exact: false,
+          premDiff: pt.value,
+          leftPremium: pt.leftPremium,
+          rightPremium: pt.rightPremium
+        });
+      }
+    }
+  }
+  const hasExactBaseline = indexBaseline.some((pt) => pt.exact);
+
   return {
     ratioMode,
     prices,
@@ -437,6 +507,8 @@ export function chartData(
     leftPremium,
     rightPremium,
     premiumDiff,
+    indexBaseline,
+    hasExactBaseline,
     canOverlayPremiumDiff,
     premiumBucketSec: bucketSec
   };
@@ -457,6 +529,15 @@ export function latestAt<T extends { time: number }>(rows: readonly T[], time: n
     else high = mid;
   }
   return rows[low - 1];
+}
+
+export function latestWithin<T extends { time: number }>(
+  rows: readonly T[],
+  time: number,
+  maxAgeSec: number
+): T | undefined {
+  const row = latestAt(rows, time);
+  return row && time - row.time <= maxAgeSec ? row : undefined;
 }
 
 export type SpreadTurningPoint = {

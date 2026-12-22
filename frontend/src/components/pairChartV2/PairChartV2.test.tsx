@@ -188,7 +188,7 @@ describe("PairChartV2", () => {
     expect(chart.series[5].applyOptions).toHaveBeenLastCalledWith({ visible: true });
   });
 
-  it("upgrades 2pane to 3pane with premium overlay, preserves visible time range, rebinds range selection, and renders unified tooltip", () => {
+  it("overlays gray baseline in default 2pane, expands optional leg premiums to 3pane on demand, preserves visible range, and renders plain-Chinese readout", () => {
     const p = props();
     const onTogglePremium = vi.fn();
     const { rerender } = render(
@@ -199,6 +199,7 @@ describe("PairChartV2", () => {
     const customRange = { from: Date.parse("2026-11-03T00:02:00Z") / 1000, to: Date.parse("2026-11-03T00:08:00Z") / 1000 };
     firstChart.scale.getVisibleRange.mockReturnValue(customRange);
 
+    // Enabling premium overlay keeps clean 2pane by default (spread vs gray baseline + net funding) and auto-hides price A/B
     rerender(
       <PairChartV2
         {...p}
@@ -208,49 +209,55 @@ describe("PairChartV2", () => {
         onTogglePremium={onTogglePremium}
       />
     );
+    expect(chartMocks).toHaveLength(1);
+    expect(screen.getByTestId("pair-chart-v2").getAttribute("data-pane-mode")).toBe("2pane");
+    expect(firstChart.series[1].applyOptions).toHaveBeenLastCalledWith({ visible: false });
+    expect(firstChart.series[2].applyOptions).toHaveBeenLastCalledWith({ visible: false });
+    expect(firstChart.applyOptions).toHaveBeenLastCalledWith({ leftPriceScale: { visible: false } });
+    expect(firstChart.series[7].applyOptions).toHaveBeenLastCalledWith({ visible: true });
+
+    // Toggling 回归底线 hides series[7]
+    fireEvent.click(screen.getByRole("button", { name: "回归底线" }));
+    expect(firstChart.series[7].applyOptions).toHaveBeenLastCalledWith({ visible: false });
+    fireEvent.click(screen.getByRole("button", { name: "回归底线" }));
+    expect(firstChart.series[7].applyOptions).toHaveBeenLastCalledWith({ visible: true });
+
+    // Expanding optional 两腿溢价 upgrades 2pane -> 3pane, preserves UTC visible range, and rebinds range selection
+    fireEvent.click(screen.getByRole("button", { name: "两腿溢价" }));
     expect(chartMocks).toHaveLength(2);
     const secondChart = chartMocks[1];
     expect(screen.getByTestId("pair-chart-v2").getAttribute("data-pane-mode")).toBe("3pane");
-    expect(secondChart.panes()[0].setStretchFactor).toHaveBeenCalledWith(0.4);
-    expect(secondChart.panes()[1].setStretchFactor).toHaveBeenCalledWith(0.3);
-    expect(secondChart.panes()[2].setStretchFactor).toHaveBeenCalledWith(0.3);
-    // In 3-pane mode, price A/B lines and left price scale auto-hide so Pane 0 focuses cleanly on spread vs premiumDiff
-    expect(secondChart.series[1].applyOptions).toHaveBeenLastCalledWith({ visible: false });
-    expect(secondChart.series[2].applyOptions).toHaveBeenLastCalledWith({ visible: false });
-    expect(secondChart.applyOptions).toHaveBeenLastCalledWith({ leftPriceScale: { visible: false } });
-    // Zoom restoration via UTC Time range without being wiped by fitContent
+    expect(secondChart.panes()[0].setStretchFactor).toHaveBeenCalledWith(0.42);
+    expect(secondChart.panes()[1].setStretchFactor).toHaveBeenCalledWith(0.29);
+    expect(secondChart.panes()[2].setStretchFactor).toHaveBeenCalledWith(0.29);
     expect(secondChart.scale.setVisibleRange).toHaveBeenCalledWith(customRange);
     expect(secondChart.scale.fitContent).not.toHaveBeenCalled();
-    // 0% spot reference line created on middle pane
     expect(secondChart.series[8].createPriceLine).toHaveBeenCalledWith(expect.objectContaining({ price: 0, title: "0% 现货基准" }));
-    // Range selection must still work on the recreated 3-pane chart!
+
+    // Range selection must still work on the recreated 3-pane chart
     const host = screen.getByTestId("pair-chart-v2-canvas");
     fireEvent.mouseDown(host, { button: 0, shiftKey: true, clientX: 180, clientY: 50 });
     fireEvent.mouseMove(window, { clientX: 480, clientY: 50 });
     fireEvent.mouseUp(window, { button: 0, clientX: 480, clientY: 50 });
     expect(p.onRangeSelect).toHaveBeenCalledTimes(1);
 
-    // Unified tooltip displays spread, leg premiums, premium diff, exact index diff & net funding
+    // Unified readout displays plain-Chinese spread vs baseline, real gap, leg premiums & net funding
     const hover = secondChart.subscribeCrosshairMove.mock.calls[0][0];
     act(() => hover({ time: Date.parse("2026-11-03T00:05:00Z") / 1000, point: { x: 300, y: 30 } }));
     const tooltip = screen.getByRole("status").textContent;
-    expect(tooltip).toContain("买腿(左)溢价：+0.1000% (溢价)");
-    expect(tooltip).toContain("卖腿(右)溢价：+1.0500% (溢价)");
-    expect(tooltip).toContain("溢价差（右−左）：+0.9500%");
-    expect(tooltip).toContain("参考指数差：");
+    expect(tooltip).toContain("回归底线(指数差)");
+    expect(tooltip).toContain("真实偏离");
+    expect(tooltip).toContain("比自家现货贵 0.10%（溢价）");
+    expect(tooltip).toContain("比自家现货贵 1.05%（溢价）");
     expect(tooltip).toContain("实时净费率：+0.0200%（收息）");
 
-    // Toggling 溢价差虚线 hides series[7]
-    fireEvent.click(screen.getByRole("button", { name: "溢价差虚线" }));
-    expect(secondChart.series[7].applyOptions).toHaveBeenLastCalledWith({ visible: false });
-
-    // Hovering an off-grid timestamp (e.g. funding sample between spread points) falls back to latestAt instead of flashing "—"
+    // Hovering an off-grid timestamp falls back to latestAt instead of flashing "—"
     act(() => hover({ time: Date.parse("2026-11-03T00:06:30Z") / 1000, point: { x: 350, y: 30 } }));
     const offGridReadout = screen.getByRole("status").textContent;
-    expect(offGridReadout).toContain("价差：0.9900%");
+    expect(offGridReadout).toContain("盘面价差：0.9900%");
     expect(offGridReadout).toContain("左价：101");
 
-    // Manual price override in 3pane resets when switching back to 2pane so default visible prices are restored
+    // Manual price override resets when disabling premium so default visible prices are restored
     fireEvent.click(screen.getByRole("button", { name: /价格 A/ }));
     fireEvent.click(screen.getByRole("button", { name: /价格 A/ }));
     rerender(<PairChartV2 {...p} premiumEnabled={false} premiumCompare={null} />);

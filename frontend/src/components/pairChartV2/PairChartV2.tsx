@@ -12,13 +12,13 @@ import type { PairSpreadPoint, PairSpreadQueryResult, PairSpreadRealtimeFundingP
 import { formatPriceRatio } from "../../utils/pairRatio";
 import { startAdaptivePoll } from "../../utils/pageVisibility";
 import {
-  chartData, exactAt, fundingSourceLabel, isFiniteNumber, latestAt, MAX_CHART_HOURS, priceFormatFor,
-  readoutVerdict, spreadTurningPoints, thresholdMetric, utcSeconds,
+  chartData, exactAt, fundingSourceLabel, isFiniteNumber, latestAt, latestWithin, legPremiumPlainText, MAX_CHART_HOURS,
+  priceFormatFor, readoutVerdict, spreadTurningPoints, thresholdMetric, utcSeconds,
   type PremiumCompareInput
 } from "./data";
 import {
-  readShowPremiumDiff, readShowTurningPoints, readSplitFundingRates, readThresholds,
-  writeShowPremiumDiff, writeShowTurningPoints, writeSplitFundingRates, writeThresholds, type Thresholds
+  readExpandLegPremiums, readShowPremiumDiff, readShowTurningPoints, readSplitFundingRates, readThresholds,
+  writeExpandLegPremiums, writeShowPremiumDiff, writeShowTurningPoints, writeSplitFundingRates, writeThresholds, type Thresholds
 } from "./storage";
 import { useRangeSelection } from "./useRangeSelection";
 import "./pairChartV2.css";
@@ -51,13 +51,17 @@ type Series = {
   rightFunding: ISeriesApi<"Line">;
   settlements: ISeriesApi<"Histogram">;
   netFunding: ISeriesApi<"Baseline">;
-  premiumDiff: ISeriesApi<"Line">;
+  indexBaseline: ISeriesApi<"Line">;
   leftPremium?: ISeriesApi<"Line">;
   rightPremium?: ISeriesApi<"Line">;
 };
 const percent = (value: number | null | undefined) => isFiniteNumber(value) ? `${value.toFixed(4)}%` : "—";
-const signedPercent = (value: number | null | undefined, digits = 4) =>
-  isFiniteNumber(value) ? `${value >= 0 ? "+" : ""}${value.toFixed(digits)}%` : "—";
+const signedPercent = (value: number | null | undefined, digits = 4) => {
+  if (!isFiniteNumber(value)) return "—";
+  const rounded = Number(value.toFixed(digits));
+  const normalized = Object.is(rounded, -0) || rounded === 0 ? 0 : rounded;
+  return `${normalized >= 0 ? "+" : ""}${normalized.toFixed(digits)}%`;
+};
 const localDate = (time: Time) => typeof time === "number" ? dayjs.unix(time) : dayjs(typeof time === "string" ? time : `${time.year}-${time.month}-${time.day}`);
 const localTime = (time: Time) => localDate(time).format("YYYY-MM-DD HH:mm:ss");
 const tickTime = (time: Time, type: TickMarkType) => localDate(time).format(
@@ -65,20 +69,13 @@ const tickTime = (time: Time, type: TickMarkType) => localDate(time).format(
 );
 const colors = {
   spread: "#1D9E75",
-  left: "#378ADD",
-  right: "#D85A30",
+  left: "#0891b2",
+  right: "#ea580c",
   thresholds: "#D99520",
-  premiumDiff: "#8B5CF6",
+  baseline: "#64748b",
   fundingPos: "#22c55e",
   fundingNeg: "#ef4444"
 };
-
-function premiumStateLabel(value: number | null | undefined, isSpot: boolean): string {
-  if (isSpot) return "0.0000% (现货)";
-  if (!isFiniteNumber(value)) return "—";
-  const tag = value > 0 ? "溢价" : value < 0 ? "贴水" : "平水";
-  return `${signedPercent(value)} (${tag})`;
-}
 
 function QuoteAge({ label, age }: { label: string; age?: number | null }) {
   return <Tag color={!isFiniteNumber(age) || age < 0 ? undefined : age <= 2000 ? "green" : age <= 10000 ? "gold" : "red"}>
@@ -191,7 +188,8 @@ export function PairChartV2({
   const [visible, setVisible] = useState({ spread: true, thresholds: true });
   const [priceOverride, setPriceOverride] = useState<{ left?: boolean; right?: boolean }>({});
   const [splitRates, setSplitRates] = useState(readSplitFundingRates);
-  const [showPremiumDiff, setShowPremiumDiff] = useState(readShowPremiumDiff);
+  const [showBaseline, setShowBaseline] = useState(readShowPremiumDiff);
+  const [expandLegPremiums, setExpandLegPremiums] = useState(readExpandLegPremiums);
   const [showTurningPoints, setShowTurningPoints] = useState(readShowTurningPoints);
   const [rangeMode, setRangeMode] = useState(false);
   const [hoverTime, setHoverTime] = useState<number | null>(null);
@@ -205,11 +203,14 @@ export function PairChartV2({
   const title = ratioMode ? "价格比值曲线（左 ÷ 右）" : "价差曲线";
   const atHistoryCap = (result?.hours ?? 0) >= MAX_CHART_HOURS;
   const hasPremiumData = data.leftPremium.length > 0 || data.rightPremium.length > 0;
-  const showPremiumPane = Boolean(premiumEnabled && !ratioMode && hasPremiumData);
+  const hasBaselineData = Boolean(premiumEnabled && !ratioMode && data.canOverlayPremiumDiff && data.indexBaseline.length > 0);
+  const showBaselineLine = Boolean(hasBaselineData && showBaseline);
+  const showPremiumPane = Boolean(premiumEnabled && !ratioMode && expandLegPremiums && hasPremiumData);
   const paneMode: "2pane" | "3pane" = showPremiumPane ? "3pane" : "2pane";
-  // 三区模式下默认隐藏价格 A/B，让上区只留「绿实线价差 vs 紫虚线溢价差」清晰对比；点图例随时可开
-  const leftPriceVisible = priceOverride.left ?? !showPremiumPane;
-  const rightPriceVisible = priceOverride.right ?? !showPremiumPane;
+  const hidePricesByDefault = showBaselineLine || showPremiumPane;
+  // 开启回归底线或两腿溢价时默认隐藏价格 A/B，让上区只留「绿实线价差 vs 灰虚线回归底线」清晰对比；点图例随时可开
+  const leftPriceVisible = priceOverride.left ?? !hidePricesByDefault;
+  const rightPriceVisible = priceOverride.right ?? !hidePricesByDefault;
   const effectiveVisible = {
     spread: visible.spread,
     left: leftPriceVisible,
@@ -217,10 +218,10 @@ export function PairChartV2({
     thresholds: visible.thresholds
   };
 
-  // 2pane ↔ 3pane 切换时清零手动价格覆写，避免旧模式残留状态覆盖新模式默认显隐
+  // 模式切换时清零手动价格覆写，避免旧模式残留状态覆盖新模式默认显隐
   useEffect(() => {
     setPriceOverride({});
-  }, [showPremiumPane]);
+  }, [hidePricesByDefault]);
 
   useEffect(() => {
     if (!host.current) return;
@@ -274,16 +275,16 @@ export function PairChartV2({
     }, fundingPaneIndex);
     netFunding.applyOptions({ priceFormat: fundingFormat });
 
-    const premiumDiff = chart.addSeries(LineSeries, {
-      color: colors.premiumDiff,
+    const indexBaseline = chart.addSeries(LineSeries, {
+      color: colors.baseline,
       priceScaleId: "right",
       lineWidth: 2,
       lineStyle: LineStyle.Dashed,
       lastValueVisible: true,
       priceLineVisible: false,
-      title: "溢价差"
+      title: "回归底线(指数差)"
     }, 0);
-    premiumDiff.applyOptions({ priceFormat: fundingFormat });
+    indexBaseline.applyOptions({ priceFormat: fundingFormat });
 
     let leftPremium: ISeriesApi<"Line"> | undefined;
     let rightPremium: ISeriesApi<"Line"> | undefined;
@@ -306,16 +307,16 @@ export function PairChartV2({
       }, 1);
       leftPremium.applyOptions({ priceFormat: fundingFormat });
       rightPremium.applyOptions({ priceFormat: fundingFormat });
-      chart.panes()[0]?.setStretchFactor(0.40);
-      chart.panes()[1]?.setStretchFactor(0.30);
-      chart.panes()[2]?.setStretchFactor(0.30);
+      chart.panes()[0]?.setStretchFactor(0.42);
+      chart.panes()[1]?.setStretchFactor(0.29);
+      chart.panes()[2]?.setStretchFactor(0.29);
     } else {
       chart.panes()[0]?.setStretchFactor(0.7);
       chart.panes()[1]?.setStretchFactor(0.3);
     }
 
     seriesRef.current = {
-      spread, left, right, leftFunding, rightFunding, settlements, netFunding, premiumDiff, leftPremium, rightPremium
+      spread, left, right, leftFunding, rightFunding, settlements, netFunding, indexBaseline, leftPremium, rightPremium
     };
     markersRef.current = createSeriesMarkers(spread, []);
     const hover = (event: { time?: Time; point?: { x: number; y: number } }) =>
@@ -366,10 +367,10 @@ export function PairChartV2({
       title: data.mixedFundingIntervals ? "净费率(%/h)" : "实时净费率",
       priceFormat: { type: "custom", formatter: netRateFormatter, minMove: 0.0001 }
     });
-    series.premiumDiff.applyOptions({ title: "溢价差(右−左)" });
+    series.indexBaseline.applyOptions({ title: data.hasExactBaseline ? "回归底线(指数差)" : "回归底线(推算)" });
     for (const key of ["spread", "left", "right", "leftFunding", "rightFunding", "settlements"] as const) series[key].setData(data[key]);
     series.netFunding.setData(data.netFunding.map((row) => ({ time: row.time, value: row.value })));
-    series.premiumDiff.setData(data.premiumDiff.map((row) => ({ time: row.time, value: row.value })));
+    series.indexBaseline.setData(data.indexBaseline.map((row) => ({ time: row.time, value: row.value })));
 
     let zeroLineHost: ISeriesApi<"Line"> | undefined;
     let zeroLine: ReturnType<ISeriesApi<"Line">["createPriceLine"]> | null = null;
@@ -421,8 +422,8 @@ export function PairChartV2({
     series.left.applyOptions({ visible: effectiveVisible.left });
     series.right.applyOptions({ visible: effectiveVisible.right });
     chart.applyOptions({ leftPriceScale: { visible: effectiveVisible.left || effectiveVisible.right } });
-    series.premiumDiff.applyOptions({
-      visible: Boolean(showPremiumPane && showPremiumDiff && data.canOverlayPremiumDiff && data.premiumDiff.length > 0 && effectiveVisible.spread)
+    series.indexBaseline.applyOptions({
+      visible: Boolean(showBaselineLine && effectiveVisible.spread)
     });
     series.netFunding.applyOptions({ visible: !splitRates });
     series.leftFunding.applyOptions({ visible: splitRates });
@@ -439,8 +440,7 @@ export function PairChartV2({
     return () => { if (seriesRef.current === series) lines.forEach((line) => series.spread.removePriceLine(line)); };
   }, [
     effectiveVisible.spread, effectiveVisible.left, effectiveVisible.right, effectiveVisible.thresholds,
-    thresholds, ratioMode, splitRates, showPremiumPane, showPremiumDiff,
-    data.canOverlayPremiumDiff, data.premiumDiff.length, paneMode
+    thresholds, ratioMode, splitRates, showBaselineLine, paneMode
   ]);
 
   useEffect(() => {
@@ -495,10 +495,17 @@ export function PairChartV2({
       return next;
     });
   };
-  const togglePremiumDiff = () => {
-    setShowPremiumDiff((prev) => {
+  const toggleBaseline = () => {
+    setShowBaseline((prev) => {
       const next = !prev;
       writeShowPremiumDiff(next);
+      return next;
+    });
+  };
+  const toggleLegPremiums = () => {
+    setExpandLegPremiums((prev) => {
+      const next = !prev;
+      writeExpandLegPremiums(next);
       return next;
     });
   };
@@ -513,7 +520,7 @@ export function PairChartV2({
   const toggleLegendItem = (key: "spread" | "left" | "right" | "thresholds") => {
     if (key === "left" || key === "right") {
       setPriceOverride((prev) => {
-        const defaultVisible = !showPremiumPane;
+        const defaultVisible = !hidePricesByDefault;
         const next = !(prev[key] ?? defaultVisible);
         return { ...prev, [key]: next === defaultVisible ? undefined : next };
       });
@@ -523,8 +530,10 @@ export function PairChartV2({
   };
 
   const activeTime = hoverTime ?? data.spread[data.spread.length - 1]?.time ?? null;
-  const activePrice = activeTime === null ? undefined : (exactAt(data.prices, activeTime) ?? latestAt(data.prices, activeTime));
-  const activeSpread = activeTime === null ? undefined : (exactAt(data.spread, activeTime) ?? latestAt(data.spread, activeTime));
+  const spreadStepSec = result?.interval_seconds && result.interval_seconds > 0 ? result.interval_seconds : 60;
+  const spreadMaxAgeSec = Math.max(spreadStepSec * 2, 120);
+  const activePrice = activeTime === null ? undefined : (exactAt(data.prices, activeTime) ?? latestWithin(data.prices, activeTime, spreadMaxAgeSec));
+  const activeSpread = activeTime === null ? undefined : (exactAt(data.spread, activeTime) ?? latestWithin(data.spread, activeTime, spreadMaxAgeSec));
   const activeSettlement = activeTime === null ? undefined : latestAt(data.settlements, activeTime);
   const activeNetFunding = activeTime === null
     ? undefined
@@ -532,16 +541,19 @@ export function PairChartV2({
       ? (data.netFunding[data.netFunding.length - 1] ?? latestAt(data.netFunding, activeTime))
       : latestAt(data.netFunding, activeTime));
   const activeBucketTime = activeTime === null ? null : Math.floor(activeTime / data.premiumBucketSec) * data.premiumBucketSec;
-  const activeLeftPrem = activeBucketTime === null ? undefined : exactAt(data.leftPremium, activeBucketTime);
-  const activeRightPrem = activeBucketTime === null ? undefined : exactAt(data.rightPremium, activeBucketTime);
-  const activePremDiff = activeBucketTime === null ? undefined : exactAt(data.premiumDiff, activeBucketTime);
-
-  const residualDiff =
-    !ratioMode && activeSpread && activePremDiff && activePremDiff.exactIndexDiffPct === null
-      ? activeSpread.value - activePremDiff.value
+  const activeLeftPrem = activeBucketTime === null ? undefined : (exactAt(data.leftPremium, activeBucketTime) ?? latestWithin(data.leftPremium, activeBucketTime, data.premiumBucketSec));
+  const activeRightPrem = activeBucketTime === null ? undefined : (exactAt(data.rightPremium, activeBucketTime) ?? latestWithin(data.rightPremium, activeBucketTime, data.premiumBucketSec));
+  const activeBaseline = activeBucketTime === null ? undefined : (exactAt(data.indexBaseline, activeBucketTime) ?? latestWithin(data.indexBaseline, activeBucketTime, data.premiumBucketSec));
+  const activeGap =
+    !ratioMode && activeSpread && activeBaseline
+      ? activeSpread.value - activeBaseline.value
       : null;
-  const divergenceVal = activePremDiff?.exactIndexDiffPct ?? residualDiff;
-  const verdict = readoutVerdict(ratioMode, activeSpread?.value, activePremDiff?.value, divergenceVal, activeNetFunding?.value);
+  const verdict = readoutVerdict(
+    ratioMode,
+    activeSpread?.value,
+    hasBaselineData ? activeBaseline?.value : null,
+    activeNetFunding?.value
+  );
 
   return <div className="pair-chart-card pair-chart-v2" data-testid="pair-chart-v2" data-pane-mode={paneMode}>
     <div className="pair-v2-toolbar">
@@ -588,15 +600,26 @@ export function PairChartV2({
           </span>
         </Tooltip>
       ) : null}
-      {showPremiumPane && data.canOverlayPremiumDiff && data.premiumDiff.length > 0 ? (
+      {hasBaselineData ? (
         <Button
           size="small"
           type="text"
-          aria-pressed={showPremiumDiff}
-          style={{ color: colors.premiumDiff, opacity: showPremiumDiff ? 1 : 0.4 }}
-          onClick={togglePremiumDiff}
+          aria-pressed={showBaseline}
+          style={{ color: colors.baseline, opacity: showBaseline ? 1 : 0.4 }}
+          onClick={toggleBaseline}
         >
-          溢价差虚线
+          回归底线
+        </Button>
+      ) : null}
+      {premiumEnabled && !ratioMode && hasPremiumData ? (
+        <Button
+          size="small"
+          type={expandLegPremiums ? "primary" : "default"}
+          ghost={expandLegPremiums}
+          aria-pressed={expandLegPremiums}
+          onClick={toggleLegPremiums}
+        >
+          两腿溢价
         </Button>
       ) : null}
       <Button
@@ -617,7 +640,7 @@ export function PairChartV2({
       >
         拆看两腿费率
       </Button>
-      {premiumEnabled && !ratioMode && premiumLoading && !showPremiumPane ? <Tag color="processing">溢价加载中…</Tag> : null}
+      {premiumEnabled && !ratioMode && premiumLoading && !hasBaselineData ? <Tag color="processing">溢价加载中…</Tag> : null}
       {ratioMode && <span>价格 A/B 指数化 · 各自首点=100</span>}
       <span>按住 Shift 拖动，或开启「区间」后拖动；Esc / 清除取消</span>
     </div>
@@ -633,48 +656,49 @@ export function PairChartV2({
         className={`pair-v2-readout${hoverTime !== null ? " pair-v2-readout-hover" : ""}`}
         role={hoverTime !== null ? "status" : undefined}
       >
-        <div className="pair-v2-readout-items">
-          <strong>{hoverTime !== null ? localTime(activeTime as Time) : `最新 ${localTime(activeTime as Time)}`}</strong>
-          <span>{ratioMode ? "价格比值" : "价差"}：<strong style={{ color: colors.spread }}>{metric(activeSpread?.value)}</strong></span>
-          {showPremiumPane && activePremDiff ? (
-            <span>
-              溢价差（右−左）：<strong style={{ color: colors.premiumDiff }}>{signedPercent(activePremDiff.value)}</strong>
-              {activePremDiff.exactIndexDiffPct !== null ? (
-                <>
-                  {" · "}参考指数差：
-                  <span className={Math.abs(activePremDiff.exactIndexDiffPct) >= 0.5 ? "pair-v2-tooltip-warn" : undefined}>
-                    {signedPercent(activePremDiff.exactIndexDiffPct)}
+        <div className="pair-v2-readout-row1">
+          <div className="pair-v2-readout-items">
+            <span className="pair-v2-time-pill">{hoverTime !== null ? localTime(activeTime as Time) : `最新 ${localTime(activeTime as Time)}`}</span>
+            <span>{ratioMode ? "价格比值" : "盘面价差"}：<strong style={{ color: colors.spread }}>{metric(activeSpread?.value)}</strong></span>
+            {hasBaselineData && activeBaseline ? (
+              <>
+                <span>
+                  vs {activeBaseline.exact ? "回归底线(指数差)" : "回归底线(推算)"}：
+                  <strong style={{ color: colors.baseline }}>{signedPercent(activeBaseline.value, 2)}</strong>
+                </span>
+                {activeGap !== null ? (
+                  <span>
+                    → 真实偏离：
+                    <span className={activeGap >= 0.35 ? "pair-v2-tooltip-pos" : activeGap <= 0 ? "pair-v2-tooltip-warn" : undefined}>
+                      {signedPercent(activeGap, 2)}
+                    </span>
+                    （{activeGap >= 0.35 ? "有回归空间" : activeGap <= 0 ? "低于底线·无肉" : "空间较小"}）
                   </span>
-                </>
-              ) : residualDiff !== null ? (
-                <>
-                  {" · "}基差残差（约值）：
-                  <span className={Math.abs(residualDiff) >= 0.5 ? "pair-v2-tooltip-warn" : undefined}>
-                    {signedPercent(residualDiff)}
-                  </span>
-                </>
-              ) : null}
-            </span>
-          ) : null}
-          {showPremiumPane && (activeLeftPrem || activeRightPrem || activePremDiff) ? (
-            <span>
-              买腿(左)溢价：{premiumStateLabel(activeLeftPrem?.value, data.leftIsSpot)} · 卖腿(右)溢价：{premiumStateLabel(activeRightPrem?.value, data.rightIsSpot)}
-            </span>
-          ) : null}
-          {activeNetFunding ? (
-            <span>
-              实时净费率：
-              <span className={activeNetFunding.value >= 0 ? "pair-v2-tooltip-pos" : "pair-v2-tooltip-neg"}>
-                {signedPercent(activeNetFunding.value)}{data.netFundingUnit === "%/h" ? "/h" : ""}（{activeNetFunding.value >= 0 ? "收息" : "付息"}）
+                ) : null}
+              </>
+            ) : null}
+            {activeNetFunding ? (
+              <span>
+                实时净费率：
+                <span className={activeNetFunding.value >= 0 ? "pair-v2-tooltip-pos" : "pair-v2-tooltip-neg"}>
+                  {signedPercent(activeNetFunding.value)}{data.netFundingUnit === "%/h" ? "/h" : ""}（{activeNetFunding.value >= 0 ? "收息" : "付息"}）
+                </span>
+                {" · "}{fundingSourceLabel(activeNetFunding.source)}
               </span>
-              {" · "}左 {data.leftIsSpot ? "0%" : signedPercent(activeNetFunding.leftRate)} / 右 {data.rightIsSpot ? "0%" : signedPercent(activeNetFunding.rightRate)}
-              {" · "}{fundingSourceLabel(activeNetFunding.source)}
+            ) : null}
+          </div>
+          {verdict ? <span className={`pair-v2-verdict pair-v2-verdict-${verdict.tone}`}>{verdict.text}</span> : null}
+        </div>
+        <div className="pair-v2-readout-row2">
+          {premiumEnabled && !ratioMode && (activeLeftPrem || activeRightPrem || activeBaseline) ? (
+            <span>
+              谁偏了：买腿 <strong style={{ color: colors.left }}>{result?.leg1.exchange ?? "左"}</strong> {legPremiumPlainText(activeLeftPrem?.value, data.leftIsSpot)}
+              {" · "}卖腿 <strong style={{ color: colors.right }}>{result?.leg2.exchange ?? "右"}</strong> {legPremiumPlainText(activeRightPrem?.value, data.rightIsSpot)}
             </span>
           ) : null}
           <span>左价：{activePrice?.leg1_close ?? "—"} · 右价：{activePrice?.leg2_close ?? "—"}</span>
           <span>最近净结算：{percent(activeSettlement?.value)}{activeSettlement ? ` (${localTime(activeSettlement.time)})` : ""}</span>
         </div>
-        {verdict ? <span className={`pair-v2-verdict pair-v2-verdict-${verdict.tone}`}>{verdict.text}</span> : null}
       </div>
     ) : null}
     <div className="pair-v2-stage">
@@ -688,11 +712,13 @@ export function PairChartV2({
       {data.spread.length > 0 ? (
         <div className={`pair-v2-pane-badges${showPremiumPane ? " pair-v2-pane-badges-3pane" : ""}`} aria-hidden="true">
           <span className="pair-v2-pane-badge pair-v2-pane-badge-0">
-            {showPremiumPane ? "① 价差（绿）vs 溢价差（紫虚）" : ratioMode ? "① 价格比值" : "① 价差"}
+            {showBaselineLine
+              ? `① 盘面价差（绿）vs 回归底线·${data.hasExactBaseline ? "两所指数差" : "推算"}（灰虚）`
+              : ratioMode ? "① 价格比值" : "① 盘面价差"}
           </span>
           {showPremiumPane ? (
             <span className="pair-v2-pane-badge pair-v2-pane-badge-1">
-              ② 溢价指数 · 买腿(蓝) / 卖腿(橙)（0% = 现货）
+              ② 两腿各自溢价指数 · 买(青) / 卖(橙)（0% = 自家现货）
             </span>
           ) : null}
           <span className={`pair-v2-pane-badge ${showPremiumPane ? "pair-v2-pane-badge-2" : "pair-v2-pane-badge-bottom-2pane"}`}>

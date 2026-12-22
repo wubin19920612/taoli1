@@ -5,6 +5,7 @@ const THRESHOLDS_KEY = "pair-chart-thresholds";
 const PREMIUM_COMPARE_KEY = "pair-chart-premium-compare";
 const SPLIT_RATES_KEY = "pair-chart-v2-split-rates";
 const PREMIUM_DIFF_KEY = "pair-chart-v2-premium-diff";
+const EXPAND_LEG_PREMIUMS_KEY = "pair-chart-expand-leg-premiums";
 const TURNING_POINTS_KEY = "pair-chart-v2-turning-points";
 const finite = (value: unknown): number | null => typeof value === "number" && Number.isFinite(value) ? value : null;
 
@@ -70,6 +71,15 @@ export function readShowPremiumDiff(): boolean {
 
 export function writeShowPremiumDiff(show: boolean): void {
   try { localStorage.setItem(PREMIUM_DIFF_KEY, show ? "true" : "false"); } catch { /* Storage may be unavailable. */ }
+}
+
+export function readExpandLegPremiums(): boolean {
+  try { return localStorage.getItem(EXPAND_LEG_PREMIUMS_KEY) === "true"; }
+  catch { return false; }
+}
+
+export function writeExpandLegPremiums(expanded: boolean): void {
+  try { localStorage.setItem(EXPAND_LEG_PREMIUMS_KEY, expanded ? "true" : "false"); } catch { /* Storage may be unavailable. */ }
 }
 
 export function readShowTurningPoints(): boolean {

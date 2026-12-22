@@ -1,12 +1,14 @@
 import { PairTemplateCard, type TemplateDexSelection } from "../components/pairTemplate/PairTemplateCard";
 import type { TemplateLines } from "../components/pairTemplate/recommend";
 import {
-  chartData, exactAt, fundingSourceLabel, latestAt, MAX_CHART_HOURS, readoutVerdict, thresholdMetric, utcMs, utcSeconds,
-  type ValuePoint
+  chartData, exactAt, formatAxisPct, fundingSourceLabel, latestAt, latestWithin, legPremiumPlainText, MAX_CHART_HOURS,
+  readoutVerdict, thresholdMetric, utcMs, utcSeconds,
+  type BaselinePoint, type ValuePoint
 } from "../components/pairChartV2/data";
 import {
-  hasStoredPremiumComparePreference, readPremiumCompareEnabled, readShowPremiumDiff, readSplitFundingRates,
-  readVersion, writePremiumCompareEnabled, writeShowPremiumDiff, writeSplitFundingRates, writeVersion, type ChartVersion
+  hasStoredPremiumComparePreference, readExpandLegPremiums, readPremiumCompareEnabled, readShowPremiumDiff,
+  readSplitFundingRates, readVersion, writeExpandLegPremiums, writePremiumCompareEnabled, writeShowPremiumDiff,
+  writeSplitFundingRates, writeVersion, type ChartVersion
 } from "../components/pairChartV2/storage";
 import { redirectToLogin } from "../api/auth";
 import {
@@ -2686,13 +2688,95 @@ function finiteMinMax(values: readonly number[], includeZero = false): [number, 
 
 function v1SignedPct(value: number | null | undefined, digits = 4): string {
   if (typeof value !== "number" || !Number.isFinite(value)) return "—";
-  return `${value >= 0 ? "+" : ""}${value.toFixed(digits)}%`;
+  const rounded = Number(value.toFixed(digits));
+  const normalized = Object.is(rounded, -0) || rounded === 0 ? 0 : rounded;
+  return `${normalized >= 0 ? "+" : ""}${normalized.toFixed(digits)}%`;
 }
 
-function v1PremiumLabel(value: number | null | undefined, isSpot: boolean): string {
-  if (isSpot) return "0.00% (现货)";
-  if (typeof value !== "number" || !Number.isFinite(value)) return "—";
-  return `${v1SignedPct(value, 2)} (${value > 0 ? "溢价" : value < 0 ? "贴水" : "平水"})`;
+function svgBadgeWidth(text: string, minWidth = 88): number {
+  let width = 16;
+  for (const ch of text) {
+    width += ch.charCodeAt(0) > 0x7f ? 11.5 : 6.8;
+  }
+  return Math.max(minWidth, Math.ceil(width));
+}
+
+// 仅在「蓝线(盘面价差) > 灰虚线(回归底线)」处生成淡绿阴影路径（含交叉点线性插值、断采缺口隔离、溢价缺桶断开，7天大数据量自动抽稀至亚像素级）
+function buildMispricingBandPath(
+  points: readonly PairSpreadPoint[],
+  pointMs: readonly number[],
+  baseline: readonly BaselinePoint[],
+  gapBeforeIndices: ReadonlySet<number>,
+  maxBaselineGapSec: number,
+  xAt: (index: number) => number,
+  yAt: (value: number) => number
+): string {
+  if (points.length < 2 || baseline.length < 2) return "";
+  const firstBaseSec = baseline[0].time;
+  const lastBaseSec = baseline[baseline.length - 1].time;
+  const step = points.length > 2000 ? Math.max(1, Math.floor(points.length / 1500)) : 1;
+  // 抽稀时强制保留所有断采边界（g - 1 与 g），避免抽稀区间跨越断采缺口错误连线
+  const idxSet = new Set<number>();
+  for (let i = 0; i < points.length; i += step) idxSet.add(i);
+  idxSet.add(points.length - 1);
+  for (const g of gapBeforeIndices) {
+    if (g > 0 && g < points.length) {
+      idxSet.add(g - 1);
+      idxSet.add(g);
+    }
+  }
+  const indices = [...idxSet].sort((a, b) => a - b);
+
+  let ptr = 0;
+  const baseAt = (sec: number): number | null => {
+    if (sec < firstBaseSec || sec > lastBaseSec) return null;
+    while (ptr + 1 < baseline.length && baseline[ptr + 1].time < sec) ptr += 1;
+    const left = baseline[ptr];
+    const right = baseline[ptr + 1];
+    if (!right || right.time === left.time) return left.value;
+    if (right.time - left.time > maxBaselineGapSec) {
+      return sec === left.time ? left.value : sec === right.time ? right.value : null;
+    }
+    const frac = (sec - left.time) / (right.time - left.time);
+    return left.value + (right.value - left.value) * frac;
+  };
+
+  const parts: string[] = [];
+  for (let k = 1; k < indices.length; k += 1) {
+    const i0 = indices[k - 1];
+    const i1 = indices[k];
+    if (gapBeforeIndices.has(i1)) continue;
+    const s0 = points[i0].spread_pct;
+    const s1 = points[i1].spread_pct;
+    if (!Number.isFinite(s0) || !Number.isFinite(s1)) continue;
+    const b0 = baseAt(pointMs[i0] / 1000);
+    const b1 = baseAt(pointMs[i1] / 1000);
+    if (b0 === null || b1 === null) continue;
+    const d0 = s0 - b0;
+    const d1 = s1 - b1;
+    if (d0 <= 0 && d1 <= 0) continue;
+    const x0 = xAt(i0);
+    const x1 = xAt(i1);
+    const ys0 = yAt(s0);
+    const ys1 = yAt(s1);
+    const yb0 = yAt(b0);
+    const yb1 = yAt(b1);
+    if (d0 >= 0 && d1 >= 0) {
+      parts.push(
+        `M ${x0.toFixed(1)} ${ys0.toFixed(1)} L ${x1.toFixed(1)} ${ys1.toFixed(1)} L ${x1.toFixed(1)} ${yb1.toFixed(1)} L ${x0.toFixed(1)} ${yb0.toFixed(1)} Z`
+      );
+    } else {
+      const frac = Math.abs(d0) / (Math.abs(d0) + Math.abs(d1));
+      const xc = x0 + (x1 - x0) * frac;
+      const yc = yAt(b0 + (b1 - b0) * frac);
+      if (d0 > 0) {
+        parts.push(`M ${x0.toFixed(1)} ${ys0.toFixed(1)} L ${xc.toFixed(1)} ${yc.toFixed(1)} L ${x0.toFixed(1)} ${yb0.toFixed(1)} Z`);
+      } else {
+        parts.push(`M ${xc.toFixed(1)} ${yc.toFixed(1)} L ${x1.toFixed(1)} ${ys1.toFixed(1)} L ${x1.toFixed(1)} ${yb1.toFixed(1)} Z`);
+      }
+    }
+  }
+  return parts.join(" ");
 }
 
 function clippedStepSegments(
@@ -2750,7 +2834,8 @@ export function PairSpreadChart({
 }) {
   const [hoveredIndex, setHoveredIndex] = useState<number | null>(null);
   const [splitRates, setSplitRates] = useState(readSplitFundingRates);
-  const [showPremiumDiff, setShowPremiumDiff] = useState(readShowPremiumDiff);
+  const [showBaseline, setShowBaseline] = useState(readShowPremiumDiff);
+  const [expandLegPremiums, setExpandLegPremiums] = useState(readExpandLegPremiums);
   const svgRef = useRef<SVGSVGElement>(null);
   const dragRef = useRef<number | null>(null);
   const [dragRange, setDragRange] = useState<{ start: number; end: number } | null>(null);
@@ -2798,26 +2883,32 @@ export function PairSpreadChart({
     const startPremBucketSec = Math.floor(startSec / syncData.premiumBucketSec) * syncData.premiumBucketSec;
     const visibleLeftPrem = syncData.leftPremium.filter((pt) => pt.time >= startPremBucketSec && pt.time <= endSec);
     const visibleRightPrem = syncData.rightPremium.filter((pt) => pt.time >= startPremBucketSec && pt.time <= endSec);
-    const visiblePremDiff = syncData.premiumDiff.filter((pt) => pt.time >= startPremBucketSec && pt.time <= endSec);
-    const showPremiumPane = Boolean(premiumEnabled && !ratioMode && (visibleLeftPrem.length > 0 || visibleRightPrem.length > 0));
-    const showPremDiffLine = Boolean(showPremiumPane && showPremiumDiff && syncData.canOverlayPremiumDiff && visiblePremDiff.length > 0);
+    const visibleBaseline = syncData.indexBaseline.filter((pt) => pt.time >= startPremBucketSec && pt.time <= endSec);
+    const hasLegPremData = Boolean(premiumEnabled && !ratioMode && (visibleLeftPrem.length > 0 || visibleRightPrem.length > 0));
+    const hasBaselineData = Boolean(premiumEnabled && !ratioMode && syncData.canOverlayPremiumDiff && visibleBaseline.length > 0);
+    const showBaselineOverlay = Boolean(hasBaselineData && showBaseline);
+    const showLegPremiumPane = Boolean(hasLegPremData && expandLegPremiums);
     const netFundingSegments = clippedStepSegments(syncData.netFunding, startSec, endSec);
     const leftFundingSegments = clippedStepSegments(syncData.leftFunding, startSec, endSec);
     const rightFundingSegments = clippedStepSegments(syncData.rightFunding, startSec, endSec);
     const showFundingPane = !ratioMode && (netFundingSegments.length > 0 || leftFundingSegments.length > 0 || rightFundingSegments.length > 0);
-    const multiPane = showPremiumPane || showFundingPane;
-    const v1PaneMode = showPremiumPane && showFundingPane ? "3pane" : showPremiumPane || showFundingPane ? "2pane" : "1pane";
+    const multiPane = showBaselineOverlay || showFundingPane || showLegPremiumPane;
+    const v1PaneMode = showLegPremiumPane && showFundingPane
+      ? "3pane"
+      : showFundingPane || showLegPremiumPane || showBaselineOverlay
+        ? "2pane"
+        : "1pane";
 
     const paneGap = 16;
-    const chartHeight = showPremiumPane ? 226 : showFundingPane ? 250 : 272;
-    const premTop = padding.top + chartHeight + paneGap;
-    const premHeight = 122;
-    const fundTop = (showPremiumPane ? premTop + premHeight : padding.top + chartHeight) + paneGap;
+    const chartHeight = showLegPremiumPane ? 228 : showFundingPane ? 248 : 272;
+    const fundTop = padding.top + chartHeight + paneGap;
     const fundHeight = 112;
-    const bottomPaneBottom = showFundingPane
-      ? fundTop + fundHeight
-      : showPremiumPane
-        ? premTop + premHeight
+    const premTop = (showFundingPane ? fundTop + fundHeight : padding.top + chartHeight) + paneGap;
+    const premHeight = 118;
+    const bottomPaneBottom = showLegPremiumPane
+      ? premTop + premHeight
+      : showFundingPane
+        ? fundTop + fundHeight
         : padding.top + chartHeight;
     const height = bottomPaneBottom + padding.bottom;
 
@@ -2827,16 +2918,19 @@ export function PairSpreadChart({
       return priceVal === null ? [] : [{ key, value: priceVal }];
     }) : [];
     values.push(...templateValues.map((line) => line.value));
-    if (showPremDiffLine) {
-      for (const pt of visiblePremDiff) values.push(pt.value);
+    if (showBaselineOverlay) {
+      values.push(0);
+      for (const pt of visibleBaseline) values.push(pt.value);
     }
     const [minValue, maxValue] = finiteMinMax(values);
     const span = maxValue - minValue || Math.max(Math.abs(maxValue), 1);
-    const min = minValue - span * 0.12;
-    const max = maxValue + span * 0.12;
+    const min = minValue - span * 0.14;
+    const max = maxValue + span * 0.18;
     const spreadAxisDigits = span < 4 ? 2 : span < 12 ? 1 : 0;
     const gapBeforeIndices = new Set(timeScale.gaps.map((gap) => gap.afterIndex));
-    const yAt = (value: number) => padding.top + ((max - value) / (max - min)) * chartHeight;
+    const plotTop1 = multiPane ? padding.top + 22 : padding.top;
+    const plotH1 = multiPane ? chartHeight - 28 : chartHeight;
+    const yAt = (value: number) => plotTop1 + ((max - value) / (max - min)) * plotH1;
     const baselineValue = min <= 0 && max >= 0 ? 0 : minValue > 0 ? min : max;
     const baselineY = yAt(baselineValue);
 
@@ -2845,7 +2939,7 @@ export function PairSpreadChart({
     const premSpan = premMaxRaw - premMinRaw || 0.4;
     const premMin = premMinRaw - premSpan * 0.2;
     const premMax = premMaxRaw + premSpan * 0.24;
-    const yPrem = (value: number) => premTop + 18 + ((premMax - value) / (premMax - premMin)) * (premHeight - 24);
+    const yPrem = (value: number) => premTop + 20 + ((premMax - value) / (premMax - premMin)) * (premHeight - 26);
     const premAxisDigits = premSpan < 2 ? 2 : 1;
 
     const fundValues = splitRates
@@ -2854,14 +2948,18 @@ export function PairSpreadChart({
     const [fundMinRaw, fundMaxRaw] = finiteMinMax(fundValues, true);
     const fundSpan = fundMaxRaw - fundMinRaw || 0.04;
     const fundMin = fundMinRaw - fundSpan * 0.2;
-    const fundMax = fundMaxRaw + fundSpan * 0.24;
-    const yFund = (value: number) => fundTop + 18 + ((fundMax - value) / (fundMax - fundMin)) * (fundHeight - 24);
+    const fundMax = fundMaxRaw + fundSpan * 0.26;
+    const yFund = (value: number) => fundTop + 20 + ((fundMax - value) / (fundMax - fundMin)) * (fundHeight - 26);
     const yFundZero = yFund(0);
     const fundAxisDigits = fundSpan < 0.2 ? 3 : 2;
 
+    const maxPremGapSec = syncData.premiumBucketSec * 2;
     const polylineFromValuePoints = (rows: readonly ValuePoint[], yMapper: (v: number) => number) =>
       rows
-        .map((pt, idx) => `${idx === 0 ? "M" : "L"} ${xOfMs(pt.time * 1000).toFixed(2)} ${yMapper(pt.value).toFixed(2)}`)
+        .map((pt, idx) => {
+          const isBreak = idx === 0 || pt.time - rows[idx - 1].time > maxPremGapSec;
+          return `${isBreak ? "M" : "L"} ${xOfMs(pt.time * 1000).toFixed(2)} ${yMapper(pt.value).toFixed(2)}`;
+        })
         .join(" ");
 
     const stepPathFromSegments = (
@@ -2908,20 +3006,36 @@ export function PairSpreadChart({
       }
     }
 
+    const firstFundSeg = splitRates
+      ? (leftFundingSegments[0] && rightFundingSegments[0]
+        ? (leftFundingSegments[0].startSec <= rightFundingSegments[0].startSec ? leftFundingSegments[0] : rightFundingSegments[0])
+        : (leftFundingSegments[0] ?? rightFundingSegments[0]))
+      : netFundingSegments[0];
+    const noFundGapWidth = showFundingPane && firstFundSeg
+      ? Math.max(0, xOfMs(firstFundSeg.startSec * 1000) - padding.left)
+      : 0;
+
     const spanHours = chartSpanHours(points);
     const hourlyTicks = spanHours > 12 && spanHours <= 26;
     const ticks = chartTicks(points, hourlyTicks ? 25 : spanHours <= 12 ? 13 : spanHours >= 168 ? 7 : 6);
     const turningPoints = chartTurningPoints(points);
 
+    const mispricingBandD = showBaselineOverlay
+      ? buildMispricingBandPath(points, pointMs, visibleBaseline, gapBeforeIndices, maxPremGapSec, xAt, yAt)
+      : "";
+
     return {
       visibleLeftPrem,
       visibleRightPrem,
-      visiblePremDiff,
-      showPremiumPane,
-      showPremDiffLine,
+      visibleBaseline,
+      hasLegPremData,
+      hasBaselineData,
+      showBaselineOverlay,
+      showLegPremiumPane,
       leftFundingSegments,
       rightFundingSegments,
       showFundingPane,
+      noFundGapWidth,
       multiPane,
       v1PaneMode,
       chartHeight,
@@ -2948,7 +3062,8 @@ export function PairSpreadChart({
       yFund,
       spreadAreaD: spreadAreaPath(points, xAt, yAt, baselineY, gapBeforeIndices),
       spreadLineD: spreadLinePath(points, xAt, yAt, gapBeforeIndices),
-      premDiffD: visiblePremDiff.length > 1 ? polylineFromValuePoints(visiblePremDiff, yAt) : "",
+      baselineD: visibleBaseline.length > 1 ? polylineFromValuePoints(visibleBaseline, yAt) : "",
+      mispricingBandD,
       leftPremD: visibleLeftPrem.length > 1 ? polylineFromValuePoints(visibleLeftPrem, yPrem) : "",
       rightPremD: visibleRightPrem.length > 1 ? polylineFromValuePoints(visibleRightPrem, yPrem) : "",
       leftFundD: leftFundingSegments.length > 0 ? stepPathFromSegments(leftFundingSegments, yFund) : "",
@@ -2970,7 +3085,8 @@ export function PairSpreadChart({
     timeScale,
     ratioMode,
     premiumEnabled,
-    showPremiumDiff,
+    showBaseline,
+    expandLegPremiums,
     splitRates,
     templateLines,
     padding.left,
@@ -3033,12 +3149,15 @@ export function PairSpreadChart({
   const {
     visibleLeftPrem,
     visibleRightPrem,
-    visiblePremDiff,
-    showPremiumPane,
-    showPremDiffLine,
+    visibleBaseline,
+    hasLegPremData,
+    hasBaselineData,
+    showBaselineOverlay,
+    showLegPremiumPane,
     leftFundingSegments,
     rightFundingSegments,
     showFundingPane,
+    noFundGapWidth,
     multiPane,
     v1PaneMode,
     chartHeight,
@@ -3065,7 +3184,8 @@ export function PairSpreadChart({
     yFund,
     spreadAreaD,
     spreadLineD,
-    premDiffD,
+    baselineD,
+    mispricingBandD,
     leftPremD,
     rightPremD,
     leftFundD,
@@ -3089,26 +3209,29 @@ export function PairSpreadChart({
   const activePoint = hoveredPoint ?? latestPoint;
   const activeSec = utcSeconds(activePoint.bucket_at);
   const activeBucketSec = activeSec === null ? null : Math.floor(activeSec / syncData.premiumBucketSec) * syncData.premiumBucketSec;
-  const activeLeftPrem = activeBucketSec === null ? undefined : exactAt(syncData.leftPremium, activeBucketSec);
-  const activeRightPrem = activeBucketSec === null ? undefined : exactAt(syncData.rightPremium, activeBucketSec);
-  const activePremDiff = activeBucketSec === null ? undefined : exactAt(syncData.premiumDiff, activeBucketSec);
+  const activeLeftPrem = activeBucketSec === null ? undefined : (exactAt(syncData.leftPremium, activeBucketSec) ?? latestWithin(syncData.leftPremium, activeBucketSec, syncData.premiumBucketSec));
+  const activeRightPrem = activeBucketSec === null ? undefined : (exactAt(syncData.rightPremium, activeBucketSec) ?? latestWithin(syncData.rightPremium, activeBucketSec, syncData.premiumBucketSec));
+  const activeBaseline = activeBucketSec === null ? undefined : (exactAt(syncData.indexBaseline, activeBucketSec) ?? latestWithin(syncData.indexBaseline, activeBucketSec, syncData.premiumBucketSec));
   const activeNetFunding = activeSec === null
     ? undefined
     : (hoveredPoint === null
       ? (syncData.netFunding[syncData.netFunding.length - 1] ?? latestAt(syncData.netFunding, activeSec))
       : latestAt(syncData.netFunding, activeSec));
-  const activeResidual =
-    !ratioMode && activePremDiff && activePremDiff.exactIndexDiffPct === null
-      ? activePoint.spread_pct - activePremDiff.value
+  const activeGap =
+    !ratioMode && hasBaselineData && activeBaseline
+      ? activePoint.spread_pct - activeBaseline.value
       : null;
-  const activeDivergence = activePremDiff?.exactIndexDiffPct ?? activeResidual;
   const activeVerdict = readoutVerdict(
     ratioMode,
     activePoint.spread_pct,
-    activePremDiff?.value,
-    activeDivergence,
+    hasBaselineData ? activeBaseline?.value : null,
     activeNetFunding?.value
   );
+
+  const lastBaseline = visibleBaseline[visibleBaseline.length - 1];
+  const lastLeftPrem = visibleLeftPrem[visibleLeftPrem.length - 1];
+  const lastRightPrem = visibleRightPrem[visibleRightPrem.length - 1];
+  const latestNetFunding = syncData.netFunding[syncData.netFunding.length - 1];
 
   const tooltipWidth = 184;
   const tooltipHeight = 88;
@@ -3156,21 +3279,38 @@ export function PairSpreadChart({
               溢价指数
             </Button>
           ) : null}
-          {showPremiumPane && syncData.canOverlayPremiumDiff && visiblePremDiff.length > 0 ? (
+          {hasBaselineData ? (
             <Button
               size="small"
               type="text"
-              aria-pressed={showPremiumDiff}
-              style={{ color: "#8B5CF6", opacity: showPremiumDiff ? 1 : 0.4 }}
+              aria-pressed={showBaseline}
+              style={{ color: "#475569", opacity: showBaseline ? 1 : 0.4 }}
               onClick={() => {
-                setShowPremiumDiff((prev) => {
+                setShowBaseline((prev) => {
                   const next = !prev;
                   writeShowPremiumDiff(next);
                   return next;
                 });
               }}
             >
-              溢价差虚线
+              回归底线
+            </Button>
+          ) : null}
+          {hasLegPremData ? (
+            <Button
+              size="small"
+              type={expandLegPremiums ? "primary" : "default"}
+              ghost={expandLegPremiums}
+              aria-pressed={expandLegPremiums}
+              onClick={() => {
+                setExpandLegPremiums((prev) => {
+                  const next = !prev;
+                  writeExpandLegPremiums(next);
+                  return next;
+                });
+              }}
+            >
+              两腿溢价
             </Button>
           ) : null}
           {showFundingPane ? (
@@ -3202,47 +3342,49 @@ export function PairSpreadChart({
           role={hoveredPoint ? "status" : undefined}
           style={{ marginTop: 6 }}
         >
-          <div className="pair-v2-readout-items">
-            <strong>{hoveredPoint ? fullTime(activePoint.bucket_at) : `最新 ${fullTime(activePoint.bucket_at)}`}</strong>
-            <span>{ratioMode ? "价格比值" : "价差"}：<strong style={{ color: "#2f80ed" }}>{metric(activePoint.spread_pct)}</strong></span>
-            {showPremiumPane && activePremDiff ? (
-              <span>
-                溢价差（右−左）：<strong style={{ color: "#8B5CF6" }}>{v1SignedPct(activePremDiff.value, 2)}</strong>
-                {activePremDiff.exactIndexDiffPct !== null ? (
-                  <>
-                    {" · "}参考指数差：
-                    <span className={Math.abs(activePremDiff.exactIndexDiffPct) >= 0.5 ? "pair-v2-tooltip-warn" : undefined}>
-                      {v1SignedPct(activePremDiff.exactIndexDiffPct, 2)}
+          <div className="pair-v2-readout-row1">
+            <div className="pair-v2-readout-items">
+              <span className="pair-v2-time-pill">{hoveredPoint ? fullTime(activePoint.bucket_at) : `最新 ${fullTime(activePoint.bucket_at)}`}</span>
+              <span>{ratioMode ? "价格比值" : "盘面价差"}：<strong style={{ color: "#2f80ed" }}>{metric(activePoint.spread_pct)}</strong></span>
+              {hasBaselineData && activeBaseline ? (
+                <>
+                  <span>
+                    vs {activeBaseline.exact ? "回归底线(指数差)" : "回归底线(推算)"}：
+                    <strong style={{ color: "#475569" }}>{v1SignedPct(activeBaseline.value, 2)}</strong>
+                  </span>
+                  {activeGap !== null ? (
+                    <span>
+                      → 真实偏离：
+                      <span className={activeGap >= 0.35 ? "pair-v2-tooltip-pos" : activeGap <= 0 ? "pair-v2-tooltip-warn" : undefined}>
+                        {v1SignedPct(activeGap, 2)}
+                      </span>
+                      （{activeGap >= 0.35 ? "有回归空间" : activeGap <= 0 ? "低于底线·无肉" : "空间较小"}）
                     </span>
-                  </>
-                ) : activeResidual !== null ? (
-                  <>
-                    {" · "}基差残差（约值）：
-                    <span className={Math.abs(activeResidual) >= 0.5 ? "pair-v2-tooltip-warn" : undefined}>
-                      {v1SignedPct(activeResidual, 2)}
-                    </span>
-                  </>
-                ) : null}
-              </span>
-            ) : null}
-            {showPremiumPane && (activeLeftPrem || activeRightPrem || activePremDiff) ? (
-              <span>
-                买腿(左)溢价：{v1PremiumLabel(activeLeftPrem?.value, syncData.leftIsSpot)} · 卖腿(右)溢价：{v1PremiumLabel(activeRightPrem?.value, syncData.rightIsSpot)}
-              </span>
-            ) : null}
-            {activeNetFunding ? (
-              <span>
-                实时净费率：
-                <span className={activeNetFunding.value >= 0 ? "pair-v2-tooltip-pos" : "pair-v2-tooltip-neg"}>
-                  {v1SignedPct(activeNetFunding.value, 4)}{syncData.netFundingUnit === "%/h" ? "/h" : ""}（{activeNetFunding.value >= 0 ? "收息" : "付息"}）
+                  ) : null}
+                </>
+              ) : null}
+              {activeNetFunding ? (
+                <span>
+                  实时净费率：
+                  <span className={activeNetFunding.value >= 0 ? "pair-v2-tooltip-pos" : "pair-v2-tooltip-neg"}>
+                    {v1SignedPct(activeNetFunding.value, 4)}{syncData.netFundingUnit === "%/h" ? "/h" : ""}（{activeNetFunding.value >= 0 ? "收息" : "付息"}）
+                  </span>
+                  {" · "}{fundingSourceLabel(activeNetFunding.source)}
+                  {syncData.mixedFundingIntervals ? ` · 异周期(${syncData.leftIntervalHours}h/${syncData.rightIntervalHours}h)` : ""}
                 </span>
-                {" · "}{fundingSourceLabel(activeNetFunding.source)}
-                {syncData.mixedFundingIntervals ? ` · 异周期(${syncData.leftIntervalHours}h/${syncData.rightIntervalHours}h)` : ""}
+              ) : null}
+            </div>
+            {activeVerdict ? <span className={`pair-v2-verdict pair-v2-verdict-${activeVerdict.tone}`}>{activeVerdict.text}</span> : null}
+          </div>
+          <div className="pair-v2-readout-row2">
+            {hasLegPremData && (activeLeftPrem || activeRightPrem || activeBaseline) ? (
+              <span>
+                谁偏了：买腿 <strong style={{ color: "#0891b2" }}>{result.leg1.exchange}</strong> {legPremiumPlainText(activeLeftPrem?.value, syncData.leftIsSpot)}
+                {" · "}卖腿 <strong style={{ color: "#ea580c" }}>{result.leg2.exchange}</strong> {legPremiumPlainText(activeRightPrem?.value, syncData.rightIsSpot)}
               </span>
             ) : null}
             <span>左价：{price(activePoint.leg1_close)} · 右价：{price(activePoint.leg2_close)}</span>
           </div>
-          {activeVerdict ? <span className={`pair-v2-verdict pair-v2-verdict-${activeVerdict.tone}`}>{activeVerdict.text}</span> : null}
         </div>
       ) : null}
       <svg ref={svgRef} className="pair-spread-chart" data-v1-panes={v1PaneMode} role="img" aria-label={ratioMode ? "价格比值曲线" : "均值价差率曲线"} viewBox={`0 0 ${width} ${height}`}>
@@ -3251,13 +3393,16 @@ export function PairSpreadChart({
             <stop offset="0%" stopColor="#2f80ed" stopOpacity="0.18" />
             <stop offset="100%" stopColor="#2f80ed" stopOpacity="0.04" />
           </linearGradient>
+          <pattern id="pairV1NoFundHatch" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+            <line x1="0" y1="0" x2="0" y2="8" stroke="#cbd5e1" strokeWidth="1.5" />
+          </pattern>
         </defs>
         <rect className="pair-chart-plot-bg" x={padding.left} y={padding.top} width={chartWidth} height={chartHeight} rx="4" />
-        {showPremiumPane ? (
-          <rect className="pair-chart-plot-bg" x={padding.left} y={premTop} width={chartWidth} height={premHeight} rx="4" />
-        ) : null}
         {showFundingPane ? (
           <rect className="pair-chart-plot-bg" x={padding.left} y={fundTop} width={chartWidth} height={fundHeight} rx="4" />
+        ) : null}
+        {showLegPremiumPane ? (
+          <rect className="pair-chart-plot-bg" x={padding.left} y={premTop} width={chartWidth} height={premHeight} rx="4" />
         ) : null}
         {timeScale.gaps.map((gap) => (
           <rect
@@ -3273,13 +3418,13 @@ export function PairSpreadChart({
           />
         ))}
         {[0, 0.25, 0.5, 0.75, 1].map((tick) => {
-          const y = padding.top + chartHeight * tick;
           const value = max - (max - min) * tick;
+          const y = yAt(value);
           return (
             <g key={tick}>
               <line className="pair-chart-grid-line" x1={padding.left} y1={y} x2={padding.left + chartWidth} y2={y} />
               <text className="pair-chart-axis-label" x={padding.left - 10} y={y + 4} textAnchor="end">
-                {ratioMode ? formatPriceRatio(value) : `${value.toFixed(spreadAxisDigits)}%`}
+                {ratioMode ? formatPriceRatio(value) : formatAxisPct(value, spreadAxisDigits)}
               </text>
             </g>
           );
@@ -3304,35 +3449,65 @@ export function PairSpreadChart({
         {min <= 0 && max >= 0 ? (
           <line className="pair-chart-zero-line" x1={padding.left} y1={yAt(0)} x2={padding.left + chartWidth} y2={yAt(0)} />
         ) : null}
-        <path className="pair-chart-area" d={spreadAreaD} />
-        <path className="pair-chart-line" d={spreadLineD} />
-        {showPremDiffLine ? (
-          visiblePremDiff.length === 1 ? (
+        {showBaselineOverlay && mispricingBandD ? (
+          <path className="pair-v1-mispricing-band" d={mispricingBandD} fill="#16a34a" fillOpacity="0.18" pointerEvents="none" />
+        ) : null}
+        {!showBaselineOverlay ? <path className="pair-chart-area" d={spreadAreaD} /> : null}
+        {showBaselineOverlay ? (
+          visibleBaseline.length === 1 ? (
             <circle
-              className="pair-v1-premium-diff-line"
-              cx={xOfMs(visiblePremDiff[0].time * 1000)}
-              cy={yAt(visiblePremDiff[0].value)}
+              className="pair-v1-baseline-line"
+              cx={xOfMs(visibleBaseline[0].time * 1000)}
+              cy={yAt(visibleBaseline[0].value)}
               r="3.5"
-              fill="#8B5CF6"
+              fill="#64748b"
               pointerEvents="none"
             />
           ) : (
             <path
-              className="pair-v1-premium-diff-line"
-              d={premDiffD}
+              className="pair-v1-baseline-line"
+              d={baselineD}
               fill="none"
-              stroke="#8B5CF6"
-              strokeWidth="2.2"
+              stroke="#64748b"
+              strokeWidth="2"
               strokeDasharray="6 4"
               pointerEvents="none"
             />
           )
         ) : null}
+        <path className="pair-chart-line" d={spreadLineD} />
         {multiPane ? (
-          <text className="pair-chart-axis-label" x={padding.left + 8} y={padding.top + 14} style={{ fontWeight: 600 }}>
-            {showPremDiffLine ? "① 价差（蓝）vs 溢价差（紫虚）" : ratioMode ? "① 价格比值" : "① 价差"}
+          <text className="pair-chart-axis-label" x={padding.left + 8} y={padding.top + 15} style={{ fontWeight: 600 }}>
+            {showBaselineOverlay
+              ? `① 盘面价差（蓝实线）vs 回归底线·${syncData.hasExactBaseline ? "两所指数差" : "推算"}（灰虚线）｜ 绿阴影 = 真实可回归偏离空间`
+              : ratioMode ? "① 价格比值" : "① 盘面价差（蓝实线）"}
           </text>
         ) : null}
+        {multiPane ? (() => {
+          const spreadTxt = `价差 ${v1SignedPct(latestPoint.spread_pct, 2)}`;
+          const baseTxt = showBaselineOverlay && lastBaseline ? `底线 ${v1SignedPct(lastBaseline.value, 2)}` : "";
+          const spreadW = svgBadgeWidth(spreadTxt, 92);
+          const baseW = baseTxt ? svgBadgeWidth(baseTxt, 92) : 0;
+          const rightEdgeX = padding.left + chartWidth - 4;
+          const baseX = rightEdgeX - baseW;
+          const spreadX = baseTxt ? baseX - 6 - spreadW : rightEdgeX - spreadW;
+          return (
+            <g className="pair-v1-right-badges" pointerEvents="none">
+              <rect x={spreadX} y={padding.top + 3} width={spreadW} height="18" rx="4" fill="#2563eb" />
+              <text x={spreadX + spreadW / 2} y={padding.top + 15.5} textAnchor="middle" fill="#ffffff" fontSize="11" fontWeight="700">
+                {spreadTxt}
+              </text>
+              {baseTxt ? (
+                <>
+                  <rect x={baseX} y={padding.top + 3} width={baseW} height="18" rx="4" fill="#475569" />
+                  <text x={baseX + baseW / 2} y={padding.top + 15.5} textAnchor="middle" fill="#ffffff" fontSize="11" fontWeight="700">
+                    {baseTxt}
+                  </text>
+                </>
+              ) : null}
+            </g>
+          );
+        })() : null}
         {templateValues.map(({ key, value }) => <g key={`template-${key}`} data-testid={`template-line-${key}`}>
           <line x1={padding.left} x2={padding.left + chartWidth} y1={yAt(value)} y2={yAt(value)} stroke={key === "open" ? "#1677ff" : "#d97706"} strokeDasharray="6 4" />
           <text x={padding.left + 8} y={yAt(value) - 5} fill={key === "open" ? "#1677ff" : "#d97706"}>{key === "open" ? "模板开仓线" : "模板平仓线"} {metric(value)}</text>
@@ -3360,7 +3535,7 @@ export function PairSpreadChart({
           const rawLabelY = kind === "peak" ? y - labelOffset : y + labelOffset;
           const labelCenterY = Math.min(
             padding.top + chartHeight - labelHeight / 2,
-            Math.max(padding.top + labelHeight / 2, rawLabelY)
+            Math.max(padding.top + (multiPane ? 24 : 0) + labelHeight / 2, rawLabelY)
           );
           return (
             <g key={`turn-${point.bucket_at}-${kind}`} className={`pair-chart-turning pair-chart-turning-${kind}`}>
@@ -3382,44 +3557,7 @@ export function PairSpreadChart({
           );
         })}
 
-        {/* 中区：买腿(蓝) / 卖腿(橙) 溢价指数（0% = 现货） */}
-        {showPremiumPane ? (
-          <g className="pair-v1-premium-pane" data-testid="pair-v1-premium-pane" pointerEvents="none">
-            {[premMax, 0, premMin].map((val, idx) => {
-              const y = yPrem(val);
-              return (
-                <g key={`prem-tick-${idx}`}>
-                  <line
-                    className={val === 0 ? "pair-chart-zero-line" : "pair-chart-grid-line"}
-                    x1={padding.left}
-                    y1={y}
-                    x2={padding.left + chartWidth}
-                    y2={y}
-                    strokeDasharray={val === 0 ? "4 3" : undefined}
-                  />
-                  <text className="pair-chart-axis-label" x={padding.left - 10} y={y + 4} textAnchor="end">
-                    {val === 0 ? "0%" : `${val.toFixed(premAxisDigits)}%`}
-                  </text>
-                </g>
-              );
-            })}
-            {visibleLeftPrem.length === 1 ? (
-              <circle cx={xOfMs(visibleLeftPrem[0].time * 1000)} cy={yPrem(visibleLeftPrem[0].value)} r="3.2" fill="#378ADD" />
-            ) : leftPremD ? (
-              <path d={leftPremD} fill="none" stroke="#378ADD" strokeWidth="2" />
-            ) : null}
-            {visibleRightPrem.length === 1 ? (
-              <circle cx={xOfMs(visibleRightPrem[0].time * 1000)} cy={yPrem(visibleRightPrem[0].value)} r="3.2" fill="#D85A30" />
-            ) : rightPremD ? (
-              <path d={rightPremD} fill="none" stroke="#D85A30" strokeWidth="2" />
-            ) : null}
-            <text className="pair-chart-axis-label" x={padding.left + 8} y={premTop + 13} style={{ fontWeight: 600 }}>
-              ② 溢价指数 · 买腿(蓝 {result.leg1.exchange}) / 卖腿(橙 {result.leg2.exchange})（0% = 现货，上方溢价 / 下方贴水）
-            </text>
-          </g>
-        ) : null}
-
-        {/* 下区：红绿实时净费率面积（绿=收息 / 红=付息）或两腿明细 */}
+        {/* ② 下区：红绿实时净费率面积（绿=收息 / 红=付息）或两腿明细 */}
         {showFundingPane ? (
           <g className="pair-v1-funding-pane" data-testid="pair-v1-funding-pane" pointerEvents="none">
             {[fundMax, 0, fundMin].map((val, idx) => {
@@ -3435,11 +3573,19 @@ export function PairSpreadChart({
                     strokeDasharray={val === 0 ? "4 3" : undefined}
                   />
                   <text className="pair-chart-axis-label" x={padding.left - 10} y={y + 4} textAnchor="end">
-                    {val === 0 ? "0%" : `${val.toFixed(fundAxisDigits)}%`}
+                    {val === 0 ? "0%" : formatAxisPct(val, fundAxisDigits)}
                   </text>
                 </g>
               );
             })}
+            {noFundGapWidth >= 90 ? (
+              <g className="pair-v1-no-funding-gap">
+                <rect x={padding.left + 1} y={fundTop + 19} width={noFundGapWidth - 2} height={fundHeight - 21} fill="url(#pairV1NoFundHatch)" opacity="0.55" />
+                <text className="pair-chart-axis-label" x={padding.left + noFundGapWidth / 2} y={fundTop + fundHeight / 2 + 10} textAnchor="middle">
+                  此时段无历史费率记录
+                </text>
+              </g>
+            ) : null}
             {!splitRates ? (
               <>
                 {netPosFillD ? <path className="pair-v1-net-funding-pos-fill" d={netPosFillD} fill="#16a34a" fillOpacity="0.22" /> : null}
@@ -3450,19 +3596,106 @@ export function PairSpreadChart({
             ) : (
               <>
                 {leftFundingSegments.length > 0 && leftFundD ? (
-                  <path className="pair-v1-funding-leg-line" d={leftFundD} fill="none" stroke="#378ADD" strokeWidth="2" strokeLinecap="round" />
+                  <path className="pair-v1-funding-leg-line" d={leftFundD} fill="none" stroke="#0891b2" strokeWidth="2" strokeLinecap="round" />
                 ) : null}
                 {rightFundingSegments.length > 0 && rightFundD ? (
-                  <path className="pair-v1-funding-leg-line" d={rightFundD} fill="none" stroke="#D85A30" strokeWidth="2" strokeLinecap="round" />
+                  <path className="pair-v1-funding-leg-line" d={rightFundD} fill="none" stroke="#ea580c" strokeWidth="2" strokeLinecap="round" />
                 ) : null}
               </>
             )}
-            <text className="pair-chart-axis-label" x={padding.left + 8} y={fundTop + 13} style={{ fontWeight: 600 }}>
-              {showPremiumPane ? "③ " : "② "}
+            <text className="pair-chart-axis-label" x={padding.left + 8} y={fundTop + 14} style={{ fontWeight: 600 }}>
+              ②{" "}
               {splitRates
-                ? `两腿实时费率 · 左(蓝 ${result.leg1.exchange}) / 右(橙 ${result.leg2.exchange})`
+                ? `两腿实时费率 · 左(青 ${result.leg1.exchange}) / 右(橙 ${result.leg2.exchange})`
                 : `实时净费率（${syncData.netFundingUnit}）· 绿=拿单收息 / 红=拿单付息${syncData.mixedFundingIntervals ? ` · 异周期(${syncData.leftIntervalHours}h/${syncData.rightIntervalHours}h)已折算` : ""}${fundingRecordWatched ? " · 分钟记录" : ""}`}
             </text>
+            {!splitRates && latestNetFunding ? (() => {
+              const unitSuffix = syncData.netFundingUnit === "%/h" ? "/h" : "";
+              const fundTxt = `${v1SignedPct(latestNetFunding.value, 4)}${unitSuffix} ${latestNetFunding.value >= 0 ? "收息" : "付息"}`;
+              const fundW = svgBadgeWidth(fundTxt, 108);
+              const fundX = padding.left + chartWidth - 4 - fundW;
+              return (
+                <g>
+                  <rect
+                    x={fundX}
+                    y={fundTop + 3}
+                    width={fundW}
+                    height="18"
+                    rx="4"
+                    fill={latestNetFunding.value >= 0 ? "#16a34a" : "#dc2626"}
+                  />
+                  <text x={fundX + fundW / 2} y={fundTop + 15.5} textAnchor="middle" fill="#ffffff" fontSize="11" fontWeight="700">
+                    {fundTxt}
+                  </text>
+                </g>
+              );
+            })() : null}
+          </g>
+        ) : null}
+
+        {/* ③ 可选折叠区：两腿各自相对自家现货溢价指数（默认收起，点「两腿溢价」展开） */}
+        {showLegPremiumPane ? (
+          <g className="pair-v1-premium-pane" data-testid="pair-v1-premium-pane" pointerEvents="none">
+            {[premMax, 0, premMin].map((val, idx) => {
+              const y = yPrem(val);
+              return (
+                <g key={`prem-tick-${idx}`}>
+                  <line
+                    className={val === 0 ? "pair-chart-zero-line" : "pair-chart-grid-line"}
+                    x1={padding.left}
+                    y1={y}
+                    x2={padding.left + chartWidth}
+                    y2={y}
+                    strokeDasharray={val === 0 ? "4 3" : undefined}
+                  />
+                  <text className="pair-chart-axis-label" x={padding.left - 10} y={y + 4} textAnchor="end">
+                    {val === 0 ? "0%" : formatAxisPct(val, premAxisDigits)}
+                  </text>
+                </g>
+              );
+            })}
+            {visibleLeftPrem.length === 1 ? (
+              <circle cx={xOfMs(visibleLeftPrem[0].time * 1000)} cy={yPrem(visibleLeftPrem[0].value)} r="3.2" fill="#0891b2" />
+            ) : leftPremD ? (
+              <path d={leftPremD} fill="none" stroke="#0891b2" strokeWidth="2" />
+            ) : null}
+            {visibleRightPrem.length === 1 ? (
+              <circle cx={xOfMs(visibleRightPrem[0].time * 1000)} cy={yPrem(visibleRightPrem[0].value)} r="3.2" fill="#ea580c" />
+            ) : rightPremD ? (
+              <path d={rightPremD} fill="none" stroke="#ea580c" strokeWidth="2" />
+            ) : null}
+            <text className="pair-chart-axis-label" x={padding.left + 8} y={premTop + 14} style={{ fontWeight: 600 }}>
+              {showFundingPane ? "③ " : "② "}辅助明细：两腿各自溢价指数 · 买(青 {result.leg1.exchange}) / 卖(橙 {result.leg2.exchange})（0% = 自家现货）
+            </text>
+            {lastLeftPrem || lastRightPrem ? (() => {
+              const leftTxt = lastLeftPrem ? `买 ${v1SignedPct(lastLeftPrem.value, 2)}` : "";
+              const rightTxt = lastRightPrem ? `卖 ${v1SignedPct(lastRightPrem.value, 2)}` : "";
+              const rightW = rightTxt ? svgBadgeWidth(rightTxt, 84) : 0;
+              const leftW = leftTxt ? svgBadgeWidth(leftTxt, 84) : 0;
+              const rightEdgeX = padding.left + chartWidth - 4;
+              const rightX = rightEdgeX - rightW;
+              const leftX = rightTxt ? rightX - 6 - leftW : rightEdgeX - leftW;
+              return (
+                <g>
+                  {leftTxt ? (
+                    <>
+                      <rect x={leftX} y={premTop + 3} width={leftW} height="17" rx="4" fill="#0891b2" />
+                      <text x={leftX + leftW / 2} y={premTop + 15} textAnchor="middle" fill="#ffffff" fontSize="10.5" fontWeight="700">
+                        {leftTxt}
+                      </text>
+                    </>
+                  ) : null}
+                  {rightTxt ? (
+                    <>
+                      <rect x={rightX} y={premTop + 3} width={rightW} height="17" rx="4" fill="#ea580c" />
+                      <text x={rightX + rightW / 2} y={premTop + 15} textAnchor="middle" fill="#ffffff" fontSize="10.5" fontWeight="700">
+                        {rightTxt}
+                      </text>
+                    </>
+                  ) : null}
+                </g>
+              );
+            })() : null}
           </g>
         ) : null}
 
@@ -3503,15 +3736,25 @@ export function PairSpreadChart({
               x2={hoveredX}
               y2={bottomPaneBottom}
             />
+            {showBaselineOverlay && activeBaseline ? (
+              <>
+                <line
+                  x1={hoveredX}
+                  y1={hoveredY}
+                  x2={hoveredX}
+                  y2={yAt(activeBaseline.value)}
+                  stroke={activePoint.spread_pct > activeBaseline.value ? "#16a34a" : "#d97706"}
+                  strokeWidth="3.2"
+                />
+                <circle cx={hoveredX} cy={yAt(activeBaseline.value)} r="4" fill="#475569" stroke="#ffffff" strokeWidth="1.5" />
+              </>
+            ) : null}
             <circle className="pair-chart-hover-point" cx={hoveredX} cy={hoveredY} r="5" />
-            {showPremDiffLine && activePremDiff ? (
-              <circle cx={hoveredX} cy={yAt(activePremDiff.value)} r="4" fill="#8B5CF6" stroke="#ffffff" strokeWidth="1.5" />
+            {showLegPremiumPane && activeLeftPrem ? (
+              <circle cx={hoveredX} cy={yPrem(activeLeftPrem.value)} r="3.8" fill="#0891b2" stroke="#ffffff" strokeWidth="1.5" />
             ) : null}
-            {showPremiumPane && activeLeftPrem ? (
-              <circle cx={hoveredX} cy={yPrem(activeLeftPrem.value)} r="3.8" fill="#378ADD" stroke="#ffffff" strokeWidth="1.5" />
-            ) : null}
-            {showPremiumPane && activeRightPrem ? (
-              <circle cx={hoveredX} cy={yPrem(activeRightPrem.value)} r="3.8" fill="#D85A30" stroke="#ffffff" strokeWidth="1.5" />
+            {showLegPremiumPane && activeRightPrem ? (
+              <circle cx={hoveredX} cy={yPrem(activeRightPrem.value)} r="3.8" fill="#ea580c" stroke="#ffffff" strokeWidth="1.5" />
             ) : null}
             {showFundingPane && !splitRates && activeNetFunding ? (
               <circle
@@ -6923,7 +7166,7 @@ export function PairMonitorPage() {
           <Typography.Text type="secondary">
             {showPremiumCompare
               ? !ratioMode
-                ? "已同轴联动至上方价差图（含溢价差虚线与买/卖腿溢价中区），自动刷新时追加最新点"
+                ? "已同轴联动至上方价差图（含回归底线·两所指数差与可展开两腿溢价），自动刷新时追加最新点"
                 : "显示左右腿隐含溢价指数，自动刷新时追加最新点"
               : "关闭后只显示价差曲线"}
           </Typography.Text>

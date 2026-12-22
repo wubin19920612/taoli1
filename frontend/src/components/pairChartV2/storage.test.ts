@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  hasStoredPremiumComparePreference, readPremiumCompareEnabled, readShowPremiumDiff, readShowTurningPoints,
-  readSplitFundingRates, readThresholds, readVersion,
-  writePremiumCompareEnabled, writeShowPremiumDiff, writeShowTurningPoints, writeSplitFundingRates,
-  writeThresholds, writeVersion
+  hasStoredPremiumComparePreference, readExpandLegPremiums, readPremiumCompareEnabled, readShowPremiumDiff,
+  readShowTurningPoints, readSplitFundingRates, readThresholds, readVersion,
+  writeExpandLegPremiums, writePremiumCompareEnabled, writeShowPremiumDiff, writeShowTurningPoints,
+  writeSplitFundingRates, writeThresholds, writeVersion
 } from "./storage";
 
 beforeEach(() => localStorage.clear());
@@ -37,10 +37,12 @@ describe("v2 chart preferences", () => {
     expect(hasStoredPremiumComparePreference()).toBe(false);
     expect(readSplitFundingRates()).toBe(false);
     expect(readShowPremiumDiff()).toBe(true);
+    expect(readExpandLegPremiums()).toBe(false);
     expect(readShowTurningPoints()).toBe(true);
     expect(() => writePremiumCompareEnabled(true)).not.toThrow();
     expect(() => writeSplitFundingRates(true)).not.toThrow();
     expect(() => writeShowPremiumDiff(false)).not.toThrow();
+    expect(() => writeExpandLegPremiums(true)).not.toThrow();
     expect(() => writeShowTurningPoints(false)).not.toThrow();
     read.mockRestore(); write.mockRestore();
   });
@@ -66,6 +68,12 @@ describe("v2 chart preferences", () => {
     expect(readShowPremiumDiff()).toBe(false);
     writeShowPremiumDiff(true);
     expect(readShowPremiumDiff()).toBe(true);
+
+    expect(readExpandLegPremiums()).toBe(false);
+    writeExpandLegPremiums(true);
+    expect(readExpandLegPremiums()).toBe(true);
+    writeExpandLegPremiums(false);
+    expect(readExpandLegPremiums()).toBe(false);
 
     expect(readShowTurningPoints()).toBe(true);
     writeShowTurningPoints(false);

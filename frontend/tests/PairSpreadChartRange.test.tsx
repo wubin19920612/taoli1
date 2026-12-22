@@ -102,7 +102,8 @@ describe("价差图拖选", () => {
     expect(onRangeClear).toHaveBeenCalledTimes(2);
   });
 
-  it("原版三区模式渲染溢价指数区、实时费率区、溢价差虚线，切换按钮可用且保留左键拖选回测", () => {
+  it("原版极简2区模式渲染回归底线、绿阴影、实时费率区，支持按需展开两腿溢价且保留左键拖选回测", () => {
+    localStorage.clear();
     const onRangeSelect = vi.fn();
     const onRangeClear = vi.fn();
     const onTogglePremium = vi.fn();
@@ -175,17 +176,29 @@ describe("价差图拖选", () => {
     );
 
     const chart = screen.getByRole("img", { name: "均值价差率曲线" });
-    expect(chart.getAttribute("data-v1-panes")).toBe("3pane");
-    expect(screen.getByTestId("pair-v1-premium-pane")).toBeTruthy();
+    // 默认极简 2 区：上区(盘面价差 + 灰虚回归底线 + 绿阴影) + 下区(实时净费率)，两腿溢价区默认折叠
+    expect(chart.getAttribute("data-v1-panes")).toBe("2pane");
+    expect(screen.queryByTestId("pair-v1-premium-pane")).toBeNull();
     expect(screen.getByTestId("pair-v1-funding-pane")).toBeTruthy();
-    expect(chart.querySelector(".pair-v1-premium-diff-line")).toBeTruthy();
+    expect(chart.querySelector(".pair-v1-baseline-line")).toBeTruthy();
+    expect(chart.querySelector(".pair-v1-mispricing-band")).toBeTruthy();
     expect(screen.getByTestId("pair-v1-readout")).toBeTruthy();
 
-    // 切换溢价差虚线
-    fireEvent.click(screen.getByRole("button", { name: "溢价差虚线" }));
-    expect(chart.querySelector(".pair-v1-premium-diff-line")).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "溢价差虚线" }));
-    expect(chart.querySelector(".pair-v1-premium-diff-line")).toBeTruthy();
+    // 切换回归底线（隐藏灰虚线与绿阴影）
+    fireEvent.click(screen.getByRole("button", { name: "回归底线" }));
+    expect(chart.querySelector(".pair-v1-baseline-line")).toBeNull();
+    expect(chart.querySelector(".pair-v1-mispricing-band")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "回归底线" }));
+    expect(chart.querySelector(".pair-v1-baseline-line")).toBeTruthy();
+    expect(chart.querySelector(".pair-v1-mispricing-band")).toBeTruthy();
+
+    // 按需展开两腿溢价 -> 升级为 3pane
+    fireEvent.click(screen.getByRole("button", { name: "两腿溢价" }));
+    expect(chart.getAttribute("data-v1-panes")).toBe("3pane");
+    expect(screen.getByTestId("pair-v1-premium-pane")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "两腿溢价" }));
+    expect(chart.getAttribute("data-v1-panes")).toBe("2pane");
+    expect(screen.queryByTestId("pair-v1-premium-pane")).toBeNull();
 
     // 切换拆看两腿费率
     fireEvent.click(screen.getByRole("button", { name: "拆看两腿费率" }));
@@ -197,7 +210,7 @@ describe("价差图拖选", () => {
     fireEvent.click(screen.getByRole("button", { name: "溢价指数" }));
     expect(onTogglePremium).toHaveBeenCalledTimes(1);
 
-    // 悬停后读数条切换为悬停状态并显示三项指标
+    // 悬停后读数条切换为悬停状态并显示回归底线、真实偏离与实时净费率
     vi.spyOn(chart, "getBoundingClientRect").mockReturnValue({
       bottom: 320, height: 300, left: 35, right: 625, top: 20, width: 590,
       x: 35, y: 20, toJSON: () => ({})
@@ -206,10 +219,11 @@ describe("价差图拖选", () => {
     const clientX = (fraction: number) => 35 + (56 + (1180 - 56 - 28) * fraction) / 2;
     fireEvent.mouseMove(target, { clientX: clientX(0.5) });
     expect(screen.getByTestId("pair-v1-readout").getAttribute("role")).toBe("status");
-    expect(screen.getByTestId("pair-v1-readout").textContent).toContain("溢价差");
+    expect(screen.getByTestId("pair-v1-readout").textContent).toContain("回归底线");
+    expect(screen.getByTestId("pair-v1-readout").textContent).toContain("真实偏离");
     expect(screen.getByTestId("pair-v1-readout").textContent).toContain("实时净费率");
 
-    // 三区模式下仍支持左键拖选区间回测
+    // 极简多区模式下仍支持左键拖选区间回测
     fireEvent.mouseDown(target, { button: 0, clientX: clientX(0.2) });
     fireEvent.mouseMove(window, { buttons: 1, clientX: clientX(0.8) });
     fireEvent.mouseUp(window, { button: 0, clientX: clientX(0.8) });
@@ -223,7 +237,8 @@ describe("价差图拖选", () => {
     expect(chart.querySelectorAll(".pair-v1-net-funding-pos-line")).toHaveLength(1);
   });
 
-  it("原版三区模式兼容无Z UTC时间串、非整分首点保留首分钟溢价桶，以及仅有current晚于末桶实时费率", () => {
+  it("原版多区模式兼容无Z UTC时间串、非整分首点保留首分钟溢价桶，以及仅有current晚于末桶实时费率", () => {
+    localStorage.clear();
     const base = chartFixture(false);
     // 无 Z 时间串 + :05 非整分起点
     const naivePoints = [5, 65, 125].map((sec) => ({
@@ -279,9 +294,13 @@ describe("价差图拖选", () => {
     );
 
     const chart = screen.getByRole("img", { name: "均值价差率曲线" });
-    expect(chart.getAttribute("data-v1-panes")).toBe("3pane");
-    expect(screen.getByTestId("pair-v1-premium-pane")).toBeTruthy();
+    expect(chart.getAttribute("data-v1-panes")).toBe("2pane");
+    expect(chart.querySelector(".pair-v1-baseline-line")).toBeTruthy();
     expect(screen.getByTestId("pair-v1-funding-pane")).toBeTruthy();
     expect(screen.getByTestId("pair-v1-readout").textContent).toContain("实时净费率");
+    // 展开两腿溢价后可见首分钟 :00 溢价点
+    fireEvent.click(screen.getByRole("button", { name: "两腿溢价" }));
+    expect(chart.getAttribute("data-v1-panes")).toBe("3pane");
+    expect(screen.getByTestId("pair-v1-premium-pane")).toBeTruthy();
   });
 });
