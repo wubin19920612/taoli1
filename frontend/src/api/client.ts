@@ -176,6 +176,9 @@ async function fetchJson<T>(path: string, options: RequestInit = {}): Promise<T>
     const text = await response.text();
     throw new ApiError(extractErrorMessage(text, response.status), response.status);
   }
+  if (response.status === 204 || response.status === 205) {
+    return undefined as T;
+  }
   return response.json() as Promise<T>;
 }
 
@@ -735,7 +738,7 @@ export async function createIndexComponentWatchItem(
 }
 
 export async function deleteIndexComponentWatchItem(id: string): Promise<void> {
-  await fetchJson(`/index-components/watchlist/${id}`, { method: "DELETE" });
+  await fetchJson(`/index-components/watchlist/${encodeURIComponent(id)}`, { method: "DELETE" });
 }
 
 export async function getOpportunityHistoryStats(

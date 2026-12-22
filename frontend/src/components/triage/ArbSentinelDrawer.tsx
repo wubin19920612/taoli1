@@ -255,7 +255,7 @@ export function ArbSentinelDrawer({
               size="small"
               aria-label="输入变盘哨兵币种"
               data-testid="sentinel-quick-input"
-              placeholder={currentSymbol ? `输入币种，如 ${currentSymbol} / INIT / 1000PEPE` : "输入币种，如 INIT / 1000PEPE"}
+              placeholder={`输入币种，如 ${Array.from(new Set([currentSymbol, "INIT", "1000PEPE"].filter((x): x is string => Boolean(x)))).join(" / ")}`}
               value={quickSymbol}
               disabled={busySymbol !== null}
               onChange={(e) => setQuickSymbol(e.target.value)}
