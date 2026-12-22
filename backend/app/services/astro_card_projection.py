@@ -9,7 +9,8 @@
 """
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime, timedelta
 from functools import cache
 from math import isfinite
 from time import monotonic
@@ -27,6 +28,7 @@ from app.models.web_astro_cards import (
     PremiumSource,
     WebAstroCard,
     WebAstroCardRiskMetrics,
+    WebAstroIntervalTransition,
     WebAstroSpreadRationality,
 )
 from app.services.liq_stress_model import (
@@ -43,6 +45,8 @@ from app.services.astro_thresholds import effective_ratio_scale
 from app.services.binance_tradfi_schedule import BinanceTradingScheduleSnapshot
 from app.services.funding_arbitrage import _adl_level, _adl_risk_score
 from app.services.triage_equilibrium import (
+    TIMELINE_HORIZON_HOURS,
+    _extract_transition_switch_spec,
     _leg_fee_pct,
     _notional_weights,
     compute_spread_rationality,
@@ -909,6 +913,97 @@ def _build_risk_metrics(
     )
 
 
+_VALID_INTERVAL_TRANSITION_PHASES = frozenset(
+    {
+        "STABLE",
+        "ESCALATING",
+        "JUST_ESCALATED",
+        "CAP_EXPANDED",
+        "REVERTING",
+        "JUST_REVERTED",
+        "STUCK_1H_LAG_BN",
+    }
+)
+_VALID_INTERVAL_TRANSITION_TONES = frozenset({"default", "blue", "green", "orange", "red", "purple"})
+
+
+def _resolve_leg_interval_transition(
+    leg: MarketSnapshot | None,
+    *,
+    tracker: Any,
+    symbol_index: Mapping[str, Sequence[MarketSnapshot]] | None,
+    trading_schedule: BinanceTradingScheduleSnapshot | None,
+    current_now: datetime,
+    stale_after: float,
+) -> Any:
+    """按已解析永续腿各自 symbol 查询同源周期切换状态（过滤过期 peer 防污染跨所锚定，异常 fail-open）。"""
+    if leg is None or leg.market_type != MarketType.FUTURE or tracker is None:
+        return None
+    if not getattr(tracker, "enabled", False):
+        return None
+    get_state = getattr(tracker, "get_leg_state", None)
+    if not callable(get_state):
+        return None
+    try:
+        peers: Sequence[MarketSnapshot] = (leg,)
+        if symbol_index is not None:
+            sym_u = (leg.symbol or "").strip().upper()
+            raw_peers = symbol_index.get(sym_u, ()) if sym_u else ()
+            fresh_peers = [
+                m
+                for m in raw_peers
+                if m.market_type == MarketType.FUTURE and _market_age_seconds(m, current_now) <= stale_after
+            ]
+            if fresh_peers:
+                peers = fresh_peers
+        return get_state(
+            leg,
+            peer_markets=peers,
+            trading_schedule=trading_schedule,
+            now=current_now,
+        )
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _to_web_interval_transition(state: Any) -> WebAstroIntervalTransition | None:
+    """将 LegIntervalTransitionState 裁剪为轻量前端 DTO（STABLE/空徽章/未知态/异常一律 fail-open 返回 None）。"""
+    if state is None:
+        return None
+    try:
+        to_dict = getattr(state, "to_dict", None)
+        raw = to_dict() if callable(to_dict) else None
+        if not isinstance(raw, dict):
+            return None
+        phase = str(raw.get("phase") or "STABLE")
+        badge_text = str(raw.get("badge_text") or "")
+        if phase == "STABLE" or not badge_text or phase not in _VALID_INTERVAL_TRANSITION_PHASES:
+            return None
+        tone_raw = str(raw.get("badge_tone") or "default")
+        tone = tone_raw if tone_raw in _VALID_INTERVAL_TRANSITION_TONES else "default"
+        return WebAstroIntervalTransition(
+            phase=phase,  # type: ignore[arg-type]
+            urgency=str(raw.get("urgency") or "none"),
+            rule_family=str(raw.get("rule_family") or "default_stable"),
+            current_interval_hours=raw.get("current_interval_hours"),
+            target_interval_hours=raw.get("target_interval_hours"),
+            settled_streak=raw.get("settled_streak"),
+            required_streak=raw.get("required_streak"),
+            current_bar_qualifies=raw.get("current_bar_qualifies"),
+            window_qualified_hours=raw.get("window_qualified_hours"),
+            window_required_hours=raw.get("window_required_hours"),
+            earliest_switch_cst=raw.get("earliest_switch_cst"),
+            switch_overdue=bool(raw.get("switch_overdue", False)),
+            anchor_exchange=raw.get("anchor_exchange"),
+            history_ready=bool(raw.get("history_ready", False)),
+            badge_text=badge_text,
+            badge_tone=tone,  # type: ignore[arg-type]
+            detail_text=str(raw.get("detail_text") or ""),
+        )
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def project_web_astro_card(
     pair: dict[str, Any],
     lookup,
@@ -923,6 +1018,8 @@ def project_web_astro_card(
     trading_schedule: BinanceTradingScheduleSnapshot | None = None,
     fee_settings: FeeSettings | None = None,
     liq_risk_monitor: Any = None,
+    interval_transition_tracker: Any = None,
+    symbol_index: Mapping[str, Sequence[MarketSnapshot]] | None = None,
 ) -> WebAstroCard:
     """将单张 Astro pair 与当前内存快照投影为完整 WebAstroCard。"""
     current_now = _ensure_utc(now) if now is not None else datetime.now(UTC)
@@ -1115,6 +1212,25 @@ def project_web_astro_card(
                 settlement_candidates.append(delta)
     next_settlement_in_s = min(settlement_candidates) if settlement_candidates else None
 
+    tr_a = _resolve_leg_interval_transition(
+        a,
+        tracker=interval_transition_tracker,
+        symbol_index=symbol_index,
+        trading_schedule=trading_schedule,
+        current_now=current_now,
+        stale_after=stale_after,
+    )
+    tr_b = _resolve_leg_interval_transition(
+        b,
+        tracker=interval_transition_tracker,
+        symbol_index=symbol_index,
+        trading_schedule=trading_schedule,
+        current_now=current_now,
+        stale_after=stale_after,
+    )
+    web_tr_a = _to_web_interval_transition(tr_a)
+    web_tr_b = _to_web_interval_transition(tr_b)
+
     rationality: WebAstroSpreadRationality | None = None
     if a is not None and b is not None and proj_a is not None and proj_b is not None:
         eff_fees = fee_settings or FeeSettings()
@@ -1147,6 +1263,34 @@ def project_web_astro_card(
             if (holding and real_open_spread is not None and isfinite(real_open_spread))
             else None
         )
+        # 严守 8h 窗口（TIMELINE_HORIZON_HOURS）与一屏研判同源，防止 0/16h 过早篡改稳态净资费（异常 fail-open）
+        horizon_end = current_now + timedelta(hours=TIMELINE_HORIZON_HOURS)
+        try:
+            buy_sw_spec = (
+                _extract_transition_switch_spec(
+                    tr_a,
+                    now_u=current_now,
+                    end_u=horizon_end,
+                    current_interval_hours=int(proj_a.interval_hours or 8),
+                )
+                if (tr_a is not None and a.market_type == MarketType.FUTURE)
+                else None
+            )
+        except Exception:  # noqa: BLE001
+            buy_sw_spec = None
+        try:
+            sell_sw_spec = (
+                _extract_transition_switch_spec(
+                    tr_b,
+                    now_u=current_now,
+                    end_u=horizon_end,
+                    current_interval_hours=int(proj_b.interval_hours or 8),
+                )
+                if (tr_b is not None and b.market_type == MarketType.FUTURE)
+                else None
+            )
+        except Exception:  # noqa: BLE001
+            sell_sw_spec = None
         rat_report = compute_spread_rationality(
             buy_proj=proj_a,
             sell_proj=proj_b,
@@ -1162,6 +1306,8 @@ def project_web_astro_card(
             leg_imbalance=leg_imbalance,
             index_diff_pct=idx_diff_pct,
             ratio_mode=skip_index_and_weight,
+            buy_switch_spec=buy_sw_spec,
+            sell_switch_spec=sell_sw_spec,
         )
         rationality = WebAstroSpreadRationality(
             **rat_report.to_dict(),
@@ -1289,6 +1435,8 @@ def project_web_astro_card(
         next_funding_at_a=next_at_a,
         next_funding_at_b=next_at_b,
         next_settlement_in_s=next_settlement_in_s,
+        interval_transition_a=web_tr_a,
+        interval_transition_b=web_tr_b,
         rationality=rationality,
         risk=risk,
         config_fingerprint=config_fingerprint(pair),

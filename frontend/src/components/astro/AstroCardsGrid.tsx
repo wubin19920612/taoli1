@@ -40,6 +40,8 @@ import {
   formatAstroFunding,
   formatAstroFundingCap,
   formatAstroFundingCapDetail,
+  formatAstroIntervalTransitionCompact,
+  formatAstroIntervalTransitionTooltip,
   formatAstroPremium,
   formatAstroPrice,
   formatAstroQty,
@@ -531,6 +533,19 @@ export function AstroCardsGrid({
             : ratCompact?.tone === "blue"
               ? token.colorPrimary
               : token.colorText;
+    const ivCompact = formatAstroIntervalTransitionCompact(card);
+    const ivColor =
+      ivCompact?.tone === "green"
+        ? token.colorSuccess
+        : ivCompact?.tone === "red"
+          ? token.colorError
+          : ivCompact?.tone === "orange"
+            ? token.colorWarning
+            : ivCompact?.tone === "blue"
+              ? token.colorPrimary
+              : ivCompact?.tone === "purple"
+                ? (isDark ? "#c084fc" : "#7c3aed")
+                : token.colorText;
     const denoisedA = card.premium_raw_pct_a !== null && card.premium_raw_pct_a !== undefined;
     const denoisedB = card.premium_raw_pct_b !== null && card.premium_raw_pct_b !== undefined;
     const premTipA = denoisedA
@@ -1106,6 +1121,24 @@ export function AstroCardsGrid({
               </Tooltip>
             </div>
           </div>
+
+          {/* 10.1 周期进度：仅在任一腿处于非 STABLE 切频/恢复状态时按需渲染（常规 4h/8h 稳定卡零额外 DOM） */}
+          {ivCompact ? (
+            <div className="astro-card-row" data-testid="astro-interval-progress-row">
+              <div className="astro-card-row-main">
+                <span className="astro-row-label">周期进度:</span>
+                <Tooltip title={formatAstroIntervalTransitionTooltip(card)}>
+                  <span
+                    className="astro-row-value astro-rationality-val"
+                    data-testid="astro-interval-progress-val"
+                    style={{ color: ivColor, fontWeight: 600 }}
+                  >
+                    {ivCompact.text}
+                  </span>
+                </Tooltip>
+              </div>
+            </div>
+          ) : null}
 
           {/* 10.2 稳态/缓冲：系统化费率推算与 72h 无衰减价差合理性单行摘要（严守 <=16 字符不折行） */}
           <div className="astro-card-row" data-testid="astro-rationality-row">

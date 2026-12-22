@@ -1615,6 +1615,8 @@ class TriageDossierService:
                 )
 
                 web_lookup = None
+                sym_idx_fn = getattr(store, "get_instrument_symbol_index", None)
+                web_symbol_index = sym_idx_fn() if callable(sym_idx_fn) else None
                 est_mmr_pct = float(getattr(getattr(app_state, "settings", None), "web_astro_est_mmr_pct", 1.0) or 1.0)
                 stale_after_s = float(getattr(risk_settings, "stale_after_seconds", 120.0) or 120.0)
                 cache_age_ms = compute_pairs_cache_age_ms(getattr(app_state, "astro_client", None))
@@ -1632,6 +1634,8 @@ class TriageDossierService:
                             premium_funding_memory=pf_mem,
                             trading_schedule=trading_schedule,
                             fee_settings=fee_settings,
+                            interval_transition_tracker=iv_tracker,
+                            symbol_index=web_symbol_index,
                         ).model_dump(mode="json")
                         same_symbol_cards.append({
                             "id": card.get("id"),

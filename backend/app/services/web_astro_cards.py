@@ -518,14 +518,69 @@ class WebAstroCardService:
             except Exception:  # noqa: BLE001
                 logger.debug("AstroCardLiveBbo touch failed", exc_info=False)
 
-    def _projection_deps(self) -> tuple[Any, Any, FeeSettings, Any]:
+    def _pin_interval_transition_targets(self, cards: list[WebAstroCard]) -> None:
+        """非阻塞置顶活跃 Astro 卡片中的 1h/2h 永续腿（及待探测/8->4h OKX 腿），零 HTTP。
+
+        排序策略：持仓/启用卡优先 -> 1h/2h 腿优先 -> 待探测或已确认 8->4h 的 OKX 4h 腿，
+        显式排除已确认默认 4h 的稳态 OKX 腿、现货腿与非五所目标，防止挤占 32 席。
+        """
+        tracker = getattr(self.state, "interval_transition_tracker", None)
+        pin_fn = getattr(tracker, "pin_priority_keys", None)
+        if tracker is None or not getattr(tracker, "enabled", False) or not callable(pin_fn):
+            return
+        has_probe = getattr(tracker, "has_fresh_okx_4h_probe", None)
+        get_okx_def = getattr(tracker, "get_cached_okx_4h_default", None)
+
+        def _norm_ex(raw_ex: str | None) -> str:
+            cleaned = (raw_ex or "").strip().lower().removeprefix("gc-")
+            return {"hl": "hyperliquid", "bitgetr": "bitget"}.get(cleaned, cleaned)
+
+        prioritized: list[tuple[int, int, str, str]] = []
+        for idx, card in enumerate(cards):
+            ctype = (card.type or "FF").strip().upper()
+            buy_is_spot = len(ctype) >= 1 and ctype[0] == "S"
+            sell_is_spot = len(ctype) >= 2 and ctype[1] == "S"
+            card_active = 0 if (card.holding or card.status) else 1
+            leg_specs = (
+                (buy_is_spot, card.buy_ex, card.raw_symbol_a, card.funding_interval_h_a),
+                (sell_is_spot, card.sell_ex, card.raw_symbol_b, card.funding_interval_h_b),
+            )
+            for is_spot, raw_ex, raw_sym, iv in leg_specs:
+                if is_spot or not raw_sym or iv is None:
+                    continue
+                ex = _norm_ex(raw_ex)
+                raw = raw_sym.strip().upper()
+                if not raw:
+                    continue
+                if iv in (1, 2):
+                    # 1h/2h 腿始终高优先级置顶（tier 0: 持仓/启用, tier 1: 暂停）
+                    prioritized.append((card_active, idx, ex, raw))
+                elif ex == "okx" and iv == 4:
+                    # 已确认非 8->4h 的常规稳态 OKX 4h 腿不占用 32 席
+                    if callable(has_probe) and has_probe(raw):
+                        if not callable(get_okx_def) or get_okx_def(raw) != 8:
+                            continue
+                    prioritized.append((2 + card_active, idx, ex, raw))
+        if not prioritized:
+            return
+        prioritized.sort(key=lambda item: (item[0], item[1]))
+        try:
+            pin_fn([(ex, raw) for _, _, ex, raw in prioritized])
+        except Exception:  # noqa: BLE001
+            logger.debug("FundingIntervalTransitionTracker pin_priority_keys failed", exc_info=False)
+
+    def _projection_deps(self) -> tuple[Any, Any, FeeSettings, Any, Any, Any]:
         pf_mem = getattr(self.state, "premium_funding_memory", None)
         sched_cache = getattr(self.state, "binance_trading_schedule_cache", None)
         sched_getter = getattr(sched_cache, "get_cached", None) or getattr(sched_cache, "latest_snapshot", None)
         trading_schedule = sched_getter() if callable(sched_getter) else None
         fee_settings = getattr(getattr(self.state, "market_collector", None), "fee_settings", None) or FeeSettings()
         liq_risk_monitor = getattr(self.state, "position_liq_monitor", None)
-        return pf_mem, trading_schedule, fee_settings, liq_risk_monitor
+        iv_tracker = getattr(self.state, "interval_transition_tracker", None)
+        store = getattr(self.state, "snapshot_store", None)
+        sym_idx_fn = getattr(store, "get_instrument_symbol_index", None)
+        symbol_index = sym_idx_fn() if callable(sym_idx_fn) else None
+        return pf_mem, trading_schedule, fee_settings, liq_risk_monitor, iv_tracker, symbol_index
 
     async def _project_single(
         self,
@@ -543,7 +598,7 @@ class WebAstroCardService:
             now=now,
             stale_after=stale_after,
         )
-        pf_mem, trading_schedule, fee_settings, liq_risk_monitor = self._projection_deps()
+        pf_mem, trading_schedule, fee_settings, liq_risk_monitor, iv_tracker, symbol_index = self._projection_deps()
         return project_web_astro_card(
             pair,
             lookup,
@@ -556,6 +611,8 @@ class WebAstroCardService:
             trading_schedule=trading_schedule,
             fee_settings=fee_settings,
             liq_risk_monitor=liq_risk_monitor,
+            interval_transition_tracker=iv_tracker,
+            symbol_index=symbol_index,
         )
 
     async def list_cards(
@@ -584,7 +641,7 @@ class WebAstroCardService:
         )
         est_mmr = float(self._settings().web_astro_est_mmr_pct)
         unresolved = await self._unresolved_ops_by_card()
-        pf_mem, trading_schedule, fee_settings, liq_risk_monitor = self._projection_deps()
+        pf_mem, trading_schedule, fee_settings, liq_risk_monitor, iv_tracker, symbol_index = self._projection_deps()
 
         cards = [
             project_web_astro_card(
@@ -600,10 +657,13 @@ class WebAstroCardService:
                 trading_schedule=trading_schedule,
                 fee_settings=fee_settings,
                 liq_risk_monitor=liq_risk_monitor,
+                interval_transition_tracker=iv_tracker,
+                symbol_index=symbol_index,
             )
             for idx, pair in enumerate(pairs)
         ]
         self._touch_live_bbo_sources(cards, replace=True)
+        self._pin_interval_transition_targets(cards)
         total_count = len(cards)
 
         # 轻过滤
@@ -706,6 +766,7 @@ class WebAstroCardService:
         unresolved_id = await self._unresolved_op_for_card(card_id)
         card = await self._project_single(pair, cache_age_ms=cache_age_ms, unresolved_op_id=unresolved_id)
         self._touch_live_bbo_sources([card], replace=False)
+        self._pin_interval_transition_targets([card])
         return WebAstroCardDetailResponse(
             card=card,
             fetched_at_ms=int(time.time() * 1000),

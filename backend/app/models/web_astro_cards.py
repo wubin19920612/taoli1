@@ -125,6 +125,40 @@ class WebAstroSpreadRationality(BaseModel):
     verdict_tone: RationalityVerdictTone = "default"
 
 
+IntervalTransitionPhase = Literal[
+    "STABLE",
+    "ESCALATING",
+    "JUST_ESCALATED",
+    "CAP_EXPANDED",
+    "REVERTING",
+    "JUST_REVERTED",
+    "STUCK_1H_LAG_BN",
+]
+IntervalTransitionBadgeTone = Literal["default", "blue", "green", "orange", "red", "purple"]
+
+
+class WebAstroIntervalTransition(BaseModel):
+    """单腿资费周期切换进度轻量视图（与一屏研判同源，STABLE 时省略为 None）。"""
+
+    phase: IntervalTransitionPhase = "STABLE"
+    urgency: str = "none"
+    rule_family: str = "default_stable"
+    current_interval_hours: int | None = None
+    target_interval_hours: int | None = None
+    settled_streak: int | None = None
+    required_streak: int | None = None
+    current_bar_qualifies: bool | None = None
+    window_qualified_hours: float | None = None
+    window_required_hours: float | None = None
+    earliest_switch_cst: str | None = None
+    switch_overdue: bool = False
+    anchor_exchange: str | None = None
+    history_ready: bool = False
+    badge_text: str = ""
+    badge_tone: IntervalTransitionBadgeTone = "default"
+    detail_text: str = ""
+
+
 class WebAstroCard(BaseModel):
     """Web / Desktop Astro 卡片完整投影模型。"""
 
@@ -216,6 +250,8 @@ class WebAstroCard(BaseModel):
     next_funding_at_a: datetime | None = None
     next_funding_at_b: datetime | None = None
     next_settlement_in_s: int | None = None
+    interval_transition_a: WebAstroIntervalTransition | None = None
+    interval_transition_b: WebAstroIntervalTransition | None = None
     rationality: WebAstroSpreadRationality | None = None
 
     # 风险与并发状态

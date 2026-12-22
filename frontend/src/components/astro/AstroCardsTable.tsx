@@ -21,6 +21,8 @@ import {
   adlLevelMeta,
   cardTypeMeta,
   formatAstroFundingCap,
+  formatAstroIntervalTransitionCompact,
+  formatAstroIntervalTransitionTooltip,
   formatAstroRationalityCompact,
   formatAstroRationalityTooltip,
   formatCardDisplayTitle,
@@ -73,6 +75,8 @@ export function AstroCardsTable({
   onModalActiveChange,
 }: AstroCardsTableProps) {
   const { token } = theme.useToken();
+  const bgLower = token.colorBgContainer.toLowerCase();
+  const isDark = bgLower.startsWith("#1") || bgLower.startsWith("#0");
   const [tickNowMs, setTickNowMs] = useState<number>(() => Date.now());
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const busyRef = useRef<string | null>(null);
@@ -570,6 +574,19 @@ export function AstroCardsTable({
                 : ratCompact?.tone === "blue"
                   ? token.colorPrimary
                   : undefined;
+        const ivCompact = formatAstroIntervalTransitionCompact(card);
+        const ivColor =
+          ivCompact?.tone === "green"
+            ? token.colorSuccess
+            : ivCompact?.tone === "red"
+              ? token.colorError
+              : ivCompact?.tone === "orange"
+                ? token.colorWarning
+                : ivCompact?.tone === "blue"
+                  ? token.colorPrimary
+                  : ivCompact?.tone === "purple"
+                    ? (isDark ? "#c084fc" : "#7c3aed")
+                    : undefined;
         return (
           <Space direction="vertical" size={2}>
             <div style={{ fontSize: 12 }}>
@@ -592,6 +609,16 @@ export function AstroCardsTable({
               A {formatPct(card.funding_rate_a, 3, true)}({card.funding_interval_h_a ?? "—"}h) / B{" "}
               {formatPct(card.funding_rate_b, 3, true)}({card.funding_interval_h_b ?? "—"}h)
             </Typography.Text>
+            {ivCompact ? (
+              <Tooltip title={formatAstroIntervalTransitionTooltip(card)}>
+                <Typography.Text
+                  style={{ fontSize: 11, color: ivColor, fontWeight: 600, cursor: "help" }}
+                  data-testid="astro-table-interval-progress"
+                >
+                  周期：{ivCompact.text}
+                </Typography.Text>
+              </Tooltip>
+            ) : null}
             {ratCompact ? (
               <Tooltip title={formatAstroRationalityTooltip(card)}>
                 <Typography.Text

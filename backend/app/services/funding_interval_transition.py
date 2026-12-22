@@ -22,7 +22,7 @@ import logging
 from math import isfinite
 import random
 from time import monotonic
-from typing import Any, Sequence
+from typing import Any, Iterable, Sequence
 from urllib.parse import quote
 
 import httpx
@@ -54,9 +54,12 @@ TRADFI_ASSET_KINDS = frozenset(
 
 MAX_FAST_POOL = 80
 MAX_CACHE_ENTRIES = 256
+MAX_PINNED_KEYS = 32
+PINNED_KEY_TTL_SECONDS = 1800.0
 SYNC_CONCURRENCY = 6
 HTTP_TIMEOUT_SECONDS = 4.0
 OKX_4H_PROBE_TTL_SECONDS = 6 * 3600.0
+OKX_4H_PROBE_ERROR_TTL_SECONDS = 600.0
 
 EFFECTIVE_DELAY_MINUTES: dict[str, int] = {
     "binance": 15,
@@ -561,6 +564,7 @@ class FundingIntervalTransitionTracker:
         self._sem = asyncio.Semaphore(SYNC_CONCURRENCY)
         self._history_cache: OrderedDict[tuple[str, str], _SymbolFundingHistory] = OrderedDict()
         self._okx_4h_probe_cache: OrderedDict[str, tuple[float, int | None]] = OrderedDict()
+        self._pinned_keys: OrderedDict[tuple[str, str], float] = OrderedDict()
         self._inflight_sync: dict[tuple[str, str], asyncio.Task[None]] = {}
         self._inflight_okx_4h: dict[str, asyncio.Task[int | None]] = {}
         self._last_hourly_sync_hour: int | None = None
@@ -623,15 +627,50 @@ class FundingIntervalTransitionTracker:
         while len(self._history_cache) > self._max_cache_entries:
             self._history_cache.popitem(last=False)
 
-    def _put_okx_4h_probe(self, raw_symbol: str, default_iv: int | None) -> None:
+    def _put_okx_4h_probe(
+        self,
+        raw_symbol: str,
+        default_iv: int | None,
+        *,
+        ttl_seconds: float | None = None,
+    ) -> None:
         key = raw_symbol.strip().upper()
-        self._okx_4h_probe_cache[key] = (monotonic(), default_iv)
+        ts_mono = monotonic()
+        if ttl_seconds is not None:
+            ts_mono -= max(0.0, OKX_4H_PROBE_TTL_SECONDS - max(0.0, float(ttl_seconds)))
+        self._okx_4h_probe_cache[key] = (ts_mono, default_iv)
         self._okx_4h_probe_cache.move_to_end(key)
         while len(self._okx_4h_probe_cache) > self._max_cache_entries:
             self._okx_4h_probe_cache.popitem(last=False)
 
+    def _is_confirmed_okx_8h_history(self, raw_symbol: str) -> bool:
+        key = (raw_symbol or "").strip().upper()
+        if not key:
+            return False
+        hist = self._history_cache.get(("okx", key))
+        return bool(hist is not None and hist.default_interval_hours == 8 and not hist.default_interval_assumed)
+
+    def has_fresh_okx_4h_probe(self, raw_symbol: str, *, now_mono: float | None = None) -> bool:
+        """区分未探测/已过期与已探测（含已确认 8h 历史、返回 None 或 10m 失败负缓存），防止后台循环重复饿死/风暴。"""
+        key = (raw_symbol or "").strip().upper()
+        if not key:
+            return False
+        if self._is_confirmed_okx_8h_history(key):
+            return True
+        hit = self._okx_4h_probe_cache.get(key)
+        if hit is None:
+            return False
+        cur_mono = monotonic() if now_mono is None else float(now_mono)
+        ts_mono, _val = hit
+        if (cur_mono - ts_mono) > OKX_4H_PROBE_TTL_SECONDS:
+            self._okx_4h_probe_cache.pop(key, None)
+            return False
+        return True
+
     def get_cached_okx_4h_default(self, raw_symbol: str) -> int | None:
         key = raw_symbol.strip().upper()
+        if self._is_confirmed_okx_8h_history(key):
+            return 8
         hit = self._okx_4h_probe_cache.get(key)
         if hit is None:
             return None
@@ -641,6 +680,45 @@ class FundingIntervalTransitionTracker:
             return None
         self._okx_4h_probe_cache.move_to_end(key)
         return val
+
+    def _prune_expired_pinned_keys(self, cur_mono: float) -> None:
+        for key in list(self._pinned_keys.keys()):
+            if (cur_mono - self._pinned_keys[key]) > PINNED_KEY_TTL_SECONDS:
+                self._pinned_keys.pop(key, None)
+
+    def pin_priority_keys(
+        self,
+        keys: Iterable[tuple[str, str]],
+        *,
+        now_mono: float | None = None,
+    ) -> None:
+        """纯内存有界置顶队列（上限 32 条 / TTL 30m）：保证活跃 Astro 卡片中的冷门 1h/2h 币优先进入 80 席 A 池。
+
+        调用方按优先级从高到低传入；本函数按逆序写入并 move_to_end，使最高优先级项停留在 MRU 端不易被 LRU 淘汰。
+        """
+        if not self.enabled:
+            return
+        cur_mono = monotonic() if now_mono is None else float(now_mono)
+        self._prune_expired_pinned_keys(cur_mono)
+        deduped: list[tuple[str, str]] = []
+        seen: set[tuple[str, str]] = set()
+        for raw_ex, raw_sym in keys:
+            ex = (raw_ex or "").strip().lower()
+            raw = (raw_sym or "").strip().upper()
+            if ex not in AUTO_SYNC_EXCHANGES or not raw:
+                continue
+            item = (ex, raw)
+            if item in seen:
+                continue
+            seen.add(item)
+            deduped.append(item)
+            if len(deduped) >= MAX_PINNED_KEYS:
+                break
+        for item in reversed(deduped):
+            self._pinned_keys[item] = cur_mono
+            self._pinned_keys.move_to_end(item)
+        while len(self._pinned_keys) > MAX_PINNED_KEYS:
+            self._pinned_keys.popitem(last=False)
 
     async def _fetch_json(self, url: str) -> Any:
         client = self._get_client()
@@ -818,16 +896,15 @@ class FundingIntervalTransitionTracker:
         timeout_seconds: float = 1.0,
     ) -> int | None:
         """P2-2 OKX 4h -> 8h 低成本按需单飞补盲（单页 limit=40，结果缓存 6h）。"""
+        if not self.enabled:
+            return None
         raw = (raw_symbol or "").strip().upper()
         if not raw:
             return None
-        cached = self.get_cached_okx_4h_default(raw)
-        if cached is not None:
-            return cached
-        if raw in self._okx_4h_probe_cache:
-            ts_mono, val = self._okx_4h_probe_cache[raw]
-            if (monotonic() - ts_mono) <= OKX_4H_PROBE_TTL_SECONDS:
-                return val
+        if self._is_confirmed_okx_8h_history(raw):
+            return 8
+        if self.has_fresh_okx_4h_probe(raw):
+            return self.get_cached_okx_4h_default(raw)
         task = self._inflight_okx_4h.get(raw)
         if task is None or task.done():
             async def _probe() -> int | None:
@@ -841,7 +918,7 @@ class FundingIntervalTransitionTracker:
                             okx_4h_probe=True,
                         )
                     if not pts:
-                        self._put_okx_4h_probe(raw, None)
+                        self._put_okx_4h_probe(raw, None, ttl_seconds=OKX_4H_PROBE_ERROR_TTL_SECONDS)
                         return None
                     def_iv, assumed = infer_default_interval_from_history(pts, 4)
                     resolved = 8 if (def_iv == 8 and not assumed) else 4
@@ -866,6 +943,7 @@ class FundingIntervalTransitionTracker:
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:  # noqa: BLE001
+                    self._put_okx_4h_probe(raw, None, ttl_seconds=OKX_4H_PROBE_ERROR_TTL_SECONDS)
                     logger.debug("OKX 4h default probe skipped %s: %s", raw, type(exc).__name__)
                     return None
                 finally:
@@ -886,16 +964,23 @@ class FundingIntervalTransitionTracker:
         *,
         trading_schedule: BinanceTradingScheduleSnapshot | None = None,
         now: datetime | None = None,
+        now_mono: float | None = None,
     ) -> list[tuple[str, str, int]]:
         """筛选 A 池：五所（不含 Aster）非 TradFi 的 1h/2h 合约 + 已知 8->4 OKX + Bitget 1h 对应的 BN 锚定腿。"""
         current = _as_utc(now)
+        cur_mono = monotonic() if now_mono is None else float(now_mono)
+        self._prune_expired_pinned_keys(cur_mono)
+        pinned_set = set(self._pinned_keys.keys())
+
         by_sym: dict[str, list[MarketSnapshot]] = {}
         for m in markets:
             if m.market_type == MarketType.FUTURE:
                 by_sym.setdefault(m.symbol.strip().upper(), []).append(m)
 
-        candidates: dict[tuple[str, str], tuple[float, int]] = {}
+        # (prio, vol, iv): prio=1 代表命中活跃 Astro 卡片置顶队列（含 Bitget 1h 继承到 BN 锚定腿）
+        candidates: dict[tuple[str, str], tuple[int, float, int]] = {}
         bitget_1h_syms: set[str] = set()
+        pinned_bitget_1h_syms: set[str] = set()
         for m in markets:
             if m.market_type != MarketType.FUTURE:
                 continue
@@ -909,27 +994,95 @@ class FundingIntervalTransitionTracker:
             raw = m.raw_symbol.strip().upper()
             in_pool = iv in {1, 2}
             if not in_pool and ex == "okx" and iv == 4:
-                if self.get_cached_okx_4h_default(raw) == 8:
+                hist_entry = self._history_cache.get(("okx", raw))
+                if self.get_cached_okx_4h_default(raw) == 8 or (
+                    hist_entry is not None and hist_entry.default_interval_hours == 8
+                ):
                     in_pool = True
             if in_pool:
                 vol = float(m.volume_24h_usdt) if (m.volume_24h_usdt is not None and isfinite(m.volume_24h_usdt)) else 0.0
-                candidates[(ex, raw)] = (vol, iv)
+                key = (ex, raw)
+                prio = 1 if key in pinned_set else 0
+                prev_cand = candidates.get(key)
+                if prev_cand is None or (prio, vol) > (prev_cand[0], prev_cand[1]):
+                    candidates[key] = (prio, vol, iv)
                 if ex == "bitget" and iv == 1:
                     bitget_1h_syms.add(sym_u)
+                    if prio > 0:
+                        pinned_bitget_1h_syms.add(sym_u)
 
         # 为 Bitget 1h 合约补拉同标的 BN 最近 24 条历史，精准区分「BN 已回 4h（跟 BN 补切）」与「BN 从未切 1h（INIT 启发式）」
+        # 若 Bitget 1h 命中置顶，同标的 BN 腿无论是否已在候选池中均继承 prio=1 防止锚定腿被截出 80 席
         for sym_u in bitget_1h_syms:
+            bg_pinned = sym_u in pinned_bitget_1h_syms
             for peer in by_sym.get(sym_u, ()):
                 if peer.exchange.strip().lower() == "binance":
                     bn_raw = peer.raw_symbol.strip().upper()
                     bn_iv = int(peer.funding_interval_hours or 8)
                     key = ("binance", bn_raw)
+                    vol = (
+                        float(peer.volume_24h_usdt)
+                        if (peer.volume_24h_usdt is not None and isfinite(peer.volume_24h_usdt))
+                        else 0.0
+                    )
+                    inherited_prio = 1 if (bg_pinned or key in pinned_set) else 0
                     if key not in candidates:
-                        vol = float(peer.volume_24h_usdt or 0.0)
-                        candidates[key] = (vol, bn_iv)
+                        candidates[key] = (inherited_prio, vol, bn_iv)
+                    elif inherited_prio > candidates[key][0]:
+                        _, old_vol, old_iv = candidates[key]
+                        candidates[key] = (inherited_prio, old_vol, old_iv)
 
-        ranked = sorted(candidates.items(), key=lambda kv: kv[1][0], reverse=True)[: self._max_fast_pool]
-        return [(ex, raw, iv) for (ex, raw), (_, iv) in ranked]
+        ranked = sorted(candidates.items(), key=lambda kv: (kv[1][0], kv[1][1]), reverse=True)[: self._max_fast_pool]
+        return [(ex, raw, iv) for (ex, raw), (_, _, iv) in ranked]
+
+    async def probe_pinned_okx_4h(
+        self,
+        markets: Sequence[MarketSnapshot],
+        *,
+        trading_schedule: BinanceTradingScheduleSnapshot | None = None,
+        now: datetime | None = None,
+        now_mono: float | None = None,
+        max_probes: int = 2,
+    ) -> int:
+        """对置顶队列中尚未探测的 OKX 4h 非 TradFi 合约按拍单飞补盲（每拍最多 2 个，零饿死、10m 异常负缓存）。"""
+        if not self.enabled or max_probes <= 0:
+            return 0
+        current = _as_utc(now)
+        cur_mono = monotonic() if now_mono is None else float(now_mono)
+        self._prune_expired_pinned_keys(cur_mono)
+        pinned_okx = [raw for (ex, raw) in reversed(self._pinned_keys.keys()) if ex == "okx"]
+        if not pinned_okx:
+            return 0
+        okx_set = set(pinned_okx)
+        by_sym: dict[str, list[MarketSnapshot]] = {}
+        okx_4h_markets: dict[str, MarketSnapshot] = {}
+        for m in markets:
+            if m.market_type != MarketType.FUTURE:
+                continue
+            sym_u = m.symbol.strip().upper()
+            by_sym.setdefault(sym_u, []).append(m)
+            if m.exchange.strip().lower() == "okx":
+                raw = m.raw_symbol.strip().upper()
+                iv = int(m.funding_interval_hours) if (m.funding_interval_hours and m.funding_interval_hours > 0) else 8
+                if raw in okx_set and iv == 4:
+                    okx_4h_markets[raw] = m
+        targets: list[str] = []
+        for raw in pinned_okx:
+            m = okx_4h_markets.get(raw)
+            if m is None or self.has_fresh_okx_4h_probe(raw, now_mono=cur_mono):
+                continue
+            if is_tradfi_market(m, peer_markets=by_sym.get(m.symbol.strip().upper(), ()), trading_schedule=trading_schedule, now=current):
+                continue
+            targets.append(raw)
+            if len(targets) >= max_probes:
+                break
+        if not targets:
+            return 0
+        await asyncio.gather(
+            *(self.ensure_okx_4h_default_probed(raw, now=current, timeout_seconds=1.5) for raw in targets),
+            return_exceptions=True,
+        )
+        return len(targets)
 
     def prune_stale_cache(self, active_keys: set[tuple[str, str]], *, now: datetime, max_idle_hours: int = 12) -> int:
         cutoff = _as_utc(now) - timedelta(hours=max_idle_hours)
@@ -1049,7 +1202,8 @@ class FundingIntervalTransitionTracker:
                             self._last_0330_retry_hour = hour_key
                             await self.retry_delayed_symbols(now=now)
                         else:
-                            # 新币进入 A 池单飞补拉（零重复拉取已有缓存币）
+                            # 先对置顶队列中的未探测 OKX 4h 卡片按拍轻探（最多 2 个），再对新入 A 池单飞补拉
+                            await self.probe_pinned_okx_4h(markets, now=now, max_probes=2)
                             await self.sync_pool(markets, now=now, initial=False, only_missing=True)
             except asyncio.CancelledError:
                 raise

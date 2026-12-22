@@ -6,6 +6,7 @@ import type {
   LiqLevel,
   PremiumSource,
   WebAstroCard,
+  WebAstroIntervalTransition,
   WebAstroSwitchStatus,
 } from "../../api/astroCards";
 
@@ -610,5 +611,166 @@ export function formatAstroRationalityTooltip(card: WebAstroCard): string {
     }
     parts.push(`两所指数差 ${formatPct(rat.index_diff_pct, 2, true)}（${pureText}）`);
   }
+  if (rat.includes_interval_switch && rat.interval_switch_note) {
+    parts.push(`已计入周期切换：${rat.interval_switch_note}`);
+  }
   return parts.join(" ｜ ");
+}
+
+export type IntervalTransitionTone = "default" | "blue" | "green" | "orange" | "red" | "purple";
+
+export interface CompactIntervalTransitionDisplay {
+  text: string;
+  tone: IntervalTransitionTone;
+}
+
+const INTERVAL_TONE_PRIORITY: Record<IntervalTransitionTone, number> = {
+  default: 0,
+  green: 1,
+  blue: 2,
+  purple: 3,
+  orange: 4,
+  red: 5,
+};
+
+export function normalizeIntervalTransitionTone(raw: string | null | undefined): IntervalTransitionTone {
+  if (raw === "red" || raw === "orange" || raw === "purple" || raw === "blue" || raw === "green") {
+    return raw;
+  }
+  return "default";
+}
+
+function isActiveTransition(tr: WebAstroIntervalTransition | null | undefined): tr is WebAstroIntervalTransition {
+  return Boolean(tr && tr.phase && tr.phase !== "STABLE" && tr.badge_text);
+}
+
+function resolveRevertCounts(tr: WebAstroIntervalTransition): { n: number; req: number; targetH: number } {
+  const req = tr.required_streak ?? tr.window_required_hours ?? 16;
+  const n =
+    tr.settled_streak !== null && tr.settled_streak !== undefined
+      ? tr.settled_streak
+      : tr.window_qualified_hours !== null && tr.window_qualified_hours !== undefined
+        ? Math.round(tr.window_qualified_hours)
+        : 0;
+  const targetH = tr.target_interval_hours ?? 4;
+  return { n, req, targetH };
+}
+
+function formatSingleLegIntervalCompact(
+  sideLabel: "买" | "卖",
+  tr: WebAstroIntervalTransition,
+  fallbackIntervalH: number | null | undefined
+): string {
+  const phase = tr.phase;
+  const family = tr.rule_family || "";
+  if (phase === "STUCK_1H_LAG_BN") {
+    return `${sideLabel} 滞留1h·BN回`;
+  }
+  if (phase === "CAP_EXPANDED") {
+    return `${sideLabel} 费率扩限`;
+  }
+  if (phase === "JUST_ESCALATED") {
+    const cur = tr.current_interval_hours ?? fallbackIntervalH ?? 1;
+    return `${sideLabel} 刚切${cur}h`;
+  }
+  if (phase === "JUST_REVERTED") {
+    const cur = tr.current_interval_hours ?? tr.target_interval_hours ?? fallbackIntervalH ?? 4;
+    return `${sideLabel} 刚回${cur}h`;
+  }
+  if (phase === "ESCALATING") {
+    if (family === "aster_mirror_bn") {
+      return `${sideLabel} 镜像BN切1h`;
+    }
+    const targetH = tr.target_interval_hours ?? 1;
+    return tr.earliest_switch_cst ? `${sideLabel} 将切${targetH}h·${tr.earliest_switch_cst}` : `${sideLabel} 将切${targetH}h`;
+  }
+  if (family === "bitget_follow_bn_pending") {
+    return `${sideLabel} 跟BN·BN已回`;
+  }
+  if (family === "bitget_follow_bn_waiting") {
+    if (!tr.history_ready) return `${sideLabel} 跟BN·同步中`;
+    const n = tr.settled_streak ?? 0;
+    const req = tr.required_streak ?? 16;
+    if (tr.current_bar_qualifies === false) return `${sideLabel} 跟BN${n}/${req}!`;
+    return `${sideLabel} 跟BN ${n}/${req}`;
+  }
+  // REVERTING（BN / Bybit / Gate / Bitget启发式 16h，OKX 12h）
+  const { n, req, targetH } = resolveRevertCounts(tr);
+  if (!tr.history_ready) {
+    return tr.current_bar_qualifies === false ? `${sideLabel} 回${targetH}h·超阈` : `${sideLabel} 回${targetH}h·同步中`;
+  }
+  if (tr.switch_overdue) {
+    return `${sideLabel} ${n}/${req}·延后`;
+  }
+  if (tr.current_bar_qualifies === false) {
+    return `${sideLabel} ${n}/${req}·超阈`;
+  }
+  if (tr.earliest_switch_cst && (n >= req - 2 || tr.urgency === "imminent")) {
+    return `${sideLabel} ${n}/${req}·${tr.earliest_switch_cst}`;
+  }
+  return `${sideLabel} 回${targetH}h ${n}/${req}`;
+}
+
+function formatMiniLegToken(tr: WebAstroIntervalTransition, fallbackIntervalH: number | null | undefined): string {
+  const phase = tr.phase;
+  const family = tr.rule_family || "";
+  if (phase === "STUCK_1H_LAG_BN") return "滞留1h";
+  if (phase === "CAP_EXPANDED") return "扩限";
+  if (phase === "JUST_ESCALATED") return `切${tr.current_interval_hours ?? fallbackIntervalH ?? 1}h`;
+  if (phase === "JUST_REVERTED") return `回${tr.current_interval_hours ?? tr.target_interval_hours ?? fallbackIntervalH ?? 4}h`;
+  if (phase === "ESCALATING") return family === "aster_mirror_bn" ? "镜像1h" : `切${tr.target_interval_hours ?? 1}h`;
+  if (family === "bitget_follow_bn_pending") return "BN已回";
+  if (family === "bitget_follow_bn_waiting") {
+    if (!tr.history_ready) return "跟BN";
+    const n = tr.settled_streak ?? 0;
+    return tr.current_bar_qualifies === false ? `BN${n}!` : `BN${n}`;
+  }
+  const { n, req } = resolveRevertCounts(tr);
+  if (!tr.history_ready) return tr.current_bar_qualifies === false ? "超阈" : "同步";
+  if (tr.switch_overdue) return `${n}延后`;
+  if (tr.current_bar_qualifies === false) return `${n}/${req}!`;
+  return `${n}/${req}`;
+}
+
+/** Astro 卡片「周期进度:」单行摘要（适配 4/5/6 列三档密度不折行不截断，双腿按严重度取最高色）。 */
+export function formatAstroIntervalTransitionCompact(card: WebAstroCard): CompactIntervalTransitionDisplay | null {
+  const trA = isActiveTransition(card.interval_transition_a) ? card.interval_transition_a : null;
+  const trB = isActiveTransition(card.interval_transition_b) ? card.interval_transition_b : null;
+  if (!trA && !trB) return null;
+
+  if (trA && trB) {
+    const toneA = normalizeIntervalTransitionTone(trA.badge_tone);
+    const toneB = normalizeIntervalTransitionTone(trB.badge_tone);
+    const tone = INTERVAL_TONE_PRIORITY[toneA] >= INTERVAL_TONE_PRIORITY[toneB] ? toneA : toneB;
+    const tokA = formatMiniLegToken(trA, card.funding_interval_h_a);
+    const tokB = formatMiniLegToken(trB, card.funding_interval_h_b);
+    return { text: `买${tokA}|卖${tokB}`, tone };
+  }
+  if (trA) {
+    return {
+      text: formatSingleLegIntervalCompact("买", trA, card.funding_interval_h_a),
+      tone: normalizeIntervalTransitionTone(trA.badge_tone),
+    };
+  }
+  return {
+    text: formatSingleLegIntervalCompact("卖", trB!, card.funding_interval_h_b),
+    tone: normalizeIntervalTransitionTone(trB!.badge_tone),
+  };
+}
+
+/** Astro 卡片「周期进度:」完整 Hover 说明。 */
+export function formatAstroIntervalTransitionTooltip(card: WebAstroCard): string {
+  const trA = isActiveTransition(card.interval_transition_a) ? card.interval_transition_a : null;
+  const trB = isActiveTransition(card.interval_transition_b) ? card.interval_transition_b : null;
+  if (!trA && !trB) return "";
+  const lines: string[] = [];
+  if (trA) {
+    const venue = card.venue_a || card.buy_ex;
+    lines.push(`买腿(${venue})：${trA.badge_text}${trA.detail_text ? ` — ${trA.detail_text}` : ""}`);
+  }
+  if (trB) {
+    const venue = card.venue_b || card.sell_ex;
+    lines.push(`卖腿(${venue})：${trB.badge_text}${trB.detail_text ? ` — ${trB.detail_text}` : ""}`);
+  }
+  return lines.join(" ｜ ");
 }

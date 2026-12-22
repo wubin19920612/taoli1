@@ -279,6 +279,7 @@ SERVICE_PATHS = (
     "exchange_open_gate._rules", "exchange_open_gate._probe_cache",
     "interval_transition_tracker._history_cache",
     "interval_transition_tracker._okx_4h_probe_cache",
+    "interval_transition_tracker._pinned_keys",
     "service_controller._tasks",
     "web_astro_card_service._rate_windows",
     "astro_card_live_bbo._quotes",

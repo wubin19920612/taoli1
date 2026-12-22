@@ -13,6 +13,7 @@ import {
   updateWebAstroSwitch,
   type WebAstroCard,
   type WebAstroCardPreviewResponse,
+  type WebAstroIntervalTransition,
   type WebAstroSwitchStatus,
 } from "../api/astroCards";
 import {
@@ -35,6 +36,8 @@ import {
   buildTriageUrlForCard,
   cardTypeMeta,
   computeRealOpenSpreadPct,
+  formatAstroIntervalTransitionCompact,
+  formatAstroIntervalTransitionTooltip,
   formatAstroRationalityCompact,
   formatAstroRationalityTooltip,
   formatCardDisplayTitle,
@@ -2445,6 +2448,343 @@ describe("AstroCardsStore & AstroCardsPage", () => {
     fireEvent.click(muteBtn);
     await waitFor(() => {
       expect(updateLiqRiskConfig).toHaveBeenCalledWith({ mute_hours: 2 });
+    });
+  });
+
+  it("周期进度格式化覆盖全部 7 态、4 类边界与窄卡长度防线", () => {
+    const mkTr = (patch: Partial<WebAstroIntervalTransition>): WebAstroIntervalTransition => ({
+      phase: "REVERTING",
+      urgency: "progress",
+      rule_family: "bybit_16h_025",
+      current_interval_hours: 1,
+      target_interval_hours: 4,
+      settled_streak: 0,
+      required_streak: 16,
+      current_bar_qualifies: true,
+      window_qualified_hours: null,
+      window_required_hours: null,
+      earliest_switch_cst: null,
+      switch_overdue: false,
+      anchor_exchange: null,
+      history_ready: true,
+      badge_text: "待回4h · 0/16h",
+      badge_tone: "blue",
+      detail_text: "测试明细",
+      ...patch,
+    });
+
+    const countCjk = (s: string) => (s.match(/[\u4e00-\u9fff]/g) ?? []).length;
+
+    // 稳态 STABLE 返回 null
+    expect(formatAstroIntervalTransitionCompact(makeCard({ interval_transition_a: null, interval_transition_b: null }))).toBeNull();
+    expect(
+      formatAstroIntervalTransitionCompact(makeCard({ interval_transition_b: mkTr({ phase: "STABLE", badge_text: "" }) }))
+    ).toBeNull();
+
+    const cases: Array<[string, WebAstroCard, string, string]> = [
+      [
+        "Bybit 0/16 超阈阻断",
+        makeCard({
+          interval_transition_b: mkTr({
+            settled_streak: 0,
+            current_bar_qualifies: false,
+            badge_text: "待回4h · 0/16h（本期超0.025%）",
+            badge_tone: "default",
+          }),
+        }),
+        "卖 0/16·超阈",
+        "default",
+      ],
+      [
+        "Bybit 14/16 临近切回 8h",
+        makeCard({
+          interval_transition_b: mkTr({
+            settled_streak: 14,
+            target_interval_hours: 8,
+            urgency: "imminent",
+            earliest_switch_cst: "15:04",
+            badge_text: "将回8h · 14/16h（最快15:04）",
+            badge_tone: "orange",
+          }),
+        }),
+        "卖 14/16·15:04",
+        "orange",
+      ],
+      [
+        "Bybit 常规回 8h 进度",
+        makeCard({
+          interval_transition_b: mkTr({
+            settled_streak: 5,
+            target_interval_hours: 8,
+            badge_text: "待回8h · 5/16h",
+            badge_tone: "blue",
+          }),
+        }),
+        "卖 回8h 5/16",
+        "blue",
+      ],
+      [
+        "延后未切 switch_overdue",
+        makeCard({
+          interval_transition_b: mkTr({
+            settled_streak: 16,
+            switch_overdue: true,
+            badge_text: "待回4h · 16/16h（延后未切）",
+            badge_tone: "default",
+          }),
+        }),
+        "卖 16/16·延后",
+        "default",
+      ],
+      [
+        "未水合但当期超阈阻断",
+        makeCard({
+          interval_transition_b: mkTr({
+            history_ready: false,
+            settled_streak: null,
+            current_bar_qualifies: false,
+            target_interval_hours: 4,
+            badge_text: "待回4h · 本期超0.025%",
+            badge_tone: "default",
+          }),
+        }),
+        "卖 回4h·超阈",
+        "default",
+      ],
+      [
+        "Bitget 跟 BN 已回待补切（settled_streak=null）",
+        makeCard({
+          interval_transition_b: mkTr({
+            rule_family: "bitget_follow_bn_pending",
+            settled_streak: null,
+            required_streak: null,
+            anchor_exchange: "binance",
+            badge_text: "待跟BN补切4h（BN已回）",
+            badge_tone: "orange",
+          }),
+        }),
+        "卖 跟BN·BN已回",
+        "orange",
+      ],
+      [
+        "Aster 滞留 1h（purple）",
+        makeCard({
+          interval_transition_a: mkTr({
+            phase: "STUCK_1H_LAG_BN",
+            rule_family: "aster_lag_bn",
+            badge_text: "滞留1h · 等Aster批次拉齐",
+            badge_tone: "purple",
+          }),
+        }),
+        "买 滞留1h·BN回",
+        "purple",
+      ],
+      [
+        "扩限 CAP_EXPANDED（purple）",
+        makeCard({
+          interval_transition_b: mkTr({
+            phase: "CAP_EXPANDED",
+            badge_text: "费率上限扩限",
+            badge_tone: "purple",
+          }),
+        }),
+        "卖 费率扩限",
+        "purple",
+      ],
+      [
+        "OKX 刚切 2h（不硬编码 1h）",
+        makeCard({
+          funding_interval_h_a: 2,
+          interval_transition_a: mkTr({
+            phase: "JUST_ESCALATED",
+            current_interval_hours: 2,
+            badge_text: "刚升频至2h",
+            badge_tone: "red",
+          }),
+        }),
+        "买 刚切2h",
+        "red",
+      ],
+      [
+        "Bybit 刚回 8h（不硬编码 4h）",
+        makeCard({
+          funding_interval_h_b: 8,
+          interval_transition_b: mkTr({
+            phase: "JUST_REVERTED",
+            current_interval_hours: 8,
+            target_interval_hours: 8,
+            badge_text: "刚恢复至8h",
+            badge_tone: "green",
+          }),
+        }),
+        "卖 刚回8h",
+        "green",
+      ],
+    ];
+
+    for (const [label, card, expectedText, expectedTone] of cases) {
+      const res = formatAstroIntervalTransitionCompact(card);
+      expect(res, label).toEqual({ text: expectedText, tone: expectedTone });
+      expect(res!.text.length, `${label} 字符数`).toBeLessThanOrEqual(13);
+      expect(countCjk(res!.text), `${label} 汉字数`).toBeLessThanOrEqual(6);
+    }
+
+    // 双腿同时非 STABLE：取最高严重度色（purple > blue），窄卡不超限
+    const dual = formatAstroIntervalTransitionCompact(
+      makeCard({
+        interval_transition_a: mkTr({
+          phase: "REVERTING",
+          settled_streak: 8,
+          required_streak: 12,
+          badge_text: "待回4h · 8/12h",
+          badge_tone: "blue",
+        }),
+        interval_transition_b: mkTr({
+          phase: "STUCK_1H_LAG_BN",
+          badge_text: "滞留1h · 等Aster批次拉齐",
+          badge_tone: "purple",
+        }),
+      })
+    );
+    expect(dual).toEqual({ text: "买8/12|卖滞留1h", tone: "purple" });
+    expect(dual!.text.length).toBeLessThanOrEqual(14);
+    expect(countCjk(dual!.text)).toBeLessThanOrEqual(6);
+
+    const tip = formatAstroIntervalTransitionTooltip(
+      makeCard({
+        venue_a: "OKX",
+        venue_b: "Bybit",
+        interval_transition_b: mkTr({
+          badge_text: "待回4h · 0/16h（本期超0.025%）",
+          detail_text: "BYBIT 当前 1h 已连续达标 0/16h",
+        }),
+      })
+    );
+    expect(tip).toContain("卖腿(Bybit)：待回4h · 0/16h（本期超0.025%）");
+  });
+
+  it("网格卡片按需渲染周期进度、表格视图展示、详情抽屉显示完整明细且点「一屏研判」先关抽屉再导航", async () => {
+    const btwCard = makeCard({
+      id: "c-btw",
+      name: "BTW-BTW",
+      type: "FF",
+      buy_ex: "gc-gate",
+      sell_ex: "gc-bybit",
+      venue_a: "Gate",
+      venue_b: "Bybit",
+      symbol_a: "BTWUSDT",
+      symbol_b: "BTWUSDT",
+      funding_interval_h_a: 4,
+      funding_interval_h_b: 1,
+      interval_transition_a: null,
+      interval_transition_b: {
+        phase: "REVERTING",
+        urgency: "blocked",
+        rule_family: "bybit_16h_025",
+        current_interval_hours: 1,
+        target_interval_hours: 4,
+        settled_streak: 0,
+        required_streak: 16,
+        current_bar_qualifies: false,
+        window_qualified_hours: null,
+        window_required_hours: null,
+        earliest_switch_cst: null,
+        switch_overdue: false,
+        anchor_exchange: null,
+        history_ready: true,
+        badge_text: "待回4h · 0/16h（本期超0.025%）",
+        badge_tone: "default",
+        detail_text: "BYBIT 当前 1h 已连续达标 0/16h，但本期终值预计超 ±0.025%，进度暂阻断",
+      },
+      rationality: {
+        status: "ok",
+        basis: "open_entry",
+        funding_regime: "TAILWIND",
+        projected_funding_rate_a: -0.7,
+        projected_funding_rate_b: -0.04,
+        steady_funding_rate_a: -0.7,
+        steady_funding_rate_b: -0.04,
+        projected_net_hourly_pct: 0.135,
+        steady_net_hourly_pct: 0.135,
+        funding_drift_warning: false,
+        next_settlement_net_cf_pct: 0.04,
+        next_settlement_minutes: 5,
+        open_spread_pct: 1.22,
+        close_spread_pct: 1.47,
+        target_close_pct: 5.4,
+        book_width_pct: 0.25,
+        round_trip_fee_pct: 0.1,
+        net_tradable_spread_pct: 1.0,
+        holding_unrealized_loss: false,
+        locked_open_net_spread_pct: null,
+        index_diff_pct: 0.1,
+        index_divergence_dir: "none",
+        pure_contract_net_spread_pct: null,
+        runway_hours: 72,
+        runway_capped: true,
+        runway_settlements: 72,
+        runway_pure_hours: null,
+        runway_pure_capped: false,
+        includes_interval_switch: true,
+        interval_switch_note: "含 bybit 1h→4h",
+        verdict_code: "TAILWIND",
+        verdict_label: "顺风吃息",
+        verdict_tone: "green",
+      },
+    });
+    const stableCard = makeCard({
+      id: "c-stable",
+      name: "BTC-BTC",
+      type: "FF",
+      funding_interval_h_a: 8,
+      funding_interval_h_b: 8,
+      interval_transition_a: null,
+      interval_transition_b: null,
+    });
+    vi.mocked(fetchWebAstroCards).mockResolvedValue({
+      cards: [btwCard, stableCard],
+      total_count: 2,
+      filtered_count: 2,
+      fetched_at_ms: Date.now(),
+      cache_age_ms: 50,
+      switch: makeSwitch(),
+      unknown_card_ids: [],
+    });
+
+    render(<AstroCardsPage />);
+    const btwEl = await screen.findByTestId("astro-card-c-btw");
+    const stableEl = await screen.findByTestId("astro-card-c-stable");
+
+    // 1. 网格视图：非 STABLE 卡展示周期进度，稳定卡零额外 DOM
+    expect(within(btwEl).getByTestId("astro-interval-progress-val").textContent).toBe("卖 0/16·超阈");
+    expect(within(stableEl).queryByTestId("astro-interval-progress-row")).toBeNull();
+
+    // 2. 切表格视图：展示周期进度文本
+    fireEvent.click(screen.getByText("表格"));
+    const tableIv = await screen.findByTestId("astro-table-interval-progress");
+    expect(tableIv.textContent).toContain("周期：卖 0/16·超阈");
+
+    // 3. 切回网格视图打开详情抽屉：展示完整进度行、切频联动注记与「一屏研判」按钮
+    fireEvent.click(screen.getByText("卡片"));
+    fireEvent.click(await screen.findByRole("button", { name: "BTW" }));
+    const drawerIv = await screen.findByTestId("astro-drawer-interval-transition");
+    expect(drawerIv.textContent).toContain("卖腿 (Bybit)");
+    expect(drawerIv.textContent).toContain("待回4h · 0/16h（本期超0.025%）");
+    expect(screen.getByTestId("astro-drawer-interval-switch-note").textContent).toContain("含 bybit 1h→4h");
+
+    // 4. 点击抽屉顶栏「一屏研判」：必须先关闭抽屉再派发 taoli1:navigate（P1-4 防研判页内假死）
+    let navigated = false;
+    const onNav = () => {
+      navigated = true;
+    };
+    window.addEventListener("taoli1:navigate", onNav);
+    fireEvent.click(screen.getByTestId("astro-drawer-open-triage"));
+    window.removeEventListener("taoli1:navigate", onNav);
+    expect(navigated).toBe(true);
+    expect(window.location.search).toContain("page=triage");
+    expect(window.location.search).toContain("symbol=BTWUSDT");
+    await waitFor(() => {
+      expect(screen.queryByTestId("astro-drawer-interval-transition")).toBeNull();
     });
   });
 });

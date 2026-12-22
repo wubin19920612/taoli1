@@ -1,4 +1,4 @@
-import { DeleteOutlined, ReloadOutlined } from "@ant-design/icons";
+import { CompassOutlined, DeleteOutlined, ReloadOutlined } from "@ant-design/icons";
 import { Alert, Button, Descriptions, Divider, Drawer, Space, Table, Tag, Tooltip, Typography, theme } from "antd";
 import type { ColumnsType } from "antd/es/table";
 import { useEffect, useState } from "react";
@@ -14,6 +14,7 @@ import {
 } from "../../api/astroCards";
 import {
   adlLevelMeta,
+  buildTriageUrlForCard,
   cardTypeMeta,
   formatAstroFundingCap,
   formatCardDisplayTitle,
@@ -25,6 +26,7 @@ import {
   isSpotBuyLeg,
   isSpotSellLeg,
   liqLevelColor,
+  normalizeIntervalTransitionTone,
   premiumSourceLabel,
   resolveDeleteActionState,
   stateTagMeta,
@@ -186,6 +188,19 @@ export function AstroCardDetailDrawer({
   const deleteAction = writeDisabledReason
     ? { enabled: false, isDryRun: false, tooltip: writeDisabledReason }
     : resolveDeleteActionState(card, switchStatus, deleteBusy || externalBusy);
+  const triageUrl = buildTriageUrlForCard(card);
+  const activeTrA =
+    card.interval_transition_a &&
+    card.interval_transition_a.phase !== "STABLE" &&
+    card.interval_transition_a.badge_text
+      ? card.interval_transition_a
+      : null;
+  const activeTrB =
+    card.interval_transition_b &&
+    card.interval_transition_b.phase !== "STABLE" &&
+    card.interval_transition_b.badge_text
+      ? card.interval_transition_b
+      : null;
 
   return (
     <Drawer
@@ -216,6 +231,20 @@ export function AstroCardDetailDrawer({
       }
       extra={
         <Space>
+          {triageUrl ? (
+            <Button
+              size="small"
+              icon={<CompassOutlined />}
+              data-testid="astro-drawer-open-triage"
+              onClick={() => {
+                onClose();
+                window.history.pushState({}, "", triageUrl);
+                window.dispatchEvent(new Event("taoli1:navigate"));
+              }}
+            >
+              一屏研判
+            </Button>
+          ) : null}
           <Button size="small" icon={<ReloadOutlined />} loading={freshLoading} onClick={() => void handleFreshRefresh()}>
             强制实时查
           </Button>
@@ -302,6 +331,37 @@ export function AstroCardDetailDrawer({
             {formatPct(card.funding_diff_pct, 4, true)}（净时 {formatPct(card.net_funding_hourly_pct, 4, true)}）· 倒计时{" "}
             {formatCountdown(card.next_settlement_in_s)}
           </Descriptions.Item>
+          {activeTrA || activeTrB ? (
+            <Descriptions.Item label="周期切换进度 (A / B)" span={2}>
+              <Space direction="vertical" size={4} data-testid="astro-drawer-interval-transition">
+                {[
+                  { key: "a", label: `买腿 (${card.venue_a || card.buy_ex})`, tr: activeTrA },
+                  { key: "b", label: `卖腿 (${card.venue_b || card.sell_ex})`, tr: activeTrB },
+                ].map(({ key, label, tr }) =>
+                  tr ? (
+                    <Space key={key} size={6} wrap>
+                      <Typography.Text style={{ fontSize: 12 }}>{label}：</Typography.Text>
+                      <Tag
+                        color={(() => {
+                          const tone = normalizeIntervalTransitionTone(tr.badge_tone);
+                          return tone === "default" ? undefined : tone;
+                        })()}
+                        style={{ margin: 0 }}
+                        data-testid={`astro-drawer-interval-tag-${key}`}
+                      >
+                        {tr.badge_text}
+                      </Tag>
+                      {tr.detail_text ? (
+                        <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                          {tr.detail_text}
+                        </Typography.Text>
+                      ) : null}
+                    </Space>
+                  ) : null
+                )}
+              </Space>
+            </Descriptions.Item>
+          ) : null}
           {card.rationality ? (
             <Descriptions.Item label="稳态费率与价差缓冲" span={2}>
               {(() => {
@@ -368,6 +428,11 @@ export function AstroCardDetailDrawer({
                             : rat.index_divergence_dir === "spot_basis"
                               ? "（现指偏离）"
                               : ""}
+                      </Typography.Text>
+                    ) : null}
+                    {rat.includes_interval_switch && rat.interval_switch_note ? (
+                      <Typography.Text type="secondary" style={{ fontSize: 12 }} data-testid="astro-drawer-interval-switch-note">
+                        已计入周期切换：<strong>{rat.interval_switch_note}</strong>
                       </Typography.Text>
                     ) : null}
                   </Space>

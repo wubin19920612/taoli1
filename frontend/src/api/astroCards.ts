@@ -105,6 +105,38 @@ export interface WebAstroSpreadRationality {
   verdict_tone: "green" | "blue" | "orange" | "red" | "default" | string;
 }
 
+export type IntervalTransitionPhase =
+  | "STABLE"
+  | "ESCALATING"
+  | "JUST_ESCALATED"
+  | "CAP_EXPANDED"
+  | "REVERTING"
+  | "JUST_REVERTED"
+  | "STUCK_1H_LAG_BN"
+  | string;
+
+export type IntervalTransitionBadgeTone = "default" | "blue" | "green" | "orange" | "red" | "purple" | string;
+
+export interface WebAstroIntervalTransition {
+  phase: IntervalTransitionPhase;
+  urgency: string;
+  rule_family: string;
+  current_interval_hours: number | null;
+  target_interval_hours: number | null;
+  settled_streak: number | null;
+  required_streak: number | null;
+  current_bar_qualifies: boolean | null;
+  window_qualified_hours: number | null;
+  window_required_hours: number | null;
+  earliest_switch_cst: string | null;
+  switch_overdue: boolean;
+  anchor_exchange: string | null;
+  history_ready: boolean;
+  badge_text: string;
+  badge_tone: IntervalTransitionBadgeTone;
+  detail_text: string;
+}
+
 export interface WebAstroCard {
   id: string | null;
   name: string;
@@ -186,6 +218,8 @@ export interface WebAstroCard {
   next_funding_at_a: string | null;
   next_funding_at_b: string | null;
   next_settlement_in_s: number | null;
+  interval_transition_a?: WebAstroIntervalTransition | null;
+  interval_transition_b?: WebAstroIntervalTransition | null;
   rationality?: WebAstroSpreadRationality | null;
 
   risk: WebAstroCardRiskMetrics;
