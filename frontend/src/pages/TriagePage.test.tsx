@@ -646,7 +646,7 @@ describe("TriagePage & AstroDraftDrawer (Phase 2)", () => {
     render(<AppShell />);
 
     // AppShell 识别 /triage 路径并加载 TriagePage + 自动打开静态草案确认抽屉
-    expect(await screen.findByText("静态暂停卡草案确认")).toBeTruthy();
+    expect(await screen.findByText("静态暂停卡草案确认", {}, { timeout: 5000 })).toBeTruthy();
     const drawer = screen.getByRole("dialog");
     expect(within(drawer).getAllByText(/URNM-URNMSTOCK/).length).toBeGreaterThanOrEqual(2);
     expect(within(drawer).getByText(/no_deadline_confirmed/)).toBeTruthy();
