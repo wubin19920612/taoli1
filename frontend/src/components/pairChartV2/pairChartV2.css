@@ -1,15 +1,51 @@
 .pair-chart-v2 { min-width: 0; }
-.pair-v2-toolbar, .pair-v2-legend, .pair-v2-funding-summary { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.pair-v2-toolbar, .pair-v2-legend, .pair-v2-funding-summary { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
 .pair-v2-toolbar h5 { margin: 0; }
-.pair-v2-legend { margin: 10px 0; font-size: 12px; color: #64748b; }
-.pair-v2-funding-summary { font-size: 12px; color: #64748b; padding: 6px 0 8px; }
+.pair-v2-legend { margin: 6px 0 4px; font-size: 12px; color: #64748b; }
+.pair-v2-funding-summary { font-size: 12px; color: #64748b; padding: 2px 0 6px; }
 .pair-v2-funding-pill-pos { color: #16a34a; font-weight: 600; }
 .pair-v2-funding-pill-neg { color: #dc2626; font-weight: 600; }
+.pair-v2-readout {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  margin-bottom: 6px;
+  padding: 6px 10px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 6px;
+  color: #334155;
+  font-size: 12px;
+  line-height: 1.4;
+}
+.pair-v2-readout-hover { border-color: #93c5fd; background: #f0f9ff; }
+.pair-v2-readout-items { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; min-width: 0; }
+.pair-v2-verdict { padding: 1px 8px; border-radius: 999px; font-weight: 600; white-space: nowrap; font-size: 12px; }
+.pair-v2-verdict-pos { background: rgb(34 197 94 / 14%); color: #15803d; }
+.pair-v2-verdict-neg { background: rgb(239 68 68 / 14%); color: #dc2626; }
+.pair-v2-verdict-warn { background: rgb(245 158 11 / 16%); color: #b45309; }
 .pair-v2-stage { position: relative; min-width: 0; }
-.pair-v2-canvas { width: 100%; height: 550px; }
-.pair-v2-canvas-3pane { height: 640px; }
+.pair-v2-canvas { width: 100%; height: 460px; }
+.pair-v2-canvas-3pane { height: 480px; }
+.pair-v2-pane-badges { position: absolute; inset: 0; pointer-events: none; z-index: 2; }
+.pair-v2-pane-badge {
+  position: absolute;
+  left: 8px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgb(255 255 255 / 86%);
+  color: #475569;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+.pair-v2-pane-badge-0 { top: 4px; }
+.pair-v2-pane-badge-1 { top: calc((100% - 28px) * 0.40 + 4px); }
+.pair-v2-pane-badge-2 { top: calc((100% - 28px) * 0.70 + 4px); }
+.pair-v2-pane-badge-bottom-2pane { top: calc((100% - 28px) * 0.70 + 4px); }
 .pair-v2-selection { position: absolute; top: 0; background: rgb(55 138 221 / 16%); border: 1px solid rgb(55 138 221 / 55%); pointer-events: none; z-index: 2; box-sizing: border-box; }
-.pair-v2-tooltip { position: absolute; top: 12px; left: 90px; max-width: calc(100% - 110px); display: flex; flex-direction: column; gap: 4px; padding: 10px 12px; background: rgb(255 255 255 / 95%); border: 1px solid #e2e8f0; border-radius: 6px; color: #334155; font-size: 12px; line-height: 1.45; box-shadow: 0 4px 14px rgb(15 23 42 / 10%); pointer-events: none; z-index: 3; }
 .pair-v2-tooltip-pos { color: #16a34a; font-weight: 600; }
 .pair-v2-tooltip-neg { color: #dc2626; font-weight: 600; }
 .pair-v2-tooltip-warn { color: #d97706; font-weight: 600; }
@@ -25,9 +61,13 @@
 .taoli-theme-dark .pair-v2-funding-pill-neg,
 .taoli-theme-dark .pair-v2-tooltip-neg { color: #f87171; }
 .taoli-theme-dark .pair-v2-tooltip-warn { color: #fbbf24; }
-.taoli-theme-dark .pair-v2-tooltip {
-  background: rgb(15 23 42 / 94%);
-  border-color: rgb(148 163 184 / 24%);
+.taoli-theme-dark .pair-v2-readout {
+  background: rgb(15 23 42 / 90%);
+  border-color: rgb(148 163 184 / 22%);
   color: #e2e8f0;
-  box-shadow: 0 6px 20px rgb(2 6 23 / 45%);
 }
+.taoli-theme-dark .pair-v2-readout-hover { border-color: rgb(56 189 248 / 55%); background: rgb(15 23 42 / 96%); }
+.taoli-theme-dark .pair-v2-verdict-pos { background: rgb(34 197 94 / 18%); color: #4ade80; }
+.taoli-theme-dark .pair-v2-verdict-neg { background: rgb(239 68 68 / 18%); color: #f87171; }
+.taoli-theme-dark .pair-v2-verdict-warn { background: rgb(245 158 11 / 20%); color: #fbbf24; }
+.taoli-theme-dark .pair-v2-pane-badge { background: rgb(17 26 46 / 86%); color: #cbd5e1; }

@@ -211,9 +211,13 @@ describe("PairChartV2", () => {
     expect(chartMocks).toHaveLength(2);
     const secondChart = chartMocks[1];
     expect(screen.getByTestId("pair-chart-v2").getAttribute("data-pane-mode")).toBe("3pane");
-    expect(secondChart.panes()[0].setStretchFactor).toHaveBeenCalledWith(0.42);
-    expect(secondChart.panes()[1].setStretchFactor).toHaveBeenCalledWith(0.28);
-    expect(secondChart.panes()[2].setStretchFactor).toHaveBeenCalledWith(0.30);
+    expect(secondChart.panes()[0].setStretchFactor).toHaveBeenCalledWith(0.4);
+    expect(secondChart.panes()[1].setStretchFactor).toHaveBeenCalledWith(0.3);
+    expect(secondChart.panes()[2].setStretchFactor).toHaveBeenCalledWith(0.3);
+    // In 3-pane mode, price A/B lines and left price scale auto-hide so Pane 0 focuses cleanly on spread vs premiumDiff
+    expect(secondChart.series[1].applyOptions).toHaveBeenLastCalledWith({ visible: false });
+    expect(secondChart.series[2].applyOptions).toHaveBeenLastCalledWith({ visible: false });
+    expect(secondChart.applyOptions).toHaveBeenLastCalledWith({ leftPriceScale: { visible: false } });
     // Zoom restoration via UTC Time range without being wiped by fitContent
     expect(secondChart.scale.setVisibleRange).toHaveBeenCalledWith(customRange);
     expect(secondChart.scale.fitContent).not.toHaveBeenCalled();
