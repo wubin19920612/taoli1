@@ -23,17 +23,24 @@ export type NetFundingPoint = ValuePoint & {
 };
 export type PremiumBucketPoint = ValuePoint & {
   indexPrice: number | null;
+  source?: string | null;
+  isTwapAnchor?: boolean;
 };
 export type PremiumDiffPoint = ValuePoint & {
   leftPremium: number;
   rightPremium: number;
   exactIndexDiffPct: number | null;
+  hasTwapAnchor?: boolean;
 };
 export type BaselinePoint = ValuePoint & {
   exact: boolean;
   premDiff: number;
   leftPremium: number;
   rightPremium: number;
+};
+export type BaselineKind = "exact" | "estimated" | "sparse" | "none";
+export type ReadoutVerdictOptions = {
+  baselineUnstable?: boolean;
 };
 export type PremiumCompareInput = {
   left: PremiumIndexQueryResult | null;
@@ -75,10 +82,17 @@ export function readoutVerdict(
   ratioMode: boolean,
   spreadVal: number | null | undefined,
   baselineVal: number | null | undefined,
-  netRateVal: number | null | undefined
+  netRateVal: number | null | undefined,
+  options?: ReadoutVerdictOptions
 ): { text: string; tone: "pos" | "neg" | "warn" | "muted" } | null {
   if (ratioMode || !isFiniteNumber(spreadVal)) return null;
   if (isFiniteNumber(baselineVal)) {
+    if (options?.baselineUnstable) {
+      if (isFiniteNumber(netRateVal) && netRateVal < 0) {
+        return { text: "两所指数底线剧烈波动，勿按底线做回归 · 且当前付息", tone: "neg" };
+      }
+      return { text: "两所指数底线剧烈波动，勿按底线做回归", tone: "warn" };
+    }
     const gap = spreadVal - baselineVal;
     if (spreadVal > 0.3 && gap <= 0.15) {
       if (isFiniteNumber(netRateVal) && netRateVal < 0) {
@@ -192,36 +206,105 @@ export function historyRates(history: PairSpreadFundingPoint[], leg: PairSpreadL
   return [...byMinute.values()];
 }
 
+const ALWAYS_HOURLY_FUNDING_EXCHANGES = new Set(["hyperliquid", "lighter", "rh-lighter", "arcus"]);
+const CEX_DEFAULT_EIGHT_HOUR_EXCHANGES = new Set(["binance", "okx", "bybit", "gate", "bitget", "aster"]);
+const VALID_STANDARD_FUNDING_HOURS = new Set([1, 2, 4, 8]);
+
 export function inferFundingIntervalHours(
   leg: PairSpreadLegQuery | undefined,
   currentLeg: PairSpreadCurrentLeg | null | undefined,
-  history: PairSpreadFundingPoint[]
+  history: PairSpreadFundingPoint[],
+  options?: {
+    premiumIntervalHours?: number | null;
+    allowProtocolDefault?: boolean;
+  }
 ): number | null {
   if (!leg || leg.market_type === "spot") return null;
   if (isFiniteNumber(currentLeg?.funding_interval_hours) && currentLeg.funding_interval_hours > 0) {
     return currentLeg.funding_interval_hours;
   }
+  if (isFiniteNumber(options?.premiumIntervalHours) && options.premiumIntervalHours > 0) {
+    return options.premiumIntervalHours;
+  }
   const rates = historyRates(history, leg);
-  if (rates.length < 2) return null;
-  const counts = new Map<number, { count: number; lastSeen: number }>();
-  for (let i = 1; i < rates.length; i++) {
-    const diffHours = Math.round((rates[i].time - rates[i - 1].time) / 3600);
-    if (diffHours >= 1 && diffHours <= 24) {
-      const prev = counts.get(diffHours);
-      counts.set(diffHours, { count: (prev?.count ?? 0) + 1, lastSeen: i });
+  if (rates.length >= 2) {
+    const counts = new Map<number, { count: number; lastSeen: number }>();
+    for (let i = 1; i < rates.length; i++) {
+      const diffHours = Math.round((rates[i].time - rates[i - 1].time) / 3600);
+      if (diffHours >= 1 && diffHours <= 24) {
+        const prev = counts.get(diffHours);
+        counts.set(diffHours, { count: (prev?.count ?? 0) + 1, lastSeen: i });
+      }
+    }
+    let bestHours: number | null = null;
+    let bestCount = 0;
+    let bestLast = -1;
+    for (const [hours, stat] of counts.entries()) {
+      if (stat.count > bestCount || (stat.count === bestCount && stat.lastSeen > bestLast)) {
+        bestHours = hours;
+        bestCount = stat.count;
+        bestLast = stat.lastSeen;
+      }
+    }
+    if (bestHours !== null) return bestHours;
+  }
+  if (rates.length >= 1 && currentLeg?.funding_next_time) {
+    const nextSec = utcSeconds(currentLeg.funding_next_time);
+    const latestHist = rates[rates.length - 1];
+    if (nextSec !== null && nextSec > latestHist.time) {
+      const diffHours = Math.round((nextSec - latestHist.time) / 3600);
+      if (VALID_STANDARD_FUNDING_HOURS.has(diffHours)) {
+        return diffHours;
+      }
     }
   }
-  let bestHours: number | null = null;
-  let bestCount = 0;
-  let bestLast = -1;
-  for (const [hours, stat] of counts.entries()) {
-    if (stat.count > bestCount || (stat.count === bestCount && stat.lastSeen > bestLast)) {
-      bestHours = hours;
-      bestCount = stat.count;
-      bestLast = stat.lastSeen;
-    }
+  if (options?.allowProtocolDefault !== false && ALWAYS_HOURLY_FUNDING_EXCHANGES.has(leg.exchange.toLowerCase())) {
+    return 1;
   }
-  return bestHours;
+  return null;
+}
+
+function historyIntervalAt(rates: readonly ValuePoint[], time: number, fallback: number): number {
+  if (rates.length < 2) return fallback;
+  let low = 0;
+  let high = rates.length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if (rates[mid].time <= time) low = mid + 1;
+    else high = mid;
+  }
+  const idx = low - 1;
+  if (idx >= 1) {
+    const diffHours = Math.round((rates[idx].time - rates[idx - 1].time) / 3600);
+    if (VALID_STANDARD_FUNDING_HOURS.has(diffHours)) return diffHours;
+  } else if (idx === 0) {
+    const diffHours = Math.round((rates[1].time - rates[0].time) / 3600);
+    if (VALID_STANDARD_FUNDING_HOURS.has(diffHours)) return diffHours;
+  }
+  return fallback;
+}
+
+function medianPositiveStep(times: readonly number[]): number | null {
+  if (times.length < 2) return null;
+  const diffs: number[] = [];
+  for (let i = 1; i < times.length; i += 1) {
+    const diff = times[i] - times[i - 1];
+    if (diff > 0) diffs.push(diff);
+  }
+  if (!diffs.length) return null;
+  diffs.sort((a, b) => a - b);
+  return diffs[Math.floor(diffs.length / 2)];
+}
+
+function seriesMinMax(rows: readonly ValuePoint[]): [number, number] | null {
+  let min = Infinity;
+  let max = -Infinity;
+  for (const row of rows) {
+    if (!isFiniteNumber(row.value)) continue;
+    if (row.value < min) min = row.value;
+    if (row.value > max) max = row.value;
+  }
+  return Number.isFinite(min) && Number.isFinite(max) ? [min, max] : null;
 }
 
 export function netSettlements(history: PairSpreadFundingPoint[], left: PairSpreadLegQuery, right: PairSpreadLegQuery,
@@ -236,26 +319,45 @@ export function netSettlements(history: PairSpreadFundingPoint[], left: PairSpre
 
 function bucketizePremiumPoints(
   side: PremiumIndexQueryResult | null | undefined,
-  bucketSec: number
+  bucketSec: number,
+  currentBucketOverride?: UTCTimestamp | null
 ): PremiumBucketPoint[] {
   if (!side || !Array.isArray(side.points)) return [];
-  const raw: PremiumIndexPoint[] = [...side.points];
-  const cur = side.current;
-  if (cur && isFiniteNumber(cur.premium_pct) && typeof cur.observed_at === "string") {
-    raw.push({
-      bucket_at: cur.observed_at,
-      premium_pct: cur.premium_pct,
-      mark_price: cur.mark_price,
-      index_price: cur.index_price,
-      source: cur.source
-    });
-  }
   const byBucket = new Map<UTCTimestamp, PremiumBucketPoint>();
-  for (const row of sortedTimed(raw, (item) => item.bucket_at)) {
+  for (const row of sortedTimed(side.points, (item) => item.bucket_at)) {
     if (!isFiniteNumber(row.premium_pct)) continue;
     const bucket = Math.floor(row.time / bucketSec) * bucketSec as UTCTimestamp;
+    if (
+      currentBucketOverride !== undefined &&
+      currentBucketOverride !== null &&
+      row.source === "hyperliquid_current_anchor" &&
+      bucket !== currentBucketOverride
+    ) {
+      continue;
+    }
     const indexPrice = isFiniteNumber(row.index_price) && row.index_price > 0 ? row.index_price : null;
-    byBucket.set(bucket, { time: bucket, value: row.premium_pct, indexPrice });
+    byBucket.set(bucket, {
+      time: bucket,
+      value: row.premium_pct,
+      indexPrice,
+      source: row.source ?? null,
+      isTwapAnchor: row.source === "hyperliquid_funding_premium"
+    });
+  }
+  const cur = side.current;
+  if (cur && isFiniteNumber(cur.premium_pct) && typeof cur.observed_at === "string") {
+    const curSec = utcSeconds(cur.observed_at);
+    if (curSec !== null) {
+      const bucket = currentBucketOverride ?? (Math.floor(curSec / bucketSec) * bucketSec as UTCTimestamp);
+      const indexPrice = isFiniteNumber(cur.index_price) && cur.index_price > 0 ? cur.index_price : null;
+      byBucket.set(bucket, {
+        time: bucket,
+        value: cur.premium_pct,
+        indexPrice,
+        source: cur.source ?? null,
+        isTwapAnchor: false
+      });
+    }
   }
   return [...byBucket.values()].sort((a, b) => a.time - b.time);
 }
@@ -273,7 +375,8 @@ function buildPremiumDiffSeries(
       value: right.value,
       leftPremium: 0,
       rightPremium: right.value,
-      exactIndexDiffPct: null
+      exactIndexDiffPct: null,
+      hasTwapAnchor: Boolean(right.isTwapAnchor)
     }));
   }
   if (rightIsSpot) {
@@ -282,7 +385,8 @@ function buildPremiumDiffSeries(
       value: -left.value,
       leftPremium: left.value,
       rightPremium: 0,
-      exactIndexDiffPct: null
+      exactIndexDiffPct: null,
+      hasTwapAnchor: Boolean(left.isTwapAnchor)
     }));
   }
   const rightByTime = new Map(rightPremium.map((row) => [row.time, row]));
@@ -299,7 +403,8 @@ function buildPremiumDiffSeries(
       value: right.value - left.value,
       leftPremium: left.value,
       rightPremium: right.value,
-      exactIndexDiffPct
+      exactIndexDiffPct,
+      hasTwapAnchor: Boolean(left.isTwapAnchor || right.isTwapAnchor)
     });
   }
   return diff;
@@ -379,18 +484,63 @@ export function chartData(
   const leftFunding = rateLine("left", leftHistory);
   const rightFunding = rateLine("right", rightHistory);
 
-  const leftIntervalHours = inferFundingIntervalHours(result?.leg1, result?.current?.leg1, result?.funding_history ?? []);
-  const rightIntervalHours = inferFundingIntervalHours(result?.leg2, result?.current?.leg2, result?.funding_history ?? []);
+  let leftIntervalHours = inferFundingIntervalHours(
+    result?.leg1,
+    result?.current?.leg1,
+    result?.funding_history ?? [],
+    { premiumIntervalHours: options?.premiumCompare?.left?.current?.funding_interval_hours }
+  );
+  let rightIntervalHours = inferFundingIntervalHours(
+    result?.leg2,
+    result?.current?.leg2,
+    result?.funding_history ?? [],
+    { premiumIntervalHours: options?.premiumCompare?.right?.current?.funding_interval_hours }
+  );
+  // 若对手腿已确认异于 8h（如 Hyperliquid 1h）而另一条主所 CEX 合约腿因短窗口/降级缺少周期，兜底按 8h 折算防拿 1h 硬减 8h
+  if (!leftIsSpot && !rightIsSpot && result) {
+    const leftEx = result.leg1.exchange.toLowerCase();
+    const rightEx = result.leg2.exchange.toLowerCase();
+    const hasFundingWarn = result.warnings.some((w) => w.includes("资金费") || w.includes("funding"));
+    if (
+      leftIntervalHours === null &&
+      rightIntervalHours !== null &&
+      rightIntervalHours !== 8 &&
+      CEX_DEFAULT_EIGHT_HOUR_EXCHANGES.has(leftEx) &&
+      (!hasFundingWarn || leftHistory.length === 0)
+    ) {
+      leftIntervalHours = 8;
+    } else if (
+      rightIntervalHours === null &&
+      leftIntervalHours !== null &&
+      leftIntervalHours !== 8 &&
+      CEX_DEFAULT_EIGHT_HOUR_EXCHANGES.has(rightEx) &&
+      (!hasFundingWarn || rightHistory.length === 0)
+    ) {
+      rightIntervalHours = 8;
+    }
+  }
+  const hasHistoricalIntervalChange = (rates: readonly ValuePoint[], curIv: number | null) => {
+    if (curIv === null || rates.length < 2) return false;
+    for (let i = 1; i < rates.length; i += 1) {
+      const diff = Math.round((rates[i].time - rates[i - 1].time) / 3600);
+      if (VALID_STANDARD_FUNDING_HOURS.has(diff) && diff !== curIv) return true;
+    }
+    return false;
+  };
   const mixedFundingIntervals = Boolean(
     !leftIsSpot &&
     !rightIsSpot &&
     leftIntervalHours !== null &&
     rightIntervalHours !== null &&
-    leftIntervalHours !== rightIntervalHours
+    (
+      leftIntervalHours !== rightIntervalHours ||
+      hasHistoricalIntervalChange(leftHistory, leftIntervalHours) ||
+      hasHistoricalIntervalChange(rightHistory, rightIntervalHours)
+    )
   );
   const netFundingUnit: "%/h" | "%" = mixedFundingIntervals ? "%/h" : "%";
 
-  // 合成单条红绿实时净费率（优先分钟记录/实时点，历史段用已结算阶梯回退；异周期自动折算 %/h；现货腿恒视为 0%）
+  // 合成单条红绿实时净费率（优先分钟记录/实时点，历史段用已结算阶梯回退；异周期或中途切周期自动折算 %/h；现货腿恒视为 0%）
   const sampleByTime = new Map(mergedSamples.map((row) => [row.time, row]));
   const leftSamplePoints = mergedSamples
     .filter((row) => isFiniteNumber(row.leftRate))
@@ -421,10 +571,16 @@ export function chartData(
     const leftRate = leftIsSpot ? 0 : (sample?.leftRate ?? latestAt(leftFullTimeline, time)?.value ?? null);
     const rightRate = rightIsSpot ? 0 : (sample?.rightRate ?? latestAt(rightFullTimeline, time)?.value ?? null);
     if (!isFiniteNumber(leftRate) || !isFiniteNumber(rightRate)) continue;
-    const value = mixedFundingIntervals
-      ? rightRate / rightIntervalHours! - leftRate / leftIntervalHours!
-      : rightRate - leftRate;
     const source: NetFundingSource = sample ? sample.source : "history";
+    const leftEffIv = source === "history" && leftIntervalHours !== null
+      ? historyIntervalAt(leftHistory, time, leftIntervalHours)
+      : leftIntervalHours;
+    const rightEffIv = source === "history" && rightIntervalHours !== null
+      ? historyIntervalAt(rightHistory, time, rightIntervalHours)
+      : rightIntervalHours;
+    const value = mixedFundingIntervals && leftEffIv !== null && rightEffIv !== null
+      ? rightRate / rightEffIv - leftRate / leftEffIv
+      : rightRate - leftRate;
     netFunding.push({ time, value, leftRate, rightRate, source });
   }
 
@@ -440,8 +596,26 @@ export function chartData(
     : 60;
   const fallbackPremBucketSec = rawResultSec >= 60 && rawResultSec % 60 === 0 ? rawResultSec : 60;
   const bucketSec = Math.max(60, returnedPremIntervalMin ? returnedPremIntervalMin * 60 : fallbackPremBucketSec);
-  const leftPremium = leftIsSpot ? [] : bucketizePremiumPoints(options?.premiumCompare?.left, bucketSec);
-  const rightPremium = rightIsSpot ? [] : bucketizePremiumPoints(options?.premiumCompare?.right, bucketSec);
+
+  // 双腿并发拉取 current 时若跨过分/5m 边界（|差值| <= 120s），统一向前对齐到较新的实时桶，
+  // 既防双腿实时 index_price 错桶丢精确底线，又避免向旧桶回退覆盖已收盘历史桶或 HL 整点锚点
+  let sharedCurrentBucket: UTCTimestamp | null = null;
+  if (!leftIsSpot && !rightIsSpot) {
+    const leftCur = options?.premiumCompare?.left?.current;
+    const rightCur = options?.premiumCompare?.right?.current;
+    const leftCurSec = leftCur && isFiniteNumber(leftCur.premium_pct) && typeof leftCur.observed_at === "string"
+      ? utcSeconds(leftCur.observed_at)
+      : null;
+    const rightCurSec = rightCur && isFiniteNumber(rightCur.premium_pct) && typeof rightCur.observed_at === "string"
+      ? utcSeconds(rightCur.observed_at)
+      : null;
+    if (leftCurSec !== null && rightCurSec !== null && Math.abs(leftCurSec - rightCurSec) <= 120) {
+      sharedCurrentBucket = Math.floor(Math.max(leftCurSec, rightCurSec) / bucketSec) * bucketSec as UTCTimestamp;
+    }
+  }
+
+  const leftPremium = leftIsSpot ? [] : bucketizePremiumPoints(options?.premiumCompare?.left, bucketSec, sharedCurrentBucket);
+  const rightPremium = rightIsSpot ? [] : bucketizePremiumPoints(options?.premiumCompare?.right, bucketSec, sharedCurrentBucket);
   const canOverlayPremiumDiff = Boolean(
     !ratioMode &&
     result &&
@@ -453,7 +627,7 @@ export function chartData(
     : [];
 
   // 回归底线（两所指数差）：有真实双腿 index_price 时直接算精确指数差；无 index_price 时按「盘面价差 − 两腿溢价差」推算
-  // 高频（5s/10s）采样优先精确匹配整分点，否则取桶内首点对齐整分溢价桶（避免桶末 :55 产生错位）
+  // 禁止拿 Hyperliquid 滞后 1h TWAP 锚点（hasTwapAnchor）与瞬时盘面价差相减伪造历史回归底线
   const spreadByBucket = new Map<number, number>();
   for (const pt of spread) {
     const bucket = Math.floor(pt.time / bucketSec) * bucketSec;
@@ -472,7 +646,7 @@ export function chartData(
         leftPremium: pt.leftPremium,
         rightPremium: pt.rightPremium
       });
-    } else {
+    } else if (!pt.hasTwapAnchor) {
       const spreadVal = exactAt(spread, pt.time)?.value ?? spreadByBucket.get(pt.time);
       if (isFiniteNumber(spreadVal)) {
         indexBaseline.push({
@@ -486,7 +660,55 @@ export function chartData(
       }
     }
   }
-  const hasExactBaseline = indexBaseline.some((pt) => pt.exact);
+
+  const spreadMedianStepSec = medianPositiveStep(spread.map((pt) => pt.time));
+  const effectiveStepSec = Math.max(bucketSec, spreadMedianStepSec ?? bucketSec);
+  const leftPremiumSparse = Boolean(
+    leftPremium.length > 0 && (
+      leftPremium.length === 1 ||
+      leftPremium.some((pt) => pt.isTwapAnchor) ||
+      (medianPositiveStep(leftPremium.map((pt) => pt.time)) ?? 0) > effectiveStepSec * 2
+    )
+  );
+  const rightPremiumSparse = Boolean(
+    rightPremium.length > 0 && (
+      rightPremium.length === 1 ||
+      rightPremium.some((pt) => pt.isTwapAnchor) ||
+      (medianPositiveStep(rightPremium.map((pt) => pt.time)) ?? 0) > effectiveStepSec * 2
+    )
+  );
+  const hasTwapPremiumAnchor = leftPremium.some((pt) => pt.isTwapAnchor) || rightPremium.some((pt) => pt.isTwapAnchor);
+
+  const exactCount = indexBaseline.filter((pt) => pt.exact).length;
+  const baselineMedianStepSec = medianPositiveStep(indexBaseline.map((pt) => pt.time));
+  let baselineKind: BaselineKind = "none";
+  if (indexBaseline.length > 0) {
+    const isDenseEnough = baselineMedianStepSec !== null && baselineMedianStepSec <= effectiveStepSec * 2;
+    if (exactCount >= 2 && exactCount / indexBaseline.length >= 0.5 && isDenseEnough) {
+      baselineKind = "exact";
+    } else if (indexBaseline.length === 1 || hasTwapPremiumAnchor || !isDenseEnough) {
+      baselineKind = "sparse";
+    } else {
+      baselineKind = "estimated";
+    }
+  }
+  const hasExactBaseline = baselineKind === "exact";
+  const hasExactLatestBaseline = Boolean(indexBaseline.length > 0 && indexBaseline[indexBaseline.length - 1].exact);
+
+  // 底线稳定性护栏：两所指数自身振幅剧烈失真时，停用“真实可回归”绿阴影防反向误导
+  let baselineUnstable = false;
+  if ((baselineKind === "exact" || baselineKind === "estimated") && indexBaseline.length >= 3 && spread.length >= 2) {
+    const firstBase = indexBaseline[0].time;
+    const lastBase = indexBaseline[indexBaseline.length - 1].time;
+    const baseRange = seriesMinMax(indexBaseline);
+    const coveredSpread = spread.filter((pt) => pt.time >= firstBase && pt.time <= lastBase + bucketSec);
+    const spreadRange = seriesMinMax(coveredSpread);
+    if (baseRange && spreadRange && coveredSpread.length >= 2) {
+      const baseSpan = baseRange[1] - baseRange[0];
+      const spreadSpan = spreadRange[1] - spreadRange[0];
+      baselineUnstable = (baseSpan >= 1.8 && baseSpan > spreadSpan * 1.35) || baseSpan >= 3.5;
+    }
+  }
 
   return {
     ratioMode,
@@ -506,9 +728,15 @@ export function chartData(
     rightIsSpot,
     leftPremium,
     rightPremium,
+    leftPremiumSparse,
+    rightPremiumSparse,
+    hasTwapPremiumAnchor,
     premiumDiff,
     indexBaseline,
+    baselineKind,
     hasExactBaseline,
+    hasExactLatestBaseline,
+    baselineUnstable,
     canOverlayPremiumDiff,
     premiumBucketSec: bucketSec
   };

@@ -303,4 +303,119 @@ describe("价差图拖选", () => {
     expect(chart.getAttribute("data-v1-panes")).toBe("3pane");
     expect(screen.getByTestId("pair-v1-premium-pane")).toBeTruthy();
   });
+
+  it("原版图在 Hyperliquid 稀疏整点场景下停用绿阴影/假连线并画可见离散圆点，在底线剧烈波动时停用绿阴影且左右文案一致", () => {
+    localStorage.clear();
+    const baseMs = Date.parse("2026-12-22T01:00:00Z");
+    const base = chartFixture(false);
+    const points = Array.from({ length: 13 }, (_, idx) => ({
+      bucket_at: new Date(baseMs + idx * 300_000).toISOString(),
+      leg1_close: 0.1812,
+      leg2_close: 0.1837,
+      spread_abs: 0.0025,
+      spread_pct: 1.37
+    }));
+    const hlResult: PairSpreadQueryResult = {
+      ...base,
+      leg1: { exchange: "bitget", market_type: "future", symbol: "INITUSDT" },
+      leg2: { exchange: "hyperliquid", market_type: "future", dex: "main", symbol: "INITUSDT" },
+      hours: 1,
+      interval_minutes: 5,
+      interval_seconds: 300,
+      observed_at: "2026-12-22T02:02:00Z",
+      first_seen_at: points[0].bucket_at,
+      last_seen_at: points[points.length - 1].bucket_at,
+      points,
+      funding_history: [],
+      realtime_funding: []
+    };
+    const hlPremiumCompare = {
+      pairKey: "bitget:future:INITUSDT|hyperliquid:future:main:INITUSDT",
+      left: {
+        exchange: "bitget", market_type: "future", symbol: "INITUSDT", hours: 1, interval_minutes: 5, interval_seconds: 300,
+        observed_at: "2026-12-22T02:02:00Z", point_count: 13, first_seen_at: points[0].bucket_at, last_seen_at: points[12].bucket_at,
+        premium_pct: { min: 0.3, max: 0.4, mean: 0.35, current: 0.39 },
+        current: {
+          observed_at: "2026-12-22T02:02:00Z", exchange: "bitget", symbol: "INITUSDT", raw_symbol: "INITUSDT",
+          mark_price: 0.1812, index_price: 0.1805, mid_price: 0.1812, last_price: 0.1812,
+          premium_pct: 0.39, mid_premium_pct: 0.39, funding_rate_pct: -0.4551, funding_next_rate_pct: null,
+          funding_next_time: null, funding_interval_hours: 8, funding_rate_upper_pct: 2, funding_rate_lower_pct: -2,
+          source: "mark_index"
+        },
+        points: points.map((p) => ({
+          bucket_at: p.bucket_at, mark_price: 0.1812, index_price: 0.1805, premium_pct: 0.39, source: "bitget_mark_index"
+        })),
+        warnings: []
+      },
+      right: {
+        exchange: "hyperliquid", market_type: "future", dex: "main", symbol: "INITUSDT", hours: 1, interval_minutes: 5, interval_seconds: 300,
+        observed_at: "2026-12-22T02:02:00Z", point_count: 2, first_seen_at: points[0].bucket_at, last_seen_at: "2026-12-22T02:02:00Z",
+        premium_pct: { min: -6.21, max: -0.5, mean: -3.35, current: -6.21 },
+        current: {
+          observed_at: "2026-12-22T02:02:00Z", exchange: "hyperliquid", symbol: "INITUSDT", raw_symbol: "INIT",
+          mark_price: 0.1837, index_price: 0.1959, mid_price: 0.1837, last_price: null,
+          premium_pct: -6.21, mid_premium_pct: -6.21, funding_rate_pct: -0.5, funding_next_rate_pct: null,
+          funding_next_time: null, funding_interval_hours: 1, funding_rate_upper_pct: 4, funding_rate_lower_pct: -4,
+          source: "mark_index"
+        },
+        points: [
+          { bucket_at: "2026-12-22T01:00:00Z", mark_price: null, index_price: null, premium_pct: -0.5, source: "hyperliquid_funding_premium" },
+          { bucket_at: "2026-12-22T02:00:00Z", mark_price: null, index_price: null, premium_pct: -1.2, source: "hyperliquid_funding_premium" }
+        ],
+        warnings: []
+      },
+      warnings: []
+    };
+
+    const { rerender } = render(
+      <PairSpreadChart result={hlResult} premiumEnabled premiumSupported premiumCompare={hlPremiumCompare} />
+    );
+    const chart = screen.getByRole("img", { name: "均值价差率曲线" });
+    expect(chart.querySelector(".pair-v1-mispricing-band")).toBeNull();
+    expect(chart.querySelector("path.pair-v1-baseline-line")).toBeNull();
+    expect(chart.querySelectorAll("circle.pair-v1-baseline-dot")).toHaveLength(1);
+    expect(screen.getByTestId("pair-v1-readout").textContent).toContain("回归底线(指数差)");
+    fireEvent.click(screen.getByRole("button", { name: "两腿溢价" }));
+    expect(chart.querySelectorAll(".pair-v1-prem-dot-right").length).toBeGreaterThanOrEqual(2);
+
+    const unstablePoints = [0, 1, 2].map((i) => ({
+      bucket_at: new Date(baseMs + i * 300_000).toISOString(),
+      leg1_close: 100, leg2_close: 105, spread_abs: 5, spread_pct: 5.0
+    }));
+    const unstableResult: PairSpreadQueryResult = {
+      ...base,
+      hours: 1, interval_minutes: 5, interval_seconds: 300,
+      observed_at: unstablePoints[2].bucket_at,
+      first_seen_at: unstablePoints[0].bucket_at,
+      last_seen_at: unstablePoints[2].bucket_at,
+      points: unstablePoints,
+      funding_history: [], realtime_funding: []
+    };
+    const unstableCompare = {
+      pairKey: "u",
+      left: {
+        exchange: base.leg1.exchange, market_type: "future", symbol: base.leg1.symbol, hours: 1, interval_minutes: 5, interval_seconds: 300,
+        observed_at: unstablePoints[2].bucket_at, point_count: 3, first_seen_at: unstablePoints[0].bucket_at, last_seen_at: unstablePoints[2].bucket_at,
+        premium_pct: { min: 0, max: 0, mean: 0, current: 0 }, current: null,
+        points: unstablePoints.map((p) => ({ bucket_at: p.bucket_at, mark_price: 100, index_price: 100, premium_pct: 0, source: "bitget_mark_index" })),
+        warnings: []
+      },
+      right: {
+        exchange: base.leg2.exchange, market_type: "future", symbol: base.leg2.symbol, hours: 1, interval_minutes: 5, interval_seconds: 300,
+        observed_at: unstablePoints[2].bucket_at, point_count: 3, first_seen_at: unstablePoints[0].bucket_at, last_seen_at: unstablePoints[2].bucket_at,
+        premium_pct: { min: 0, max: 0, mean: 0, current: 0 }, current: null,
+        points: [100, 105.5, 101].map((idxPx, i) => ({
+          bucket_at: unstablePoints[i].bucket_at, mark_price: idxPx, index_price: idxPx, premium_pct: 0, source: "okx_mark_index"
+        })),
+        warnings: []
+      },
+      warnings: []
+    };
+    rerender(<PairSpreadChart result={unstableResult} premiumEnabled premiumSupported premiumCompare={unstableCompare} />);
+    expect(chart.querySelector("path.pair-v1-baseline-line")).toBeTruthy();
+    expect(chart.querySelector(".pair-v1-mispricing-band")).toBeNull();
+    const readoutText = screen.getByTestId("pair-v1-readout").textContent ?? "";
+    expect(readoutText).toContain("底线不稳·勿作回归锚");
+    expect(readoutText).toContain("勿按底线做回归");
+  });
 });

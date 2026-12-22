@@ -2142,6 +2142,9 @@ async def test_bitget_current_uses_ticker_holding_and_account_ratio() -> None:
                 "data": [
                     {
                         "fundingRate": "0.000054",
+                        "fundingRateInterval": "4",
+                        "maxFundingRate": "0.02",
+                        "minFundingRate": "-0.015",
                         "nextUpdate": "1784256000000",
                     }
                 ]
@@ -2190,8 +2193,69 @@ async def test_bitget_current_uses_ticker_holding_and_account_ratio() -> None:
     assert leg.long_account_pct == pytest.approx(57.34)
     assert leg.short_account_pct == pytest.approx(42.66)
     assert leg.long_short_ratio == pytest.approx(1.3441)
+    assert leg.funding_interval_hours == pytest.approx(4.0)
+    assert leg.funding_rate_upper_pct == pytest.approx(2.0)
+    assert leg.funding_rate_lower_pct == pytest.approx(-1.5)
     assert leg.contract_size_multiplier == pytest.approx(0.01)
     assert leg.data_source == "Bitget public ticker + funding + contracts"
+
+
+@pytest.mark.asyncio
+async def test_bitget_current_falls_back_to_contracts_interval_and_ignores_zero_rate_caps() -> None:
+    service = PairSpreadQueryService()
+
+    async def fake_get_json(url: str):
+        if "mix/market/ticker" in url:
+            return {
+                "data": [
+                    {
+                        "symbol": "INITUSDT",
+                        "lastPr": "0.1812",
+                        "askPr": "0.18123",
+                        "bidPr": "0.18117",
+                        "indexPrice": "0.1805",
+                        "markPrice": "0.1812",
+                        "fundingRate": "-0.004551",
+                    }
+                ]
+            }
+        if "current-fund-rate" in url:
+            return {
+                "data": [
+                    {
+                        "fundingRate": "-0.004551",
+                        "fundingRateInterval": "0",
+                        "maxFundingRate": "0",
+                        "minFundingRate": "0",
+                        "nextUpdate": "1784256000000",
+                    }
+                ]
+            }
+        if "account-long-short" in url:
+            return {"data": []}
+        if "mix/market/contracts" in url:
+            return {
+                "data": [
+                    {
+                        "symbol": "INITUSDT",
+                        "fundInterval": "8",
+                        "maxFundingRate": "0.02",
+                        "minFundingRate": "0.02",
+                        "sizeMultiplier": "1",
+                    }
+                ]
+            }
+        raise AssertionError(f"unexpected url: {url}")
+
+    service._get_json = fake_get_json  # type: ignore[method-assign]
+    try:
+        leg = await service._fetch_bitget_current("INITUSDT")
+    finally:
+        await service.aclose()
+
+    assert leg.funding_interval_hours == pytest.approx(8.0)
+    assert leg.funding_rate_upper_pct == pytest.approx(2.0)
+    assert leg.funding_rate_lower_pct == pytest.approx(-2.0)
 
 
 @pytest.mark.asyncio

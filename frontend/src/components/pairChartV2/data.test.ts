@@ -306,4 +306,270 @@ describe("v2 chart data", () => {
     expect(latestWithin(timed, 150, 60)?.value).toBe(1);
     expect(latestWithin(timed, 250, 60)).toBeUndefined();
   });
+
+  it("blocks lagged Hyperliquid TWAP anchors from fabricating baseline across all intervals, aligns cross-bucket current, and avoids single-point hasExactBaseline mislabeling", () => {
+    const baseMs = Date.parse("2026-12-22T01:00:00Z");
+    const r = chartFixture();
+    r.leg1 = { exchange: "bitget", market_type: "future", symbol: "INITUSDT" };
+    r.leg2 = { exchange: "hyperliquid", market_type: "future", dex: "main", symbol: "INITUSDT" };
+    r.interval_minutes = 60;
+    r.interval_seconds = 3600;
+    r.points = [0, 1, 2, 3].map((h) => ({
+      bucket_at: new Date(baseMs + h * 3600_000).toISOString(),
+      leg1_close: 0.1812,
+      leg2_close: 0.1837,
+      spread_abs: 0.0025,
+      spread_pct: 1.37
+    }));
+    const hlCompare = {
+      left: {
+        ...premiumSideFixture("bitget", "INITUSDT", []),
+        interval_minutes: 60,
+        points: [0, 1, 2, 3].map((h) => ({
+          bucket_at: new Date(baseMs + h * 3600_000).toISOString(),
+          premium_pct: 0.39,
+          mark_price: 0.1812,
+          index_price: 0.1805,
+          source: "bitget_mark_index"
+        })),
+        // 跨整小时/整分边界偏斜（04:04:59 vs 04:05:01）
+        current: {
+          observed_at: "2026-12-22T04:59:59Z",
+          exchange: "bitget",
+          symbol: "INITUSDT",
+          raw_symbol: "INITUSDT",
+          mark_price: 0.1812,
+          index_price: 0.1805,
+          mid_price: 0.1812,
+          last_price: 0.1812,
+          premium_pct: 0.39,
+          mid_premium_pct: 0.39,
+          funding_rate_pct: -0.4551,
+          funding_next_rate_pct: null,
+          funding_next_time: null,
+          funding_interval_hours: 8,
+          funding_rate_upper_pct: 2,
+          funding_rate_lower_pct: -2,
+          source: "mark_index"
+        }
+      },
+      right: {
+        ...premiumSideFixture("hyperliquid", "INITUSDT", []),
+        interval_minutes: 60,
+        points: [0, 1, 2, 3].map((h) => ({
+          bucket_at: new Date(baseMs + h * 3600_000).toISOString(),
+          premium_pct: -0.5,
+          mark_price: null,
+          index_price: null,
+          source: "hyperliquid_funding_premium"
+        })),
+        current: {
+          observed_at: "2026-12-22T05:00:01Z",
+          exchange: "hyperliquid",
+          symbol: "INITUSDT",
+          raw_symbol: "INIT",
+          mark_price: 0.1837,
+          index_price: 0.1959,
+          mid_price: 0.1837,
+          last_price: null,
+          premium_pct: -6.21,
+          mid_premium_pct: -6.21,
+          funding_rate_pct: -0.5,
+          funding_next_rate_pct: null,
+          funding_next_time: null,
+          funding_interval_hours: 1,
+          funding_rate_upper_pct: 4,
+          funding_rate_lower_pct: -4,
+          source: "mark_index"
+        }
+      }
+    };
+    const hlData = chartData(r, r.points, { premiumCompare: hlCompare });
+    // 即使在 1h 周期下，也不得拿滞后 1h TWAP 伪造历史底线；仅保留向前对齐到最新桶的双腿实时精确点，且不篡改 04:00 历史桶
+    expect(hlData.indexBaseline).toHaveLength(1);
+    expect(hlData.indexBaseline[0].exact).toBe(true);
+    expect(hlData.indexBaseline[0].time).toBe(Date.parse("2026-12-22T05:00:00Z") / 1000);
+    expect(hlData.indexBaseline[0].value).toBeCloseTo((200 * (0.1959 - 0.1805)) / (0.1959 + 0.1805), 4);
+    expect(hlData.baselineKind).toBe("sparse");
+    expect(hlData.hasExactBaseline).toBe(false);
+    expect(hlData.hasExactLatestBaseline).toBe(true);
+    expect(hlData.rightPremiumSparse).toBe(true);
+    // 历史 04:00 整点 TWAP 锚点保持原值 -0.5，未被倒退写入的 current 篡改
+    expect(hlData.rightPremium.find((p) => p.time === Date.parse("2026-12-22T04:00:00Z") / 1000)?.value).toBeCloseTo(-0.5, 6);
+
+    // 现货 vs Hyperliquid 永续：实时推算底线（exact=false, sparse）仍须产出真实回归结论，不被误报成整点均值锚点
+    const spotHlPoints = [
+      ...r.points,
+      { bucket_at: "2026-12-22T05:00:00Z", leg1_close: 0.1812, leg2_close: 0.1837, spread_abs: 0.0025, spread_pct: 1.37 }
+    ];
+    const spotHl = { ...r, leg1: { ...r.leg1, market_type: "spot" as const }, points: spotHlPoints };
+    const spotHlData = chartData(spotHl, spotHlPoints, { premiumCompare: { left: null, right: hlCompare.right } });
+    expect(spotHlData.baselineKind).toBe("sparse");
+    expect(spotHlData.indexBaseline).toHaveLength(1);
+    expect(spotHlData.indexBaseline[0].exact).toBe(false);
+    expect(readoutVerdict(false, 2.0, 0.2, 0.01)?.text).toContain("真定价偏离 +1.80%");
+
+    // 常规 CEX 对：3 条历史估算点 + 1 条带 index_price 的实时点，不能把整条线误标成 hasExactBaseline=true
+    const cexResult = chartFixture();
+    cexResult.interval_minutes = 5;
+    cexResult.interval_seconds = 300;
+    const cexCompare = {
+      left: {
+        ...premiumSideFixture("binance", "BTCUSDT", [
+          { offsetSec: 0, premium_pct: 0.1 },
+          { offsetSec: 300, premium_pct: 0.15 },
+          { offsetSec: 600, premium_pct: 0.2 }
+        ]),
+        interval_minutes: 5,
+        current: {
+          observed_at: "2026-11-03T00:10:05Z",
+          exchange: "binance",
+          symbol: "BTCUSDT",
+          raw_symbol: "BTCUSDT",
+          mark_price: 100.2,
+          index_price: 100,
+          mid_price: 100.2,
+          last_price: 100.2,
+          premium_pct: 0.2,
+          mid_premium_pct: 0.2,
+          funding_rate_pct: 0.01,
+          funding_next_rate_pct: null,
+          funding_next_time: null,
+          funding_interval_hours: 8,
+          funding_rate_upper_pct: 2,
+          funding_rate_lower_pct: -2,
+          source: "binance_premium_index"
+        }
+      },
+      right: {
+        ...premiumSideFixture("bybit", "BTCUSDT", [
+          { offsetSec: 0, premium_pct: 0.9 },
+          { offsetSec: 300, premium_pct: 0.95 },
+          { offsetSec: 600, premium_pct: 1.0 }
+        ]),
+        interval_minutes: 5,
+        current: {
+          observed_at: "2026-11-03T00:10:06Z",
+          exchange: "bybit",
+          symbol: "BTCUSDT",
+          raw_symbol: "BTCUSDT",
+          mark_price: 101.0,
+          index_price: 100.1,
+          mid_price: 101.0,
+          last_price: 101.0,
+          premium_pct: 1.0,
+          mid_premium_pct: 0.9,
+          funding_rate_pct: 0.01,
+          funding_next_rate_pct: null,
+          funding_next_time: null,
+          funding_interval_hours: 8,
+          funding_rate_upper_pct: 2,
+          funding_rate_lower_pct: -2,
+          source: "bybit_premium_index"
+        }
+      }
+    };
+    const cexData = chartData(cexResult, cexResult.points, { premiumCompare: cexCompare });
+    expect(cexData.baselineKind).toBe("estimated");
+    expect(cexData.hasExactBaseline).toBe(false);
+    expect(cexData.hasExactLatestBaseline).toBe(true);
+    expect(cexData.baselineUnstable).toBe(false);
+  });
+
+  it("flags baselineUnstable under dual thresholds and overrides readoutVerdict cleanly", () => {
+    const r = chartFixture();
+    r.interval_minutes = 5;
+    r.interval_seconds = 300;
+    // 即使盘面价差也同步跳动 4%，底线自身跨度达 5% (>=3.5% 硬顶) 仍须判定为不稳
+    r.points = [
+      { bucket_at: "2026-11-03T00:00:00Z", leg1_close: 100, leg2_close: 101, spread_abs: 1, spread_pct: 1.0 },
+      { bucket_at: "2026-11-03T00:05:00Z", leg1_close: 100, leg2_close: 105, spread_abs: 5, spread_pct: 5.0 },
+      { bucket_at: "2026-11-03T00:10:00Z", leg1_close: 100, leg2_close: 102, spread_abs: 2, spread_pct: 2.0 }
+    ];
+    const unstablePrem = {
+      left: {
+        ...premiumSideFixture("bitget", "BTCUSDT", [
+          { offsetSec: 0, premium_pct: 0, index_price: 100 },
+          { offsetSec: 300, premium_pct: 0, index_price: 100 },
+          { offsetSec: 600, premium_pct: 0, index_price: 100 }
+        ]),
+        interval_minutes: 5
+      },
+      right: {
+        ...premiumSideFixture("okx", "BTCUSDT", [
+          { offsetSec: 0, premium_pct: 0, index_price: 100 },
+          { offsetSec: 300, premium_pct: 0, index_price: 105.13 },
+          { offsetSec: 600, premium_pct: 0, index_price: 101 }
+        ]),
+        interval_minutes: 5
+      }
+    };
+    const data = chartData(r, r.points, { premiumCompare: unstablePrem });
+    expect(data.baselineKind).toBe("exact");
+    expect(data.baselineUnstable).toBe(true);
+    expect(readoutVerdict(false, 5.0, 0.0, 0.02, { baselineUnstable: true })?.text).toContain("勿按底线做回归");
+    expect(readoutVerdict(false, 5.0, 0.0, -0.02, { baselineUnstable: true })?.tone).toBe("neg");
+  });
+
+  it("normalizes Bitget-vs-Hyperliquid mixed intervals even with missing Bitget interval, supports rh-lighter and per-segment history transitions", () => {
+    expect(inferFundingIntervalHours({ exchange: "rh-lighter", market_type: "future", symbol: "BTCUSDT" }, null, [])).toBe(1);
+    expect(inferFundingIntervalHours(
+      { exchange: "bitget", market_type: "future", symbol: "INITUSDT" },
+      { funding_next_time: "2026-12-22T08:00:00Z" } as never,
+      [{ exchange: "bitget", symbol: "INITUSDT", funding_time: "2026-12-22T04:00:00Z", funding_rate_pct: -0.4 }]
+    )).toBe(4);
+
+    // 复现 INITUSDT 实盘：Bitget current 缺 funding_interval_hours 且 4h 窗口仅 1 条结算，对手腿 HL 为 1h
+    const r = chartFixture();
+    r.leg1 = { exchange: "bitget", market_type: "future", symbol: "INITUSDT" };
+    r.leg2 = { exchange: "hyperliquid", market_type: "future", dex: "main", symbol: "INITUSDT" };
+    r.hours = 4;
+    r.current = {
+      observed_at: "2026-12-22T04:22:55Z",
+      leg1: { price: 0.1812, funding_rate_pct: -0.4551, funding_interval_hours: null },
+      leg2: { price: 0.1837, funding_rate_pct: -0.5, funding_interval_hours: 1 },
+      spread_abs: 0.0025,
+      spread_pct: 1.37
+    } as never;
+    r.funding_history = [
+      { exchange: "bitget", symbol: "INITUSDT", funding_time: "2026-12-22T04:00:00Z", funding_rate_pct: -0.4551 },
+      { exchange: "hyperliquid", dex: "main", symbol: "INITUSDT", funding_time: "2026-12-22T03:00:00Z", funding_rate_pct: -0.4 },
+      { exchange: "hyperliquid", dex: "main", symbol: "INITUSDT", funding_time: "2026-12-22T04:00:00Z", funding_rate_pct: -0.5 }
+    ];
+    r.realtime_funding = [];
+    const data = chartData(r, r.points);
+    expect(data.leftIntervalHours).toBe(8);
+    expect(data.rightIntervalHours).toBe(1);
+    expect(data.mixedFundingIntervals).toBe(true);
+    expect(data.netFundingUnit).toBe("%/h");
+    const last = data.netFunding[data.netFunding.length - 1];
+    // (-0.50 / 1) - (-0.4551 / 8) = -0.4431125%/h（严重付息，绝非 -0.0449%）
+    expect(last.value).toBeCloseTo(-0.5 - (-0.4551 / 8), 6);
+
+    // 7天中途切周期（Bitget 从 8h 切 1h）：旧 8h 段按 8h 折算，新 1h 段按 1h 折算
+    const switched = chartFixture();
+    switched.leg1 = { exchange: "bitget", market_type: "future", symbol: "INITUSDT" };
+    switched.leg2 = { exchange: "hyperliquid", market_type: "future", dex: "main", symbol: "INITUSDT" };
+    switched.current = {
+      observed_at: "2026-12-22T10:05:00Z",
+      leg1: { price: 1, funding_rate_pct: -0.2, funding_interval_hours: 1 },
+      leg2: { price: 1, funding_rate_pct: -0.1, funding_interval_hours: 1 },
+      spread_abs: 0,
+      spread_pct: 0
+    } as never;
+    switched.funding_history = [
+      { exchange: "bitget", symbol: "INITUSDT", funding_time: "2026-12-22T00:00:00Z", funding_rate_pct: -0.8 },
+      { exchange: "bitget", symbol: "INITUSDT", funding_time: "2026-12-22T08:00:00Z", funding_rate_pct: -0.8 },
+      { exchange: "bitget", symbol: "INITUSDT", funding_time: "2026-12-22T09:00:00Z", funding_rate_pct: -0.2 },
+      { exchange: "hyperliquid", dex: "main", symbol: "INITUSDT", funding_time: "2026-12-22T08:00:00Z", funding_rate_pct: -0.2 },
+      { exchange: "hyperliquid", dex: "main", symbol: "INITUSDT", funding_time: "2026-12-22T09:00:00Z", funding_rate_pct: -0.1 }
+    ];
+    switched.realtime_funding = [];
+    const switchedData = chartData(switched, switched.points);
+    expect(switchedData.mixedFundingIntervals).toBe(true);
+    expect(switchedData.netFundingUnit).toBe("%/h");
+    const at08 = switchedData.netFunding.find((p) => p.time === Date.parse("2026-12-22T08:00:00Z") / 1000);
+    // 08:00 仍是 8h 结算：(-0.2/1) - (-0.8/8) = -0.1%/h（而非被按 1h 错算成 +0.6%/h！）
+    expect(at08?.value).toBeCloseTo(-0.1, 6);
+  });
 });

@@ -398,7 +398,7 @@ function fundingBasisNote(exchange: FundingFollowExchange): string {
     return "Bybit 本页历史曲线使用官方 premium-index-price-kline 作为 P；剩余时间默认按近期官方P均值继续估算。";
   }
   if (exchange === "hyperliquid") {
-    return "Hyperliquid 本页历史曲线优先使用 fundingHistory 锚点加分钟K线重建 P；拿不到锚点时才回落到当前标记价与指数价偏离。";
+    return "Hyperliquid 没有公开分钟级历史溢价/预言机接口，本页历史仅展示 fundingHistory 整点资金费溢价锚点与当前实时标记/预言机偏离。";
   }
   if (exchange === "gate") {
     return "Gate 本页历史曲线使用官方 premium_index 作为 P；当前资金周期和资金上限优先从合约详情补齐。";
@@ -458,6 +458,9 @@ function buildFundingFollowEstimate(
   const windowEnd = observedAt;
   const windowPoints = result.points.filter((point) => {
     const bucketAt = dayjs.utc(point.bucket_at);
+    if (windowStart && point.source === "hyperliquid_funding_premium" && !bucketAt.isAfter(windowStart)) {
+      return false;
+    }
     return (
       (!windowStart || !bucketAt.isBefore(windowStart)) &&
       !bucketAt.isAfter(windowEnd)

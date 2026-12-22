@@ -14,7 +14,7 @@ import { startAdaptivePoll } from "../../utils/pageVisibility";
 import {
   chartData, exactAt, fundingSourceLabel, isFiniteNumber, latestAt, latestWithin, legPremiumPlainText, MAX_CHART_HOURS,
   priceFormatFor, readoutVerdict, spreadTurningPoints, thresholdMetric, utcSeconds,
-  type PremiumCompareInput
+  type PremiumCompareInput, type ValuePoint
 } from "./data";
 import {
   readExpandLegPremiums, readShowPremiumDiff, readShowTurningPoints, readSplitFundingRates, readThresholds,
@@ -367,7 +367,17 @@ export function PairChartV2({
       title: data.mixedFundingIntervals ? "净费率(%/h)" : "实时净费率",
       priceFormat: { type: "custom", formatter: netRateFormatter, minMove: 0.0001 }
     });
-    series.indexBaseline.applyOptions({ title: data.hasExactBaseline ? "回归底线(指数差)" : "回归底线(推算)" });
+    const baselineIsSparse = data.baselineKind === "sparse";
+    series.indexBaseline.applyOptions({
+      title: data.hasExactBaseline
+        ? "回归底线(指数差)"
+        : baselineIsSparse
+          ? (data.hasExactLatestBaseline ? "回归底线(实时点)" : "回归底线(稀疏)")
+          : "回归底线(推算)",
+      lineVisible: !baselineIsSparse,
+      pointMarkersVisible: baselineIsSparse,
+      pointMarkersRadius: 3.5
+    });
     for (const key of ["spread", "left", "right", "leftFunding", "rightFunding", "settlements"] as const) series[key].setData(data[key]);
     series.netFunding.setData(data.netFunding.map((row) => ({ time: row.time, value: row.value })));
     series.indexBaseline.setData(data.indexBaseline.map((row) => ({ time: row.time, value: row.value })));
@@ -375,8 +385,18 @@ export function PairChartV2({
     let zeroLineHost: ISeriesApi<"Line"> | undefined;
     let zeroLine: ReturnType<ISeriesApi<"Line">["createPriceLine"]> | null = null;
     if (series.leftPremium && series.rightPremium) {
-      series.leftPremium.applyOptions({ title: `买腿(左) ${result?.leg1.exchange ?? ""} 溢价`.trim() });
-      series.rightPremium.applyOptions({ title: `卖腿(右) ${result?.leg2.exchange ?? ""} 溢价`.trim() });
+      series.leftPremium.applyOptions({
+        title: `买腿(左) ${result?.leg1.exchange ?? ""} 溢价`.trim(),
+        lineVisible: !data.leftPremiumSparse,
+        pointMarkersVisible: data.leftPremiumSparse,
+        pointMarkersRadius: 3.5
+      });
+      series.rightPremium.applyOptions({
+        title: `卖腿(右) ${result?.leg2.exchange ?? ""} 溢价`.trim(),
+        lineVisible: !data.rightPremiumSparse,
+        pointMarkersVisible: data.rightPremiumSparse,
+        pointMarkersRadius: 3.5
+      });
       series.leftPremium.setData(data.leftPremium.map((row) => ({ time: row.time, value: row.value })));
       series.rightPremium.setData(data.rightPremium.map((row) => ({ time: row.time, value: row.value })));
       zeroLineHost = data.leftPremium.length > 0 ? series.leftPremium : data.rightPremium.length > 0 ? series.rightPremium : undefined;
@@ -541,9 +561,19 @@ export function PairChartV2({
       ? (data.netFunding[data.netFunding.length - 1] ?? latestAt(data.netFunding, activeTime))
       : latestAt(data.netFunding, activeTime));
   const activeBucketTime = activeTime === null ? null : Math.floor(activeTime / data.premiumBucketSec) * data.premiumBucketSec;
-  const activeLeftPrem = activeBucketTime === null ? undefined : (exactAt(data.leftPremium, activeBucketTime) ?? latestWithin(data.leftPremium, activeBucketTime, data.premiumBucketSec));
-  const activeRightPrem = activeBucketTime === null ? undefined : (exactAt(data.rightPremium, activeBucketTime) ?? latestWithin(data.rightPremium, activeBucketTime, data.premiumBucketSec));
-  const activeBaseline = activeBucketTime === null ? undefined : (exactAt(data.indexBaseline, activeBucketTime) ?? latestWithin(data.indexBaseline, activeBucketTime, data.premiumBucketSec));
+  const liveToleranceSec = Math.max(data.premiumBucketSec * 2, 300);
+  const pickActivePrem = <T extends { time: ValuePoint["time"] }>(rows: readonly T[]): T | undefined => {
+    if (activeBucketTime === null || activeTime === null) return undefined;
+    if (hoverTime === null && rows.length > 0) {
+      const tail = rows[rows.length - 1];
+      if (Math.abs(tail.time - activeTime) <= liveToleranceSec) return tail;
+    }
+    return exactAt(rows, activeBucketTime) ?? latestWithin(rows, activeBucketTime, data.premiumBucketSec);
+  };
+  const activeLeftPrem = pickActivePrem(data.leftPremium);
+  const activeRightPrem = pickActivePrem(data.rightPremium);
+  const activeBaseline = pickActivePrem(data.indexBaseline);
+  const baselineIsSparse = data.baselineKind === "sparse";
   const activeGap =
     !ratioMode && activeSpread && activeBaseline
       ? activeSpread.value - activeBaseline.value
@@ -552,7 +582,10 @@ export function PairChartV2({
     ratioMode,
     activeSpread?.value,
     hasBaselineData ? activeBaseline?.value : null,
-    activeNetFunding?.value
+    activeNetFunding?.value,
+    {
+      baselineUnstable: data.baselineUnstable
+    }
   );
 
   return <div className="pair-chart-card pair-chart-v2" data-testid="pair-chart-v2" data-pane-mode={paneMode}>
@@ -669,10 +702,12 @@ export function PairChartV2({
                 {activeGap !== null ? (
                   <span>
                     → 真实偏离：
-                    <span className={activeGap >= 0.35 ? "pair-v2-tooltip-pos" : activeGap <= 0 ? "pair-v2-tooltip-warn" : undefined}>
+                    <span className={data.baselineUnstable ? "pair-v2-tooltip-warn" : activeGap >= 0.35 ? "pair-v2-tooltip-pos" : activeGap <= 0 ? "pair-v2-tooltip-warn" : undefined}>
                       {signedPercent(activeGap, 2)}
                     </span>
-                    （{activeGap >= 0.35 ? "有回归空间" : activeGap <= 0 ? "低于底线·无肉" : "空间较小"}）
+                    （{data.baselineUnstable
+                      ? "底线不稳·勿作回归锚"
+                      : activeGap >= 0.35 ? "有回归空间" : activeGap <= 0 ? "低于底线·无肉" : "空间较小"}）
                   </span>
                 ) : null}
               </>
@@ -713,7 +748,11 @@ export function PairChartV2({
         <div className={`pair-v2-pane-badges${showPremiumPane ? " pair-v2-pane-badges-3pane" : ""}`} aria-hidden="true">
           <span className="pair-v2-pane-badge pair-v2-pane-badge-0">
             {showBaselineLine
-              ? `① 盘面价差（绿）vs 回归底线·${data.hasExactBaseline ? "两所指数差" : "推算"}（灰虚）`
+              ? baselineIsSparse
+                ? `① 盘面价差（绿）｜ 回归底线仅${data.hasExactLatestBaseline ? "最新实时点" : "稀疏实测点"}`
+                : data.baselineUnstable
+                  ? `① 盘面价差（绿）vs 回归底线·${data.hasExactBaseline ? "两所指数差" : "推算"}（灰虚 · 底线波动剧烈）`
+                  : `① 盘面价差（绿）vs 回归底线·${data.hasExactBaseline ? "两所指数差" : "推算"}（灰虚）`
               : ratioMode ? "① 价格比值" : "① 盘面价差"}
           </span>
           {showPremiumPane ? (

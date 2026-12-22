@@ -4,12 +4,11 @@ import pytest
 from pydantic import ValidationError
 
 import app.services.premium_index_query as premium_index_query
-from app.models.pair_spread import PairSpreadCurrentLeg, PairSpreadKlinePoint, PairSpreadPriceField
+from app.models.pair_spread import PairSpreadCurrentLeg, PairSpreadPriceField
 from app.models.premium_index import PremiumIndexCurrentSnapshot, PremiumIndexMarketQuery, PremiumIndexPoint
 from app.services.premium_index_query import (
     PremiumIndexQueryService,
     _filter_interval_points,
-    build_hyperliquid_candle_premium_points,
     build_premium_points_from_mark_index,
 )
 
@@ -70,47 +69,119 @@ def test_filter_interval_points_buckets_hourly_and_daily_data() -> None:
     ]
 
 
-def test_hyperliquid_candle_premium_points_use_minute_candles() -> None:
-    first = datetime(2026, 7, 11, 12, 0, tzinfo=UTC)
-    candles = [
-        PairSpreadKlinePoint(bucket_at=first + timedelta(minutes=index), close=100.0)
-        for index in range(61)
-    ]
-    candles[30] = PairSpreadKlinePoint(bucket_at=first + timedelta(minutes=30), close=101.0)
+@pytest.mark.asyncio
+async def test_hyperliquid_premium_query_returns_real_hourly_anchors_without_candle_interpolation() -> None:
+    now = datetime(2026, 7, 11, 12, 37, 25, tzinfo=UTC)
+    t09 = datetime(2026, 7, 11, 9, 0, tzinfo=UTC)
+    t10 = datetime(2026, 7, 11, 10, 0, tzinfo=UTC)
+    t11 = datetime(2026, 7, 11, 11, 0, tzinfo=UTC)
+    t12 = datetime(2026, 7, 11, 12, 0, tzinfo=UTC)
+    post_types: list[str] = []
+    current_calls = 0
 
-    points = build_hyperliquid_candle_premium_points(
-        candles,
-        [
-            PremiumIndexPoint(bucket_at=first, premium_pct=0.0, source="hyperliquid_funding_premium"),
-            PremiumIndexPoint(
-                bucket_at=first + timedelta(hours=1),
-                premium_pct=0.0,
-                source="hyperliquid_funding_premium",
-            ),
-        ],
-        interval_minutes=1,
-    )
+    class FakeHyperliquidPremiumService(PremiumIndexQueryService):
+        async def _resolve_hyperliquid_coin(self, symbol: str, *, dex: str | None = None):
+            assert symbol == "INITUSDT"
+            return "INIT", ""
 
-    assert len(points) == 61
-    assert points[1].bucket_at == first + timedelta(minutes=1)
-    assert points[1].premium_pct == pytest.approx(0.0)
-    assert points[30].premium_pct == pytest.approx(1.0)
-    assert points[30].mark_price == pytest.approx(101.0)
-    assert points[30].index_price == pytest.approx(100.0)
-    assert points[30].source == "hyperliquid_candle_funding_anchor"
+        async def _post_json(self, url: str, payload: dict):
+            post_types.append(str(payload.get("type")))
+            assert payload["type"] == "fundingHistory"
+            return [
+                {"time": int(t09.timestamp() * 1000), "premium": "-0.0020"},
+                {"time": int(t10.timestamp() * 1000), "premium": "-0.0035"},
+                {"time": int(t11.timestamp() * 1000), "premium": "-0.0040"},
+                {"time": int(t12.timestamp() * 1000), "premium": "-0.0050"},
+            ]
 
+        async def _fetch_hyperliquid_klines(self, *args, **kwargs):
+            raise AssertionError("Hyperliquid premium query must not fetch candles to linearly interpolate oracle")
 
-def test_hyperliquid_candle_premium_points_require_two_anchors() -> None:
-    first = datetime(2026, 7, 11, 12, 0, tzinfo=UTC)
+        async def current(self, market):
+            nonlocal current_calls
+            current_calls += 1
+            return PremiumIndexCurrentSnapshot(
+                observed_at=now,
+                exchange="hyperliquid",
+                symbol="INITUSDT",
+                raw_symbol="INIT",
+                mark_price=0.1837,
+                index_price=0.1959,
+                premium_pct=-6.2277,
+                source="mark_index",
+            )
 
-    assert (
-        build_hyperliquid_candle_premium_points(
-            [PairSpreadKlinePoint(bucket_at=first, close=100.0)],
-            [PremiumIndexPoint(bucket_at=first, premium_pct=0.0, source="hyperliquid_funding_premium")],
-            interval_minutes=1,
+    service = FakeHyperliquidPremiumService()
+    try:
+        result = await service.query(
+            PremiumIndexMarketQuery(exchange="hyperliquid", symbol="INITUSDT"),
+            hours=4,
+            interval_minutes=5,
+            now=now,
         )
-        == []
-    )
+    finally:
+        await service.aclose()
+
+    assert post_types == ["fundingHistory"]
+    assert current_calls == 1
+    assert len(result.points) == 5
+    # 历史整点锚点绝不伪造 index_price，仅实时末点携带真实 oracle index_price
+    for pt in result.points[:-1]:
+        assert pt.source == "hyperliquid_funding_premium"
+        assert pt.index_price is None
+        assert pt.mark_price is None
+    assert result.points[-1].bucket_at == datetime(2026, 7, 11, 12, 37, tzinfo=UTC)
+    assert result.points[-1].source == "hyperliquid_current_anchor"
+    assert result.points[-1].index_price == pytest.approx(0.1959)
+    assert any("整点资金费溢价锚点" in w for w in result.warnings)
+    # 09:00 对 08:37 起点按 60m 步长验收，不应误报“最早可用数据”残缺告警
+    assert not any("最早可用数据" in w for w in result.warnings)
+
+
+@pytest.mark.asyncio
+async def test_hyperliquid_premium_query_buckets_current_anchor_for_hourly_interval() -> None:
+    now = datetime(2026, 7, 11, 12, 37, 25, tzinfo=UTC)
+    t11 = datetime(2026, 7, 11, 11, 0, tzinfo=UTC)
+    t12 = datetime(2026, 7, 11, 12, 0, tzinfo=UTC)
+
+    class FakeHyperliquidHourlyService(PremiumIndexQueryService):
+        async def _resolve_hyperliquid_coin(self, symbol: str, *, dex: str | None = None):
+            return "INIT", ""
+
+        async def _post_json(self, url: str, payload: dict):
+            return [
+                {"time": int(t11.timestamp() * 1000), "premium": "-0.0040"},
+                {"time": int(t12.timestamp() * 1000), "premium": "-0.0050"},
+            ]
+
+        async def current(self, market):
+            return PremiumIndexCurrentSnapshot(
+                observed_at=now,
+                exchange="hyperliquid",
+                symbol="INITUSDT",
+                raw_symbol="INIT",
+                mark_price=0.1837,
+                index_price=0.1959,
+                premium_pct=-6.2277,
+                source="mark_index",
+            )
+
+    service = FakeHyperliquidHourlyService()
+    try:
+        result = await service.query(
+            PremiumIndexMarketQuery(exchange="hyperliquid", symbol="INITUSDT"),
+            hours=2,
+            interval_minutes=60,
+            now=now,
+        )
+    finally:
+        await service.aclose()
+
+    assert [pt.bucket_at for pt in result.points] == [t11, t12]
+    assert result.points[0].source == "hyperliquid_funding_premium"
+    assert result.points[1].source == "hyperliquid_current_anchor"
+    assert result.points[1].index_price == pytest.approx(0.1959)
+    assert not any("整点资金费溢价锚点" in w for w in result.warnings)
 
 
 @pytest.mark.asyncio

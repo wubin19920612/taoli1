@@ -15,7 +15,6 @@ from app.models.premium_index import (
     PremiumIndexQueryResult,
     PremiumIndexValueStats,
 )
-from app.models.pair_spread import PairSpreadKlinePoint
 from app.services.pair_spread_query import (
     PairSpreadQueryService,
     _append_unique,
@@ -99,80 +98,6 @@ def _filter_interval_points(points: list[PremiumIndexPoint], interval_minutes: i
             bucket_at = point.bucket_at.replace(minute=bucket_minute, second=0, microsecond=0)
         by_bucket[bucket_at] = point.model_copy(update={"bucket_at": bucket_at})
     return [by_bucket[key] for key in sorted(by_bucket)]
-
-
-def build_hyperliquid_candle_premium_points(
-    candles: list[PairSpreadKlinePoint],
-    premium_anchors: list[PremiumIndexPoint],
-    *,
-    interval_minutes: int,
-) -> list[PremiumIndexPoint]:
-    sorted_candles = sorted(candles, key=lambda point: point.bucket_at)
-    sorted_anchors = _dedupe_sorted(premium_anchors)
-    if len(sorted_candles) < 2 or len(sorted_anchors) < 2:
-        return []
-
-    tolerance = timedelta(minutes=max(interval_minutes * 3, 5))
-    oracle_anchors: list[tuple[datetime, float]] = []
-    for anchor in sorted_anchors:
-        close = _nearest_candle_close(sorted_candles, anchor.bucket_at, tolerance=tolerance)
-        premium_ratio = anchor.premium_pct / 100
-        if close is None or 1 + premium_ratio <= 0:
-            continue
-        oracle_anchors.append((anchor.bucket_at, close / (1 + premium_ratio)))
-
-    if len(oracle_anchors) < 2:
-        return []
-
-    points: list[PremiumIndexPoint] = []
-    anchor_index = 0
-    for candle in sorted_candles:
-        while anchor_index + 1 < len(oracle_anchors) and candle.bucket_at > oracle_anchors[anchor_index + 1][0]:
-            anchor_index += 1
-        if anchor_index + 1 >= len(oracle_anchors):
-            break
-
-        left_at, left_oracle = oracle_anchors[anchor_index]
-        right_at, right_oracle = oracle_anchors[anchor_index + 1]
-        if candle.bucket_at < left_at or candle.bucket_at > right_at:
-            continue
-
-        gap_seconds = (right_at - left_at).total_seconds()
-        if gap_seconds <= 0:
-            continue
-        ratio = (candle.bucket_at - left_at).total_seconds() / gap_seconds
-        oracle = left_oracle + (right_oracle - left_oracle) * ratio
-        if oracle <= 0:
-            continue
-        points.append(
-            PremiumIndexPoint(
-                bucket_at=candle.bucket_at,
-                premium_pct=(candle.close - oracle) / oracle * 100,
-                mark_price=candle.close,
-                index_price=oracle,
-                source="hyperliquid_candle_funding_anchor",
-            )
-        )
-
-    return _dedupe_sorted(points)
-
-
-def _nearest_candle_close(
-    candles: list[PairSpreadKlinePoint],
-    target: datetime,
-    *,
-    tolerance: timedelta,
-) -> float | None:
-    nearest: PairSpreadKlinePoint | None = None
-    nearest_gap: timedelta | None = None
-    for candle in candles:
-        gap = abs(candle.bucket_at - target)
-        if nearest_gap is None or gap < nearest_gap:
-            nearest = candle
-            nearest_gap = gap
-    if nearest is None or nearest_gap is None or nearest_gap > tolerance:
-        return None
-    return nearest.close
 
 
 def build_premium_points_from_mark_index(
@@ -332,14 +257,31 @@ class PremiumIndexQueryService(PairSpreadQueryService):
                 break
             failed_window_warnings.extend(window_warnings)
 
-        if any(point.source == "hyperliquid_candle_funding_anchor" for point in points):
-            _append_unique(
-                warnings,
-                "Hyperliquid 没有公开分钟级历史 premium 接口，曲线已用分钟K线和小时 premium 锚点估算。",
-            )
-
         if current is None:
             current = await self.current(market)
+        if market.exchange == "hyperliquid":
+            if points and current.premium_pct is not None:
+                points = _dedupe_sorted(
+                    [
+                        *points,
+                        PremiumIndexPoint(
+                            bucket_at=end,
+                            premium_pct=current.premium_pct,
+                            mark_price=current.mark_price,
+                            index_price=current.index_price,
+                            source="hyperliquid_current_anchor",
+                        ),
+                    ]
+                )
+            if points and interval_minutes >= 60:
+                points = _filter_interval_points(points, interval_minutes)
+            if interval_minutes < 60 and any(
+                point.source == "hyperliquid_funding_premium" for point in points
+            ):
+                _append_unique(
+                    warnings,
+                    "Hyperliquid 没有公开分钟级历史溢价/预言机接口，历史仅展示整点资金费溢价锚点与当前实时点。",
+                )
         if not points and current.premium_pct is not None:
             points = [
                 PremiumIndexPoint(
@@ -356,7 +298,8 @@ class PremiumIndexQueryService(PairSpreadQueryService):
             suffix = f": {'; '.join(dict.fromkeys(failed_window_warnings))}" if failed_window_warnings else ""
             raise PremiumIndexQueryError(f"没有拿到可用的溢价指数{suffix}")
 
-        earliest_expected = used_start + timedelta(minutes=interval_minutes)
+        expected_step_minutes = max(interval_minutes, 60) if market.exchange == "hyperliquid" else interval_minutes
+        earliest_expected = used_start + timedelta(minutes=expected_step_minutes)
         if points[0].bucket_at > earliest_expected:
             warnings.insert(
                 0,
@@ -818,58 +761,32 @@ class PremiumIndexQueryService(PairSpreadQueryService):
         *,
         dex: str | None = None,
     ) -> list[PremiumIndexPoint]:
+        # Hyperliquid 没有分钟级历史预言机/溢价接口；禁止在整点之间线性插值伪造 index_price，
+        # 仅返回真实的整点 fundingHistory 溢价锚点（index_price=None），最新实时点由 query() 统一合入。
         if dex:
             raw_coin, _ = await self._resolve_hyperliquid_coin(symbol, dex=dex)
         else:
             raw_coin, _ = await self._resolve_hyperliquid_coin(symbol)
-        anchor_start = start - timedelta(hours=1)
-        rows, candles = await asyncio.gather(
-            self._post_json(
-                "https://api.hyperliquid.xyz/info",
-                {
-                    "type": "fundingHistory",
-                    "coin": raw_coin,
-                    "startTime": _to_ms(anchor_start),
-                    "endTime": _to_ms(end),
-                },
-            ),
-            self._fetch_hyperliquid_klines(symbol, start, end, interval_minutes, dex=dex),
+        rows = await self._post_json(
+            "https://api.hyperliquid.xyz/info",
+            {
+                "type": "fundingHistory",
+                "coin": raw_coin,
+                "startTime": _to_ms(start),
+                "endTime": _to_ms(end),
+            },
         )
         anchors = [
             point
-            for row in rows if isinstance(row, dict)
+            for row in (rows if isinstance(rows, list) else [])
+            if isinstance(row, dict)
             if (point := _parse_premium_row(row, source="hyperliquid_funding_premium")) is not None
-            and anchor_start <= point.bucket_at <= end
+            and start <= point.bucket_at <= end
         ]
-        try:
-            current = await self._fetch_hyperliquid_current(symbol, dex=dex)
-        except Exception:  # noqa: BLE001 - historical candles and funding anchors can still be useful.
-            current = None
-        if current is not None:
-            current_premium = _premium_pct(current.mark_price, current.index_price)
-            if current_premium is not None:
-                anchors.append(
-                    PremiumIndexPoint(
-                        bucket_at=end,
-                        premium_pct=current_premium,
-                        mark_price=current.mark_price,
-                        index_price=current.index_price,
-                        source="hyperliquid_current_anchor",
-                    )
-                )
         anchors = _dedupe_sorted(anchors)
-        candle_points = build_hyperliquid_candle_premium_points(
-            candles,
-            anchors,
-            interval_minutes=interval_minutes,
-        )
-        return candle_points or _dedupe_sorted(
-            [
-                point
-                for point in anchors
-                if start <= point.bucket_at <= end
-            ]
-        )
+        if interval_minutes >= 60:
+            return _filter_interval_points(anchors, interval_minutes)
+        return anchors
 
     async def _fetch_okx_current_premium(self, symbol: str) -> PremiumIndexCurrentSnapshot:
         observed_at = utc_now()

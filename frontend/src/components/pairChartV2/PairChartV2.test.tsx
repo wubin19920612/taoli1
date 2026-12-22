@@ -292,4 +292,67 @@ describe("PairChartV2", () => {
     unmount();
     expect(plugin.detach).toHaveBeenCalledTimes(1);
   });
+
+  it("uses native discrete dot markers for sparse Hyperliquid baseline and leg premiums without drawing fake lines", () => {
+    const p = props();
+    p.result.leg1 = { exchange: "bitget", market_type: "future", symbol: "INITUSDT" };
+    p.result.leg2 = { exchange: "hyperliquid", market_type: "future", dex: "main", symbol: "INITUSDT" };
+    p.result.interval_minutes = 5;
+    p.result.interval_seconds = 300;
+    const baseMs = Date.parse("2026-11-03T00:00:00Z");
+    const sparseCompare = {
+      left: {
+        exchange: "bitget", market_type: "future", symbol: "INITUSDT", hours: 1, interval_minutes: 5, interval_seconds: 300,
+        observed_at: "2026-11-03T00:10:00Z", point_count: 3, first_seen_at: "2026-11-03T00:00:00Z", last_seen_at: "2026-11-03T00:10:00Z",
+        premium_pct: { min: 0.1, max: 0.3, mean: 0.2, current: 0.3 },
+        current: {
+          observed_at: "2026-11-03T00:10:05Z", exchange: "bitget", symbol: "INITUSDT", raw_symbol: "INITUSDT",
+          mark_price: 100.3, index_price: 100, mid_price: 100.3, last_price: 100.3,
+          premium_pct: 0.3, mid_premium_pct: 0.3, funding_rate_pct: -0.4, funding_next_rate_pct: null,
+          funding_next_time: null, funding_interval_hours: 8, funding_rate_upper_pct: 2, funding_rate_lower_pct: -2,
+          source: "mark_index"
+        },
+        points: [0, 300, 600].map((s) => ({
+          bucket_at: new Date(baseMs + s * 1000).toISOString(), mark_price: 100.2, index_price: 100, premium_pct: 0.2, source: "bitget_mark_index"
+        })),
+        warnings: []
+      },
+      right: {
+        exchange: "hyperliquid", market_type: "future", dex: "main", symbol: "INITUSDT", hours: 1, interval_minutes: 5, interval_seconds: 300,
+        observed_at: "2026-11-03T00:10:00Z", point_count: 1, first_seen_at: "2026-11-03T00:00:00Z", last_seen_at: "2026-11-03T00:00:00Z",
+        premium_pct: { min: -5, max: -1, mean: -3, current: -5 },
+        current: {
+          observed_at: "2026-11-03T00:10:06Z", exchange: "hyperliquid", symbol: "INITUSDT", raw_symbol: "INIT",
+          mark_price: 101, index_price: 106.3, mid_price: 101, last_price: null,
+          premium_pct: -5, mid_premium_pct: -5, funding_rate_pct: -0.5, funding_next_rate_pct: null,
+          funding_next_time: null, funding_interval_hours: 1, funding_rate_upper_pct: 4, funding_rate_lower_pct: -4,
+          source: "mark_index"
+        },
+        points: [
+          { bucket_at: "2026-11-03T00:00:00Z", mark_price: null, index_price: null, premium_pct: -1, source: "hyperliquid_funding_premium" }
+        ],
+        warnings: []
+      }
+    };
+    render(<PairChartV2 {...p} premiumEnabled premiumSupported premiumCompare={sparseCompare} />);
+    const firstChart = chartMocks[0];
+    expect(firstChart.series[7].applyOptions).toHaveBeenCalledWith(expect.objectContaining({
+      lineVisible: false,
+      pointMarkersVisible: true,
+      pointMarkersRadius: 3.5
+    }));
+    expect(firstChart.series[7].applyOptions).toHaveBeenLastCalledWith({ visible: true });
+
+    fireEvent.click(screen.getByRole("button", { name: "两腿溢价" }));
+    const secondChart = chartMocks[1];
+    expect(secondChart.series[8].applyOptions).toHaveBeenCalledWith(expect.objectContaining({
+      lineVisible: true,
+      pointMarkersVisible: false
+    }));
+    expect(secondChart.series[9].applyOptions).toHaveBeenCalledWith(expect.objectContaining({
+      lineVisible: false,
+      pointMarkersVisible: true,
+      pointMarkersRadius: 3.5
+    }));
+  });
 });

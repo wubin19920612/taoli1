@@ -4168,6 +4168,27 @@ class PairSpreadQueryService:
             parse_float(ticker.get("openInterestUsd") or ticker.get("openInterestUSDT"))
         ) or _open_interest_usdt(open_interest_contracts, mark or mid or last or index)
         funding = parse_float(funding_row.get("fundingRate") or ticker.get("fundingRate"))
+        funding_interval_hours = (
+            _positive(parse_float(funding_row.get("fundingRateInterval")))
+            or _positive(parse_float(ticker.get("fundingRateInterval")))
+            or _positive(parse_float(contract_row.get("fundInterval")))
+            or _positive(parse_float(contract_row.get("fundingRateInterval")))
+        )
+
+        def _positive_abs_rate(raw_value: Any) -> float | None:
+            parsed = parse_float(raw_value)
+            return _positive(abs(parsed)) if parsed is not None else None
+
+        abs_upper = (
+            _positive_abs_rate(funding_row.get("maxFundingRate"))
+            or _positive_abs_rate(contract_row.get("maxFundingRate"))
+        )
+        abs_lower = (
+            _positive_abs_rate(funding_row.get("minFundingRate"))
+            or _positive_abs_rate(contract_row.get("minFundingRate"))
+        )
+        resolved_upper = abs_upper if abs_upper is not None else abs_lower
+        resolved_lower = abs_lower if abs_lower is not None else abs_upper
         return _current_leg(
             exchange="bitget",
             symbol=symbol,
@@ -4187,6 +4208,9 @@ class PairSpreadQueryService:
             funding_rate_pct=funding * 100 if funding is not None else None,
             funding_next_rate_pct=None,
             funding_next_time=parse_datetime_ms(funding_row.get("nextUpdate") or ticker.get("nextUpdate")),
+            funding_interval_hours=funding_interval_hours,
+            funding_rate_upper_pct=resolved_upper * 100 if resolved_upper is not None else None,
+            funding_rate_lower_pct=-resolved_lower * 100 if resolved_lower is not None else None,
             contract_size_multiplier=_positive(
                 parse_float(contract_row.get("sizeMultiplier"))
             ),
