@@ -991,6 +991,7 @@ export type AccountConnectionExchange =
   | "okx"
   | "bybit"
   | "gate"
+  | "gate_crossex"
   | "bitget"
   | "hyperliquid";
 

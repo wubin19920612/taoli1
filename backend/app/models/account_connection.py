@@ -13,6 +13,7 @@ class AccountConnectionExchange(StrEnum):
     OKX = "okx"
     BYBIT = "bybit"
     GATE = "gate"
+    GATE_CROSSEX = "gate_crossex"
     BITGET = "bitget"
     HYPERLIQUID = "hyperliquid"
 
@@ -56,6 +57,13 @@ class AccountConnectionWrite(BaseModel):
                 raise ValueError("Hyperliquid 连接必须启用永续持仓")
             if self.dex is None:
                 self.dex = "main"
+        elif self.exchange == AccountConnectionExchange.GATE_CROSSEX:
+            if self.include_spot:
+                raise ValueError("Gate CrossEx 连接仅支持跨所保证金/永续持仓")
+            if not self.include_futures:
+                raise ValueError("Gate CrossEx 连接必须启用永续持仓")
+            if self.dex is not None:
+                raise ValueError("只有 Hyperliquid 连接可以配置 DEX")
         else:
             if not self.include_spot and not self.include_futures:
                 raise ValueError("至少启用现货或永续持仓读取")

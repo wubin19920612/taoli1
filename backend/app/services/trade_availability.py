@@ -1300,6 +1300,8 @@ class TradeAvailabilityService:
         self,
         exchange: str,
     ) -> list[tuple[str, Any]]:
+        if exchange.strip().lower() == "gate_crossex":
+            return []
         cred_service = self.account_connection_service
         if cred_service is None:
             return []

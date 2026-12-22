@@ -518,13 +518,14 @@ class WebAstroCardService:
             except Exception:  # noqa: BLE001
                 logger.debug("AstroCardLiveBbo touch failed", exc_info=False)
 
-    def _projection_deps(self) -> tuple[Any, Any, FeeSettings]:
+    def _projection_deps(self) -> tuple[Any, Any, FeeSettings, Any]:
         pf_mem = getattr(self.state, "premium_funding_memory", None)
         sched_cache = getattr(self.state, "binance_trading_schedule_cache", None)
         sched_getter = getattr(sched_cache, "get_cached", None) or getattr(sched_cache, "latest_snapshot", None)
         trading_schedule = sched_getter() if callable(sched_getter) else None
         fee_settings = getattr(getattr(self.state, "market_collector", None), "fee_settings", None) or FeeSettings()
-        return pf_mem, trading_schedule, fee_settings
+        liq_risk_monitor = getattr(self.state, "position_liq_monitor", None)
+        return pf_mem, trading_schedule, fee_settings, liq_risk_monitor
 
     async def _project_single(
         self,
@@ -542,7 +543,7 @@ class WebAstroCardService:
             now=now,
             stale_after=stale_after,
         )
-        pf_mem, trading_schedule, fee_settings = self._projection_deps()
+        pf_mem, trading_schedule, fee_settings, liq_risk_monitor = self._projection_deps()
         return project_web_astro_card(
             pair,
             lookup,
@@ -554,6 +555,7 @@ class WebAstroCardService:
             premium_funding_memory=pf_mem,
             trading_schedule=trading_schedule,
             fee_settings=fee_settings,
+            liq_risk_monitor=liq_risk_monitor,
         )
 
     async def list_cards(
@@ -582,7 +584,7 @@ class WebAstroCardService:
         )
         est_mmr = float(self._settings().web_astro_est_mmr_pct)
         unresolved = await self._unresolved_ops_by_card()
-        pf_mem, trading_schedule, fee_settings = self._projection_deps()
+        pf_mem, trading_schedule, fee_settings, liq_risk_monitor = self._projection_deps()
 
         cards = [
             project_web_astro_card(
@@ -597,6 +599,7 @@ class WebAstroCardService:
                 premium_funding_memory=pf_mem,
                 trading_schedule=trading_schedule,
                 fee_settings=fee_settings,
+                liq_risk_monitor=liq_risk_monitor,
             )
             for idx, pair in enumerate(pairs)
         ]

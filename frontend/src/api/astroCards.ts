@@ -17,13 +17,35 @@ export type OpStatus =
   | "not_applied"
   | "diverged";
 
+export type LiqLegSource = "live" | "live_cross_shared" | "theoretical" | "spot_exempt" | "missing";
+
 export interface WebAstroCardRiskMetrics {
-  is_estimate: true;
+  is_estimate: boolean;
+  data_source?: "live" | "theoretical";
   mmr_assumption_pct: number;
   liq_px_a: number | null;
   liq_px_b: number | null;
   liq_dist_pct_a: number | null;
   liq_dist_pct_b: number | null;
+  liq_source_a?: LiqLegSource;
+  liq_source_b?: LiqLegSource;
+  margin_mode_a?: string | null;
+  margin_mode_b?: string | null;
+  live_mmr_pct_a?: number | null;
+  live_mmr_pct_b?: number | null;
+  account_mmr_pct_a?: number | null;
+  account_mmr_pct_b?: number | null;
+  account_label_a?: string | null;
+  account_label_b?: string | null;
+  account_stale_a?: boolean;
+  account_stale_b?: boolean;
+  gc_stress_up_pct?: number | null;
+  gc_stress_up_label?: string | null;
+  gc_stress_down_pct?: number | null;
+  gc_stress_account_spread_pct?: number | null;
+  gc_stress_card_spread_pct?: number | null;
+  theoretical_price_inflation_warn?: boolean;
+  theoretical_guide_note?: string | null;
   est_margin_usage_pct_a: number | null;
   est_margin_usage_pct_b: number | null;
   worst_liq_dist_pct: number | null;

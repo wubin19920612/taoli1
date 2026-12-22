@@ -23,6 +23,7 @@ from app.models.account_position import AccountPositionAccountState
 from app.models.market import MarketType
 from app.services.account_position_providers import (
     CcxtAccountPositionProvider,
+    GateCrossExAccountPositionProvider,
     HyperliquidAccountPositionProvider,
 )
 from app.services.account_positions import (
@@ -59,6 +60,13 @@ SUPPORTED_EXCHANGES = [
         supports_spot=True,
         supports_futures=True,
         note="只读 API；支持现货余额和永续持仓",
+    ),
+    SupportedAccountExchange(
+        exchange=AccountConnectionExchange.GATE_CROSSEX,
+        label="Gate CrossEx (GC)",
+        supports_spot=False,
+        supports_futures=True,
+        note="仅开 CrossEx 只读 API 权限（严禁交易/提现）；支持整户实时 MMR、GC 双情景强平与跨所仓位读取",
     ),
     SupportedAccountExchange(
         exchange=AccountConnectionExchange.BITGET,
@@ -310,6 +318,15 @@ class AccountConnectionService:
                     dex=connection.dex or "main",
                 )
             ]
+        if connection.exchange == AccountConnectionExchange.GATE_CROSSEX:
+            return [
+                GateCrossExAccountPositionProvider(
+                    account_id=account_id,
+                    account_label=connection.account_label,
+                    api_key=credentials.api_key,
+                    api_secret=credentials.api_secret,
+                )
+            ]
         providers: list[AccountPositionProvider] = []
         credential_dict = credentials.model_dump()
         if connection.include_spot:
@@ -405,6 +422,30 @@ class AccountConnectionService:
         candidates = await self.list_readonly_credentials(exchange)
         return candidates[0] if candidates else None
 
+    async def list_enabled_connections_with_credentials(
+        self,
+    ) -> list[tuple[StoredAccountConnection, AccountConnectionSecretPayload]]:
+        """返回全部已启用且凭据可解密的账户连接，供爆仓风控监控只读采样（严禁暴露给日志或响应）。"""
+        if not self.storage_ready:
+            return []
+        connections = [item for item in await self.repository.list() if item.enabled]
+        out: list[tuple[StoredAccountConnection, AccountConnectionSecretPayload]] = []
+        for item in connections:
+            try:
+                creds = self.cipher.decrypt(item.encrypted_credentials)
+            except AccountConnectionConfigurationError:
+                continue
+            if item.exchange == AccountConnectionExchange.HYPERLIQUID:
+                if not creds.public_address:
+                    continue
+            else:
+                if not creds.api_key or not creds.api_secret:
+                    continue
+                if item.exchange in PASSPHRASE_EXCHANGES and not creds.passphrase:
+                    continue
+            out.append((item, creds))
+        return out
+
     async def test_saved(self, connection_id: str) -> AccountConnectionTestResult:
         self.ensure_storage_ready()
         connection = await self.repository.get(connection_id)
@@ -461,7 +502,11 @@ class AccountConnectionService:
                         if positions
                         else AccountPositionAccountState.EMPTY
                     )
-                    message = "读取成功" if positions else "已核验，当前无持仓"
+                    custom_summary = getattr(provider, "last_test_summary", None)
+                    if isinstance(custom_summary, str) and custom_summary.strip():
+                        message = custom_summary.strip()
+                    else:
+                        message = "读取成功" if positions else "已核验，当前无持仓"
                     scopes.append(
                         AccountConnectionTestScope(
                             market_type=provider.market_type,

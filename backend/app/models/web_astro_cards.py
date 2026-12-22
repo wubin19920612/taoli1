@@ -11,6 +11,7 @@ CardRiskLevel = Literal["L0", "L1", "L2", "L3"]
 CardState = Literal["running", "open_disabled", "close_disabled", "paused"]
 PremiumSource = Literal["native", "mark_index_calc", "spot_zero", "missing"]
 LiqLevel = Literal["safe", "warn", "danger", "breached", "unknown"]
+LiqLegSource = Literal["live", "live_cross_shared", "theoretical", "spot_exempt", "missing"]
 AdlLevel = Literal["LOW", "MEDIUM", "HIGH", "BLOCKED", "UNKNOWN"]
 RationalityBasis = Literal["open_entry", "holding_close"]
 FundingRegime = Literal["TAILWIND", "TURNING_TAILWIND", "TURNING_HEADWIND", "HEADWIND", "NEUTRAL"]
@@ -43,14 +44,34 @@ ConditionInput = float | Literal["Infinity", "-Infinity"]
 
 
 class WebAstroCardRiskMetrics(BaseModel):
-    """强平缓冲（逐仓理论估算）与市场级 ADL 启发式代理，显式标注诚实边界。"""
+    """强平缓冲（优先实盘真相源，未配 Key 回退逐仓理论估算）与市场级 ADL 启发式代理。"""
 
-    is_estimate: Literal[True] = True
+    is_estimate: bool = True
+    data_source: Literal["live", "theoretical"] = "theoretical"
     mmr_assumption_pct: float = 1.0
     liq_px_a: float | None = None
     liq_px_b: float | None = None
     liq_dist_pct_a: float | None = None
     liq_dist_pct_b: float | None = None
+    liq_source_a: LiqLegSource = "missing"
+    liq_source_b: LiqLegSource = "missing"
+    margin_mode_a: str | None = None
+    margin_mode_b: str | None = None
+    live_mmr_pct_a: float | None = None
+    live_mmr_pct_b: float | None = None
+    account_mmr_pct_a: float | None = None
+    account_mmr_pct_b: float | None = None
+    account_label_a: str | None = None
+    account_label_b: str | None = None
+    account_stale_a: bool = False
+    account_stale_b: bool = False
+    gc_stress_up_pct: float | None = None
+    gc_stress_up_label: str | None = None
+    gc_stress_down_pct: float | None = None
+    gc_stress_account_spread_pct: float | None = None
+    gc_stress_card_spread_pct: float | None = None
+    theoretical_price_inflation_warn: bool = False
+    theoretical_guide_note: str | None = None
     est_margin_usage_pct_a: float | None = None
     est_margin_usage_pct_b: float | None = None
     worst_liq_dist_pct: float | None = None

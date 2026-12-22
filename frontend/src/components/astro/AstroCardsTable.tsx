@@ -616,27 +616,62 @@ export function AstroCardsTable({
       },
     },
     {
-      title: "强平(估) / ADL 代理",
+      title: "强平 / ADL 代理",
       key: "risk",
-      width: compact ? 155 : 175,
+      width: compact ? 165 : 188,
       render: (_, card) => {
         const liqColor = liqLevelColor(card.risk.liq_level);
         const adlMeta = adlLevelMeta(card.risk.adl_proxy_level);
+        const isLive = card.risk.data_source === "live";
+        const isCrossShared =
+          card.risk.liq_source_a === "live_cross_shared" ||
+          card.risk.liq_source_b === "live_cross_shared";
+        const sharedMmr = card.risk.account_mmr_pct_b ?? card.risk.account_mmr_pct_a ?? null;
+        const anyStale = Boolean(card.risk.account_stale_a || card.risk.account_stale_b);
         return (
           <Space direction="vertical" size={2}>
-            <Tooltip title={card.risk.liq_note}>
-              <div>
+            <Tooltip title={`${card.risk.liq_note}${card.risk.theoretical_guide_note ? ` ｜ ${card.risk.theoretical_guide_note}` : ""}`}>
+              <Space size={4} wrap>
+                {isLive ? (
+                  <Tag color={liqColor ?? "blue"} style={{ margin: 0, fontSize: 10 }}>
+                    实盘
+                  </Tag>
+                ) : card.holding ? (
+                  <Tag color={card.risk.theoretical_price_inflation_warn ? "orange" : "default"} style={{ margin: 0, fontSize: 10 }}>
+                    {card.risk.theoretical_price_inflation_warn ? "理论估⚠" : "理论估"}
+                  </Tag>
+                ) : null}
                 {card.risk.worst_liq_dist_pct === null ? (
-                  <Typography.Text type="secondary" italic style={{ fontSize: 12 }}>
-                    — (理论估)
-                  </Typography.Text>
+                  isCrossShared ? (
+                    <Typography.Text
+                      style={{
+                        fontSize: 12,
+                        fontWeight: 600,
+                        color:
+                          liqColor === "red"
+                            ? token.colorError
+                            : liqColor === "orange"
+                              ? token.colorWarning
+                              : undefined,
+                      }}
+                    >
+                      {anyStale
+                        ? "全仓(陈旧)"
+                        : `全仓共享${sharedMmr !== null ? ` · MMR ${sharedMmr.toFixed(0)}%` : ""}`}
+                    </Typography.Text>
+                  ) : (
+                    <Typography.Text type="secondary" italic style={{ fontSize: 12 }}>
+                      — {isLive ? "" : "(理论估)"}
+                    </Typography.Text>
+                  )
                 ) : card.risk.worst_liq_dist_pct <= 0 ? (
                   <Tag color="red" style={{ margin: 0 }}>
-                    理论已穿透，请核对交易所
+                    {isLive ? "已临强平" : "理论已穿透，请核对交易所"}
                   </Tag>
                 ) : (
                   <Typography.Text
-                    italic
+                    italic={!isLive}
+                    strong={isLive}
                     type={liqColor ? undefined : "secondary"}
                     style={{
                       fontSize: 12,
@@ -648,10 +683,11 @@ export function AstroCardsTable({
                             : undefined,
                     }}
                   >
-                    ≈ {card.risk.worst_liq_dist_pct.toFixed(1)}% (理论估)
+                    {isLive ? "" : "≈ "}
+                    {card.risk.worst_liq_dist_pct.toFixed(1)}%
                   </Typography.Text>
                 )}
-              </div>
+              </Space>
             </Tooltip>
             <Tooltip
               title={`${card.risk.adl_proxy_note}${card.risk.adl_proxy_drivers.length ? ` 驱动：${card.risk.adl_proxy_drivers.join("、")}` : ""}`}

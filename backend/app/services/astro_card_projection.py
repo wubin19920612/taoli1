@@ -22,11 +22,16 @@ from app.models.market import MarketSnapshot, MarketType
 from app.models.settings import FeeSettings
 from app.models.web_astro_cards import (
     AdlLevel,
+    LiqLegSource,
     LiqLevel,
     PremiumSource,
     WebAstroCard,
     WebAstroCardRiskMetrics,
     WebAstroSpreadRationality,
+)
+from app.services.liq_stress_model import (
+    compute_card_isolated_spread_limit,
+    extract_canonical_base_and_multiplier,
 )
 from app.services.arb_regime_analyzer import (
     RollingPremiumFundingMemory,
@@ -485,6 +490,127 @@ def _mark_price(market: MarketSnapshot | None, fallback_side: str) -> float | No
     return executable_price(market, fallback_side)
 
 
+_LIQ_LEVEL_ORDER: dict[LiqLevel, int] = {
+    "safe": 0,
+    "unknown": 1,
+    "warn": 2,
+    "danger": 3,
+    "breached": 4,
+}
+
+
+def _worse_liq_level(left: LiqLevel, right: LiqLevel) -> LiqLevel:
+    return left if _LIQ_LEVEL_ORDER[left] >= _LIQ_LEVEL_ORDER[right] else right
+
+
+def _level_from_account_mmr_and_stress(
+    mmr_pct: float | None,
+    *,
+    stale: bool,
+    is_gc: bool,
+    stress: Any = None,
+    cfg: Any = None,
+) -> LiqLevel:
+    """全仓无单仓 liq_price 时严禁伪造安全：完全由实盘账户 MMR 与 GC 双情景（对齐动态配置）决定。"""
+    if stale or mmr_pct is None or not isfinite(mmr_pct):
+        return "unknown"
+    mmr_p1 = float(getattr(cfg, "mmr_p1_pct", 45.0))
+    mmr_p0 = float(getattr(cfg, "mmr_p0_pct", 70.0))
+    gc_a_p1 = float(getattr(cfg, "gc_scenario_a_p1_pct", 80.0))
+    gc_a_p0 = float(getattr(cfg, "gc_scenario_a_p0_pct", 35.0))
+    gc_b_p1 = float(getattr(cfg, "gc_spread_p1_pct", 15.0))
+    gc_b_p0 = float(getattr(cfg, "gc_spread_p0_pct", 8.0))
+    lvl: LiqLevel = "safe"
+    if mmr_pct >= 100.0:
+        lvl = "breached"
+    elif mmr_pct >= mmr_p0:
+        lvl = "danger"
+    elif mmr_pct >= mmr_p1:
+        lvl = "warn"
+    if is_gc and stress is not None and getattr(stress, "exposure_direction", "empty") != "empty":
+        if stress.exposure_direction == "breached":
+            lvl = _worse_liq_level(lvl, "breached")
+        else:
+            up = getattr(stress, "scenario_a_up_pct", None)
+            down = getattr(stress, "scenario_a_down_pct", None)
+            sp = getattr(stress, "scenario_b_account_spread_pct", None)
+            if up is not None:
+                if up < gc_a_p0:
+                    lvl = _worse_liq_level(lvl, "danger")
+                elif up < gc_a_p1:
+                    lvl = _worse_liq_level(lvl, "warn")
+            if down is not None:
+                d_abs = abs(down)
+                if d_abs < gc_a_p0:
+                    lvl = _worse_liq_level(lvl, "danger")
+                elif d_abs < gc_a_p1:
+                    lvl = _worse_liq_level(lvl, "warn")
+            if sp is not None:
+                if sp < gc_b_p0:
+                    lvl = _worse_liq_level(lvl, "danger")
+                elif sp < gc_b_p1:
+                    lvl = _worse_liq_level(lvl, "warn")
+    return lvl
+
+
+def _level_from_live_dist(dist: float | None, *, stale: bool, cfg: Any = None) -> LiqLevel:
+    if stale or dist is None or not isfinite(dist):
+        return "unknown"
+    p0 = float(getattr(cfg, "liq_dist_p0_pct", 8.0))
+    p1 = float(getattr(cfg, "liq_dist_p1_pct", 15.0))
+    if dist <= 0.0:
+        return "breached"
+    if dist <= p0:
+        return "danger"
+    if dist <= p1:
+        return "warn"
+    return "safe"
+
+
+def _market_maintenance_rate_pct(market: MarketSnapshot | None, fallback_pct: float) -> float:
+    """零成本复用 SnapshotStore 上已有的 maintenance_rate，缺失回退 est_mmr_pct。"""
+    if market is not None:
+        raw = getattr(market, "maintenance_rate", None)
+        if isinstance(raw, (int, float)) and isfinite(raw) and 0.0 < float(raw) < 1.0:
+            return round(float(raw) * 100.0, 4)
+    return fallback_pct
+
+
+def _match_live_leg(
+    liq_risk_monitor: Any,
+    *,
+    raw_ex: str,
+    leg: Any,
+    market: MarketSnapshot | None,
+    dex: str | None,
+    side: str,
+) -> Any:
+    if liq_risk_monitor is None or leg is None:
+        return None
+    match_fn = getattr(liq_risk_monitor, "match_leg_position", None)
+    if not callable(match_fn):
+        return None
+    raw_ex_low = (raw_ex or "").strip().lower()
+    if raw_ex_low.startswith("gc-"):
+        ex = "gate_crossex"
+        sub_ex = leg.exchange
+    else:
+        ex = leg.exchange
+        sub_ex = leg.exchange
+    raw_sym = (market.raw_symbol if market is not None and market.raw_symbol else leg.symbol) or ""
+    base, mult = extract_canonical_base_and_multiplier(raw_sym)
+    if not base:
+        return None
+    return match_fn(
+        exchange=ex,
+        sub_exchange=sub_ex,
+        canonical_base=base,
+        multiplier=mult,
+        side=side,
+        dex=dex if sub_ex == "hyperliquid" else None,
+    )
+
+
 def _build_risk_metrics(
     *,
     holding: bool,
@@ -503,39 +629,186 @@ def _build_risk_metrics(
     close_now: float | None,
     funding_diff: float | None,
     est_mmr_pct: float,
+    buy_ex: str = "",
+    sell_ex: str = "",
+    leg_a: Any = None,
+    leg_b: Any = None,
+    dex_a: str | None = None,
+    dex_b: str | None = None,
+    leg_a_mark_notional: float | None = None,
+    leg_b_mark_notional: float | None = None,
+    liq_risk_monitor: Any = None,
 ) -> WebAstroCardRiskMetrics:
-    mmr = est_mmr_pct / 100.0
     liq_px_a = liq_px_b = None
     liq_dist_a = liq_dist_b = None
     usage_a = usage_b = None
+    liq_source_a: LiqLegSource = "spot_exempt" if not leg_a_is_future else "missing"
+    liq_source_b: LiqLegSource = "spot_exempt" if not leg_b_is_future else "missing"
+    margin_mode_a: str | None = None
+    margin_mode_b: str | None = None
+    live_mmr_a: float | None = None
+    live_mmr_b: float | None = None
+    acct_mmr_a: float | None = None
+    acct_mmr_b: float | None = None
+    acct_label_a: str | None = None
+    acct_label_b: str | None = None
+    acct_stale_a = False
+    acct_stale_b = False
+    gc_stress_obj: Any = None
+    gc_card_notional = 0.0
+    gc_card_short_mmr: float | None = None
+    inflation_warn = False
+    any_live_hit = False
+    any_theoretical_hit = False
+    leg_levels: list[LiqLevel] = []
 
-    if holding and leverage is not None and leverage >= 1:
-        denom = max(1.0 / float(leverage) - mmr, 1e-6)
-        # 腿 A：做多（买入腿）
-        if leg_a_is_future and qty_a > 0 and avg_a is not None and mark_a is not None:
-            liq_px_a = max(0.0, avg_a * (1.0 - 1.0 / float(leverage) + mmr))
-            liq_dist_a = round((mark_a - liq_px_a) / mark_a * 100.0, 2)
-            adverse_a = max(0.0, (avg_a - mark_a) / avg_a)
-            usage_a = round(min(999.0, max(0.0, adverse_a / denom * 100.0)), 1)
-        # 腿 B：做空（卖出腿）
-        if leg_b_is_future and qty_b > 0 and avg_b is not None and mark_b is not None:
-            liq_px_b = avg_b * (1.0 + 1.0 / float(leverage) - mmr)
-            liq_dist_b = round((liq_px_b - mark_b) / mark_b * 100.0, 2)
-            adverse_b = max(0.0, (mark_b - avg_b) / avg_b)
-            usage_b = round(min(999.0, max(0.0, adverse_b / denom * 100.0)), 1)
+    if holding:
+        # 逐腿检查：现货腿豁免；永续持仓腿优先 6 元组实盘叠加，未命中则诚实回退理论估
+        leg_specs = (
+            ("a", "long", leg_a_is_future, qty_a, avg_a, mark_a, market_a, buy_ex, leg_a, dex_a, leg_a_mark_notional),
+            ("b", "short", leg_b_is_future, qty_b, avg_b, mark_b, market_b, sell_ex, leg_b, dex_b, leg_b_mark_notional),
+        )
+        for tag, side, is_fut, qty, avg_px, mark_px, mkt, raw_ex, leg_obj, dex_val, mark_ntl in leg_specs:
+            if not is_fut or qty <= 0.0:
+                continue
+            matched = _match_live_leg(
+                liq_risk_monitor,
+                raw_ex=raw_ex,
+                leg=leg_obj,
+                market=mkt,
+                dex=dex_val,
+                side=side,
+            )
+            if matched is not None:
+                any_live_hit = True
+                pos = matched.position
+                acct = matched.account
+                is_gc_leg = acct.exchange == "gate_crossex"
+                if is_gc_leg and matched.stress is not None:
+                    gc_stress_obj = matched.stress
+                    gc_card_notional += (pos.notional_usd or mark_ntl or 0.0) if side == "short" else 0.0
+                    if side == "short" and pos.position_mmr_pct is not None and pos.position_mmr_pct > 0.0:
+                        gc_card_short_mmr = pos.position_mmr_pct / 100.0
+                monitor_cfg = getattr(liq_risk_monitor, "config", None)
+                if pos.liq_price is not None and pos.liq_dist_pct is not None:
+                    src: LiqLegSource = "live"
+                    l_px = pos.liq_price
+                    l_dist = pos.liq_dist_pct
+                    leg_lvl = _level_from_live_dist(l_dist, stale=matched.stale, cfg=monitor_cfg)
+                    if pos.margin_mode == "cross":
+                        acct_lvl = _level_from_account_mmr_and_stress(
+                            acct.mmr_usage_pct,
+                            stale=matched.stale,
+                            is_gc=is_gc_leg,
+                            stress=matched.stress,
+                            cfg=monitor_cfg,
+                        )
+                        leg_lvl = _worse_liq_level(leg_lvl, acct_lvl)
+                else:
+                    # 全仓无单仓 liq_price：严禁标安全，统一标 live_cross_shared 并绑定所属账户 MMR
+                    src = "live_cross_shared"
+                    l_px = None
+                    l_dist = None
+                    leg_lvl = _level_from_account_mmr_and_stress(
+                        acct.mmr_usage_pct,
+                        stale=matched.stale,
+                        is_gc=is_gc_leg,
+                        stress=matched.stress,
+                        cfg=monitor_cfg,
+                    )
+                leg_levels.append(leg_lvl)
+                # 纯逐仓账户整户全仓 MMR 为 0 时，优先回显单仓实盘 MMR 防误导显示 0.0%
+                display_mmr = (
+                    pos.position_mmr_pct
+                    if (
+                        pos.margin_mode == "isolated"
+                        and (acct.mmr_usage_pct is None or acct.mmr_usage_pct <= 0.0)
+                        and pos.position_mmr_pct is not None
+                    )
+                    else acct.mmr_usage_pct
+                )
+                if tag == "a":
+                    liq_px_a, liq_dist_a, liq_source_a = l_px, l_dist, src
+                    margin_mode_a, live_mmr_a = pos.margin_mode, pos.position_mmr_pct
+                    acct_mmr_a, acct_label_a, acct_stale_a = acct.mmr_usage_pct, acct.account_label, matched.stale
+                    usage_a = display_mmr
+                else:
+                    liq_px_b, liq_dist_b, liq_source_b = l_px, l_dist, src
+                    margin_mode_b, live_mmr_b = pos.margin_mode, pos.position_mmr_pct
+                    acct_mmr_b, acct_label_b, acct_stale_b = acct.mmr_usage_pct, acct.account_label, matched.stale
+                    usage_b = display_mmr
+                continue
+
+            # 未命中实盘：诚实回退理论估（优先零成本复用 SnapshotStore 已有 maintenance_rate）
+            if leverage is not None and leverage >= 1 and avg_px is not None and mark_px is not None:
+                any_theoretical_hit = True
+                mmr_pct = _market_maintenance_rate_pct(mkt, est_mmr_pct)
+                mmr = mmr_pct / 100.0
+                denom = max(1.0 / float(leverage) - mmr, 1e-6)
+                if side == "long":
+                    l_px = max(0.0, avg_px * (1.0 - 1.0 / float(leverage) + mmr))
+                    l_dist = round((mark_px - l_px) / mark_px * 100.0, 2)
+                    adverse = max(0.0, (avg_px - mark_px) / avg_px)
+                    if avg_px / mark_px >= 1.35:
+                        inflation_warn = True
+                else:
+                    l_px = avg_px * (1.0 + 1.0 / float(leverage) - mmr)
+                    l_dist = round((l_px - mark_px) / mark_px * 100.0, 2)
+                    adverse = max(0.0, (mark_px - avg_px) / avg_px)
+                    if mark_px / avg_px >= 1.35:
+                        inflation_warn = True
+                u_pct = round(min(999.0, max(0.0, adverse / denom * 100.0)), 1)
+                monitor_cfg = getattr(liq_risk_monitor, "config", None) if liq_risk_monitor is not None else None
+                theo_p0 = float(getattr(monitor_cfg, "liq_dist_p0_pct", 5.0)) if monitor_cfg is not None else 5.0
+                theo_p1 = float(getattr(monitor_cfg, "liq_dist_p1_pct", 15.0)) if monitor_cfg is not None else 15.0
+                if l_dist <= 0.0:
+                    leg_lvl = "breached"
+                elif l_dist < theo_p0:
+                    leg_lvl = "danger"
+                elif l_dist < theo_p1:
+                    leg_lvl = "warn"
+                else:
+                    leg_lvl = "safe"
+                leg_levels.append(leg_lvl)
+                if tag == "a":
+                    liq_px_a, liq_dist_a, usage_a, liq_source_a = l_px, l_dist, u_pct, "theoretical"
+                else:
+                    liq_px_b, liq_dist_b, usage_b, liq_source_b = l_px, l_dist, u_pct, "theoretical"
+
+        # 若为 GC 路由但未按仓位命中（例如已配 GC Key 但单腿在仓位索引暂未匹配），也透出整户 GC 双情景参考
+        if gc_stress_obj is None and liq_risk_monitor is not None:
+            if buy_ex.strip().lower().startswith("gc-") or sell_ex.strip().lower().startswith("gc-"):
+                get_gc_fn = getattr(liq_risk_monitor, "get_gc_account_for_card", None)
+                if callable(get_gc_fn):
+                    gc_info = get_gc_fn()
+                    if gc_info is not None:
+                        _, gc_stress_obj, _ = gc_info
 
     dists = [d for d in (liq_dist_a, liq_dist_b) if d is not None]
     worst_liq = min(dists) if dists else None
     liq_level: LiqLevel = "unknown"
-    if worst_liq is not None:
-        if worst_liq <= 0:
-            liq_level = "breached"
-        elif worst_liq < 5.0:
-            liq_level = "danger"
-        elif worst_liq < 15.0:
-            liq_level = "warn"
-        else:
-            liq_level = "safe"
+    if leg_levels:
+        liq_level = leg_levels[0]
+        for lvl in leg_levels[1:]:
+            liq_level = _worse_liq_level(liq_level, lvl)
+
+    gc_up_pct: float | None = None
+    gc_up_label: str | None = None
+    gc_down_pct: float | None = None
+    gc_acct_spread_pct: float | None = None
+    gc_card_spread_pct: float | None = None
+    if gc_stress_obj is not None and getattr(gc_stress_obj, "exposure_direction", "empty") != "empty":
+        gc_up_pct = gc_stress_obj.scenario_a_up_pct
+        gc_up_label = gc_stress_obj.scenario_a_up_label
+        gc_down_pct = gc_stress_obj.scenario_a_down_pct
+        gc_acct_spread_pct = gc_stress_obj.scenario_b_account_spread_pct
+        card_ntl_ref = gc_card_notional or max(leg_a_mark_notional or 0.0, leg_b_mark_notional or 0.0)
+        if card_ntl_ref > 0.0:
+            gc_card_spread_pct = compute_card_isolated_spread_limit(
+                gc_stress_obj,
+                card_ntl_ref,
+                card_short_mmr=gc_card_short_mmr,
+            )
 
     # ADL 市场级代理：调用 funding_arbitrage._adl_risk_score/_adl_level，显式代入卡面杠杆
     adl_score: float | None = None
@@ -581,17 +854,49 @@ def _build_risk_metrics(
                 if dev >= 0.5:
                     adl_drivers.append(f"{label}标指偏离 {dev:.2f}%")
 
-    liq_note = (
-        f"按单腿逐仓理论估算（假设 MMR≈{est_mmr_pct:.2f}%，不含资金费累计与阶梯 MMR）；"
-        "全仓或 gc-* 跨所账户受同账户其他仓位盈亏共享影响，真实强平价可能更高或更低，请以交易所实盘为准。"
+    data_source: Any = "live" if any_live_hit else "theoretical"
+    is_estimate = not any_live_hit
+    if any_live_hit:
+        liq_note = (
+            "已接入交易所实盘强平价与整户 MMR；全仓共享腿受同账户全部仓位联动影响，GC 双情景为线性下界（未含阶梯跳档）。"
+        )
+    else:
+        liq_note = (
+            f"按单腿逐仓理论估算（假设 MMR≈{est_mmr_pct:.2f}%，不含资金费累计与阶梯 MMR）；"
+            "全仓或 gc-* 跨所账户受同账户其他仓位盈亏共享影响，真实强平价可能更高或更低，请以交易所实盘为准。"
+        )
+    guide_note = (
+        "未配置只读 API Key，当前仅作理论估算；建议前往「账户连接」配置只读 Key 获取实盘强平价与整户 MMR。"
+        if (holding and any_theoretical_hit)
+        else None
     )
     return WebAstroCardRiskMetrics(
-        is_estimate=True,
+        is_estimate=is_estimate,
+        data_source=data_source,
         mmr_assumption_pct=est_mmr_pct,
         liq_px_a=round(liq_px_a, 8) if liq_px_a is not None else None,
         liq_px_b=round(liq_px_b, 8) if liq_px_b is not None else None,
         liq_dist_pct_a=liq_dist_a,
         liq_dist_pct_b=liq_dist_b,
+        liq_source_a=liq_source_a,
+        liq_source_b=liq_source_b,
+        margin_mode_a=margin_mode_a,
+        margin_mode_b=margin_mode_b,
+        live_mmr_pct_a=live_mmr_a,
+        live_mmr_pct_b=live_mmr_b,
+        account_mmr_pct_a=acct_mmr_a,
+        account_mmr_pct_b=acct_mmr_b,
+        account_label_a=acct_label_a,
+        account_label_b=acct_label_b,
+        account_stale_a=acct_stale_a,
+        account_stale_b=acct_stale_b,
+        gc_stress_up_pct=gc_up_pct,
+        gc_stress_up_label=gc_up_label,
+        gc_stress_down_pct=gc_down_pct,
+        gc_stress_account_spread_pct=gc_acct_spread_pct,
+        gc_stress_card_spread_pct=gc_card_spread_pct,
+        theoretical_price_inflation_warn=inflation_warn,
+        theoretical_guide_note=guide_note,
         est_margin_usage_pct_a=usage_a,
         est_margin_usage_pct_b=usage_b,
         worst_liq_dist_pct=worst_liq,
@@ -617,6 +922,7 @@ def project_web_astro_card(
     premium_funding_memory: RollingPremiumFundingMemory | None = None,
     trading_schedule: BinanceTradingScheduleSnapshot | None = None,
     fee_settings: FeeSettings | None = None,
+    liq_risk_monitor: Any = None,
 ) -> WebAstroCard:
     """将单张 Astro pair 与当前内存快照投影为完整 WebAstroCard。"""
     current_now = _ensure_utc(now) if now is not None else datetime.now(UTC)
@@ -865,6 +1171,8 @@ def project_web_astro_card(
     snapshot_age_s = max(ages) if ages and None not in ages else None
     stale = bool(error) or (snapshot_age_s is not None and snapshot_age_s > stale_after)
 
+    dex_a_val = _card_leg_dex(legs[0], a, fb_a) if legs else None
+    dex_b_val = _card_leg_dex(legs[1], b, fb_b) if len(legs) >= 2 else None
     risk = _build_risk_metrics(
         holding=holding,
         leverage=amounts.get("leverage"),
@@ -882,6 +1190,15 @@ def project_web_astro_card(
         close_now=close_now,
         funding_diff=funding_diff,
         est_mmr_pct=est_mmr_pct,
+        buy_ex=buy_ex,
+        sell_ex=sell_ex,
+        leg_a=legs[0] if legs else None,
+        leg_b=legs[1] if len(legs) >= 2 else None,
+        dex_a=dex_a_val,
+        dex_b=dex_b_val,
+        leg_a_mark_notional=leg_a_mark_notional,
+        leg_b_mark_notional=leg_b_mark_notional,
+        liq_risk_monitor=liq_risk_monitor,
     )
 
     realized = (

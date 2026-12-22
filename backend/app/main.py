@@ -39,6 +39,7 @@ from app.api import (
     routes_hyperliquid_trade_status,
     routes_index_components,
     routes_instruments,
+    routes_liq_risk,
     routes_opportunities,
     routes_options_monitor,
     routes_options_put,
@@ -119,6 +120,10 @@ from app.services.announcements import (
     run_announcement_loop,
 )
 from app.services.arb_sentinel import ArbSentinelService, SENTINEL_TASK_NAME
+from app.services.position_liq_monitor import (
+    LiquidationRiskMonitorService,
+    POSITION_LIQ_MONITOR_TASK_NAME,
+)
 from app.services.astro_alerts import AstroAlertService
 from app.services.astro_client import AstroClientError, AstroSdkClient, AstroSdkConfig
 from app.services.astro_drafts import AstroDraftStore
@@ -2097,12 +2102,27 @@ def create_app(
             trade_availability_service=getattr(app.state, "trade_availability_service", None),
             feishu_notifier=getattr(app.state, "feishu_notifier", None),
         )
+        hl_adapter = next((a for a in exchange_adapters if a.name == "hyperliquid"), None)
+        app.state.position_liq_monitor = LiquidationRiskMonitorService(
+            account_connection_service=app.state.account_connection_service,
+            settings_repo=app.state.settings_repo,
+            snapshot_store=store,
+            astro_client=app.state.astro_client,
+            feishu_notifier=getattr(app.state, "feishu_notifier", None),
+            hyperliquid_adapter=hl_adapter,
+        )
         if start_background_workers:
             _start_background_task(
                 supervisor,
                 lambda: app.state.arb_sentinel_service.run_loop(stop_event),
                 name=SENTINEL_TASK_NAME,
             )
+            if start_collector:
+                _start_background_task(
+                    supervisor,
+                    lambda: app.state.position_liq_monitor.run_loop(stop_event),
+                    name=POSITION_LIQ_MONITOR_TASK_NAME,
+                )
         if start_background_workers and app_settings.memory_probe_enabled:
             from app.runtime.memory_probe import MemoryProbe
 
@@ -2168,6 +2188,7 @@ def create_app(
                     "exchange_open_gate",
                     "interval_transition_tracker",
                     "account_connection_service",
+                    "position_liq_monitor",
                     "instrument_market_cap_service",
                     "instrument_statistics_service",
                     "options_radar_service",
@@ -2282,6 +2303,7 @@ def create_app(
     )
     app.state.astro_preadd_service = None
     app.state.arb_sentinel_service = None
+    app.state.position_liq_monitor = None
     app.state.astro_card_live_bbo = AstroCardLiveBboService()
     app.state.web_astro_card_service = None
     app.state.service_controller = DockerServiceController(
@@ -2346,6 +2368,7 @@ def create_app(
         routes_health.router,
         routes_account_connections.router,
         routes_account_positions.router,
+        routes_liq_risk.router,
         routes_astro.router,
         routes_web_astro_cards.router,
         routes_arb_mvp.router,

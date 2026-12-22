@@ -62,7 +62,7 @@ def _event_text(text: str, secrets: tuple[str, ...], *, keep_links: bool = False
         r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;}]+)""",
         redact_match, text,
     )
-    text = re.sub(r"(?i)(?<![a-z0-9])(?:0x)?[a-f0-9]{64}(?![a-z0-9])", "[已隐藏]", text)
+    text = re.sub(r"(?i)(?<![a-z0-9])(?:0x)?(?:[a-f0-9]{128}|[a-f0-9]{64})(?![a-z0-9])", "[已隐藏]", text)
     for secret in secrets:
         if secret:
             text = text.replace(secret, "[已隐藏]")

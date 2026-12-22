@@ -393,30 +393,147 @@ export function AstroCardDetailDrawer({
               );
             })()}
           </Descriptions.Item>
-          <Descriptions.Item label="理论强平缓冲（估）" span={2}>
-            <Space direction="vertical" size={2}>
-              <Space wrap>
-                <Typography.Text type="secondary" italic>
-                  最紧腿：{card.risk.worst_liq_dist_pct !== null ? `≈ ${card.risk.worst_liq_dist_pct.toFixed(1)}%（理论估）` : "—（空仓或现货）"}
-                </Typography.Text>
-                {liqLevelColor(card.risk.liq_level) ? (
-                  <Tag color={liqLevelColor(card.risk.liq_level)}>{card.risk.liq_level}</Tag>
-                ) : null}
-                {card.risk.liq_dist_pct_a !== null ? (
-                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                    A腿估强平距 {card.risk.liq_dist_pct_a.toFixed(1)}% (占用 {card.risk.est_margin_usage_pct_a?.toFixed(0)}%)
+          <Descriptions.Item
+            label={card.risk.data_source === "live" ? "实盘强平与保证金风控" : "理论强平缓冲（估）"}
+            span={2}
+          >
+            {(() => {
+              const isLive = card.risk.data_source === "live";
+              const renderLegRisk = (
+                label: string,
+                src: string | undefined,
+                liqPx: number | null,
+                dist: number | null,
+                liveMmr: number | null | undefined,
+                acctMmr: number | null | undefined,
+                acctLabel: string | null | undefined,
+                usage: number | null,
+                stale: boolean | undefined
+              ) => {
+                if (src === "spot_exempt") {
+                  return (
+                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                      {label}：现货腿豁免强平
+                    </Typography.Text>
+                  );
+                }
+                if (src === "live_cross_shared") {
+                  return (
+                    <Space size={6} wrap style={{ fontSize: 12 }}>
+                      <Tag color="blue" style={{ margin: 0 }}>实盘 · 全仓共享</Tag>
+                      <span>
+                        {label}（{acctLabel || "已连账户"}）整户 MMR{" "}
+                        <strong>{acctMmr !== null && acctMmr !== undefined ? `${acctMmr.toFixed(1)}%` : "--"}</strong>
+                      </span>
+                      {liveMmr !== null && liveMmr !== undefined ? (
+                        <Tag color={liveMmr >= 20 ? "orange" : "default"} style={{ margin: 0 }}>
+                          单币MMR {liveMmr.toFixed(1)}%
+                        </Tag>
+                      ) : null}
+                      {stale ? <Tag color="warning" style={{ margin: 0 }}>数据陈旧</Tag> : null}
+                    </Space>
+                  );
+                }
+                if (src === "live" && dist !== null) {
+                  return (
+                    <Space size={6} wrap style={{ fontSize: 12 }}>
+                      <Tag color="blue" style={{ margin: 0 }}>实盘</Tag>
+                      <span>
+                        {label}（{acctLabel || "已连账户"}）强平价 <strong>{formatCompactNum(liqPx, 5)}</strong> · 距强平{" "}
+                        <strong>{dist.toFixed(1)}%</strong>
+                      </span>
+                      {liveMmr !== null && liveMmr !== undefined ? (
+                        <Tag color={liveMmr >= 20 ? "orange" : "default"} style={{ margin: 0 }}>
+                          单币MMR {liveMmr.toFixed(1)}%
+                        </Tag>
+                      ) : null}
+                      {stale ? <Tag color="warning" style={{ margin: 0 }}>数据陈旧</Tag> : null}
+                    </Space>
+                  );
+                }
+                if (dist !== null) {
+                  return (
+                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                      {label}估强平价 {formatCompactNum(liqPx, 5)} · 距 {dist.toFixed(1)}% (占用 {usage?.toFixed(0) ?? "--"}%)
+                    </Typography.Text>
+                  );
+                }
+                return null;
+              };
+              const hasGcStress =
+                Boolean(card.risk.gc_stress_up_label) ||
+                card.risk.gc_stress_account_spread_pct !== null &&
+                  card.risk.gc_stress_account_spread_pct !== undefined;
+              return (
+                <Space direction="vertical" size={4} data-testid="astro-drawer-liq-risk">
+                  <Space wrap>
+                    <Tag color={isLive ? "blue" : card.risk.theoretical_price_inflation_warn ? "orange" : "default"} style={{ margin: 0 }}>
+                      {isLive ? "实盘真相源" : card.risk.theoretical_price_inflation_warn ? "理论估 · 价格暴涨膨胀提醒" : "理论估"}
+                    </Tag>
+                    <Typography.Text type={isLive ? undefined : "secondary"} italic={!isLive}>
+                      最紧腿：
+                      {card.risk.worst_liq_dist_pct !== null
+                        ? `${isLive ? "" : "≈ "}${card.risk.worst_liq_dist_pct.toFixed(1)}%`
+                        : card.risk.liq_source_a === "live_cross_shared" || card.risk.liq_source_b === "live_cross_shared"
+                          ? "全仓共享（见整户 MMR）"
+                          : "—（空仓或现货）"}
+                    </Typography.Text>
+                    {liqLevelColor(card.risk.liq_level) ? (
+                      <Tag color={liqLevelColor(card.risk.liq_level)}>{card.risk.liq_level}</Tag>
+                    ) : null}
+                  </Space>
+                  {renderLegRisk(
+                    "买腿 A",
+                    card.risk.liq_source_a,
+                    card.risk.liq_px_a,
+                    card.risk.liq_dist_pct_a,
+                    card.risk.live_mmr_pct_a,
+                    card.risk.account_mmr_pct_a,
+                    card.risk.account_label_a,
+                    card.risk.est_margin_usage_pct_a,
+                    card.risk.account_stale_a
+                  )}
+                  {renderLegRisk(
+                    "卖腿 B",
+                    card.risk.liq_source_b,
+                    card.risk.liq_px_b,
+                    card.risk.liq_dist_pct_b,
+                    card.risk.live_mmr_pct_b,
+                    card.risk.account_mmr_pct_b,
+                    card.risk.account_label_b,
+                    card.risk.est_margin_usage_pct_b,
+                    card.risk.account_stale_b
+                  )}
+                  {hasGcStress ? (
+                    <Typography.Text style={{ fontSize: 12 }}>
+                      GC 双情景边界：情景A 同向{" "}
+                      <strong>
+                        {card.risk.gc_stress_down_pct !== null && card.risk.gc_stress_down_pct !== undefined
+                          ? `${card.risk.gc_stress_up_label ?? "净多头(防跳档)"} / 抗跌 ${card.risk.gc_stress_down_pct.toFixed(1)}%`
+                          : card.risk.gc_stress_up_label ?? "--"}
+                      </strong>
+                      {" ｜ "}情景B 整户抗扩{" "}
+                      <strong>
+                        {card.risk.gc_stress_account_spread_pct !== null && card.risk.gc_stress_account_spread_pct !== undefined
+                          ? `${card.risk.gc_stress_account_spread_pct.toFixed(1)}%`
+                          : "--"}
+                      </strong>
+                      {card.risk.gc_stress_card_spread_pct !== null && card.risk.gc_stress_card_spread_pct !== undefined
+                        ? `（单卡独立抗扩 ${card.risk.gc_stress_card_spread_pct.toFixed(1)}%，假设同户其余仓位静止）`
+                        : ""}
+                    </Typography.Text>
+                  ) : null}
+                  {card.risk.theoretical_guide_note ? (
+                    <Typography.Text type="warning" style={{ fontSize: 11.5 }}>
+                      {card.risk.theoretical_guide_note}
+                    </Typography.Text>
+                  ) : null}
+                  <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                    {card.risk.liq_note}
                   </Typography.Text>
-                ) : null}
-                {card.risk.liq_dist_pct_b !== null ? (
-                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                    B腿估强平距 {card.risk.liq_dist_pct_b.toFixed(1)}% (占用 {card.risk.est_margin_usage_pct_b?.toFixed(0)}%)
-                  </Typography.Text>
-                ) : null}
-              </Space>
-              <Typography.Text type="secondary" style={{ fontSize: 11 }}>
-                {card.risk.liq_note}
-              </Typography.Text>
-            </Space>
+                </Space>
+              );
+            })()}
           </Descriptions.Item>
           <Descriptions.Item label="ADL 市场代理" span={2}>
             <Space direction="vertical" size={2}>

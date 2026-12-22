@@ -292,6 +292,11 @@ SERVICE_PATHS = (
     "arb_sentinel_service._states",
     "arb_sentinel_service._watch_cache",
     "arb_sentinel_service._unsupported_comp_until",
+    "position_liq_monitor._account_snapshots",
+    "position_liq_monitor._position_risks",
+    "position_liq_monitor._stress_results",
+    "position_liq_monitor._alert_states",
+    "position_liq_monitor._poll_states",
 )
 
 _QUERY_ATTRIBUTES = (

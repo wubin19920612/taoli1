@@ -522,3 +522,102 @@ class HyperliquidAccountPositionProvider:
             estimated_fields=estimated_fields,
             updated_at=observed_at,
         )
+
+
+class GateCrossExAccountPositionProvider:
+    """Gate CrossEx 专用纯 httpx + HMAC-SHA512 持仓 Provider（绝不落入 CCXT_CLIENTS）。"""
+
+    exchange = "gate_crossex"
+    market_type = MarketType.FUTURE
+    dex = None
+
+    def __init__(
+        self,
+        *,
+        account_id: str,
+        account_label: str,
+        api_key: str,
+        api_secret: str,
+        client: httpx.AsyncClient | None = None,
+    ):
+        self.account_id = account_id
+        self.account_label = account_label
+        self.api_key = api_key
+        self.api_secret = api_secret
+        self.client = client or httpx.AsyncClient(timeout=8.0)
+        self._owns_client = client is None
+        self.last_test_summary: str | None = None
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.api_key and self.api_secret)
+
+    async def close(self) -> None:
+        if self._owns_client:
+            await self.client.aclose()
+
+    async def fetch_positions(self) -> list[AccountPosition]:
+        from app.models.account_connection import AccountConnectionSecretPayload
+        from app.services.position_liq_fetchers import fetch_gate_crossex_risk
+
+        if not self.configured:
+            raise AccountPositionQueryError("Gate CrossEx 凭据尚未配置")
+        self.last_test_summary = None
+        snapshot, risks = await fetch_gate_crossex_risk(
+            self.client,
+            connection_id=self.account_id,
+            account_label=self.account_label,
+            creds=AccountConnectionSecretPayload(
+                api_key=self.api_key,
+                api_secret=self.api_secret,
+            ),
+        )
+        if snapshot.status == "auth_error":
+            raise AccountPositionPermissionError(snapshot.error_message or "Gate CrossEx 凭据无只读权限或已失效")
+        if snapshot.status != "ok":
+            raise AccountPositionQueryError(snapshot.error_message or "Gate CrossEx 账户接口查询失败")
+
+        mmr_str = f"{snapshot.mmr_usage_pct:.1f}%" if snapshot.mmr_usage_pct is not None else "--"
+        if risks:
+            self.last_test_summary = f"读取成功 · 整户 MMR {mmr_str}"
+        else:
+            self.last_test_summary = f"已核验，当前无持仓 · 整户 MMR {mmr_str}"
+
+        observed_at = datetime.now(UTC)
+        positions: list[AccountPosition] = []
+        for pos in risks:
+            symbol = _normalized_symbol(pos.canonical_base or pos.raw_symbol, "USDT")
+            positions.append(
+                AccountPosition(
+                    id=account_position_id(
+                        account_id=self.account_id,
+                        exchange=self.exchange,
+                        market_type=MarketType.FUTURE,
+                        raw_symbol=pos.raw_symbol,
+                        side=pos.side,
+                        dex=pos.dex,
+                    ),
+                    account_id=self.account_id,
+                    account_label=self.account_label,
+                    exchange=self.exchange,
+                    market_type=MarketType.FUTURE,
+                    raw_symbol=pos.raw_symbol,
+                    symbol=symbol,
+                    side=pos.side,
+                    dex=pos.dex,
+                    quantity=pos.qty,
+                    quantity_unit=pos.canonical_base or "合约",
+                    contract_quantity=pos.qty,
+                    contract_multiplier=1.0,
+                    entry_price=pos.entry_price,
+                    mark_price=pos.mark_price,
+                    notional_usdt=pos.notional_usd,
+                    unrealized_pnl_usdt=pos.unrealized_pnl_usd,
+                    roi_pct=None,
+                    leverage=pos.leverage,
+                    price_basis="Gate CrossEx 实时标记价（纯 httpx 只读）",
+                    estimated_fields=[],
+                    updated_at=observed_at,
+                )
+            )
+        return positions

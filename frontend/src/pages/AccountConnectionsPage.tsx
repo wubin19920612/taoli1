@@ -52,6 +52,7 @@ const exchangeLabels: Record<AccountConnectionExchange, string> = {
   okx: "OKX",
   bybit: "Bybit",
   gate: "Gate",
+  gate_crossex: "Gate CrossEx (GC)",
   bitget: "Bitget",
   hyperliquid: "Hyperliquid"
 };
@@ -74,6 +75,9 @@ function dateTime(value: string | null): string {
 function scopes(connection: AccountConnection): string[] {
   if (connection.exchange === "hyperliquid") {
     return [`永续 · ${connection.dex || "main"}`];
+  }
+  if (connection.exchange === "gate_crossex") {
+    return ["CrossEx 跨所保证金"];
   }
   return [
     ...(connection.include_spot ? ["现货"] : []),
@@ -352,6 +356,8 @@ export function AccountConnectionsPage() {
 
   const selectedMetadata = overview?.supported_exchanges.find((item) => item.exchange === exchange);
   const isHyperliquid = exchange === "hyperliquid";
+  const isGateCrossEx = exchange === "gate_crossex";
+  const lockFuturesOnly = isHyperliquid || isGateCrossEx;
   const needsPassphrase = exchange === "okx" || exchange === "bitget";
 
   return (
@@ -452,6 +458,8 @@ export function AccountConnectionsPage() {
                 onChange={(value: AccountConnectionExchange) => {
                   if (value === "hyperliquid") {
                     form.setFieldsValue({ include_spot: false, include_futures: true, dex: "main" });
+                  } else if (value === "gate_crossex") {
+                    form.setFieldsValue({ include_spot: false, include_futures: true, dex: null });
                   } else {
                     form.setFieldsValue({ include_spot: true, include_futures: true, dex: null });
                   }
@@ -469,10 +477,10 @@ export function AccountConnectionsPage() {
 
           <div className="account-connections-scope-row">
             <Form.Item label="现货余额" name="include_spot" valuePropName="checked">
-              <Switch disabled={isHyperliquid} />
+              <Switch disabled={lockFuturesOnly} />
             </Form.Item>
             <Form.Item label="永续持仓" name="include_futures" valuePropName="checked">
-              <Switch disabled={isHyperliquid} />
+              <Switch disabled={lockFuturesOnly} />
             </Form.Item>
             <Form.Item label="启用连接" name="enabled" valuePropName="checked">
               <Switch />

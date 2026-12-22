@@ -592,10 +592,50 @@ export function AstroCardsGrid({
       .filter(Boolean)
       .join(" ");
 
-    const liqTextA = card.risk.liq_dist_pct_a !== null ? `${card.risk.liq_dist_pct_a.toFixed(1)}%` : "--";
-    const liqTextB = card.risk.liq_dist_pct_b !== null ? `${card.risk.liq_dist_pct_b.toFixed(1)}%` : "--";
-    const hasPerLegLiq = card.risk.liq_dist_pct_a !== null || card.risk.liq_dist_pct_b !== null;
+    const isLiveRisk = card.risk.data_source === "live";
+    const formatLegLiqCompact = (
+      dist: number | null,
+      src: string | undefined,
+      acctMmr: number | null | undefined,
+      stale: boolean | undefined,
+      isSpot: boolean
+    ): string => {
+      if (isSpot || src === "spot_exempt") return "现货";
+      if (src === "live_cross_shared") {
+        if (stale) return "全仓旧";
+        return acctMmr !== null && acctMmr !== undefined ? `全仓 ${acctMmr.toFixed(0)}%` : "全仓共享";
+      }
+      if (dist !== null) return `${dist.toFixed(1)}%${stale ? "旧" : ""}`;
+      return "--";
+    };
+    const liqTextA = formatLegLiqCompact(
+      card.risk.liq_dist_pct_a,
+      card.risk.liq_source_a,
+      card.risk.account_mmr_pct_a,
+      card.risk.account_stale_a,
+      isSpotA
+    );
+    const liqTextB = formatLegLiqCompact(
+      card.risk.liq_dist_pct_b,
+      card.risk.liq_source_b,
+      card.risk.account_mmr_pct_b,
+      card.risk.account_stale_b,
+      isSpotB
+    );
+    const hasPerLegLiq =
+      card.risk.liq_dist_pct_a !== null ||
+      card.risk.liq_dist_pct_b !== null ||
+      card.risk.liq_source_a === "live_cross_shared" ||
+      card.risk.liq_source_b === "live_cross_shared";
     const hasWorstLiqFallback = !hasPerLegLiq && card.risk.worst_liq_dist_pct !== null;
+    const liqBadgeColor =
+      card.risk.liq_level === "danger" || card.risk.liq_level === "breached"
+        ? token.colorError
+        : card.risk.liq_level === "warn" || card.risk.theoretical_price_inflation_warn
+          ? token.colorWarning
+          : isLiveRisk
+            ? token.colorPrimary
+            : token.colorTextSecondary;
 
     return (
       <div
@@ -1136,35 +1176,65 @@ export function AstroCardsGrid({
             </div>
           </div>
 
-          {/* 12. 实时MMR（诚实展示逐仓保证金占用估算：null 显 -- 防伪装零占用 + (估) 与 ? 说明边界） */}
+          {/* 12. 实时MMR（实盘命中展示账户/单仓实盘 MMR，未配 Key 诚实展示理论估） */}
           <div className="astro-card-row">
             <div className="astro-card-row-main">
               <span className="astro-row-label">实时MMR:</span>
               <span className="astro-row-value">
-                {card.risk.est_margin_usage_pct_a !== null
-                  ? `${card.risk.est_margin_usage_pct_a.toFixed(2)}%`
-                  : !card.holding && !isSpotA && !card.stale
-                    ? "0.00%"
-                    : "--"}{" "}
+                <span
+                  style={
+                    card.risk.live_mmr_pct_a !== null &&
+                    card.risk.live_mmr_pct_a !== undefined &&
+                    card.risk.live_mmr_pct_a >= 20
+                      ? { color: token.colorWarning, fontWeight: 600 }
+                      : undefined
+                  }
+                >
+                  {card.risk.est_margin_usage_pct_a !== null
+                    ? `${card.risk.est_margin_usage_pct_a.toFixed(1)}%`
+                    : !card.holding && !isSpotA && !card.stale
+                      ? "0.00%"
+                      : "--"}
+                </span>{" "}
                 /{" "}
-                {card.risk.est_margin_usage_pct_b !== null
-                  ? `${card.risk.est_margin_usage_pct_b.toFixed(2)}%`
-                  : !card.holding && !isSpotB && !card.stale
-                    ? "0.00%"
-                    : "--"}
+                <span
+                  style={
+                    card.risk.live_mmr_pct_b !== null &&
+                    card.risk.live_mmr_pct_b !== undefined &&
+                    card.risk.live_mmr_pct_b >= 20
+                      ? { color: token.colorWarning, fontWeight: 600 }
+                      : undefined
+                  }
+                >
+                  {card.risk.est_margin_usage_pct_b !== null
+                    ? `${card.risk.est_margin_usage_pct_b.toFixed(1)}%`
+                    : !card.holding && !isSpotB && !card.stale
+                      ? "0.00%"
+                      : "--"}
+                </span>
               </span>
-              <Typography.Text type="secondary" style={{ fontSize: 11 }}>
-                (估)
+              <Typography.Text
+                style={{
+                  fontSize: 11,
+                  color: isLiveRisk ? token.colorPrimary : token.colorTextSecondary,
+                  fontWeight: isLiveRisk ? 600 : 400,
+                }}
+              >
+                {isLiveRisk ? "实盘" : "(估)"}
               </Typography.Text>
               <Tooltip
-                title={`理论估算占用（基准假设 MMR≈${card.risk.mmr_assumption_pct.toFixed(2)}%，行情缺失或现货腿显示 --，非交易所账户实时全仓 MMR，请以实盘为准）`}
+                title={
+                  isLiveRisk
+                    ? `实盘整户 MMR（A: ${card.risk.account_label_a ?? "—"} ${card.risk.account_mmr_pct_a?.toFixed(1) ?? "--"}% / 单仓 ${card.risk.live_mmr_pct_a?.toFixed(1) ?? "--"}% ｜ B: ${card.risk.account_label_b ?? "—"} ${card.risk.account_mmr_pct_b?.toFixed(1) ?? "--"}% / 单仓 ${card.risk.live_mmr_pct_b?.toFixed(1) ?? "--"}%）`
+                    : `理论估算占用（基准假设 MMR≈${card.risk.mmr_assumption_pct.toFixed(2)}%，行情缺失或现货腿显示 --，非交易所账户实时全仓 MMR，请以实盘为准）`
+                }
               >
                 <QuestionCircleOutlined className="astro-help-icon" />
               </Tooltip>
             </div>
           </div>
 
-          {/* 13. 爆率/ADL：双腿强平缓冲(理论估) + ADL 代理彩点 + ? 说明 */}
+          {/* 13. 爆率/ADL：清晰区分「实盘 / 全仓共享 / 理论估」 + ADL 代理彩点 */}
           <div className="astro-card-row">
             <div className="astro-card-row-main">
               <span className="astro-row-label">爆率/ADL:</span>
@@ -1172,34 +1242,41 @@ export function AstroCardsGrid({
                 {hasWorstLiqFallback ? (
                   <span
                     style={{
-                      color:
-                        card.risk.liq_level === "danger" || card.risk.liq_level === "breached"
-                          ? token.colorError
-                          : card.risk.liq_level === "warn"
-                            ? token.colorWarning
-                            : token.colorText,
+                      color: liqBadgeColor,
                       fontWeight: 600,
                     }}
                   >
-                    {card.risk.worst_liq_dist_pct!.toFixed(1)}% (理论估)
+                    {card.risk.worst_liq_dist_pct!.toFixed(1)}% ({isLiveRisk ? "实盘" : "理论估"})
                   </span>
                 ) : (
                   <>
-                    <span>{liqTextA}</span>
+                    <span style={card.risk.liq_level === "danger" || card.risk.liq_level === "breached" ? { color: token.colorError, fontWeight: 600 } : undefined}>
+                      {liqTextA}
+                    </span>
                     <span className="astro-adl-dot" style={{ background: adlColor }} />
                     <span style={{ margin: "0 4px", color: token.colorTextQuaternary }}>|</span>
-                    <span>{liqTextB}</span>
+                    <span style={card.risk.liq_level === "danger" || card.risk.liq_level === "breached" ? { color: token.colorError, fontWeight: 600 } : undefined}>
+                      {liqTextB}
+                    </span>
                     <span className="astro-adl-dot" style={{ background: adlColor }} />
                     {hasPerLegLiq ? (
-                      <span style={{ marginLeft: 4, fontSize: 11, color: token.colorTextSecondary }}>
-                        (理论估)
+                      <span
+                        data-testid="astro-card-liq-source-badge"
+                        style={{
+                          marginLeft: 4,
+                          fontSize: 10.5,
+                          fontWeight: 600,
+                          color: liqBadgeColor,
+                        }}
+                      >
+                        {isLiveRisk ? "实盘" : card.risk.theoretical_price_inflation_warn ? "理论估⚠" : "理论估"}
                       </span>
                     ) : null}
                   </>
                 )}
               </span>
               <Tooltip
-                title={`${card.risk.liq_note} ｜ ADL代理（市场级）：${adlMeta.label}${card.risk.adl_proxy_score !== null ? ` (${card.risk.adl_proxy_score})` : ""}${card.risk.adl_proxy_drivers.length ? ` · ${card.risk.adl_proxy_drivers.join(" / ")}` : ""}`}
+                title={`${card.risk.liq_note}${card.risk.theoretical_guide_note ? ` ｜ ${card.risk.theoretical_guide_note}` : ""} ｜ ADL代理（市场级）：${adlMeta.label}${card.risk.adl_proxy_score !== null ? ` (${card.risk.adl_proxy_score})` : ""}${card.risk.adl_proxy_drivers.length ? ` · ${card.risk.adl_proxy_drivers.join(" / ")}` : ""}`}
               >
                 <span style={{ display: "inline-flex", alignItems: "center", gap: 3, whiteSpace: "nowrap", flexShrink: 0 }}>
                   {hasWorstLiqFallback ? (

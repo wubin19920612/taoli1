@@ -22,6 +22,11 @@ import {
   listTriageSignals,
   type TriageDossierResponse,
 } from "../api/triage";
+import {
+  fetchLiqRiskOverview,
+  updateLiqRiskConfig,
+  type LiqRiskOverviewResponse,
+} from "../api/liqRisk";
 import { getFeatures, getFloatingWatchSettings } from "../api/client";
 import { AppShell } from "../components/AppShell";
 import { AstroCardConfirmModal } from "../components/astro/AstroCardConfirmModal";
@@ -68,6 +73,15 @@ vi.mock("../api/astroCards", async () => {
     fetchWebAstroSwitch: vi.fn(),
     updateWebAstroSwitch: vi.fn(),
     updateWebAstroPreferences: vi.fn(),
+  };
+});
+
+vi.mock("../api/liqRisk", async () => {
+  const actual = await vi.importActual<typeof import("../api/liqRisk")>("../api/liqRisk");
+  return {
+    ...actual,
+    fetchLiqRiskOverview: vi.fn(),
+    updateLiqRiskConfig: vi.fn(),
   };
 });
 
@@ -222,6 +236,40 @@ describe("AstroCardsStore & AstroCardsPage", () => {
       pinned_symbols: [],
     } as never);
     vi.mocked(fetchWebAstroOps).mockResolvedValue({ ops: [], total_returned: 0 });
+    vi.mocked(fetchLiqRiskOverview).mockResolvedValue({
+      enabled: true,
+      is_muted: false,
+      muted_until: null,
+      config: {
+        enabled: true,
+        muted_until: null,
+        theoretical_push_enabled: false,
+        mmr_p1_pct: 45,
+        mmr_p0_pct: 70,
+        mmr_critical_pct: 85,
+        liq_dist_p1_pct: 15,
+        liq_dist_p0_pct: 8,
+        liq_dist_critical_pct: 4,
+        gc_scenario_a_p1_pct: 80,
+        gc_scenario_a_p0_pct: 35,
+        gc_scenario_a_critical_pct: 15,
+        gc_spread_p1_pct: 15,
+        gc_spread_p0_pct: 8,
+      },
+      summary: {
+        has_configured_accounts: false,
+        account_count: 0,
+        total_positions: 0,
+        stale_count: 0,
+        highest_level: "safe",
+        gc_account: null,
+        worst_other_account: null,
+        worst_position: null,
+      },
+      accounts: [],
+      risky_positions: [],
+      updated_at: new Date().toISOString(),
+    });
   });
 
   afterEach(() => {
@@ -2201,5 +2249,202 @@ describe("AstroCardsStore & AstroCardsPage", () => {
     // 切换表格视图验证「稳态：」次行
     fireEvent.click(screen.getByText("表格"));
     expect((await screen.findByTestId("astro-table-rationality")).textContent).toContain("-0.24%/h · 距清扛6h");
+  });
+
+  it("爆仓风控顶栏药丸、抽屉一键静音 2h 及卡片实盘/全仓共享强平徽章", async () => {
+    const gcOverview: LiqRiskOverviewResponse = {
+      enabled: true,
+      is_muted: false,
+      muted_until: null,
+      config: {
+        enabled: true,
+        muted_until: null,
+        theoretical_push_enabled: false,
+        mmr_p1_pct: 45,
+        mmr_p0_pct: 70,
+        mmr_critical_pct: 85,
+        liq_dist_p1_pct: 15,
+        liq_dist_p0_pct: 8,
+        liq_dist_critical_pct: 4,
+        gc_scenario_a_p1_pct: 80,
+        gc_scenario_a_p0_pct: 35,
+        gc_scenario_a_critical_pct: 15,
+        gc_spread_p1_pct: 15,
+        gc_spread_p0_pct: 8,
+      },
+      summary: {
+        has_configured_accounts: true,
+        account_count: 1,
+        total_positions: 1,
+        stale_count: 0,
+        highest_level: "safe",
+        gc_account: {
+          connection_id: "gc-1",
+          exchange: "gate_crossex",
+          account_label: "GC主户",
+          dex: null,
+          account_mode: "CROSS_EXCHANGE",
+          equity_usd: 1000,
+          cross_equity_usd: 1000,
+          maintenance_margin_usd: 350,
+          cross_mm_usd: 350,
+          mmr_usage_pct: 35,
+          isolated_reserve_usd: 0,
+          non_stable_net_usd: 0,
+          has_unpriced_non_stable: false,
+          has_liabilities: false,
+          status: "ok",
+          stale: false,
+          age_seconds: 5,
+          error_message: "",
+          position_count: 1,
+          risk_level: "safe",
+          stress: {
+            cross_equity_usd: 1000,
+            cross_mm_usd: 350,
+            isolated_reserve_usd: 0,
+            long_notional_usd: 2500,
+            short_notional_usd: 2500,
+            non_stable_net_usd: 0,
+            net_exposure_usd: 0,
+            exposure_direction: "balanced_or_short",
+            scenario_a_up_pct: 186,
+            scenario_a_up_label: "+186%",
+            scenario_a_down_pct: null,
+            scenario_b_account_spread_pct: 22,
+            weighted_short_mmr_pct: 18,
+            effective_one_side_notional_usd: 2500,
+            has_unpriced_non_stable: false,
+            has_liabilities: false,
+            caveat_note: "线性下界，未含风险限额阶梯跳档",
+          },
+          fetched_at: new Date().toISOString(),
+        },
+        worst_other_account: null,
+        worst_position: null,
+      },
+      accounts: [
+        {
+          connection_id: "gc-1",
+          exchange: "gate_crossex",
+          account_label: "GC主户",
+          dex: null,
+          account_mode: "CROSS_EXCHANGE",
+          equity_usd: 1000,
+          cross_equity_usd: 1000,
+          maintenance_margin_usd: 350,
+          cross_mm_usd: 350,
+          mmr_usage_pct: 35,
+          isolated_reserve_usd: 0,
+          non_stable_net_usd: 0,
+          has_unpriced_non_stable: false,
+          has_liabilities: false,
+          status: "ok",
+          stale: false,
+          age_seconds: 5,
+          error_message: "",
+          position_count: 1,
+          risk_level: "safe",
+          stress: {
+            cross_equity_usd: 1000,
+            cross_mm_usd: 350,
+            isolated_reserve_usd: 0,
+            long_notional_usd: 2500,
+            short_notional_usd: 2500,
+            non_stable_net_usd: 0,
+            net_exposure_usd: 0,
+            exposure_direction: "balanced_or_short",
+            scenario_a_up_pct: 186,
+            scenario_a_up_label: "+186%",
+            scenario_a_down_pct: null,
+            scenario_b_account_spread_pct: 22,
+            weighted_short_mmr_pct: 18,
+            effective_one_side_notional_usd: 2500,
+            has_unpriced_non_stable: false,
+            has_liabilities: false,
+            caveat_note: "线性下界，未含风险限额阶梯跳档",
+          },
+          fetched_at: new Date().toISOString(),
+        },
+      ],
+      risky_positions: [],
+      updated_at: new Date().toISOString(),
+    };
+    vi.mocked(fetchLiqRiskOverview).mockResolvedValue(gcOverview);
+    vi.mocked(updateLiqRiskConfig).mockResolvedValue({
+      ...gcOverview,
+      is_muted: true,
+      muted_until: new Date(Date.now() + 7200_000).toISOString(),
+    });
+
+    const liveCard = makeCard({
+      id: "c-live-gc",
+      name: "PEPE",
+      buy_ex: "binance",
+      sell_ex: "gc-okx",
+      route_variant: "gc",
+      holding: true,
+      qty_a: 100,
+      qty_b: 100,
+      risk: {
+        is_estimate: false,
+        data_source: "live",
+        mmr_assumption_pct: 1.0,
+        liq_px_a: 0.0085,
+        liq_px_b: null,
+        liq_dist_pct_a: 12.5,
+        liq_dist_pct_b: null,
+        liq_source_a: "live",
+        liq_source_b: "live_cross_shared",
+        live_mmr_pct_a: 5.0,
+        live_mmr_pct_b: 22.0,
+        account_mmr_pct_a: 18.0,
+        account_mmr_pct_b: 35.0,
+        account_label_a: "BN主户",
+        account_label_b: "GC主户",
+        gc_stress_up_pct: 186,
+        gc_stress_up_label: "+186%",
+        gc_stress_down_pct: null,
+        gc_stress_account_spread_pct: 22,
+        gc_stress_card_spread_pct: 48,
+        est_margin_usage_pct_a: 18.0,
+        est_margin_usage_pct_b: 35.0,
+        worst_liq_dist_pct: 12.5,
+        liq_level: "warn",
+        liq_note: "已接入交易所实盘强平价与整户 MMR",
+        adl_proxy_scope: "market",
+        adl_proxy_score: 20,
+        adl_proxy_level: "LOW",
+        adl_proxy_drivers: [],
+        adl_proxy_note: "市场级",
+      },
+    });
+    vi.mocked(fetchWebAstroCards).mockResolvedValue({
+      cards: [liveCard],
+      total_count: 1,
+      filtered_count: 1,
+      fetched_at_ms: Date.now(),
+      cache_age_ms: 100,
+      switch: makeSwitch(),
+      unknown_card_ids: [],
+    });
+
+    render(<AstroCardsPage />);
+    const pill = await screen.findByTestId("astro-liq-risk-pill");
+    expect(pill.textContent).toContain("GC MMR 35%");
+    expect(pill.textContent).toContain("抗涨 +186%");
+    expect(pill.textContent).toContain("抗扩 22%");
+
+    const cardEl = await screen.findByTestId("astro-card-c-live-gc");
+    expect(within(cardEl).getByTestId("astro-card-liq-source-badge").textContent).toBe("实盘");
+    expect(cardEl.textContent).toContain("全仓 35%");
+
+    // 点击顶栏药丸打开爆仓风控抽屉，并点击「静音 2h」
+    fireEvent.click(pill);
+    const muteBtn = await screen.findByRole("button", { name: "静音 2h" });
+    fireEvent.click(muteBtn);
+    await waitFor(() => {
+      expect(updateLiqRiskConfig).toHaveBeenCalledWith({ mute_hours: 2 });
+    });
   });
 });

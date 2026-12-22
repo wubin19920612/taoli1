@@ -51,6 +51,10 @@ from app.models.arb_sentinel import (
     MAX_ARB_SENTINEL_SYMBOLS,
     normalize_sentinel_symbol,
 )
+from app.models.position_liq_risk import (
+    LIQ_RISK_CONFIG_SETTINGS_KEY,
+    LiqRiskMonitorConfig,
+)
 from app.models.funding_arbitrage import FundingArbitrageSettings
 from app.models.phone_alert import PhonePriceAlertEvent, PhonePriceAlertRule
 from app.models.settings import (
@@ -1616,6 +1620,9 @@ class SettingsRepository:
         if not hasattr(db, "_arb_sentinel_lock"):
             db._arb_sentinel_lock = asyncio.Lock()
         self._arb_sentinel_lock = db._arb_sentinel_lock
+        if not hasattr(db, "_liq_risk_config_lock"):
+            db._liq_risk_config_lock = asyncio.Lock()
+        self._liq_risk_config_lock = db._liq_risk_config_lock
         self._cached_risk_raw_payload: str | None = None
         self._cached_risk_settings: RiskSettings | None = None
         self._cached_alert_template_raw_payload: str | None = None
@@ -2206,6 +2213,37 @@ class SettingsRepository:
             )
             await self._save_arb_sentinel_store_unlocked(store)
             return True
+
+    async def get_liq_risk_config(self) -> LiqRiskMonitorConfig:
+        """读取爆仓风控监控配置（零 SQLite Schema 迁移，存 app_settings）。"""
+        async with self._liq_risk_config_lock:
+            cursor = await self.db.execute(
+                "SELECT payload FROM app_settings WHERE key = ?",
+                (LIQ_RISK_CONFIG_SETTINGS_KEY,),
+            )
+            row = await cursor.fetchone()
+            if row is None:
+                return LiqRiskMonitorConfig()
+            try:
+                return LiqRiskMonitorConfig.model_validate(json.loads(row["payload"]))
+            except Exception:  # noqa: BLE001 - 损坏配置兜底默认 D1/D2 阈值
+                logger.warning("Failed to parse %s payload; falling back to defaults", LIQ_RISK_CONFIG_SETTINGS_KEY)
+                return LiqRiskMonitorConfig()
+
+    async def set_liq_risk_config(self, config: LiqRiskMonitorConfig) -> LiqRiskMonitorConfig:
+        """持连接级锁原子保存爆仓风控监控配置。"""
+        async with self._liq_risk_config_lock:
+            raw_payload = config.model_dump_json()
+            async with isolated_write_transaction(self.db):
+                await self.db.execute(
+                    """
+                    INSERT INTO app_settings (key, payload)
+                    VALUES (?, ?)
+                    ON CONFLICT(key) DO UPDATE SET payload = excluded.payload
+                    """,
+                    (LIQ_RISK_CONFIG_SETTINGS_KEY, raw_payload),
+                )
+            return config.model_copy(deep=True)
 
 
 class OpportunityHistoryRepository:

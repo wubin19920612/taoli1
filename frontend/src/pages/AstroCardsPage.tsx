@@ -43,11 +43,16 @@ import {
   type WebAstroCardParamChangesInput,
   type WebAstroCardPreviewResponse,
 } from "../api/astroCards";
+import {
+  fetchLiqRiskOverview,
+  type LiqRiskOverviewResponse,
+} from "../api/liqRisk";
 import { AstroCardConfirmModal } from "../components/astro/AstroCardConfirmModal";
 import { AstroCardDetailDrawer } from "../components/astro/AstroCardDetailDrawer";
 import { AstroCardEditModal } from "../components/astro/AstroCardEditModal";
 import { formatCardDisplayTitle } from "../components/astro/AstroCardFormatters";
 import { AstroCardOpsDrawer } from "../components/astro/AstroCardOpsDrawer";
+import { LiqRiskDrawer } from "../components/astro/LiqRiskDrawer";
 import {
   AstroCardsGrid,
   type GridColsMode,
@@ -180,6 +185,9 @@ export function AstroCardsPage() {
   const [toggleBusy, setToggleBusy] = useState(false);
   const toggleBusyRef = useRef(false);
   const [opsOpen, setOpsOpen] = useState(false);
+  const [liqDrawerOpen, setLiqDrawerOpen] = useState(false);
+  const [liqOverview, setLiqOverview] = useState<LiqRiskOverviewResponse | null>(null);
+  const [liqLoading, setLiqLoading] = useState(false);
   const [switchBusy, setSwitchBusy] = useState(false);
   const [prefBusyKey, setPrefBusyKey] = useState<"confirm_delete" | "confirm_toggle" | null>(null);
   const prefBusyRef = useRef(false);
@@ -191,6 +199,27 @@ export function AstroCardsPage() {
     window.addEventListener("resize", onResize);
     return () => window.removeEventListener("resize", onResize);
   }, []);
+
+  const refreshLiqRisk = useCallback(async (force = false) => {
+    if (force) setLiqLoading(true);
+    try {
+      const next = await fetchLiqRiskOverview({ refresh: force });
+      setLiqOverview(next);
+    } catch {
+      // 爆仓监控接口不可用时静默降级，绝不阻断主卡片管控页
+    } finally {
+      if (force) setLiqLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshLiqRisk(false);
+    const id = window.setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      void refreshLiqRisk(false);
+    }, 30_000);
+    return () => window.clearInterval(id);
+  }, [refreshLiqRisk]);
 
   const handleViewModeChange = (next: ViewMode) => {
     setViewMode(next);
@@ -646,6 +675,77 @@ export function AstroCardsPage() {
     );
   };
 
+  const renderLiqRiskPill = () => {
+    const summary = liqOverview?.summary;
+    const hasAccts = Boolean(summary && summary.account_count > 0);
+    const hasHoldingRisk = kpi.holding > 0;
+    if (!hasAccts && !hasHoldingRisk) return null;
+
+    const pillColor =
+      summary?.highest_level === "critical" || summary?.highest_level === "danger"
+        ? "red"
+        : summary?.highest_level === "warn" || (summary?.stale_count ?? 0) > 0
+          ? "orange"
+          : hasAccts
+            ? "blue"
+            : "default";
+
+    const parts: string[] = [];
+    const gc = summary?.gc_account;
+    if (gc) {
+      if (gc.stale || gc.status !== "ok") {
+        parts.push("GC 数据陈旧");
+      } else {
+        const mmrText = gc.mmr_usage_pct !== null ? `${gc.mmr_usage_pct.toFixed(0)}%` : "--";
+        let seg = `GC MMR ${mmrText}`;
+        if (gc.stress && gc.stress.exposure_direction !== "empty") {
+          const aStr =
+            gc.stress.scenario_a_down_pct !== null
+              ? `抗跌 ${gc.stress.scenario_a_down_pct.toFixed(0)}%`
+              : `抗涨 ${gc.stress.scenario_a_up_label}`;
+          const bStr =
+            gc.stress.scenario_b_account_spread_pct !== null
+              ? `抗扩 ${gc.stress.scenario_b_account_spread_pct.toFixed(0)}%`
+              : "";
+          seg += ` · ${aStr}${bStr ? ` · ${bStr}` : ""}`;
+        }
+        parts.push(seg);
+      }
+    }
+    const other = summary?.worst_other_account;
+    if (other) {
+      const exShort =
+        other.exchange === "binance"
+          ? "BN"
+          : other.exchange === "hyperliquid"
+            ? "HL"
+            : other.exchange.toUpperCase();
+      if (other.stale || other.status !== "ok") {
+        parts.push(`${exShort} 数据陈旧`);
+      } else if (other.mmr_usage_pct !== null) {
+        parts.push(`${exShort} MMR ${other.mmr_usage_pct.toFixed(0)}%`);
+      }
+    }
+    if (parts.length === 0) {
+      parts.push("爆仓监控 · 未配只读Key");
+    }
+    if (liqOverview?.is_muted) {
+      parts.push("已静音");
+    }
+    return (
+      <Tooltip title="点击打开爆仓风控抽屉（查看实盘账户 MMR、GC 双情景、手工单与静音开关）">
+        <Tag
+          color={pillColor}
+          data-testid="astro-liq-risk-pill"
+          style={{ cursor: "pointer", margin: 0, fontWeight: 500 }}
+          onClick={() => setLiqDrawerOpen(true)}
+        >
+          {parts.join(" ｜ ")}
+        </Tag>
+      </Tooltip>
+    );
+  };
+
   return (
     <Space direction="vertical" size={12} style={{ width: "100%" }}>
       <Card
@@ -656,6 +756,7 @@ export function AstroCardsPage() {
             <ControlOutlined />
             <span>Astro 卡片管控</span>
             {renderSwitchCapsule()}
+            {renderLiqRiskPill()}
             <Tag color="blue">持仓 {kpi.holding} / {kpi.total}</Tag>
             <Tag color="green">运行可开 {kpi.runningLive}</Tag>
             {kpi.imbalance > 0 ? <Tag color="red">单腿失衡 {kpi.imbalance}</Tag> : null}
@@ -1107,6 +1208,15 @@ export function AstroCardsPage() {
         onClose={() => setOpsOpen(false)}
         onCardSynced={(card) => astroCardsStore.replaceCard(card)}
         onCardDeleted={handleCardDeleted}
+      />
+
+      <LiqRiskDrawer
+        open={liqDrawerOpen}
+        overview={liqOverview}
+        loading={liqLoading}
+        onClose={() => setLiqDrawerOpen(false)}
+        onRefresh={(force) => refreshLiqRisk(Boolean(force))}
+        onOverviewUpdated={(next) => setLiqOverview(next)}
       />
 
       <Modal
