@@ -77,7 +77,10 @@ import { PairSummaryCards } from "../components/pairSummary/PairSummaryCards";
 import { RangeBacktestPanel } from "../components/RangeBacktestPanel";
 import { PairChartV2, type PairChartV2Controls } from "../components/pairChartV2/PairChartV2";
 import { MAX_CHART_HOURS } from "../components/pairChartV2/data";
-import { readPremiumCompareEnabled, readVersion, writePremiumCompareEnabled, writeVersion, type ChartVersion } from "../components/pairChartV2/storage";
+import {
+  hasStoredPremiumComparePreference, readPremiumCompareEnabled, readVersion,
+  writePremiumCompareEnabled, writeVersion, type ChartVersion
+} from "../components/pairChartV2/storage";
 import type { RangeBacktestRange } from "../api/rangeBacktest";
 import { addFloatingWatchPair } from "../utils/floatingWatch";
 import { buildTimeScale } from "../utils/chartTimeScale";
@@ -4510,7 +4513,7 @@ export function PairMonitorPage() {
     typeof window === "undefined" ? "" : window.location.search
   );
   const [autoRefresh, setAutoRefresh] = useState(false);
-  const [showPremiumCompare, setShowPremiumCompare] = useState<boolean>(() => readPremiumCompareEnabled());
+  const [showPremiumCompare, setShowPremiumCompare] = useState<boolean>(() => readPremiumCompareEnabled(readVersion()));
   const [showDayCompare, setShowDayCompare] = useState(() => initialDayCompareEnabled);
   const [dayCompareDays, setDayCompareDays] = useState(() => initialDayCompareHistoryDays);
   const [dayCompareMode, setDayCompareMode] = useState<DayCompareWindowMode>(() => initialDayCompareSettings.mode);
@@ -4565,6 +4568,8 @@ export function PairMonitorPage() {
   const dayCompareRequestSeqRef = useRef(0);
   const premiumCompareRef = useRef<PairPremiumCompareResult | null>(null);
   premiumCompareRef.current = premiumCompare;
+  const showPremiumCompareRef = useRef(showPremiumCompare);
+  showPremiumCompareRef.current = showPremiumCompare;
   const auxBusyRef = useRef(false);
   auxBusyRef.current = premiumLoading || dayCompareLoading;
   const lastResultPairConfigIdRef = useRef<string>(
@@ -5208,6 +5213,7 @@ export function PairMonitorPage() {
         queryHours,
         requestedIntervalSeconds
       );
+      const premiumBeforeAwait = showPremiumCompareRef.current;
       const queryShowPremiumCompare = override?.premiumEnabled ?? showPremiumCompare;
       const queryShowDayCompare = override?.dayCompareEnabled ?? showDayCompare;
       const queryDayCompareDays = clampDayCompareDays(override?.dayCompareDays ?? dayCompareDays);
@@ -5276,7 +5282,11 @@ export function PairMonitorPage() {
       // 主查询结果就绪后立即释放主 loading，附属溢价/日对比面板在后台并发加载。
       setLoading(false);
       const auxTasks: Promise<unknown>[] = [];
-      if (queryShowPremiumCompare) {
+      const effectiveShowPremiumCompare =
+        showPremiumCompareRef.current !== premiumBeforeAwait
+          ? showPremiumCompareRef.current
+          : queryShowPremiumCompare;
+      if (effectiveShowPremiumCompare) {
         if (override?.premiumMode === "current" && premiumCompareRef.current && !pairChanged) {
           auxTasks.push(refreshPremiumCompareCurrent(next));
         } else {
@@ -5476,6 +5486,7 @@ export function PairMonitorPage() {
   }, [showPremiumCompare, result, fundingPairKey, premiumCompare?.pairKey, loadPremiumCompare]);
 
   const handleTogglePremiumCompare = useCallback((checked: boolean) => {
+    showPremiumCompareRef.current = checked;
     setShowPremiumCompare(checked);
     writePremiumCompareEnabled(checked);
     if (checked && result) {
@@ -5531,7 +5542,7 @@ export function PairMonitorPage() {
       return;
     }
     const nextSymbolMode = pairSymbolModeFromValues(incoming.values);
-    const nextShowPremiumCompare = readPremiumCompareEnabled();
+    const nextShowPremiumCompare = readPremiumCompareEnabled(readVersion());
     const nextShowDayCompare = cachedQuery?.showDayCompare ?? false;
     const nextDayCompareDays = cachedQuery?.dayCompareDays ?? DEFAULT_DAY_COMPARE_DAYS;
     const nextDayCompareSettings = cachedQuery?.dayCompareSettings ?? DEFAULT_DAY_COMPARE_SETTINGS;
@@ -5542,6 +5553,7 @@ export function PairMonitorPage() {
     setCustomInterval(intervalSelectValue(incoming.intervalSeconds) === CUSTOM_INTERVAL_VALUE);
     setPairSymbolMode(nextSymbolMode);
     setAutoRefresh(false);
+    showPremiumCompareRef.current = nextShowPremiumCompare;
     setShowPremiumCompare(nextShowPremiumCompare);
     setShowDayCompare(nextShowDayCompare);
     setDayCompareDays(nextDayCompareDays);
@@ -6254,7 +6266,18 @@ export function PairMonitorPage() {
           ) : null}
         </div>
         <Segmented value={chartVersion} options={[{ label: "新版图表", value: "v2" }, { label: "原版", value: "v1" }]}
-          onChange={(value) => { setChartVersion(value as ChartVersion); writeVersion(value as ChartVersion); }} />
+          onChange={(value) => {
+            const nextVersion = value as ChartVersion;
+            setChartVersion(nextVersion);
+            writeVersion(nextVersion);
+            if (nextVersion === "v2" && !hasStoredPremiumComparePreference() && !showPremiumCompare) {
+              showPremiumCompareRef.current = true;
+              setShowPremiumCompare(true);
+              if (result && premiumCompare?.pairKey !== fundingPairKey) {
+                void loadPremiumCompare(result);
+              }
+            }
+          }} />
         <PairSpreadBacktest templateLines={templateLines} key={JSON.stringify([chartVersion, result?.leg1, result?.leg2, result?.leg2_multiplier])} result={result}
           v2={chartVersion === "v2" ? {
             loading,

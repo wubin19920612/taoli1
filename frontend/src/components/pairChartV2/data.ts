@@ -404,3 +404,169 @@ export function latestAt<T extends { time: number }>(rows: readonly T[], time: n
   }
   return rows[low - 1];
 }
+
+export type SpreadTurningPoint = {
+  index: number;
+  point: ValuePoint;
+  kind: "peak" | "trough";
+};
+
+type TurnCandidate = {
+  index: number;
+  kind: "peak" | "trough";
+  score: number;
+};
+
+function turningScore(values: number[], index: number, kind: "peak" | "trough", windowSize: number): number {
+  const start = Math.max(0, index - windowSize);
+  const end = Math.min(values.length - 1, index + windowSize);
+  if (index <= start || index >= end) return 0;
+  const value = values[index];
+  if (kind === "peak") {
+    let leftMin = Infinity;
+    for (let i = start; i < index; i += 1) if (values[i] < leftMin) leftMin = values[i];
+    let rightMin = Infinity;
+    for (let i = index + 1; i <= end; i += 1) if (values[i] < rightMin) rightMin = values[i];
+    return Math.min(value - leftMin, value - rightMin);
+  }
+  let leftMax = -Infinity;
+  for (let i = start; i < index; i += 1) if (values[i] > leftMax) leftMax = values[i];
+  let rightMax = -Infinity;
+  for (let i = index + 1; i <= end; i += 1) if (values[i] > rightMax) rightMax = values[i];
+  return Math.min(leftMax - value, rightMax - value);
+}
+
+function tryAddTurnCandidate(
+  selected: TurnCandidate[],
+  candidate: TurnCandidate,
+  maxLabels: number,
+  minIndexDistance: number
+): boolean {
+  if (selected.length >= maxLabels) return false;
+  if (selected.some((item) => item.index === candidate.index)) return false;
+  if (selected.some((item) => Math.abs(item.index - candidate.index) < minIndexDistance)) return false;
+  selected.push(candidate);
+  return true;
+}
+
+// 复用原版价差图转折点显著度与分段补齐算法，输出按时间严格升序排列的波峰/波谷标注
+export function spreadTurningPoints(
+  rawPoints: readonly ValuePoint[],
+  maxLabels = 10,
+  ratioMode = false
+): SpreadTurningPoint[] {
+  if (rawPoints.length < 3 || maxLabels <= 0) return [];
+  let strictlySorted = true;
+  for (let i = 0; i < rawPoints.length; i += 1) {
+    if (!isFiniteNumber(rawPoints[i].value) || (i > 0 && rawPoints[i].time <= rawPoints[i - 1].time)) {
+      strictlySorted = false;
+      break;
+    }
+  }
+  let points: readonly ValuePoint[] = rawPoints;
+  if (!strictlySorted) {
+    const byTime = new Map<UTCTimestamp, ValuePoint>();
+    for (const point of rawPoints) {
+      if (isFiniteNumber(point.value)) byTime.set(point.time, point);
+    }
+    points = [...byTime.values()].sort((a, b) => a.time - b.time);
+    if (points.length < 3) return [];
+  }
+
+  const values = points.map((point) => point.value);
+  let minValue = Infinity;
+  let maxValue = -Infinity;
+  let minIndex = 0;
+  let maxIndex = 0;
+  for (let i = 0; i < values.length; i += 1) {
+    const v = values[i];
+    if (v < minValue) { minValue = v; minIndex = i; }
+    if (v > maxValue) { maxValue = v; maxIndex = i; }
+  }
+  const span = maxValue - minValue;
+  if (!Number.isFinite(span) || span <= 0) return [];
+
+  const localWindowSize = Math.max(2, Math.floor(points.length / 160));
+  const contextWindowSize = Math.max(localWindowSize + 2, Math.floor(points.length / 45));
+  const minProminence = ratioMode ? span * 0.0035 : Math.max(0.006, span * 0.0035);
+  const candidates: TurnCandidate[] = [];
+  let previousDirection = 0;
+
+  for (let index = 1; index < points.length; index += 1) {
+    const delta = values[index] - values[index - 1];
+    const direction = delta > 0 ? 1 : delta < 0 ? -1 : 0;
+    if (direction === 0) continue;
+    if (previousDirection !== 0 && direction !== previousDirection) {
+      const turnIndex = index - 1;
+      const kind = previousDirection > 0 && direction < 0 ? "peak" : "trough";
+      const localScore = turningScore(values, turnIndex, kind, localWindowSize);
+      const contextScore = turningScore(values, turnIndex, kind, contextWindowSize);
+      const score = Math.max(localScore * 1.25, contextScore);
+      if (score >= minProminence) {
+        candidates.push({ index: turnIndex, kind, score });
+      }
+    }
+    previousDirection = direction;
+  }
+
+  candidates.push({ index: maxIndex, kind: "peak", score: span });
+  if (minIndex !== maxIndex) {
+    candidates.push({ index: minIndex, kind: "trough", score: span });
+  }
+
+  const ranked = candidates.sort((a, b) => b.score - a.score);
+  const minIndexDistance = Math.max(4, Math.floor(points.length / 26));
+  const selected: TurnCandidate[] = [];
+  const primaryBudget = Math.max(4, Math.floor(maxLabels * 0.5));
+
+  for (const candidate of ranked) {
+    tryAddTurnCandidate(selected, candidate, primaryBudget, minIndexDistance);
+    if (selected.length >= primaryBudget) break;
+  }
+
+  const segmentCount = Math.min(8, Math.max(4, Math.ceil(points.length / 90)));
+  const segmentSize = Math.ceil(points.length / segmentCount);
+  for (let seg = 0; seg < segmentCount; seg += 1) {
+    const start = seg * segmentSize;
+    const end = Math.min(points.length - 1, start + segmentSize - 1);
+    if (selected.some((item) => item.index >= start && item.index <= end)) continue;
+    const candidate = ranked.find(
+      (item) =>
+        item.index >= start &&
+        item.index <= end &&
+        selected.every((picked) => Math.abs(picked.index - item.index) >= minIndexDistance)
+    );
+    if (candidate) tryAddTurnCandidate(selected, candidate, maxLabels, minIndexDistance);
+  }
+
+  while (selected.length < maxLabels) {
+    const byIndex = [...selected].sort((a, b) => a.index - b.index);
+    const gaps = [
+      { start: 0, end: byIndex[0]?.index ?? points.length - 1 },
+      ...byIndex.slice(0, -1).map((item, idx) => ({ start: item.index, end: byIndex[idx + 1].index })),
+      { start: byIndex[byIndex.length - 1]?.index ?? 0, end: points.length - 1 }
+    ]
+      .map((gap) => ({ ...gap, size: gap.end - gap.start }))
+      .filter((gap) => gap.size >= minIndexDistance * 2)
+      .sort((a, b) => b.size - a.size);
+
+    let added = false;
+    for (const gap of gaps) {
+      const candidate = ranked.find(
+        (item) =>
+          item.index > gap.start &&
+          item.index < gap.end &&
+          selected.every((picked) => Math.abs(picked.index - item.index) >= minIndexDistance)
+      );
+      if (candidate && tryAddTurnCandidate(selected, candidate, maxLabels, minIndexDistance)) {
+        added = true;
+        break;
+      }
+    }
+    if (!added) break;
+  }
+
+  return selected
+    .sort((a, b) => a.index - b.index)
+    .map(({ index, kind }) => ({ index, point: points[index], kind }));
+}

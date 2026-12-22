@@ -121,15 +121,9 @@ describe("PairMonitorPage v2 integration", () => {
     expect(screen.queryByRole("region", { name: "区间回测结果" })).toBeNull();
   });
 
-  it("toggles synchronized 3-pane premium overlay in v2, persists preference, and suppresses duplicate legacy card in v2", async () => {
+  it("defaults to synchronized 3-pane premium overlay in v2, suppresses duplicate legacy card, and persists manual toggle", async () => {
     render(<PairMonitorPage />);
-    await waitFor(() => expect(screen.getByRole("button", { name: "再加载 1 天" }).hasAttribute("disabled")).toBe(false));
-    expect(screen.getByTestId("pair-chart-v2").getAttribute("data-pane-mode")).toBe("2pane");
-    expect(requests.filter((r) => r.pathname.endsWith("/premium-index/query"))).toHaveLength(0);
-
-    fireEvent.click(screen.getByRole("button", { name: "溢价指数" }));
     await waitFor(() => expect(screen.getByTestId("pair-chart-v2").getAttribute("data-pane-mode")).toBe("3pane"));
-    expect(localStorage.getItem("pair-chart-premium-compare")).toBe("true");
     expect(requests.filter((r) => r.pathname.endsWith("/premium-index/query"))).toHaveLength(2);
     // In v2 non-ratio mode, legacy standalone PairPremiumCompareChart is suppressed
     expect(document.querySelector(".pair-premium-card")).toBeNull();
@@ -137,13 +131,21 @@ describe("PairMonitorPage v2 integration", () => {
     // Switching to v1 restores the standalone PairPremiumCompareChart
     fireEvent.click(screen.getByText("原版", { exact: true }));
     await waitFor(() => expect(document.querySelector(".pair-premium-card")).toBeTruthy());
+
+    // Switching back to v2 and toggling off collapses to 2pane and persists false
+    fireEvent.click(screen.getByText("新版图表", { exact: true }));
+    await waitFor(() => expect(screen.getByTestId("pair-chart-v2").getAttribute("data-pane-mode")).toBe("3pane"));
+    fireEvent.click(screen.getByRole("button", { name: "溢价指数" }));
+    await waitFor(() => expect(screen.getByTestId("pair-chart-v2").getAttribute("data-pane-mode")).toBe("2pane"));
+    expect(localStorage.getItem("pair-chart-premium-compare")).toBe("false");
   });
 
-  it("preserves persisted premium compare preference across remount with URL query params", async () => {
-    localStorage.setItem("pair-chart-premium-compare", "true");
+  it("respects persisted disabled premium preference across remount with URL query params", async () => {
+    localStorage.setItem("pair-chart-premium-compare", "false");
     render(<PairMonitorPage />);
-    await waitFor(() => expect(screen.getByTestId("pair-chart-v2").getAttribute("data-pane-mode")).toBe("3pane"));
-    expect(requests.filter((r) => r.pathname.endsWith("/premium-index/query"))).toHaveLength(2);
-    expect(localStorage.getItem("pair-chart-premium-compare")).toBe("true");
+    await waitFor(() => expect(screen.getByRole("button", { name: "再加载 1 天" }).hasAttribute("disabled")).toBe(false));
+    expect(screen.getByTestId("pair-chart-v2").getAttribute("data-pane-mode")).toBe("2pane");
+    expect(requests.filter((r) => r.pathname.endsWith("/premium-index/query"))).toHaveLength(0);
+    expect(localStorage.getItem("pair-chart-premium-compare")).toBe("false");
   });
 });

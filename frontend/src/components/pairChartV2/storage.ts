@@ -5,6 +5,7 @@ const THRESHOLDS_KEY = "pair-chart-thresholds";
 const PREMIUM_COMPARE_KEY = "pair-chart-premium-compare";
 const SPLIT_RATES_KEY = "pair-chart-v2-split-rates";
 const PREMIUM_DIFF_KEY = "pair-chart-v2-premium-diff";
+const TURNING_POINTS_KEY = "pair-chart-v2-turning-points";
 const finite = (value: unknown): number | null => typeof value === "number" && Number.isFinite(value) ? value : null;
 
 export function readVersion(): ChartVersion {
@@ -29,9 +30,24 @@ export function writeThresholds(value: Thresholds): void {
   } catch { /* Keep the in-memory settings usable. */ }
 }
 
-export function readPremiumCompareEnabled(): boolean {
-  try { return localStorage.getItem(PREMIUM_COMPARE_KEY) === "true"; }
-  catch { return false; }
+export function hasStoredPremiumComparePreference(): boolean {
+  try {
+    const raw = localStorage.getItem(PREMIUM_COMPARE_KEY);
+    return raw === "true" || raw === "false";
+  } catch {
+    return false;
+  }
+}
+
+export function readPremiumCompareEnabled(version: ChartVersion = "v2"): boolean {
+  try {
+    const raw = localStorage.getItem(PREMIUM_COMPARE_KEY);
+    if (raw === "true") return true;
+    if (raw === "false") return false;
+    return version === "v2";
+  } catch {
+    return version === "v2";
+  }
 }
 
 export function writePremiumCompareEnabled(enabled: boolean): void {
@@ -54,4 +70,13 @@ export function readShowPremiumDiff(): boolean {
 
 export function writeShowPremiumDiff(show: boolean): void {
   try { localStorage.setItem(PREMIUM_DIFF_KEY, show ? "true" : "false"); } catch { /* Storage may be unavailable. */ }
+}
+
+export function readShowTurningPoints(): boolean {
+  try { return localStorage.getItem(TURNING_POINTS_KEY) !== "false"; }
+  catch { return true; }
+}
+
+export function writeShowTurningPoints(show: boolean): void {
+  try { localStorage.setItem(TURNING_POINTS_KEY, show ? "true" : "false"); } catch { /* Storage may be unavailable. */ }
 }

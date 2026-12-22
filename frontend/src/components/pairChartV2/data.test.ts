@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { UTCTimestamp } from "lightweight-charts";
 import {
   chartData, historyRates, indexPrices, inferFundingIntervalHours, latestAt, netSettlements,
-  priceFormatFor, sameUnderlyingSymbol, sortedTimed, thresholdMetric, utcSeconds
+  priceFormatFor, sameUnderlyingSymbol, sortedTimed, spreadTurningPoints, thresholdMetric, utcSeconds
 } from "./data";
 import { binanceBybitFixture, chartFixture, premiumCompareFixture, premiumSideFixture } from "./chartTestUtils";
 
@@ -226,5 +226,32 @@ describe("v2 chart data", () => {
     expect(data90.premiumBucketSec).toBe(60);
     expect(data90.leftPremium).toHaveLength(2);
     expect(data90.premiumDiff.map((p) => Number(p.value.toFixed(2)))).toEqual([0.5, 0.6]);
+  });
+
+  it("identifies prominent spread peaks and troughs in ascending time order and skips flat series", () => {
+    expect(spreadTurningPoints([], 10)).toEqual([]);
+    expect(spreadTurningPoints([1, 1, 1, 1].map((v, i) => ({ time: (i * 60) as UTCTimestamp, value: v })), 10)).toEqual([]);
+    const wave = [1.2, 1.4, 1.6, 1.72, 1.55, 1.35, 1.45, 1.7, 1.92, 1.6, 1.4, 1.28, 1.5, 1.7, 1.84, 1.5, 1.23, 1.4, 1.05, 0.92, 1.2, 1.51, 1.35];
+    const pts = wave.map((value, i) => ({ time: (1_700_000_000 + i * 300) as UTCTimestamp, value }));
+    const turns = spreadTurningPoints(pts, 10);
+    expect(turns.length).toBeGreaterThanOrEqual(4);
+    expect(turns.some((t) => t.kind === "peak" && t.point.value === 1.92)).toBe(true);
+    expect(turns.some((t) => t.kind === "trough" && t.point.value === 0.92)).toBe(true);
+    for (let i = 1; i < turns.length; i++) {
+      expect(turns[i].point.time).toBeGreaterThan(turns[i - 1].point.time);
+    }
+    // Small ratioMode values (< 0.006 span) still retain intermediate turning points, and unsorted/duplicate input stays strictly ascending
+    const smallRatio = [
+      0.001, 0.0011, 0.00125, 0.00118, 0.0011, 0.00103, 0.00112, 0.00122,
+      0.00116, 0.00108, 0.00101, 0.00109, 0.00115, 0.00121, 0.00114, 0.00105, 0.00111
+    ].map((value, i) => ({ time: (1_700_000_000 + i * 60) as UTCTimestamp, value }));
+    const unsorted = [smallRatio[2], ...smallRatio].reverse();
+    const ratioTurns = spreadTurningPoints(unsorted, 10, true);
+    const pctTurns = spreadTurningPoints(unsorted, 10, false);
+    expect(ratioTurns.length).toBeGreaterThanOrEqual(3);
+    expect(ratioTurns.length).toBeGreaterThan(pctTurns.length);
+    for (let i = 1; i < ratioTurns.length; i++) {
+      expect(ratioTurns[i].point.time).toBeGreaterThan(ratioTurns[i - 1].point.time);
+    }
   });
 });

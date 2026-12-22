@@ -3,6 +3,22 @@ import type { PairSpreadQueryResult, PremiumIndexQueryResult } from "../../api/t
 import type { PremiumCompareInput } from "./data";
 
 export const chartMocks: ReturnType<typeof buildMockChart>[] = [];
+export const markerMocks: ReturnType<typeof buildMockSeriesMarkers>[] = [];
+
+function buildMockSeriesMarkers(initial: unknown[] = []) {
+  let current = [...initial];
+  return {
+    setMarkers: vi.fn((next: unknown[]) => { current = [...next]; }),
+    markers: vi.fn(() => current),
+    detach: vi.fn()
+  };
+}
+
+export function createMockSeriesMarkers(_series: unknown, initial: unknown[] = []) {
+  const plugin = buildMockSeriesMarkers(initial);
+  markerMocks.push(plugin);
+  return plugin;
+}
 function buildMockChart() {
   const series: ReturnType<typeof makeSeries>[] = [];
   function makeSeries() {

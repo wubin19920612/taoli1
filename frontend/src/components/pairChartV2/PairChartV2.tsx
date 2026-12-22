@@ -4,19 +4,20 @@ import { Button, InputNumber, Popover, Switch, Tag, Tooltip, Typography } from "
 import dayjs from "dayjs";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  BaselineSeries, ColorType, CrosshairMode, HistogramSeries, LineSeries, LineStyle, LineType, TickMarkType, createChart,
-  type IChartApi, type ISeriesApi, type Time
+  BaselineSeries, ColorType, CrosshairMode, HistogramSeries, LineSeries, LineStyle, LineType, TickMarkType,
+  createChart, createSeriesMarkers,
+  type IChartApi, type ISeriesApi, type ISeriesMarkersPluginApi, type SeriesMarker, type Time
 } from "lightweight-charts";
 import type { PairSpreadPoint, PairSpreadQueryResult, PairSpreadRealtimeFundingPoint } from "../../api/types";
 import { formatPriceRatio } from "../../utils/pairRatio";
 import { startAdaptivePoll } from "../../utils/pageVisibility";
 import {
-  chartData, isFiniteNumber, latestAt, MAX_CHART_HOURS, priceFormatFor, thresholdMetric, utcSeconds,
+  chartData, isFiniteNumber, latestAt, MAX_CHART_HOURS, priceFormatFor, spreadTurningPoints, thresholdMetric, utcSeconds,
   type NetFundingSource, type PremiumCompareInput
 } from "./data";
 import {
-  readShowPremiumDiff, readSplitFundingRates, readThresholds,
-  writeShowPremiumDiff, writeSplitFundingRates, writeThresholds, type Thresholds
+  readShowPremiumDiff, readShowTurningPoints, readSplitFundingRates, readThresholds,
+  writeShowPremiumDiff, writeShowTurningPoints, writeSplitFundingRates, writeThresholds, type Thresholds
 } from "./storage";
 import { useRangeSelection } from "./useRangeSelection";
 import "./pairChartV2.css";
@@ -186,6 +187,7 @@ export function PairChartV2({
   const host = useRef<HTMLDivElement>(null);
   const chartRef = useRef<IChartApi | null>(null);
   const seriesRef = useRef<Series | null>(null);
+  const markersRef = useRef<ISeriesMarkersPluginApi<Time> | null>(null);
   const fitted = useRef(false);
   const hasCreatedChartRef = useRef(false);
   const pendingVisibleRangeRef = useRef<IRange<Time> | null>(null);
@@ -194,6 +196,7 @@ export function PairChartV2({
   const [visible, setVisible] = useState({ spread: true, left: true, right: true, thresholds: true });
   const [splitRates, setSplitRates] = useState(readSplitFundingRates);
   const [showPremiumDiff, setShowPremiumDiff] = useState(readShowPremiumDiff);
+  const [showTurningPoints, setShowTurningPoints] = useState(readShowTurningPoints);
   const [rangeMode, setRangeMode] = useState(false);
   const [hoverTime, setHoverTime] = useState<number | null>(null);
 
@@ -304,6 +307,7 @@ export function PairChartV2({
     seriesRef.current = {
       spread, left, right, leftFunding, rightFunding, settlements, netFunding, premiumDiff, leftPremium, rightPremium
     };
+    markersRef.current = createSeriesMarkers(spread, []);
     const hover = (event: { time?: Time; point?: { x: number; y: number } }) =>
       setHoverTime(event.point && typeof event.time === "number" ? event.time : null);
     chart.subscribeCrosshairMove(hover);
@@ -326,6 +330,12 @@ export function PairChartV2({
       }
       observer?.disconnect();
       chart.unsubscribeCrosshairMove(hover);
+      try {
+        markersRef.current?.detach();
+      } catch {
+        // 清理标记插件时忽略已销毁状态
+      }
+      markersRef.current = null;
       chart.remove();
       chartRef.current = null;
       seriesRef.current = null;
@@ -439,6 +449,23 @@ export function PairChartV2({
     return () => { if (seriesRef.current === series) lines.forEach((line) => series.spread.removePriceLine(line)); };
   }, [templateLines, ratioMode, paneMode]);
 
+  useEffect(() => {
+    const plugin = markersRef.current;
+    if (!plugin) return;
+    if (!showTurningPoints || !visible.spread || data.spread.length < 3) {
+      plugin.setMarkers([]);
+      return;
+    }
+    const markers: SeriesMarker<Time>[] = spreadTurningPoints(data.spread, 10, ratioMode).map(({ point, kind }) => ({
+      time: point.time,
+      position: kind === "peak" ? "aboveBar" : "belowBar",
+      shape: "circle",
+      color: kind === "peak" ? "#dc2626" : "#15803d",
+      text: ratioMode ? formatPriceRatio(point.value) : signedPercent(point.value, 2)
+    }));
+    plugin.setMarkers(markers);
+  }, [data.spread, ratioMode, showTurningPoints, visible.spread, paneMode]);
+
   const { box, clear } = useRangeSelection(host, chartRef, rangeMode, onRangeSelect, onRangeClear, chartEpoch);
   const updateThreshold = (key: keyof Thresholds, value: number | null) => {
     const next = { ...thresholds, [key]: value };
@@ -455,6 +482,13 @@ export function PairChartV2({
     setShowPremiumDiff((prev) => {
       const next = !prev;
       writeShowPremiumDiff(next);
+      return next;
+    });
+  };
+  const toggleTurningPoints = () => {
+    setShowTurningPoints((prev) => {
+      const next = !prev;
+      writeShowTurningPoints(next);
       return next;
     });
   };
@@ -529,6 +563,15 @@ export function PairChartV2({
           溢价差虚线
         </Button>
       ) : null}
+      <Button
+        size="small"
+        type="text"
+        aria-pressed={showTurningPoints}
+        style={{ color: "#dc2626", opacity: showTurningPoints ? 1 : 0.4 }}
+        onClick={toggleTurningPoints}
+      >
+        转折点
+      </Button>
       <Button
         size="small"
         type={splitRates ? "primary" : "default"}

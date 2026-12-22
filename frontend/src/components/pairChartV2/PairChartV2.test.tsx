@@ -2,9 +2,9 @@ import { act, fireEvent, render, screen } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { BaselineSeries, createChart, HistogramSeries, LineSeries } from "lightweight-charts";
 import { PairChartV2 } from "./PairChartV2";
-import { binanceBybitFixture, chartFixture, chartMocks, premiumCompareFixture } from "./chartTestUtils";
+import { binanceBybitFixture, chartFixture, chartMocks, markerMocks, premiumCompareFixture } from "./chartTestUtils";
 
-beforeEach(() => { localStorage.clear(); chartMocks.length = 0; vi.mocked(createChart).mockClear(); });
+beforeEach(() => { localStorage.clear(); chartMocks.length = 0; markerMocks.length = 0; vi.mocked(createChart).mockClear(); });
 const props = () => {
   const result = chartFixture();
   return { result, points: result.points, labels: ["Binance BTC", "Bitget BTC"] as [string, string], loading: false,
@@ -239,5 +239,32 @@ describe("PairChartV2", () => {
     // Toggling 溢价差虚线 hides series[7]
     fireEvent.click(screen.getByRole("button", { name: "溢价差虚线" }));
     expect(secondChart.series[7].applyOptions).toHaveBeenLastCalledWith({ visible: false });
+  });
+
+  it("renders peak/trough spread turning point markers by default and toggles cleanly", () => {
+    const p = props();
+    const baseMs = Date.parse("2026-11-03T00:00:00Z");
+    const wave = [1.2, 1.5, 1.92, 1.6, 1.3, 1.28, 1.5, 1.84, 1.4, 0.92, 1.3, 1.51, 1.39];
+    p.points = wave.map((spread_pct, i) => ({
+      bucket_at: new Date(baseMs + i * 300_000).toISOString(),
+      leg1_close: 100,
+      leg2_close: 100 * (1 + spread_pct / 100),
+      spread_abs: spread_pct,
+      spread_pct
+    }));
+    const { unmount } = render(<PairChartV2 {...p} />);
+    const plugin = markerMocks[0];
+    const latestMarkers = plugin.markers() as Array<{ position: string; color: string; text: string }>;
+    expect(latestMarkers.some((m) => m.position === "aboveBar" && m.color === "#dc2626" && m.text === "+1.92%")).toBe(true);
+    expect(latestMarkers.some((m) => m.position === "belowBar" && m.color === "#15803d" && m.text === "+0.92%")).toBe(true);
+
+    fireEvent.click(screen.getByRole("button", { name: "转折点" }));
+    expect(localStorage.getItem("pair-chart-v2-turning-points")).toBe("false");
+    expect(plugin.markers()).toEqual([]);
+
+    fireEvent.click(screen.getByRole("button", { name: "转折点" }));
+    expect(plugin.markers().length).toBeGreaterThanOrEqual(2);
+    unmount();
+    expect(plugin.detach).toHaveBeenCalledTimes(1);
   });
 });
