@@ -277,6 +277,8 @@ SERVICE_PATHS = (
     "multi_exchange_premium_monitor._request_at", "multi_exchange_premium_monitor._exchange_retry_at",
     "multi_exchange_premium_monitor.status",
     "exchange_open_gate._rules", "exchange_open_gate._probe_cache",
+    "interval_transition_tracker._history_cache",
+    "interval_transition_tracker._okx_4h_probe_cache",
     "service_controller._tasks",
     "web_astro_card_service._rate_windows",
     "astro_card_live_bbo._quotes",
@@ -357,10 +359,12 @@ def build_census_targets(app_services: object) -> list[CensusTarget]:
     groups = (
         ("market_collector.adapters", ("_markets", "_cached", "_rtoken_spot_symbols",
                                        "market_errors", "_collateral_names", "_open_rules",
-                                       "_premium_cache", "_index_price_by_inst")),
+                                       "_premium_cache", "_index_price_by_inst",
+                                       "_last_known_funding_meta")),
         ("trade_availability_service.adapters", ("_markets", "_cached", "_rtoken_spot_symbols",
                                                  "market_errors", "_collateral_names", "_open_rules",
-                                                 "_premium_cache", "_index_price_by_inst")),
+                                                 "_premium_cache", "_index_price_by_inst",
+                                                 "_last_known_funding_meta")),
         ("announcement_provider.providers", ("_localization._cache", "_localization._missing_until",
                                               "last_source_errors", "last_source_articles")),
     )

@@ -987,3 +987,38 @@
 .taoli-theme-dark .triage-transfer-chain-pill .is-off {
   color: #f87171;
 }
+
+/* 周期切换影响紧凑对比条（8h 时间轴上方按需展示） */
+.triage-transition-comparison {
+  display: grid;
+  gap: 4px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--triage-border);
+  background: var(--triage-subtle);
+  font-size: 12px;
+}
+
+.triage-transition-comparison.is-adverse {
+  border-color: rgba(239, 68, 68, 0.45);
+  background: rgba(239, 68, 68, 0.06);
+}
+
+.triage-transition-comparison.is-favorable {
+  border-color: rgba(16, 185, 129, 0.45);
+  background: rgba(16, 185, 129, 0.06);
+}
+
+.triage-transition-comparison-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+}
+
+.triage-transition-comparison-note {
+  color: var(--triage-muted);
+  font-size: 12px;
+  line-height: 1.45;
+}

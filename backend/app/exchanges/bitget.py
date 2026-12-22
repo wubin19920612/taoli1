@@ -84,6 +84,7 @@ class BitgetAdapter(ExchangeAdapter):
         self._rtoken_symbols_refreshed_at: float | None = None
         self._rtoken_symbol_refresh_seconds = max(rtoken_symbol_refresh_seconds, 0.0)
         self._open_rules: dict[tuple[str, str], ContractOpenRule] = {}
+        self._last_known_funding_meta: dict[str, tuple[int | None, float | None, float | None]] = {}
 
     async def fetch_spot_tickers(self) -> list[MarketSnapshot]:
         payload, rtoken_symbols = await asyncio.gather(
@@ -116,22 +117,29 @@ class BitgetAdapter(ExchangeAdapter):
             item = funding.get(row.raw_symbol, {})
             next_time = parse_datetime_ms(item.get("nextUpdate"))
             funding_rate = parse_float(item.get("fundingRate"))
-            interval_hours = parse_float(item.get("fundingRateInterval"))
+            interval_raw = parse_float(item.get("fundingRateInterval"))
+            fresh_iv = int(interval_raw) if (interval_raw is not None and interval_raw > 0) else row.funding_interval_hours
             max_rate = parse_float(item.get("maxFundingRate"))
             min_rate = parse_float(item.get("minFundingRate"))
-            cap_pct = max_rate * 100 if max_rate is not None else None
-            floor_pct = min_rate * 100 if min_rate is not None else None
-            if cap_pct is not None and floor_pct is None:
-                floor_pct = -abs(cap_pct)
-            elif floor_pct is not None and cap_pct is None:
-                cap_pct = abs(floor_pct)
+            fresh_cap = max_rate * 100 if max_rate is not None else None
+            fresh_floor = min_rate * 100 if min_rate is not None else None
+            if fresh_cap is not None and fresh_floor is None:
+                fresh_floor = -abs(fresh_cap)
+            elif fresh_floor is not None and fresh_cap is None:
+                fresh_cap = abs(fresh_floor)
+            cached_meta = self._last_known_funding_meta.get(row.raw_symbol)
+            resolved_iv = fresh_iv if (fresh_iv is not None and fresh_iv > 0) else (cached_meta[0] if cached_meta else None)
+            cap_pct = fresh_cap if fresh_cap is not None else (cached_meta[1] if cached_meta else None)
+            floor_pct = fresh_floor if fresh_floor is not None else (cached_meta[2] if cached_meta else None)
+            if fresh_iv is not None or fresh_cap is not None or fresh_floor is not None:
+                self._last_known_funding_meta[row.raw_symbol] = (resolved_iv, cap_pct, floor_pct)
             enriched.append(
                 row.model_copy(
                     update={
                         "funding_rate_pct": funding_rate * 100 if funding_rate is not None else row.funding_rate_pct,
                         "funding_next_rate_pct": None,
-                        "funding_interval_hours": int(interval_hours) if interval_hours is not None else row.funding_interval_hours,
-                        "funding_next_time": next_time,
+                        "funding_interval_hours": resolved_iv,
+                        "funding_next_time": next_time if next_time is not None else row.funding_next_time,
                         "funding_cap_pct": cap_pct,
                         "funding_floor_pct": floor_pct,
                         "contract_size_multiplier": contract_multipliers.get(
@@ -203,11 +211,14 @@ class BitgetAdapter(ExchangeAdapter):
         )
 
     async def _fetch_funding_rates(self) -> dict[str, dict]:
-        payload = await self.get_json(
-            "https://api.bitget.com/api/v2/mix/market/current-fund-rate?productType=USDT-FUTURES"
-        )
-        rows = payload.get("data", [])
-        return {item.get("symbol", ""): item for item in rows if item.get("symbol")}
+        try:
+            payload = await self.get_json(
+                "https://api.bitget.com/api/v2/mix/market/current-fund-rate?productType=USDT-FUTURES"
+            )
+        except Exception:  # noqa: BLE001 - 子接口瞬时失败复用 _last_known_funding_meta 防裸退
+            return {}
+        rows = payload.get("data", []) if isinstance(payload, dict) else []
+        return {item.get("symbol", ""): item for item in (rows if isinstance(rows, list) else []) if isinstance(item, dict) and item.get("symbol")}
 
     async def _fetch_rtoken_spot_symbols(self) -> set[str]:
         now = monotonic()

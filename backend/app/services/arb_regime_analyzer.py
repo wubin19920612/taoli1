@@ -218,16 +218,48 @@ def compute_spot_spread_pct(
 
 
 class _MarketPFRing:
-    """紧凑有界单市场 60m 溢价/资费/周期/指数价环形缓冲（array('I') + array('f') + array('b')）。"""
+    """紧凑有界单市场 60m 溢价/资费/周期/上限/指数价环形缓冲（含周期与上限双拍防抖槽）。"""
 
-    __slots__ = ("buckets", "premiums", "fundings", "intervals", "index_prices")
+    __slots__ = (
+        "buckets",
+        "premiums",
+        "fundings",
+        "intervals",
+        "caps",
+        "index_prices",
+        "confirmed_iv",
+        "confirmed_cap",
+        "pending_iv",
+        "pending_iv_first_ts",
+        "pending_iv_last_ts",
+        "pending_iv_hits",
+        "pending_cap",
+        "pending_cap_first_ts",
+        "pending_cap_last_ts",
+        "pending_cap_hits",
+        "last_iv_jump",
+        "last_cap_jump",
+    )
 
     def __init__(self) -> None:
         self.buckets = array("I")
         self.premiums = array("f")
         self.fundings = array("f")
         self.intervals = array("b")
+        self.caps = array("f")
         self.index_prices = array("f")
+        self.confirmed_iv: int = 0
+        self.confirmed_cap: float = _NAN
+        self.pending_iv: int = 0
+        self.pending_iv_first_ts: int = 0
+        self.pending_iv_last_ts: int = 0
+        self.pending_iv_hits: int = 0
+        self.pending_cap: float = _NAN
+        self.pending_cap_first_ts: int = 0
+        self.pending_cap_last_ts: int = 0
+        self.pending_cap_hits: int = 0
+        self.last_iv_jump: tuple[int, int, int] | None = None
+        self.last_cap_jump: tuple[float, float, int] | None = None
 
     def observe(
         self,
@@ -236,11 +268,75 @@ class _MarketPFRing:
         fr: float | None,
         iv: int | None,
         index_price: float | None = None,
+        cap_pct: float | None = None,
+        now_s: int | None = None,
     ) -> None:
         p_val = float(prem) if _is_finite_num(prem) else _NAN
         f_val = float(fr) if _is_finite_num(fr) else _NAN
         i_val = max(0, min(127, int(iv))) if (iv is not None and iv > 0) else 0
+        has_real_cap = _is_finite_num(cap_pct) and float(cap_pct) > 0.0
+        c_val = float(cap_pct) if has_real_cap else _NAN
         idx_val = float(index_price) if (_is_finite_num(index_price) and float(index_price) > 0) else _NAN
+
+        # M-01 / Y-2 双拍消抖：仅在具备实源 cap_pct（非 None/assumed）时推进周期与上限跳变确认；
+        # 必须满足连续 >= 2 个独立采集周期且跨度 >= 15s 稳定在新值才固化跳变，严防瞬时缺元数据假报警。
+        ts_s = int(now_s) if now_s is not None else int(bucket * _PF_BUCKET_SECONDS)
+        if has_real_cap and i_val > 0:
+            if self.confirmed_iv <= 0:
+                self.confirmed_iv = i_val
+                self.pending_iv = 0
+                self.pending_iv_hits = 0
+            elif i_val == self.confirmed_iv:
+                self.pending_iv = 0
+                self.pending_iv_hits = 0
+                self.pending_iv_first_ts = 0
+                self.pending_iv_last_ts = 0
+            else:
+                if self.pending_iv != i_val:
+                    self.pending_iv = i_val
+                    self.pending_iv_first_ts = ts_s
+                    self.pending_iv_last_ts = ts_s
+                    self.pending_iv_hits = 1
+                elif ts_s > self.pending_iv_last_ts:
+                    self.pending_iv_hits += 1
+                    self.pending_iv_last_ts = ts_s
+                    if self.pending_iv_hits >= 2 and (ts_s - self.pending_iv_first_ts) >= 15:
+                        old_iv = self.confirmed_iv
+                        self.confirmed_iv = i_val
+                        self.last_iv_jump = (old_iv, i_val, ts_s)
+                        self.pending_iv = 0
+                        self.pending_iv_hits = 0
+                        self.pending_iv_first_ts = 0
+                        self.pending_iv_last_ts = 0
+
+            if isnan(self.confirmed_cap) or self.confirmed_cap <= 0.0:
+                self.confirmed_cap = c_val
+                self.pending_cap = _NAN
+                self.pending_cap_hits = 0
+            elif abs(c_val - self.confirmed_cap) <= 1e-6:
+                self.pending_cap = _NAN
+                self.pending_cap_hits = 0
+                self.pending_cap_first_ts = 0
+                self.pending_cap_last_ts = 0
+            else:
+                if isnan(self.pending_cap) or abs(self.pending_cap - c_val) > 1e-6:
+                    self.pending_cap = c_val
+                    self.pending_cap_first_ts = ts_s
+                    self.pending_cap_last_ts = ts_s
+                    self.pending_cap_hits = 1
+                elif ts_s > self.pending_cap_last_ts:
+                    self.pending_cap_hits += 1
+                    self.pending_cap_last_ts = ts_s
+                    if self.pending_cap_hits >= 2 and (ts_s - self.pending_cap_first_ts) >= 15:
+                        old_cap = float(self.confirmed_cap)
+                        self.confirmed_cap = c_val
+                        if old_cap > 0.0 and (abs(c_val) / abs(old_cap)) >= 1.5:
+                            self.last_cap_jump = (old_cap, float(c_val), ts_s)
+                        self.pending_cap = _NAN
+                        self.pending_cap_hits = 0
+                        self.pending_cap_first_ts = 0
+                        self.pending_cap_last_ts = 0
+
         if self.buckets and self.buckets[-1] == bucket:
             if not isnan(p_val):
                 self.premiums[-1] = p_val
@@ -248,6 +344,8 @@ class _MarketPFRing:
                 self.fundings[-1] = f_val
             if i_val > 0:
                 self.intervals[-1] = i_val
+            if not isnan(c_val):
+                self.caps[-1] = c_val
             if not isnan(idx_val):
                 self.index_prices[-1] = idx_val
             return
@@ -257,6 +355,7 @@ class _MarketPFRing:
         self.premiums.append(p_val)
         self.fundings.append(f_val)
         self.intervals.append(i_val)
+        self.caps.append(c_val)
         self.index_prices.append(idx_val)
         cutoff = max(0, bucket - _PF_WINDOW_BUCKETS)
         drop = 0
@@ -268,6 +367,7 @@ class _MarketPFRing:
             del self.premiums[:drop]
             del self.fundings[:drop]
             del self.intervals[:drop]
+            del self.caps[:drop]
             del self.index_prices[:drop]
 
 
@@ -322,7 +422,15 @@ class RollingPremiumFundingMemory:
                 self._rings[key] = ring
             else:
                 self._rings.move_to_end(key)
-            ring.observe(bucket, prem, m.funding_rate_pct, m.funding_interval_hours, index_price=m.index_price)
+            ring.observe(
+                bucket,
+                prem,
+                m.funding_rate_pct,
+                m.funding_interval_hours,
+                index_price=m.index_price,
+                cap_pct=m.funding_cap_pct,
+                now_s=now_s,
+            )
             observed += 1
         return observed
 
@@ -387,15 +495,99 @@ class RollingPremiumFundingMemory:
             earlier = earlier_vals[len(earlier_vals) // 2]
         return peak, earlier, count
 
+    def confirmed_interval_jump(
+        self,
+        key: tuple[str, str, str, str, str],
+        *,
+        now_s: int,
+        max_age_seconds: int = 3600,
+    ) -> tuple[int, int, int] | None:
+        """返回经实源 cap + 双拍防抖确认的最近周期跳变 `(old_iv, new_iv, confirmed_ts_s)`。"""
+        ring = self._lookup_ring(key)
+        if ring is None or ring.last_iv_jump is None:
+            return None
+        old_iv, new_iv, ts_s = ring.last_iv_jump
+        if old_iv <= 0 or new_iv <= 0 or old_iv == new_iv:
+            return None
+        age_s = now_s - ts_s
+        if age_s < -5 or age_s > max(60, int(max_age_seconds)):
+            return None
+        return old_iv, new_iv, ts_s
+
+    def confirmed_cap_expansion(
+        self,
+        key: tuple[str, str, str, str, str],
+        *,
+        now_s: int,
+        max_age_seconds: int = 3600,
+    ) -> tuple[float, float, int] | None:
+        """返回经双拍防抖确认的费率上限大幅放宽（>=1.5x）事件 `(old_cap, new_cap, confirmed_ts_s)`。"""
+        ring = self._lookup_ring(key)
+        if ring is None or ring.last_cap_jump is None:
+            return None
+        old_cap, new_cap, ts_s = ring.last_cap_jump
+        if old_cap <= 0 or new_cap <= 0 or (abs(new_cap) / abs(old_cap)) < 1.5:
+            return None
+        age_s = now_s - ts_s
+        if age_s < -5 or age_s > max(60, int(max_age_seconds)):
+            return None
+        return old_cap, new_cap, ts_s
+
+    def dominant_polarity_60m(
+        self,
+        key: tuple[str, str, str, str, str],
+        *,
+        now_s: int,
+    ) -> int:
+        """基于近 60m 桶内有效费率/溢价判断主导极性（-1=负费贴水，+1=正费升水，0=中性/不足）。"""
+        ring = self._lookup_ring(key)
+        if ring is None or not ring.buckets:
+            return 0
+        cur_b = now_s // _PF_BUCKET_SECONDS
+        min_b = cur_b - 60
+        fr_vals: list[float] = []
+        prem_vals: list[float] = []
+        for idx in range(len(ring.buckets)):
+            b = ring.buckets[idx]
+            if b < min_b or b > cur_b:
+                continue
+            f = ring.fundings[idx]
+            p = ring.premiums[idx]
+            if not isnan(f):
+                fr_vals.append(float(f))
+            if not isnan(p):
+                prem_vals.append(float(p))
+        if fr_vals:
+            fr_vals.sort()
+            med_f = fr_vals[len(fr_vals) // 2]
+            if med_f <= -0.02:
+                return -1
+            if med_f >= 0.02:
+                return 1
+        if prem_vals:
+            prem_vals.sort()
+            med_p = prem_vals[len(prem_vals) // 2]
+            if med_p <= -0.15:
+                return -1
+            if med_p >= 0.15:
+                return 1
+        return 0
+
     def interval_change_60m(
         self,
         key: tuple[str, str, str, str, str],
         *,
         now_s: int,
     ) -> tuple[int, int] | None:
-        """若 60m 内某合约结算周期发生跳变（如 4h→1h），返回 `(old_iv, new_iv)`。"""
+        """若 60m 内某合约结算周期发生跳变（如 4h→1h），优先返回双拍确认结果，无实时 cap 时兼容旧桶轨迹。"""
+        confirmed = self.confirmed_interval_jump(key, now_s=now_s, max_age_seconds=3600)
+        if confirmed is not None:
+            return confirmed[0], confirmed[1]
         ring = self._lookup_ring(key)
         if ring is None or len(ring.buckets) < 2:
+            return None
+        # 若该市场存在实源 cap 记录但未通过双拍防抖确认，则屏蔽单拍假跳变
+        if ring.confirmed_iv > 0:
             return None
         cur_b = now_s // _PF_BUCKET_SECONDS
         min_b = cur_b - 60
@@ -863,6 +1055,7 @@ class LegFundingPremiumState:
     premium_delta_15m_pct: float | None = None
     premium_delta_span_min: int | None = None
     index_price: float | None = None
+    interval_transition: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -884,6 +1077,7 @@ class LegFundingPremiumState:
             "cap_source": self.cap_source,
             "reset_suspected": self.reset_suspected,
             "interval_changed_from": self.interval_changed_from,
+            "interval_transition": self.interval_transition,
         }
 
 
@@ -1220,6 +1414,7 @@ class ArbitrageRegimeReport:
     conservative_funding_drag_pct: float | None
     below_baseline_p50: bool
     structural_high_p50: bool
+    interval_transition_signal: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1246,6 +1441,7 @@ class ArbitrageRegimeReport:
             "ladder_funding_label": self.ladder_funding_label,
             "below_baseline_p50": self.below_baseline_p50,
             "structural_high_p50": self.structural_high_p50,
+            "interval_transition_signal": self.interval_transition_signal,
         }
 
 
@@ -1267,6 +1463,8 @@ def analyze_arb_regime(
     funding_rule_index: FundingRuleChangeIndex | None = None,
     excluded_exchanges: frozenset[str] = frozenset(),
     now: datetime | None = None,
+    buy_transition: Any = None,
+    sell_transition: Any = None,
 ) -> ArbitrageRegimeReport:
     """对单条套利路线执行完整结构判别与全因子透明输出（严格互斥 DAG + 正交规则变更标）。"""
     current = _as_utc(now) or datetime.now(UTC)
@@ -1343,6 +1541,35 @@ def analyze_arb_regime(
         memory=memory,
         now=current,
     )
+
+    if buy_transition is not None:
+        bt_dict = buy_transition.to_dict() if hasattr(buy_transition, "to_dict") else (dict(buy_transition) if isinstance(buy_transition, dict) else None)
+        if bt_dict is not None:
+            buy_state = LegFundingPremiumState(
+                **{
+                    **buy_state.__dict__,
+                    "interval_transition": bt_dict,
+                    "interval_changed_from": (
+                        buy_state.interval_changed_from
+                        if buy_state.interval_changed_from is not None
+                        else bt_dict.get("previous_interval_hours")
+                    ),
+                }
+            )
+    if sell_transition is not None:
+        st_dict = sell_transition.to_dict() if hasattr(sell_transition, "to_dict") else (dict(sell_transition) if isinstance(sell_transition, dict) else None)
+        if st_dict is not None:
+            sell_state = LegFundingPremiumState(
+                **{
+                    **sell_state.__dict__,
+                    "interval_transition": st_dict,
+                    "interval_changed_from": (
+                        sell_state.interval_changed_from
+                        if sell_state.interval_changed_from is not None
+                        else st_dict.get("previous_interval_hours")
+                    ),
+                }
+            )
 
     hourly_net, exp_1h, exp_4h, exp_8h = simulate_funding_windows(buy_state, sell_state, current)
     premium_gap = (
@@ -1424,7 +1651,58 @@ def analyze_arb_regime(
         else []
     )
     live_iv_jump = (buy_state.interval_changed_from is not None) or (sell_state.interval_changed_from is not None)
-    rule_change_active = bool(live_iv_jump or any(item.get("on_route_leg") for item in rule_changes) or rule_changes)
+
+    # 周期切换利好 / 利空消歧（模块 2.4）：
+    # - JUST_REVERTED 且切后双腿同频：标 INTERVAL_REVERTED_ALIGNED（不再机械当作异常规则风险降级）
+    # - JUST_ESCALATED / CAP_EXPANDED 站顺风侧：标 INTERVAL_ACCEL_TAILWIND
+    # - JUST_ESCALATED / CAP_EXPANDED / ESCALATING(imminent/locked_imminent) 站逆风侧：标 INTERVAL_ACCEL_HEADWIND
+    def _leg_dir_cashflow_sign(leg_st: LegFundingPremiumState, side_str: str) -> float:
+        rate = (
+            leg_st.effective_funding_rate_pct
+            if _is_finite_num(leg_st.effective_funding_rate_pct)
+            else (leg_st.premium_pct if _is_finite_num(leg_st.premium_pct) else 0.0)
+        )
+        return -float(rate) if side_str == "long" else float(rate)
+
+    interval_transition_signal: str | None = None
+    reverted_aligned = False
+    accel_headwind = False
+    accel_tailwind = False
+    for leg_st, side_str in ((buy_state, "long"), (sell_state, "short")):
+        tr = leg_st.interval_transition
+        if not isinstance(tr, dict):
+            continue
+        ph = str(tr.get("phase") or "")
+        urg = str(tr.get("urgency") or "")
+        cf_sign = _leg_dir_cashflow_sign(leg_st, side_str)
+        if ph == "JUST_REVERTED":
+            if (
+                buy_state.market_type == "future"
+                and sell_state.market_type == "future"
+                and buy_state.interval_hours is not None
+                and sell_state.interval_hours is not None
+                and buy_state.interval_hours == sell_state.interval_hours
+            ):
+                reverted_aligned = True
+        elif ph in {"JUST_ESCALATED", "CAP_EXPANDED"}:
+            if cf_sign < -0.005:
+                accel_headwind = True
+            elif cf_sign > 0.005:
+                accel_tailwind = True
+        elif ph == "ESCALATING" and urg in {"imminent", "locked_imminent"}:
+            if cf_sign < -0.005:
+                accel_headwind = True
+
+    if accel_headwind:
+        interval_transition_signal = "INTERVAL_ACCEL_HEADWIND"
+    elif accel_tailwind:
+        interval_transition_signal = "INTERVAL_ACCEL_TAILWIND"
+    elif reverted_aligned:
+        interval_transition_signal = "INTERVAL_REVERTED_ALIGNED"
+
+    # 若仅因刚刚恢复同频（INTERVAL_REVERTED_ALIGNED）触发 live_iv_jump，不再机械置 rule_change_active 降级正常回归/共振
+    non_aligned_jump = live_iv_jump and not reverted_aligned
+    rule_change_active = bool(non_aligned_jump or any(item.get("on_route_leg") for item in rule_changes) or rule_changes)
 
     p50 = float(baseline_p50_pct) if _is_finite_num(baseline_p50_pct) else None
     delta_p50 = (
@@ -1489,7 +1767,13 @@ def analyze_arb_regime(
         reasons.append("检测到刚过整点结算重置窗，已按近期有效费率/溢价保守折算防假顺风")
     if spot_spread is not None and futures_minus_spot is not None:
         reasons.append(f"同刻现货价差 {spot_spread:+.2f}%，纯合约贴水/基差 {futures_minus_spot:+.2f}%")
-    if live_iv_jump:
+    if interval_transition_signal == "INTERVAL_REVERTED_ALIGNED":
+        reasons.append("双腿结算周期刚恢复同频（INTERVAL_REVERTED_ALIGNED），周期错配风险已解除")
+    elif interval_transition_signal == "INTERVAL_ACCEL_TAILWIND":
+        reasons.append("顺风收息腿刚加速或放宽费率上限（INTERVAL_ACCEL_TAILWIND），收息频率提升")
+    elif interval_transition_signal == "INTERVAL_ACCEL_HEADWIND":
+        reasons.append("逆风付息腿刚加速或临近切入高频（INTERVAL_ACCEL_HEADWIND），谨防流血倍增")
+    elif live_iv_jump:
         reasons.append("近60m实时监测到结算周期跳变")
     elif rule_changes:
         reasons.append(f"72h内有资费周期/限额公告：{rule_changes[0]['title'][:42]}")
@@ -1654,4 +1938,5 @@ def analyze_arb_regime(
         conservative_funding_drag_pct=conservative_drag,
         below_baseline_p50=below_p50,
         structural_high_p50=structural_high_p50,
+        interval_transition_signal=interval_transition_signal,
     )

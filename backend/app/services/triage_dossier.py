@@ -60,6 +60,11 @@ from app.services.funding_arbitrage import (
     build_funding_arbitrage_preview,
     evaluate_funding_arbitrage_pair,
 )
+from app.services.funding_interval_transition import (
+    BEIJING_TZ,
+    FundingIntervalTransitionTracker,
+    LegIntervalTransitionState,
+)
 from app.services.funding_edge import current_cycle_funding_edge_pct, next_cycle_funding_edge_pct
 from app.services.gate_crossex_hyperliquid import GateCrossExHyperliquidCatalog
 from app.services.market_sessions import is_opportunity_tradable
@@ -315,6 +320,7 @@ class _DossierBaseEvidence:
     reverse_open_gate_block_reason: str = ""
     premium_series_60m: dict[str, Any] | None = None
     spot_transfers_dict: dict[str, Any] | None = None
+    transitions_items: tuple[tuple[tuple[str, str], LegIntervalTransitionState], ...] = ()
 
 
 @dataclass
@@ -339,6 +345,7 @@ class TriageDossierService:
         premium_funding_memory: RollingPremiumFundingMemory | None = None,
         funding_rule_index: FundingRuleChangeIndex | None = None,
         open_gate_index: ExchangeOpenGateIndex | None = None,
+        interval_transition_tracker: FundingIntervalTransitionTracker | None = None,
     ) -> None:
         self.baseline = baseline
         self.event_intel = event_intel
@@ -346,6 +353,7 @@ class TriageDossierService:
         self.premium_funding_memory = premium_funding_memory
         self.funding_rule_index = funding_rule_index
         self.open_gate_index = open_gate_index
+        self.interval_transition_tracker = interval_transition_tracker
         self.excluded_signal_exchanges = frozenset(
             ex.strip().lower() for ex in excluded_signal_exchanges if ex and ex.strip()
         )
@@ -1187,6 +1195,30 @@ class TriageDossierService:
                     "venues": [],
                 }
 
+        iv_tracker: FundingIntervalTransitionTracker | None = (
+            self.interval_transition_tracker or getattr(app_state, "interval_transition_tracker", None)
+        )
+
+        async def _load_okx_4h_probe() -> None:
+            if iv_tracker is None or not iv_tracker.enabled:
+                return
+            okx_4h_raws = [
+                m.raw_symbol
+                for m in peer_markets
+                if m.exchange.lower() == "okx"
+                and m.market_type == MarketType.FUTURE
+                and int(m.funding_interval_hours or 8) == 4
+            ]
+            if not okx_4h_raws:
+                return
+            await asyncio.gather(
+                *(
+                    iv_tracker.ensure_okx_4h_default_probed(raw_s, now=now, timeout_seconds=0.9)
+                    for raw_s in dict.fromkeys(okx_4h_raws)
+                ),
+                return_exceptions=True,
+            )
+
         tasks = [
             asyncio.create_task(_load_depth()),
             asyncio.create_task(_load_history()),
@@ -1195,6 +1227,7 @@ class TriageDossierService:
             asyncio.create_task(_load_open_gate()),
             asyncio.create_task(_load_bybit_premium()),
             asyncio.create_task(_load_spot_transfers()),
+            asyncio.create_task(_load_okx_4h_probe()),
         ]
         try:
             done, pending = await asyncio.wait(tasks, timeout=self._total_budget)
@@ -1303,6 +1336,32 @@ class TriageDossierService:
                     frozen_market_keys=frozen_keys,
                 )
 
+        schedule_cache = getattr(app_state, "binance_trading_schedule_cache", None)
+        trading_schedule = schedule_cache.get_cached() if schedule_cache is not None else None
+
+        # 构建同币全所周期切换映射（主路线、反手评估与 Top-6 PK 三视图 100% 同源）
+        transitions_by_leg_key: dict[tuple[str, str], LegIntervalTransitionState] = {}
+        if iv_tracker is not None and iv_tracker.enabled:
+            all_tr_mkts: list[MarketSnapshot] = list(peer_markets)
+            for leg_m in (buy_leg, sell_leg):
+                if leg_m is not None and leg_m not in all_tr_mkts:
+                    all_tr_mkts.append(leg_m)
+            transitions_by_leg_key = iv_tracker.build_transitions_map(
+                all_tr_mkts,
+                trading_schedule=trading_schedule,
+                now=now,
+            )
+        buy_transition = (
+            transitions_by_leg_key.get((buy_leg.exchange.strip().lower(), buy_leg.raw_symbol.strip().upper()))
+            if (buy_leg is not None and buy_leg.market_type == MarketType.FUTURE)
+            else None
+        )
+        sell_transition = (
+            transitions_by_leg_key.get((sell_leg.exchange.strip().lower(), sell_leg.raw_symbol.strip().upper()))
+            if (sell_leg is not None and sell_leg.market_type == MarketType.FUTURE)
+            else None
+        )
+
         # 优先采用无截断轻 K 线历史 P50（或冷启动/基线缺失时回退历史库 P50），消除左截断内存基线与历史图/平衡点卡口径冲突
         hist_stats = hist_data.get("stats") or {}
         hist_stats_p50 = hist_stats.get("p50")
@@ -1322,7 +1381,7 @@ class TriageDossierService:
             if (prefer_hist_p50 and opp is not None and effective_p50 is not None)
             else base_stats.delta_from_p50_pct
         )
-        if bybit_prem_updated or fr_idx is not None or prefer_hist_p50:
+        if bybit_prem_updated or fr_idx is not None or prefer_hist_p50 or buy_transition is not None or sell_transition is not None:
             regime = analyze_arb_regime(
                 symbol=spec.symbol,
                 buy_exchange=spec.buy_exchange,
@@ -1339,6 +1398,8 @@ class TriageDossierService:
                 memory=pf_mem,
                 funding_rule_index=fr_idx,
                 excluded_exchanges=ignored | self.excluded_signal_exchanges,
+                buy_transition=buy_transition,
+                sell_transition=sell_transition,
                 now=now,
             )
             if ladder is not None:
@@ -1369,8 +1430,6 @@ class TriageDossierService:
             "news_status": news_status,
             "news_error": news_err,
         }
-        schedule_cache = getattr(app_state, "binance_trading_schedule_cache", None)
-        trading_schedule = schedule_cache.get_cached() if schedule_cache is not None else None
         if opp is not None:
             matched_fc = None
             if buy_leg is not None and sell_leg is not None:
@@ -1708,6 +1767,70 @@ class TriageDossierService:
                     else "近 60 分钟监测到合约结算周期跳变，注意均衡价差阶跃重定价"
                 ),
             })
+        # P2-3 Android 零发版兼容：周期切换预警一律用固定整点 CST 时刻与整数进度，禁止每分钟变化导致指纹抖动
+        for _leg_role, _tr in (("买腿", buy_transition), ("卖腿", sell_transition)):
+            if _tr is None or _tr.phase == "STABLE":
+                continue
+            _ex_label = _tr.exchange.upper()
+            _clock_hm = (
+                _tr.earliest_switch_at.astimezone(BEIJING_TZ).strftime("%H:%M")
+                if _tr.earliest_switch_at is not None
+                else ""
+            )
+            if _tr.phase == "ESCALATING" and _tr.urgency in {"locked_imminent", "imminent"}:
+                _tgt = _tr.target_interval_hours or 1
+                _title = (
+                    f"{_ex_label} {_clock_hm} 结算 100% 锁死切 {_tgt}h"
+                    if _tr.urgency == "locked_imminent" and _clock_hm
+                    else (
+                        f"{_ex_label} {_clock_hm} 结算面临切 {_tgt}h 风险"
+                        if _clock_hm
+                        else f"{_ex_label} 面临切 {_tgt}h 风险"
+                    )
+                )
+                soft_warnings.append({
+                    "code": f"INTERVAL_ESCALATING_{_ex_label}",
+                    "severity": "warning",
+                    "title": _title,
+                    "detail": _tr.detail_text or f"{_leg_role} {_ex_label} 预计升频至 {_tgt}h，注意资费频率与均衡价差阶跃",
+                })
+            elif (
+                _tr.phase == "REVERTING"
+                and _tr.urgency == "imminent"
+                and _tr.confidence == "high"
+                and not _tr.switch_overdue
+            ):
+                _tgt = _tr.target_interval_hours or 4
+                if _tr.exchange == "okx":
+                    _prog = f"{int(round(_tr.window_qualified_hours or 0.0))}/12h"
+                else:
+                    _prog = f"{int(_tr.settled_streak or 0)}/16h"
+                _title = (
+                    f"{_ex_label} 预计 {_clock_hm} 达标切回 {_tgt}h（{_prog}）"
+                    if _clock_hm
+                    else f"{_ex_label} 预计达标切回 {_tgt}h（{_prog}）"
+                )
+                soft_warnings.append({
+                    "code": f"INTERVAL_REVERTING_{_ex_label}",
+                    "severity": "warning",
+                    "title": _title,
+                    "detail": _tr.detail_text or f"{_leg_role} {_ex_label} 接近恢复 {_tgt}h 周期，请提前评估切回后收益",
+                })
+            elif _tr.phase == "REVERTING" and _tr.urgency == "pending_follow":
+                _tgt = _tr.target_interval_hours or 4
+                soft_warnings.append({
+                    "code": f"INTERVAL_FOLLOW_BN_{_ex_label}",
+                    "severity": "warning",
+                    "title": f"{_ex_label} 待跟 BN 补切 {_tgt}h（BN 已回）",
+                    "detail": _tr.detail_text or "Binance 已恢复常规周期，Bitget 历史多在 0~13h / 亚盘整点补切",
+                })
+            elif _tr.phase == "STUCK_1H_LAG_BN":
+                soft_warnings.append({
+                    "code": f"INTERVAL_STUCK_1H_{_ex_label}",
+                    "severity": "warning",
+                    "title": f"{_ex_label} 滞留 1h（BN 已回 4h）",
+                    "detail": _tr.detail_text or "Aster 无自动 16h 恢复规则，等不定期批次人工拉齐，切勿套用 16h 倒计时",
+                })
         # PREMIUM_COLLAPSE_LAG 状态下旧 24h 基线尚未换血，豁免高 P50 / 跌破 P50 告警避免左右互搏
         if regime.code != "PREMIUM_COLLAPSE_LAG":
             if regime.structural_high_p50 and regime.code != "PRICED_IN_FUNDING_TRAP":
@@ -1917,6 +2040,7 @@ class TriageDossierService:
             reverse_open_gate_block_reason=reverse_open_gate_block_reason,
             premium_series_60m=premium_series_60m,
             spot_transfers_dict=spot_transfers_dict,
+            transitions_items=tuple(transitions_by_leg_key.items()),
         )
 
     def _project_dossier(
@@ -1967,6 +2091,7 @@ class TriageDossierService:
                     non_convergent_reason=non_convergent_reason,
                     trading_schedule=ev.trading_schedule,
                     strategy_type=ev.spec.strategy_type,
+                    transitions_by_leg_key=dict(ev.transitions_items) if ev.transitions_items else None,
                 )
                 eq_dict = eq_analysis.to_dict()
                 # 双向互补联动：将 60m 动态溢价轨迹与 72h 规则变更公告同步注入平衡点解释层，不篡改 L3 数学内核
@@ -1986,10 +2111,21 @@ class TriageDossierService:
                     eq_warnings.append(
                         "72h 规则变更联动：近期存在资费周期/费率上限切换，历史 24h 基差分布可能失效，请以当前新周期终值资费为准"
                     )
-                if (ev.spec.trigger_mode or "").strip().upper() == "BASIS_FUNDING_CONFLUENCE":
+                norm_tm = (ev.spec.trigger_mode or "").strip().upper()
+                if norm_tm == "BASIS_FUNDING_CONFLUENCE":
                     eq_rationale.insert(
                         0,
                         "双正共振模式说明：本机会以正基差垫底 + 持续顺风吃息为核心，不以短线回归 P50 为唯一退出前提；下方短线回归 R:R 仅供参考",
+                    )
+                elif norm_tm == "INTERVAL_ACCEL_ARB":
+                    eq_rationale.insert(
+                        0,
+                        "周期加速模式说明：顺风腿刚切入高频/上限放宽或 OKX 锁死升频，核心赚取未来 4h 高频资费；严禁倒挂追高，盯紧对手腿切频风险",
+                    )
+                elif norm_tm == "INTERVAL_REVERT_ARB":
+                    eq_rationale.insert(
+                        0,
+                        "周期恢复模式说明：快周期刚切回常规周期，核心催化贴水/升水向历史中枢回归，请参考回归锚分批止盈并控制 2x 杠杆",
                     )
                 eq_dict["warnings"] = list(dict.fromkeys(eq_warnings))
                 eq_dict["rationale"] = list(dict.fromkeys(eq_rationale))

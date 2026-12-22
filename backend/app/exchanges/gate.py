@@ -27,6 +27,7 @@ class GateAdapter(ExchangeAdapter):
         self.batch_quotes_executable = batch_quotes_executable
         self._contract_multipliers: dict[str, float] = {}
         self._open_rules: dict[tuple[str, str], ContractOpenRule] = {}
+        self._last_known_funding_meta: dict[str, tuple[int | None, float | None, float | None]] = {}
 
     def _cache_contract_multiplier(self, contract: str, value: float | None) -> float | None:
         if value is None or not math.isfinite(value) or value <= 0:
@@ -152,15 +153,22 @@ class GateAdapter(ExchangeAdapter):
             interval_seconds = parse_float(item.get("funding_interval"))
             if interval_seconds is None:
                 interval_seconds = parse_float(contract_metadata.get("funding_interval"))
-            interval_hours = int(interval_seconds / 3600) if interval_seconds else 8
+            fresh_iv = int(interval_seconds / 3600) if (interval_seconds and interval_seconds > 0) else None
             raw_limit = parse_float(contract_metadata.get("funding_rate_limit"))
             if raw_limit is None:
                 cap_ratio = parse_float(contract_metadata.get("funding_cap_ratio"))
                 maint_rate = parse_float(contract_metadata.get("maintenance_rate"))
                 if cap_ratio is not None and maint_rate is not None and cap_ratio > 0 and maint_rate > 0:
                     raw_limit = cap_ratio * maint_rate
-            cap_pct = abs(raw_limit) * 100 if raw_limit is not None and raw_limit > 0 else None
-            floor_pct = -cap_pct if cap_pct is not None else None
+            fresh_cap = abs(raw_limit) * 100 if raw_limit is not None and raw_limit > 0 else None
+            fresh_floor = -fresh_cap if fresh_cap is not None else None
+            cached_meta = self._last_known_funding_meta.get(contract)
+            resolved_iv = fresh_iv or (cached_meta[0] if cached_meta and cached_meta[0] else None)
+            cap_pct = fresh_cap if fresh_cap is not None else (cached_meta[1] if cached_meta else None)
+            floor_pct = fresh_floor if fresh_floor is not None else (cached_meta[2] if cached_meta else None)
+            if fresh_iv is not None or fresh_cap is not None or fresh_floor is not None:
+                self._last_known_funding_meta[contract] = (resolved_iv, cap_pct, floor_pct)
+            interval_hours = resolved_iv or 8
             next_time = parse_datetime_seconds(item.get("funding_next_apply")) or next_aligned_funding_time(
                 now,
                 interval_hours,

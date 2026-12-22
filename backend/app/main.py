@@ -126,6 +126,7 @@ from app.services.delisting_context import DelistingContextIndex
 from app.services.event_intel_context import EventIntelContextReader
 from app.services.exchange_open_gate import ExchangeOpenGateIndex
 from app.services.fake_opportunity import FakeOpportunityScorer
+from app.services.funding_interval_transition import FundingIntervalTransitionTracker
 from app.services.semi_signal_engine import (
     RollingSpreadBaseline,
     SemiSignalDispatcher,
@@ -1401,6 +1402,12 @@ def create_app(
         app.state.premium_funding_memory = RollingPremiumFundingMemory()
         app.state.funding_rule_index = FundingRuleChangeIndex()
         app.state.exchange_open_gate = ExchangeOpenGateIndex()
+        app.state.interval_transition_tracker = FundingIntervalTransitionTracker(
+            store=store,
+            premium_funding_memory=app.state.premium_funding_memory,
+            funding_rule_index=app.state.funding_rule_index,
+            enabled=app_settings.interval_transition_tracker_enabled,
+        )
         app.state.triage_dossier_service = TriageDossierService(
             baseline=app.state.semi_spread_baseline,
             event_intel=app.state.event_intel_context,
@@ -1409,6 +1416,7 @@ def create_app(
             premium_funding_memory=app.state.premium_funding_memory,
             funding_rule_index=app.state.funding_rule_index,
             open_gate_index=app.state.exchange_open_gate,
+            interval_transition_tracker=app.state.interval_transition_tracker,
         )
         app.state.semi_signal_engine = SemiSignalEngine(
             baseline=app.state.semi_spread_baseline,
@@ -1421,6 +1429,8 @@ def create_app(
             funding_rule_index=app.state.funding_rule_index,
             open_gate_index=app.state.exchange_open_gate,
             semi_confluence_mode=app_settings.semi_confluence_mode,
+            interval_transition_tracker=app.state.interval_transition_tracker,
+            semi_interval_transition_mode=app_settings.semi_interval_transition_mode,
         )
         app.state.alert_rule_repo = AlertRuleRepository(db)
         app.state.alert_event_repo = AlertEventRepository(db)
@@ -1929,6 +1939,20 @@ def create_app(
                                         raise
                                     except Exception:
                                         logger.exception("semi-signal-loop confluence evaluation failed")
+                                    try:
+                                        await app.state.semi_signal_engine.evaluate_interval_transition_opportunities(
+                                            opps,
+                                            markets,
+                                            risk,
+                                            fee_settings=fee_settings,
+                                            trading_schedule=trading_schedule,
+                                            fake_scorer=app.state.fake_opportunity_scorer,
+                                            now=now,
+                                        )
+                                    except asyncio.CancelledError:
+                                        raise
+                                    except Exception:
+                                        logger.exception("semi-signal-loop interval transition evaluation failed")
                                 try:
                                     risk = await app.state.settings_repo.get_risk_settings()
                                     f_settings = await app.state.settings_repo.get_funding_arbitrage_settings()
@@ -1969,6 +1993,12 @@ def create_app(
                             pass
 
                 _start_background_task(supervisor, _run_semi_signal_loop, name="semi-signal-loop")
+                if app_settings.interval_transition_tracker_enabled:
+                    _start_background_task(
+                        supervisor,
+                        lambda: app.state.interval_transition_tracker.run(stop_event),
+                        name="interval-transition-sync",
+                    )
             app.state.shadow_consumer = shadow_consumer
             _start_background_task(
                 supervisor,
@@ -2119,6 +2149,7 @@ def create_app(
                     "trade_availability_service",
                     "hyperliquid_trade_status_service",
                     "exchange_open_gate",
+                    "interval_transition_tracker",
                     "account_connection_service",
                     "instrument_market_cap_service",
                     "instrument_statistics_service",
@@ -2198,6 +2229,7 @@ def create_app(
     app.state.options_radar_monitor = None
     app.state.market_collector = None
     app.state.orderbook_validator = None
+    app.state.interval_transition_tracker = None
     app.state.pair_spread_shared_cache = None
     app.state.pair_spread_query_service_factory = None
     app.state.premium_index_query_service_factory = None

@@ -108,6 +108,31 @@ const STRATEGY_COLOR: Record<string, string> = {
   EVENT_DRIVEN: "purple"
 };
 
+function resolveSignalBadge(
+  strategyType: string,
+  triggerMode?: string | null
+): { label: string; color: string } {
+  const tm = String(triggerMode || "").trim().toUpperCase();
+  if (tm === "INTERVAL_ACCEL_ARB") {
+    return { label: "周期加速", color: "volcano" };
+  }
+  if (tm === "INTERVAL_REVERT_ARB") {
+    return { label: "周期恢复", color: "green" };
+  }
+  if (tm === "BASIS_FUNDING_CONFLUENCE") {
+    return { label: "双正共振", color: "cyan" };
+  }
+  return {
+    label: STRATEGY_LABEL[strategyType] || strategyType,
+    color: STRATEGY_COLOR[strategyType] || "default"
+  };
+}
+
+function readStrMetric(metrics: Record<string, unknown>, key: string): string | null {
+  const v = metrics[key];
+  return typeof v === "string" && v.trim() ? v.trim() : null;
+}
+
 const QUICK_MUTE_EXCHANGES = ["binance", "okx", "bybit", "bitget", "gate", "hyperliquid", "lighter"] as const;
 const INDEX_EXCHANGE_ORDER = ["binance", "okx", "bybit", "bitget", "gate"];
 const TRANSFER_EXCHANGE_LABEL: Record<string, string> = {
@@ -395,7 +420,8 @@ function readTriageQueryFromUrl(): TriageDossierQuery | null {
           sell_raw_symbol: sp.get("sell_raw_symbol"),
           buy_hl_dex: sp.get("buy_hl_dex"),
           sell_hl_dex: sp.get("sell_hl_dex"),
-          strategy_type: sp.get("strategy_type") || "SPREAD_REVERSION"
+          strategy_type: sp.get("strategy_type") || "SPREAD_REVERSION",
+          trigger_mode: sp.get("trigger_mode")
         }
       : {};
   if (signalId) return { signal_id: signalId, ...routeFields, deadline_ms: deadlineMs };
@@ -423,7 +449,8 @@ function buildSignalDossierQuery(sig: TriageSignalItem): TriageDossierQuery {
     sell_raw_symbol: r?.sell_raw_symbol ?? null,
     buy_hl_dex: r?.buy_hl_dex ?? null,
     sell_hl_dex: r?.sell_hl_dex ?? null,
-    strategy_type: sig.strategy_type || "SPREAD_REVERSION"
+    strategy_type: sig.strategy_type || "SPREAD_REVERSION",
+    trigger_mode: readStrMetric(sig.metrics, "trigger_mode")
   };
 }
 
@@ -441,7 +468,8 @@ function queryIdentityKey(q: TriageDossierQuery | null): string {
     q.buy_raw_symbol ?? "",
     q.sell_raw_symbol ?? "",
     q.buy_hl_dex ?? "",
-    q.sell_hl_dex ?? ""
+    q.sell_hl_dex ?? "",
+    q.trigger_mode ?? ""
   ].join("|");
 }
 
@@ -896,6 +924,7 @@ export function TriagePage() {
       if (next.buy_hl_dex) url.searchParams.set("buy_hl_dex", next.buy_hl_dex);
       if (next.sell_hl_dex) url.searchParams.set("sell_hl_dex", next.sell_hl_dex);
       if (next.strategy_type) url.searchParams.set("strategy_type", next.strategy_type);
+      if (next.trigger_mode) url.searchParams.set("trigger_mode", next.trigger_mode);
     }
     window.history.replaceState({}, "", `${url.pathname}${url.search}`);
   };
@@ -912,7 +941,8 @@ export function TriagePage() {
       sell_raw_symbol: alt.sell_raw_symbol ?? null,
       buy_hl_dex: alt.buy_hl_dex ?? null,
       sell_hl_dex: alt.sell_hl_dex ?? null,
-      strategy_type: alt.strategy_type || sig.strategy_type
+      strategy_type: alt.strategy_type || sig.strategy_type,
+      trigger_mode: alt.trigger_mode ?? readStrMetric(sig.metrics, "trigger_mode")
     };
     setActiveQuery(next);
     setSelectedDraft(null);
@@ -929,6 +959,7 @@ export function TriagePage() {
     if (next.buy_hl_dex) url.searchParams.set("buy_hl_dex", next.buy_hl_dex);
     if (next.sell_hl_dex) url.searchParams.set("sell_hl_dex", next.sell_hl_dex);
     if (next.strategy_type) url.searchParams.set("strategy_type", next.strategy_type);
+    if (next.trigger_mode) url.searchParams.set("trigger_mode", next.trigger_mode);
     window.history.replaceState({}, "", `${url.pathname}${url.search}`);
   };
 
@@ -1907,6 +1938,9 @@ export function TriagePage() {
                 const remainSec = sig.expires_at_ms > 0 ? Math.max(0, Math.ceil((sig.expires_at_ms - queueNowMs) / 1000)) : null;
                 const delistFlag = sig.red_flags.find((f) => f.code === "DELISTING_ANNOUNCED");
                 const hasHard = sig.red_flags.some((f) => f.severity === "hard");
+                const sigTriggerMode = readStrMetric(sig.metrics, "trigger_mode");
+                const sigBadge = resolveSignalBadge(sig.strategy_type, sigTriggerMode);
+                const transitionLabel = readStrMetric(sig.metrics, "transition_event_label");
                 return (
                   <div key={sig.signal_id} className="triage-signal-card-wrap">
                     <button
@@ -1918,8 +1952,8 @@ export function TriagePage() {
                         <Space size={4} wrap>
                           <strong>{sig.symbol}</strong>
                           {delistFlag ? <Tag color="red">下架币</Tag> : null}
-                          <Tag color={STRATEGY_COLOR[sig.strategy_type] || "default"}>
-                            {STRATEGY_LABEL[sig.strategy_type] || sig.strategy_type}
+                          <Tag color={sigBadge.color}>
+                            {sigBadge.label}
                           </Tag>
                         </Space>
                         <Space size={4}>
@@ -1938,6 +1972,11 @@ export function TriagePage() {
                       <div className="triage-signal-route">
                         买 {sig.route.buy_exchange}({sig.route.buy_market_type}) → 卖 {sig.route.sell_exchange}({sig.route.sell_market_type})
                       </div>
+                      {transitionLabel ? (
+                        <Typography.Text type="secondary" style={{ fontSize: 11, display: "block", marginBottom: 4 }}>
+                          {transitionLabel}
+                        </Typography.Text>
+                      ) : null}
                       {delistFlag ? (
                         <Tooltip title={delistFlag.detail}>
                           <div
@@ -2063,9 +2102,13 @@ export function TriagePage() {
                       <Tooltip title={`Astro 卡片类型：${dossier.route.pair_type}`}>
                         <Tag>{formatPairTypePlain(dossier.route.pair_type)}</Tag>
                       </Tooltip>
-                      <Tag color={STRATEGY_COLOR[dossier.verdict.strategy_type] || "default"}>
-                        {STRATEGY_LABEL[dossier.verdict.strategy_type] || dossier.verdict.strategy_type}
-                      </Tag>
+                      {(() => {
+                        const verdictBadge = resolveSignalBadge(
+                          dossier.verdict.strategy_type,
+                          dossier.verdict.trigger_mode || activeQuery?.trigger_mode
+                        );
+                        return <Tag color={verdictBadge.color}>{verdictBadge.label}</Tag>;
+                      })()}
                       {dossier.verdict.muted ? <Tag color="default">路线已静音</Tag> : null}
                       {dossier.quote_age_ms !== null ? (
                         <Tag color={dossier.quote_age_ms > 10_000 ? "orange" : "default"}>

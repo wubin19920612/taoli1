@@ -56,6 +56,7 @@ class OKXAdapter(ExchangeAdapter):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._last_known_intervals: dict[str, int] = {}
+        self._last_known_funding_meta: dict[str, tuple[int | None, float | None, float | None]] = {}
         self._contract_multipliers: dict[str, float] = {}
         self._open_rules: dict[tuple[str, str], ContractOpenRule] = {}
         self._oi_usd_by_inst: dict[str, float] = {}
@@ -113,9 +114,15 @@ class OKXAdapter(ExchangeAdapter):
             funding_time = parse_datetime_ms(item.get("fundingTime"))
             next_funding_time = parse_datetime_ms(item.get("nextFundingTime"))
             inferred_interval = _funding_interval_hours(funding_time, next_funding_time)
+            cached_meta = self._last_known_funding_meta.get(row.raw_symbol)
             if inferred_interval is not None:
                 self._last_known_intervals[row.raw_symbol] = inferred_interval
-            interval_hours = inferred_interval or self._last_known_intervals.get(row.raw_symbol) or 8
+            interval_hours = (
+                inferred_interval
+                or self._last_known_intervals.get(row.raw_symbol)
+                or (cached_meta[0] if cached_meta and cached_meta[0] else None)
+                or 8
+            )
             if next_funding is not None:
                 resolved_next_time = next_funding_time or funding_time
             elif funding is not None:
@@ -126,12 +133,20 @@ class OKXAdapter(ExchangeAdapter):
                     or next_funding_time
                     or next_aligned_funding_time(utc_now(), interval_hours)
                 )
-            cap_pct = max_funding * 100 if max_funding is not None else None
-            floor_pct = min_funding * 100 if min_funding is not None else None
-            if cap_pct is not None and floor_pct is None:
-                floor_pct = -abs(cap_pct)
-            elif floor_pct is not None and cap_pct is None:
-                cap_pct = abs(floor_pct)
+            fresh_cap = max_funding * 100 if max_funding is not None else None
+            fresh_floor = min_funding * 100 if min_funding is not None else None
+            if fresh_cap is not None and fresh_floor is None:
+                fresh_floor = -abs(fresh_cap)
+            elif fresh_floor is not None and fresh_cap is None:
+                fresh_cap = abs(fresh_floor)
+            cap_pct = fresh_cap if fresh_cap is not None else (cached_meta[1] if cached_meta else None)
+            floor_pct = fresh_floor if fresh_floor is not None else (cached_meta[2] if cached_meta else None)
+            if inferred_interval is not None or fresh_cap is not None or fresh_floor is not None:
+                self._last_known_funding_meta[row.raw_symbol] = (
+                    inferred_interval or (cached_meta[0] if cached_meta else None),
+                    cap_pct,
+                    floor_pct,
+                )
             enriched.append(
                 row.model_copy(
                     update={

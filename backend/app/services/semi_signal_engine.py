@@ -72,6 +72,11 @@ from app.services.funding_arbitrage import (
     build_funding_arbitrage_preview,
     evaluate_funding_arbitrage_pair,
 )
+from app.services.funding_interval_transition import (
+    FundingIntervalTransitionTracker,
+    LegIntervalTransitionState,
+    is_tradfi_market,
+)
 from app.services.market_sessions import is_opportunity_tradable
 from app.services.orderbook_validator import (
     DEFAULT_LADDER_NOTIONALS,
@@ -106,14 +111,34 @@ _FUNDING_DANGER_HOURLY_PCT = 0.08
 _FUNDING_DANGER_WINDOW_PCT = 0.25
 CONFLUENCE_TRIGGER_MODE = "BASIS_FUNDING_CONFLUENCE"
 SINGLE_CARRY_TRIGGER_MODE = "SINGLE_SETTLEMENT_CARRY"
+INTERVAL_ACCEL_TRIGGER_MODE = "INTERVAL_ACCEL_ARB"
+INTERVAL_REVERT_TRIGGER_MODE = "INTERVAL_REVERT_ARB"
 CONFLUENCE_EPOCH_TAG = "conf"
+INTERVAL_ACCEL_EPOCH_TAG = "ivacc"
+INTERVAL_REVERT_EPOCH_TAG = "ivrev"
+INTERVAL_REVERT_WINDOW_CLOSING_FLAG_CODE = "INTERVAL_REVERT_WINDOW_CLOSING"
 VALID_CONFLUENCE_MODES = frozenset({"off", "watch_only", "active"})
+VALID_INTERVAL_TRANSITION_MODES = frozenset({"off", "watch_only", "active"})
+_FUNDING_TRIGGER_MODES = frozenset(
+    {
+        SINGLE_CARRY_TRIGGER_MODE,
+        INTERVAL_ACCEL_TRIGGER_MODE,
+        INTERVAL_REVERT_TRIGGER_MODE,
+        CONFLUENCE_TRIGGER_MODE,
+    }
+)
+_FUNDING_MODE_PRIORITY: dict[str, int] = {
+    SINGLE_CARRY_TRIGGER_MODE: 4,
+    INTERVAL_ACCEL_TRIGGER_MODE: 3,
+    INTERVAL_REVERT_TRIGGER_MODE: 2,
+    CONFLUENCE_TRIGGER_MODE: 1,
+}
 
 
 def _normalize_trigger_mode(strategy_type: str, raw_trigger_mode: Any) -> str:
     mode = str(raw_trigger_mode or "").strip().upper()
-    if mode == CONFLUENCE_TRIGGER_MODE:
-        return CONFLUENCE_TRIGGER_MODE
+    if mode in _FUNDING_TRIGGER_MODES:
+        return mode
     if str(strategy_type or "").strip().upper() == "FUNDING_CARRY":
         return SINGLE_CARRY_TRIGGER_MODE
     return mode
@@ -123,6 +148,80 @@ def _is_confluence_metrics(metrics: Any) -> bool:
     if not isinstance(metrics, dict):
         return False
     return str(metrics.get("trigger_mode") or "").strip().upper() == CONFLUENCE_TRIGGER_MODE
+
+
+def _is_interval_accel_metrics(metrics: Any) -> bool:
+    if not isinstance(metrics, dict):
+        return False
+    return str(metrics.get("trigger_mode") or "").strip().upper() == INTERVAL_ACCEL_TRIGGER_MODE
+
+
+def _is_interval_revert_metrics(metrics: Any) -> bool:
+    if not isinstance(metrics, dict):
+        return False
+    return str(metrics.get("trigger_mode") or "").strip().upper() == INTERVAL_REVERT_TRIGGER_MODE
+
+
+def _is_interval_transition_metrics(metrics: Any) -> bool:
+    return _is_interval_accel_metrics(metrics) or _is_interval_revert_metrics(metrics)
+
+
+def _is_fixed_ttl_trigger_mode(metrics: Any) -> bool:
+    """固定周期/事件型套利模式（共振/周期加速/周期恢复）：锁死触发开仓基差，禁用 30s 边际噪声升级与无限顺延 TTL。"""
+    return _is_confluence_metrics(metrics) or _is_interval_transition_metrics(metrics)
+
+
+def _score_interval_accel(
+    *,
+    exec_open_500_pct: float,
+    dyn_4h_net_after_friction_pct: float,
+    min_depth_usdt: float,
+    volume_24h_usdt: float,
+    is_locked_okx: bool = False,
+) -> float:
+    """周期加速套利打分（0–100）：综合 4h 扣摩擦动态净息、开仓基差垫与深度/成交额。"""
+    edge_base = max(float(dyn_4h_net_after_friction_pct), float(exec_open_500_pct) * 0.8 + float(dyn_4h_net_after_friction_pct) * 0.5)
+    net_score = max(0.0, min(55.0, 22.0 + edge_base * 35.0))
+    open_score = max(0.0, min(15.0, (float(exec_open_500_pct) + 0.20) * 15.0))
+    lock_bonus = 6.0 if is_locked_okx else 0.0
+    if min_depth_usdt >= 500.0:
+        depth_score = max(4.0, min(14.0, 4.0 + 10.0 * log10(min_depth_usdt / 500.0)))
+    elif min_depth_usdt > 0.0:
+        depth_score = max(0.0, 4.0 * (min_depth_usdt / 500.0))
+    else:
+        depth_score = 0.0
+    if volume_24h_usdt >= 1_000_000.0:
+        vol_score = max(3.0, min(10.0, 3.0 + 7.0 * log10(volume_24h_usdt / 1_000_000.0)))
+    elif volume_24h_usdt > 0.0:
+        vol_score = max(0.0, 3.0 * (volume_24h_usdt / 1_000_000.0))
+    else:
+        vol_score = 0.0
+    return round(min(100.0, max(0.0, net_score + open_score + lock_bonus + depth_score + vol_score)), 2)
+
+
+def _score_interval_revert(
+    *,
+    reversion_net_room_pct: float,
+    dyn_8h_net_cf_pct: float,
+    min_depth_usdt: float,
+    volume_24h_usdt: float,
+) -> float:
+    """周期恢复回归套利打分（0–100）：综合回归净空间、切后 8h 净息与深度/成交额。"""
+    room_score = max(0.0, min(50.0, 18.0 + float(reversion_net_room_pct) * 32.0))
+    cf_score = max(0.0, min(20.0, 8.0 + float(dyn_8h_net_cf_pct) * 30.0))
+    if min_depth_usdt >= 500.0:
+        depth_score = max(4.0, min(15.0, 4.0 + 11.0 * log10(min_depth_usdt / 500.0)))
+    elif min_depth_usdt > 0.0:
+        depth_score = max(0.0, 4.0 * (min_depth_usdt / 500.0))
+    else:
+        depth_score = 0.0
+    if volume_24h_usdt >= 1_000_000.0:
+        vol_score = max(3.0, min(15.0, 3.0 + 10.0 * log10(volume_24h_usdt / 1_000_000.0)))
+    elif volume_24h_usdt > 0.0:
+        vol_score = max(0.0, 3.0 * (volume_24h_usdt / 1_000_000.0))
+    else:
+        vol_score = 0.0
+    return round(min(100.0, max(0.0, room_score + cf_score + depth_score + vol_score)), 2)
 
 
 def _effective_settlement_quote(market: MarketSnapshot) -> str:
@@ -956,7 +1055,7 @@ class SemiSignalRepository:
     ) -> dict[str, Any]:
         ts = now_ms if now_ms is not None else int(time.time() * 1000)
         wave_window_ms = max(0, int(wave_continuity_window_ms))
-        is_confluence = _is_confluence_metrics(candidate.metrics)
+        is_fixed_ttl = _is_fixed_ttl_trigger_mode(candidate.metrics)
         cand_trigger_open = _finite_float(candidate.metrics.get("executable_open_pct"))
         if cand_trigger_open is None:
             cand_trigger_open = _finite_float(candidate.metrics.get("open_spread_pct"))
@@ -1009,7 +1108,7 @@ class SemiSignalRepository:
                 old_delivered_open = _finite_float(old_raw_metrics.get("_last_delivered_open_pct"))
                 old_delivered_hr = _finite_float(old_raw_metrics.get("_last_delivered_hourly_funding_pct"))
                 old_trigger_open = _finite_float(old_raw_metrics.get("_trigger_open_spread_pct"))
-                if old_trigger_open is None and is_live_active and is_confluence:
+                if old_trigger_open is None and is_live_active and is_fixed_ttl:
                     old_trigger_open = _finite_float(old_raw_metrics.get("executable_open_pct"))
                     if old_trigger_open is None:
                         old_trigger_open = _finite_float(old_raw_metrics.get("open_spread_pct"))
@@ -1042,8 +1141,8 @@ class SemiSignalRepository:
                     and not had_delist_flag
                 )
 
-                if is_confluence:
-                    # 双正共振活跃期内严禁 30s 边际波动自动升级弹窗或无限顺延 2h TTL，仅新触发下架红灯紧急升级
+                if is_fixed_ttl:
+                    # 双正共振/周期切换活跃期内严禁 30s 边际波动自动升级弹窗或无限顺延固定 TTL，仅新触发下架红灯紧急升级
                     should_escalate = newly_delisting
                 else:
                     should_escalate = newly_delisting or (
@@ -1056,7 +1155,7 @@ class SemiSignalRepository:
                 if is_live_active and not should_escalate:
                     # 活跃未过期且无显著边际扩张：仅静默刷新指标与备选路线，绝不重置 pending_push、不递增 source_version、不无限顺延 TTL
                     silent_metrics = dict(candidate.metrics)
-                    if is_confluence:
+                    if is_fixed_ttl:
                         locked_open = old_trigger_open if old_trigger_open is not None else cand_trigger_open
                         if locked_open is not None:
                             silent_metrics["_trigger_open_spread_pct"] = locked_open
@@ -1101,7 +1200,7 @@ class SemiSignalRepository:
                     )
                 else:
                     pushed_metrics = dict(candidate.metrics)
-                    if is_confluence:
+                    if is_fixed_ttl:
                         locked_open = (
                             (old_trigger_open if old_trigger_open is not None else cand_trigger_open)
                             if is_live_active
@@ -1208,7 +1307,7 @@ class SemiSignalRepository:
                     next_created_at_ms = old_created_ms if is_live_active else ts
                     next_expires_at_ms = (
                         int(existing["expires_at_ms"])
-                        if (is_live_active and is_confluence)
+                        if (is_live_active and is_fixed_ttl)
                         else candidate.expires_at_ms
                     )
                     await self.db.execute(
@@ -1238,7 +1337,7 @@ class SemiSignalRepository:
             else:
                 sig_id = candidate.signal_id
                 init_metrics = dict(candidate.metrics)
-                if is_confluence and cand_trigger_open is not None:
+                if is_fixed_ttl and cand_trigger_open is not None:
                     init_metrics["_trigger_open_spread_pct"] = cand_trigger_open
                     init_metrics["trigger_open_spread_pct"] = cand_trigger_open
                 init_metrics["_last_pushed_net_edge_pct"] = candidate.metrics.get(
@@ -1649,9 +1748,10 @@ class SemiSignalRepository:
         metrics_patch: dict[str, Any],
         score: float | None = None,
         unset_keys: tuple[str, ...] = (),
+        red_flags: list[dict[str, Any]] | None = None,
         now_ms: int | None = None,
     ) -> bool:
-        """静默刷新 ACTIVE 信号的实时展示指标与评分：保留全部内部状态字段，不递增 source_version、不改 delivery_state 与 TTL。"""
+        """静默刷新 ACTIVE 信号的实时展示指标、评分与可选告警标：保留全部内部状态字段，不递增 source_version、不改 delivery_state 与 TTL。"""
         ts = now_ms if now_ms is not None else int(time.time() * 1000)
         async with self._lock:
             async with self.db.execute(
@@ -1668,19 +1768,35 @@ class SemiSignalRepository:
             for key in unset_keys:
                 raw_metrics.pop(key, None)
             next_score = float(score) if score is not None else float(row["score"])
-            await self.db.execute(
-                """
-                UPDATE semi_signals
-                SET metrics_json=?, score=?, updated_at_ms=?
-                WHERE signal_id=? AND status='ACTIVE'
-                """,
-                (
-                    json.dumps(raw_metrics, ensure_ascii=False),
-                    next_score,
-                    ts,
-                    signal_id,
-                ),
-            )
+            if red_flags is not None:
+                await self.db.execute(
+                    """
+                    UPDATE semi_signals
+                    SET metrics_json=?, red_flags_json=?, score=?, updated_at_ms=?
+                    WHERE signal_id=? AND status='ACTIVE'
+                    """,
+                    (
+                        json.dumps(raw_metrics, ensure_ascii=False),
+                        json.dumps(list(red_flags), ensure_ascii=False),
+                        next_score,
+                        ts,
+                        signal_id,
+                    ),
+                )
+            else:
+                await self.db.execute(
+                    """
+                    UPDATE semi_signals
+                    SET metrics_json=?, score=?, updated_at_ms=?
+                    WHERE signal_id=? AND status='ACTIVE'
+                    """,
+                    (
+                        json.dumps(raw_metrics, ensure_ascii=False),
+                        next_score,
+                        ts,
+                        signal_id,
+                    ),
+                )
             await self.db.commit()
             return True
 
@@ -2569,15 +2685,21 @@ def render_semi_signal_pingdeck_payload(
     exp_s = int(int(sig["expires_at_ms"]) // 1000)
     strategy = sig["strategy_type"]
     is_confluence = _is_confluence_metrics(metrics)
-    strategy_zh = (
-        "双正共振"
-        if is_confluence
-        else {
+    is_interval_accel = _is_interval_accel_metrics(metrics)
+    is_interval_revert = _is_interval_revert_metrics(metrics)
+    norm_trigger_mode = _normalize_trigger_mode(strategy, metrics.get("trigger_mode"))
+    if is_interval_accel:
+        strategy_zh = "周期加速"
+    elif is_interval_revert:
+        strategy_zh = "周期恢复"
+    elif is_confluence:
+        strategy_zh = "双正共振"
+    else:
+        strategy_zh = {
             "SPREAD_REVERSION": "价差脉冲",
             "FUNDING_CARRY": "资费套利",
             "EVENT_DRIVEN": "事件驱动",
         }.get(strategy, strategy)
-    )
     first_info = _build_first_triggered_info(sig, metrics, now_ms=ts)
     raw_flags = sig.get("red_flags") if isinstance(sig.get("red_flags"), (list, tuple)) else []
     delist_flag = next(
@@ -2603,8 +2725,8 @@ def render_semi_signal_pingdeck_payload(
             "symbol": sig["symbol"],
             "pair_type": sig["pair_type"],
         }
-        if is_confluence:
-            dismiss_meta["trigger_mode"] = CONFLUENCE_TRIGGER_MODE
+        if is_confluence or is_interval_accel or is_interval_revert:
+            dismiss_meta["trigger_mode"] = norm_trigger_mode
         if first_info is not None:
             body = f"该半自动机会已失效（{reason}），首报 {first_info['clock']}，通知已自动撤旧。"
             dismiss_fields.append({"label": "首报时间", "value": first_info["field_value"], "short": True})
@@ -2788,6 +2910,155 @@ def render_semi_signal_pingdeck_payload(
         if other_flags:
             warn_titles = "、".join(str(f.get("title") or f.get("code")) for f in other_flags[:3])
             fields.append({"label": "风险提醒", "value": warn_titles[:120], "short": False, "tone": "warning"})
+    elif is_interval_accel:
+        trigger_event_label = str(metrics.get("transition_event_label") or "资费周期加速")
+        dyn_4h = _finite_float(metrics.get("expected_4h_net_funding_pct"))
+        dyn_8h = _finite_float(metrics.get("expected_8h_net_funding_pct"))
+        rt_friction = _finite_float(metrics.get("round_trip_friction_pct"))
+        bw_500 = _finite_float(metrics.get("book_width_500_pct"))
+        peer_warn = str(metrics.get("opposing_leg_transition_note") or "")
+
+        body_parts.append(trigger_event_label)
+        if open_pct is not None:
+            body_parts.append(f"500U基差 {float(open_pct):+.2f}%")
+        if dyn_4h is not None:
+            body_parts.append(f"4h动态净息 {dyn_4h:+.2f}%")
+        if net_pct is not None:
+            body_parts.append(f"4h扣摩擦 {float(net_pct):+.2f}%")
+        body_parts.append("2x建议·禁追高")
+        if alt_count > 0:
+            body_parts.append(f"+{alt_count}条备选路线")
+        if first_info is not None:
+            body_parts.append(first_info["body_segment"])
+        body = " | ".join(body_parts) or "发现跨所资费周期加速套利机会"
+
+        card_metrics = []
+        if open_pct is not None:
+            card_metrics.append({"label": "500U可执行基差", "value": f"{float(open_pct):+.2f}%", "trend": "up"})
+        if dyn_4h is not None:
+            card_metrics.append({
+                "label": "切换后4h净息",
+                "value": f"{dyn_4h:+.2f}%",
+                "tone": "success" if dyn_4h >= 0.50 else "warning",
+            })
+        if net_pct is not None:
+            card_metrics.append({
+                "label": "4h扣摩擦净边际",
+                "value": f"{float(net_pct):+.2f}%",
+                "tone": "success" if float(net_pct) > 0.25 else "warning",
+            })
+
+        fields = []
+        if delist_flag:
+            delist_val = str(delist_flag.get("detail") or delist_flag.get("title") or "该标的近期存在交易所下架公告")
+            fields.append({"label": "⚠️ 下架提醒", "value": delist_val[:160], "short": False, "tone": "danger"})
+        fields.append({"label": "路线", "value": f"买 {buy_label} → 卖 {sell_label}", "short": False})
+        fields.append({"label": "实锤催化", "value": trigger_event_label[:140], "short": False, "tone": "warning"})
+        accel_parts: list[str] = []
+        if dyn_4h is not None:
+            accel_parts.append(f"4h动态净息 {dyn_4h:+.2f}%")
+        if dyn_8h is not None:
+            accel_parts.append(f"8h动态净息 {dyn_8h:+.2f}%")
+        if bw_500 is not None:
+            accel_parts.append(f"500U盘口宽 {bw_500:.2f}%")
+        if rt_friction is not None:
+            accel_parts.append(f"往返摩擦 {rt_friction:.2f}%")
+        if accel_parts:
+            fields.append({"label": "动态现金流与摩擦", "value": " · ".join(accel_parts)[:160], "short": False, "tone": "success"})
+        if funding_summary is not None and funding_summary["legs_field"] is not None:
+            fields.append(funding_summary["legs_field"])
+        if peer_warn:
+            fields.append({"label": "对手腿联审", "value": peer_warn[:140], "short": False, "tone": "warning"})
+        fields.append({
+            "label": "操作建议",
+            "value": "切入高频收息顺风侧·严禁倒挂追高（<-0.20% 停手）·建议 2x 杠杆并盯紧对手腿切频",
+            "short": False,
+            "tone": "warning",
+        })
+        score_val = _finite_float(sig.get("score"))
+        fields.extend([
+            {"label": "综合评分", "value": f"{(score_val if score_val is not None else 0.0):.0f}/100", "short": True},
+            {"label": "策略类型", "value": strategy_zh, "short": True},
+        ])
+        if first_info is not None:
+            fields.append({"label": "首报时间", "value": first_info["field_value"], "short": True})
+        other_flags = [f for f in raw_flags if isinstance(f, dict) and f.get("code") != DELISTING_FLAG_CODE]
+        if other_flags:
+            warn_titles = "、".join(str(f.get("title") or f.get("code")) for f in other_flags[:3])
+            fields.append({"label": "风险提醒", "value": warn_titles[:120], "short": False, "tone": "warning"})
+    elif is_interval_revert:
+        trigger_event_label = str(metrics.get("transition_event_label") or "资费周期刚恢复")
+        rev_room = _finite_float(metrics.get("reversion_net_room_pct"))
+        rev_anchor = _finite_float(metrics.get("reversion_anchor_pct"))
+        dyn_8h = _finite_float(metrics.get("expected_8h_net_funding_pct"))
+        bw_500 = _finite_float(metrics.get("book_width_500_pct"))
+
+        body_parts.append(trigger_event_label)
+        if open_pct is not None:
+            body_parts.append(f"500U基差 {float(open_pct):+.2f}%")
+        if rev_room is not None:
+            body_parts.append(f"回归净空间 {rev_room:+.2f}%")
+        if dyn_8h is not None:
+            body_parts.append(f"切后8h净息 {dyn_8h:+.2f}%")
+        body_parts.append("2x建议·价差回归")
+        if alt_count > 0:
+            body_parts.append(f"+{alt_count}条备选路线")
+        if first_info is not None:
+            body_parts.append(first_info["body_segment"])
+        body = " | ".join(body_parts) or "发现跨所资费周期恢复回归机会"
+
+        card_metrics = []
+        if open_pct is not None:
+            card_metrics.append({"label": "500U可执行基差", "value": f"{float(open_pct):+.2f}%", "trend": "up"})
+        if rev_room is not None:
+            card_metrics.append({
+                "label": "回归净空间",
+                "value": f"{rev_room:+.2f}%",
+                "tone": "success" if rev_room >= 0.60 else "warning",
+            })
+        if dyn_8h is not None:
+            card_metrics.append({
+                "label": "切后8h净息",
+                "value": f"{dyn_8h:+.2f}%",
+                "tone": "success" if dyn_8h >= 0.0 else "warning",
+            })
+
+        fields = []
+        if delist_flag:
+            delist_val = str(delist_flag.get("detail") or delist_flag.get("title") or "该标的近期存在交易所下架公告")
+            fields.append({"label": "⚠️ 下架提醒", "value": delist_val[:160], "short": False, "tone": "danger"})
+        fields.append({"label": "路线", "value": f"买 {buy_label} → 卖 {sell_label}", "short": False})
+        fields.append({"label": "实锤恢复", "value": trigger_event_label[:140], "short": False, "tone": "success"})
+        rev_parts: list[str] = []
+        if open_pct is not None:
+            rev_parts.append(f"当前 {float(open_pct):+.2f}%")
+        if rev_anchor is not None:
+            rev_parts.append(f"回归锚 {rev_anchor:+.2f}%")
+        if rev_room is not None:
+            rev_parts.append(f"净空间 {rev_room:+.2f}%")
+        if bw_500 is not None:
+            rev_parts.append(f"盘口宽 {bw_500:.2f}%")
+        if rev_parts:
+            fields.append({"label": "价差回归评估", "value": " · ".join(rev_parts)[:160], "short": False, "tone": "success"})
+        if funding_summary is not None and funding_summary["legs_field"] is not None:
+            fields.append(funding_summary["legs_field"])
+        fields.append({
+            "label": "操作建议",
+            "value": "快周期结束催化贴水/升水均值回归·按回归锚分批清仓·建议 2x 杠杆",
+            "short": False,
+            "tone": "warning",
+        })
+        score_val = _finite_float(sig.get("score"))
+        fields.extend([
+            {"label": "综合评分", "value": f"{(score_val if score_val is not None else 0.0):.0f}/100", "short": True},
+            {"label": "策略类型", "value": strategy_zh, "short": True},
+        ])
+        if first_info is not None:
+            fields.append({"label": "首报时间", "value": first_info["field_value"], "short": True})
+        other_flags = [f for f in raw_flags if isinstance(f, dict) and f.get("code") != DELISTING_FLAG_CODE]
+        if other_flags:
+            warn_titles = "、".join(str(f.get("title") or f.get("code")) for f in other_flags[:3])
+            fields.append({"label": "风险提醒", "value": warn_titles[:120], "short": False, "tone": "warning"})
     else:
         if open_pct is not None:
             body_parts.append(f"可执行开仓 {float(open_pct):+.2f}%")
@@ -2860,7 +3131,19 @@ def render_semi_signal_pingdeck_payload(
     tags: list[dict[str, str]] = []
     if delist_flag:
         tags.append({"text": "下架币", "color": "red"})
-    if is_confluence:
+    if is_interval_accel:
+        tags.extend([
+            {"text": "周期加速", "color": "orange"},
+            {"text": str(metrics.get("transition_trigger_tag") or "切频加速"), "color": "blue"},
+            {"text": sig["pair_type"], "color": "gray"},
+        ])
+    elif is_interval_revert:
+        tags.extend([
+            {"text": "周期恢复", "color": "green"},
+            {"text": "切频回归", "color": "blue"},
+            {"text": sig["pair_type"], "color": "gray"},
+        ])
+    elif is_confluence:
         tags.extend([
             {"text": "双正共振", "color": "green"},
             {"text": "正基差+顺风息", "color": "green"},
@@ -2874,7 +3157,13 @@ def render_semi_signal_pingdeck_payload(
         if funding_summary is not None and funding_summary["tag"] is not None:
             tags.append(funding_summary["tag"])
     card_theme = "red" if delist_flag else (
-        "green" if is_confluence else ("orange" if strategy == "SPREAD_REVERSION" else "blue")
+        "orange"
+        if is_interval_accel
+        else (
+            "green"
+            if (is_confluence or is_interval_revert)
+            else ("orange" if strategy == "SPREAD_REVERSION" else "blue")
+        )
     )
     card: dict[str, Any] = {
         "theme": card_theme,
@@ -2894,8 +3183,8 @@ def render_semi_signal_pingdeck_payload(
         "pair_type": sig["pair_type"],
         "route": route,
     }
-    if is_confluence:
-        active_metadata["trigger_mode"] = CONFLUENCE_TRIGGER_MODE
+    if is_confluence or is_interval_accel or is_interval_revert:
+        active_metadata["trigger_mode"] = norm_trigger_mode
     if first_info is not None:
         active_metadata["first_triggered_at_ms"] = first_info["first_triggered_at_ms"]
         active_metadata["wave_trigger_count"] = first_info["wave_trigger_count"]
@@ -3070,6 +3359,35 @@ class SemiSignalThresholds:
     confluence_dismiss_min_steady_hourly_net_pct: float = 0.012
     confluence_dismiss_min_expected_8h_net_pct: float = 0.10
     confluence_dismiss_min_sell_hourly_rate_pct: float = -0.08
+    # 跨所资费周期变化（INTERVAL_ACCEL_ARB / INTERVAL_REVERT_ARB）冻结门禁参数
+    interval_min_volume_24h_usdt: float = 1_000_000.0
+    interval_accel_max_index_diff_pct: float = 0.50
+    interval_accel_min_open_spread_pct: float = 0.35
+    interval_accel_hard_min_open_spread_pct: float = -0.20
+    interval_accel_alt_min_4h_net_after_friction_pct: float = 0.50
+    interval_accel_co_escalate_min_4h_net_pct: float = 0.80
+    interval_accel_okx_locked_min_floor_pct: float = 0.10
+    interval_accel_signal_ttl_seconds: int = 3_600
+    interval_accel_repush_cooldown_seconds: float = 3_600.0
+    interval_accel_dismiss_min_open_pct: float = -0.20
+    interval_accel_dismiss_co_escalate_4h_net_pct: float = 0.10
+    interval_accel_dismiss_late_minutes: float = 45.0
+    interval_accel_dismiss_late_open_pct: float = 0.30
+    interval_accel_dismiss_late_next_cf_pct: float = 0.15
+    interval_accel_dismiss_confirm_ticks: int = 2
+    interval_revert_min_open_spread_pct: float = 0.80
+    interval_revert_cross_stablecoin_extra_open_pct: float = 0.15
+    interval_revert_max_book_width_500_pct: float = 0.45
+    interval_revert_max_index_diff_pct: float = 0.40
+    interval_revert_min_8h_net_cf_when_mismatched_pct: float = 0.10
+    interval_revert_min_reversion_net_room_pct: float = 0.40
+    interval_revert_signal_ttl_seconds: int = 7_200
+    interval_revert_repush_cooldown_seconds: float = 7_200.0
+    interval_revert_dismiss_min_open_pct: float = 0.35
+    interval_revert_dismiss_open_ratio: float = 0.50
+    interval_revert_dismiss_min_8h_net_cf_pct: float = -0.15
+    interval_max_depth_checks_per_round: int = 3
+    interval_depth_total_timeout_seconds: float = 2.0
 
 
 def _alt_route_summary(cand: SemiAutoSignalCandidate) -> dict[str, Any]:
@@ -3198,6 +3516,8 @@ class SemiSignalEngine:
         funding_rule_index: FundingRuleChangeIndex | None = None,
         open_gate_index: ExchangeOpenGateIndex | None = None,
         semi_confluence_mode: str = "watch_only",
+        interval_transition_tracker: FundingIntervalTransitionTracker | None = None,
+        semi_interval_transition_mode: str = "watch_only",
     ) -> None:
         self.baseline = baseline
         self.event_intel = event_intel
@@ -3208,19 +3528,25 @@ class SemiSignalEngine:
         self.premium_funding_memory = premium_funding_memory or RollingPremiumFundingMemory()
         self.funding_rule_index = funding_rule_index
         self.open_gate_index = open_gate_index
+        self.interval_transition_tracker = interval_transition_tracker
         mode_norm = str(semi_confluence_mode or "watch_only").strip().lower()
         if mode_norm not in VALID_CONFLUENCE_MODES:
             raise ValueError(f"Invalid semi_confluence_mode: {semi_confluence_mode!r}")
         self.semi_confluence_mode = mode_norm
+        iv_mode_norm = str(semi_interval_transition_mode or "watch_only").strip().lower()
+        if iv_mode_norm not in VALID_INTERVAL_TRANSITION_MODES:
+            raise ValueError(f"Invalid semi_interval_transition_mode: {semi_interval_transition_mode!r}")
+        self.semi_interval_transition_mode = iv_mode_norm
         self.excluded_ref_exchanges = frozenset(ex.strip().lower() for ex in excluded_ref_exchanges if ex and ex.strip())
         self.excluded_signal_exchanges = frozenset(
             ex.strip().lower() for ex in excluded_signal_exchanges if ex and ex.strip()
         )
         # 有界追踪突发偏离首次出现时间与最近确认时间（区分 3m 脉冲与 >15m 持续结构性脱锚，抗单拍闪断清零）
         self._breakout_state: OrderedDict[str, tuple[int, int]] = OrderedDict()
-        # 双 WATCH 队列拆分：5s 价差槽与 30s 资费/共振槽严格隔离，防止 5s 槽覆写抹空 30s 观察信号
+        # 三 WATCH 队列拆分：5s 价差槽、30s 资费/共振槽、30s 周期切换槽严格隔离，防止任意槽位覆写清空其他槽观察信号
         self._spread_watch_queue: list[SemiAutoSignalCandidate] = []
         self._funding_watch_queue: list[SemiAutoSignalCandidate] = []
+        self._interval_watch_queue: list[SemiAutoSignalCandidate] = []
         # 近期 WATCH 信号有界兜底索引（避免观察项短时抖动出队或轮换瞬间触发研判单 404）
         self._recent_watch_by_id: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
         # 实时运行时静音/黑名单快照（防 evaluate 在途挂起恢复后用旧 risk_settings 复活刚屏蔽信号）
@@ -3230,6 +3556,8 @@ class SemiSignalEngine:
         self._spread_drop_streaks: dict[str, tuple[int, int]] = {}
         # 资费净收益回落/失效撤旧防抖计数：signal_id -> (source_version, 连续失效拍数)，巡检末尾按活跃集合裁剪保持有界
         self._funding_drop_streaks: dict[str, tuple[int, int]] = {}
+        # 周期切换信号软撤旧防抖计数：signal_id -> (source_version, 连续失效拍数)，巡检末尾按活跃集合裁剪保持有界
+        self._interval_drop_streaks: dict[str, tuple[int, int]] = {}
         # 连续限价带临界撤旧防抖（0% < headroom <= 0.25% 需 2 拍确认，实质越界 <=0% 与离散禁开 1 拍即撤）
         self._price_limit_block_streaks: dict[str, tuple[int, int]] = {}
         # 活跃路线缺席计数：(symbol, strategy_type) -> (incumbent_signal_key, 连续缺席拍数)，防单拍掉队触发 5s 乒乓切换
@@ -3269,7 +3597,7 @@ class SemiSignalEngine:
         return False
 
     def _merged_watch_candidates(self) -> list[SemiAutoSignalCandidate]:
-        combined = [*self._spread_watch_queue, *self._funding_watch_queue]
+        combined = [*self._spread_watch_queue, *self._funding_watch_queue, *self._interval_watch_queue]
         if not combined:
             return []
         combined.sort(key=lambda item: item.score, reverse=True)
@@ -3292,6 +3620,7 @@ class SemiSignalEngine:
     def _watch_queue(self, items: list[SemiAutoSignalCandidate]) -> None:
         self._spread_watch_queue = list(items)
         self._funding_watch_queue = []
+        self._interval_watch_queue = []
 
     @property
     def watch_queue(self) -> list[dict[str, Any]]:
@@ -3311,8 +3640,8 @@ class SemiSignalEngine:
                 break
 
     def get_watch_signal(self, signal_id: str) -> dict[str, Any] | None:
-        """零锁内存查找 WATCH 信号（先查当前双队列，再查近期有界缓存），避免阻塞于 SQLite。"""
-        for item in (*self._spread_watch_queue, *self._funding_watch_queue):
+        """零锁内存查找 WATCH 信号（先查当前三队列，再查近期有界缓存），避免阻塞于 SQLite。"""
+        for item in (*self._spread_watch_queue, *self._funding_watch_queue, *self._interval_watch_queue):
             if item.signal_id == signal_id:
                 return item.to_dict()
         cached = self._recent_watch_by_id.get(signal_id)
@@ -3333,7 +3662,7 @@ class SemiSignalEngine:
         sell_exchange: str = "*",
         both_directions: bool = True,
     ) -> int:
-        """静音或加入黑名单后立即从内存双 WATCH 队列剔除匹配项，避免等待下一轮 5s/30s 刷新。"""
+        """静音或加入黑名单后立即从内存三 WATCH 队列剔除匹配项，避免等待下一轮 5s/30s 刷新。"""
         sym_norm = normalize_mute_symbol(symbol)
         buy_pat = buy_exchange.strip().lower() or "*"
         sell_pat = sell_exchange.strip().lower() or "*"
@@ -3355,14 +3684,17 @@ class SemiSignalEngine:
 
         kept_spread, rem_spread = _prune_list(self._spread_watch_queue)
         kept_funding, rem_funding = _prune_list(self._funding_watch_queue)
+        kept_interval, rem_interval = _prune_list(self._interval_watch_queue)
         if rem_spread:
             self._spread_watch_queue = kept_spread
         if rem_funding:
             self._funding_watch_queue = kept_funding
-        return rem_spread + rem_funding
+        if rem_interval:
+            self._interval_watch_queue = kept_interval
+        return rem_spread + rem_funding + rem_interval
 
     def prune_watch_matching_exchange(self, exchange: str) -> int:
-        """交易所加入黑名单后立即从内存双 WATCH 队列剔除涉及该交易所的全部条目。"""
+        """交易所加入黑名单后立即从内存三 WATCH 队列剔除涉及该交易所的全部条目。"""
         ex = exchange.strip().lower()
         if not ex:
             return 0
@@ -3381,11 +3713,14 @@ class SemiSignalEngine:
 
         kept_spread, rem_spread = _prune_ex(self._spread_watch_queue)
         kept_funding, rem_funding = _prune_ex(self._funding_watch_queue)
+        kept_interval, rem_interval = _prune_ex(self._interval_watch_queue)
         if rem_spread:
             self._spread_watch_queue = kept_spread
         if rem_funding:
             self._funding_watch_queue = kept_funding
-        return rem_spread + rem_funding
+        if rem_interval:
+            self._interval_watch_queue = kept_interval
+        return rem_spread + rem_funding + rem_interval
 
     def _track_breakout(self, route_k: str, is_breaking_out: bool, now_s: int) -> float:
         grace_s = max(0.0, float(self.thresholds.breakout_reset_grace_seconds))
@@ -3654,6 +3989,8 @@ class SemiSignalEngine:
         base_cooldown_s = max(0.0, float(self.thresholds.repush_cooldown_seconds))
         delist_cooldown_s = max(base_cooldown_s, float(self.thresholds.delisting_repush_cooldown_seconds))
         confluence_cooldown_s = max(base_cooldown_s, float(self.thresholds.confluence_repush_cooldown_seconds))
+        interval_accel_cooldown_s = max(base_cooldown_s, float(self.thresholds.interval_accel_repush_cooldown_seconds))
+        interval_revert_cooldown_s = max(base_cooldown_s, float(self.thresholds.interval_revert_repush_cooldown_seconds))
         breakout_delta_pct = max(0.0, float(self.thresholds.repush_breakout_edge_delta_pct))
         delist_breakout_delta_pct = max(
             breakout_delta_pct, float(self.thresholds.delisting_repush_breakout_edge_delta_pct)
@@ -3667,7 +4004,11 @@ class SemiSignalEngine:
         ]
         recent_delivered: dict[str, dict[str, Any]] = {}
         if self.repo is not None and cooldown_lookup_syms and (
-            base_cooldown_s > 0 or delist_cooldown_s > 0 or confluence_cooldown_s > 0
+            base_cooldown_s > 0
+            or delist_cooldown_s > 0
+            or confluence_cooldown_s > 0
+            or interval_accel_cooldown_s > 0
+            or interval_revert_cooldown_s > 0
         ):
             recent_delivered = await self.repo.list_latest_delivered_by_group(
                 strategy_type, cooldown_lookup_syms, now_ms=now_ms
@@ -3704,7 +4045,9 @@ class SemiSignalEngine:
                 ranked = sorted(
                     best_by_key.values(),
                     key=lambda c: (
-                        0 if _normalize_trigger_mode(strategy_type, c.metrics.get("trigger_mode")) == CONFLUENCE_TRIGGER_MODE else 1,
+                        _FUNDING_MODE_PRIORITY.get(
+                            _normalize_trigger_mode(strategy_type, c.metrics.get("trigger_mode")), 1
+                        ),
                         c.score,
                     ),
                     reverse=True,
@@ -3719,30 +4062,31 @@ class SemiSignalEngine:
             best = ranked[0]
             chosen = best
             chosen_mode = _normalize_trigger_mode(strategy_type, chosen.metrics.get("trigger_mode"))
-            preempted_confluence_by_single = False
+            preempted_by_higher_mode = False
+            preempted_reason_label = ""
 
             if existing_primary is not None:
                 incumbent_key = str(existing_primary["signal_key"])
                 incumbent_mode = _normalize_trigger_mode(
                     strategy_type, (existing_primary.get("metrics") or {}).get("trigger_mode")
                 )
-                if (
-                    strategy_type == "FUNDING_CARRY"
-                    and incumbent_mode == CONFLUENCE_TRIGGER_MODE
-                    and chosen_mode == SINGLE_CARRY_TRIGGER_MODE
-                ):
-                    # 同币触发高优先临近结算单期高息：立即豁免驻留/缺席防抖，直接替代在途双正共振
-                    self._route_absent_streaks.pop((sym, strategy_type), None)
-                    preempted_confluence_by_single = True
-                elif (
-                    strategy_type == "FUNDING_CARRY"
-                    and incumbent_mode == SINGLE_CARRY_TRIGGER_MODE
-                    and chosen_mode == CONFLUENCE_TRIGGER_MODE
-                ):
-                    # 同币已有活跃单期高息时，双正共振严禁抢占主推，直接压降 WATCH
-                    if suppressed_out is not None:
-                        suppressed_out.append(_watch_downgrade(chosen))
-                    continue
+                if strategy_type == "FUNDING_CARRY" and incumbent_mode != chosen_mode:
+                    # 跨模式统一按四档优先级仲裁（SINGLE_CARRY > INTERVAL_ACCEL > INTERVAL_REVERT > CONFLUENCE），
+                    # 低优/同优流绝不走 incumbent is None 缺席踢除分支，彻底杜绝跨流互踢！
+                    inc_prio = _FUNDING_MODE_PRIORITY.get(incumbent_mode, 1)
+                    chosen_prio = _FUNDING_MODE_PRIORITY.get(chosen_mode, 1)
+                    if chosen_prio > inc_prio:
+                        self._route_absent_streaks.pop((sym, strategy_type), None)
+                        preempted_by_higher_mode = True
+                        preempted_reason_label = {
+                            SINGLE_CARRY_TRIGGER_MODE: "单期高息",
+                            INTERVAL_ACCEL_TRIGGER_MODE: "周期加速",
+                            INTERVAL_REVERT_TRIGGER_MODE: "周期恢复",
+                        }.get(chosen_mode, chosen_mode)
+                    else:
+                        if suppressed_out is not None:
+                            suppressed_out.append(_watch_downgrade(chosen))
+                        continue
                 else:
                     incumbent = next((c for c in ranked if c.signal_key == incumbent_key), None)
                     incumbent_age_s = max(0.0, (now_ms - int(existing_primary["created_at_ms"])) / 1000.0)
@@ -3802,7 +4146,32 @@ class SemiSignalEngine:
                     if strategy_type == "FUNDING_CARRY":
                         by_mode = prev_info.get("by_trigger_mode")
                         mode_map = by_mode if isinstance(by_mode, dict) else {}
-                        if chosen_mode == CONFLUENCE_TRIGGER_MODE:
+                        if chosen_mode in {INTERVAL_ACCEL_TRIGGER_MODE, INTERVAL_REVERT_TRIGGER_MODE}:
+                            # 周期加速（60m）/ 周期恢复（2h）严格与其余模式隔离冷却，互不继承
+                            prev_iv = mode_map.get(chosen_mode)
+                            if prev_iv is not None and prev_iv.get("status") != "DISMISSED":
+                                is_delist_iv = cand_has_delist or bool(prev_iv.get("has_delisting"))
+                                base_iv_cd = (
+                                    interval_accel_cooldown_s
+                                    if chosen_mode == INTERVAL_ACCEL_TRIGGER_MODE
+                                    else interval_revert_cooldown_s
+                                )
+                                cd_iv = max(delist_cooldown_s, base_iv_cd) if is_delist_iv else base_iv_cd
+                                elapsed_iv = (now_ms - int(prev_iv["ended_at_ms"])) / 1000.0
+                                if (not _is_healthy_replacement(prev_iv)) and cd_iv > 0 and -5.0 <= elapsed_iv < cd_iv:
+                                    new_open = _finite_float(chosen.metrics.get("executable_open_pct"))
+                                    if new_open is None:
+                                        new_open = _finite_float(chosen.metrics.get("open_spread_pct"))
+                                    prev_open = _finite_float(prev_iv.get("last_delivered_open_pct"))
+                                    req_open_delta = delist_breakout_delta_pct if is_delist_iv else breakout_delta_pct
+                                    open_breaks = (
+                                        new_open is not None
+                                        and prev_open is not None
+                                        and new_open >= prev_open + req_open_delta
+                                    )
+                                    if not open_breaks:
+                                        blocked_by_cooldown = True
+                        elif chosen_mode == CONFLUENCE_TRIGGER_MODE:
                             prev_conf = mode_map.get(CONFLUENCE_TRIGGER_MODE)
                             if prev_conf is not None and prev_conf.get("status") != "DISMISSED":
                                 is_delist_c = cand_has_delist or bool(prev_conf.get("has_delisting"))
@@ -3911,9 +4280,9 @@ class SemiSignalEngine:
                                 f"原路线触发开仓门禁({old_block_reason})，已切至健康路线（{winner.route.get('buy_exchange')}→"
                                 f"{winner.route.get('sell_exchange')}，{winner.score:.0f}分）"
                             )
-                        elif preempted_confluence_by_single:
+                        elif preempted_by_higher_mode:
                             dismiss_reason = (
-                                f"同币触发高优先单期高息机会，已切换至单期资费主推（{winner.route.get('buy_exchange')}→"
+                                f"同币触发高优先{preempted_reason_label}机会，已切换主推（{winner.route.get('buy_exchange')}→"
                                 f"{winner.route.get('sell_exchange')}，{winner.score:.0f}分）"
                             )
                         else:
@@ -5052,10 +5421,12 @@ class SemiSignalEngine:
                 if st == "SPREAD_REVERSION":
                     active_spread_syms.add(sym_u)
                 elif st == "FUNDING_CARRY":
-                    if _is_confluence_metrics(sig.get("metrics")):
+                    sig_tm = _normalize_trigger_mode(st, (sig.get("metrics") or {}).get("trigger_mode"))
+                    if sig_tm == CONFLUENCE_TRIGGER_MODE:
                         active_confluence_syms.add(sym_u)
                         active_confluence_keys.add(str(sig["signal_key"]))
                     else:
+                        # SINGLE_SETTLEMENT_CARRY / INTERVAL_ACCEL_ARB / INTERVAL_REVERT_ARB 优先级均高于双正共振
                         active_single_carry_syms.add(sym_u)
 
         def _build_confluence_cand(
@@ -5334,6 +5705,12 @@ class SemiSignalEngine:
                 and rev_stats.sample_count <= th.confluence_structural_max_rev_samples
             )
 
+            sym_tr_map = self._get_symbol_transitions(
+                sym_markets, trading_schedule=trading_schedule, now=current
+            )
+            buy_tr = self._lookup_leg_transition(sym_tr_map, buy_mkt)
+            sell_tr = self._lookup_leg_transition(sym_tr_map, sell_mkt)
+
             regime = analyze_arb_regime(
                 symbol=opp.symbol,
                 buy_exchange=opp.buy_exchange,
@@ -5350,6 +5727,8 @@ class SemiSignalEngine:
                 memory=self.premium_funding_memory,
                 funding_rule_index=self.funding_rule_index,
                 excluded_exchanges=effective_excluded,
+                buy_transition=buy_tr,
+                sell_transition=sell_tr,
                 now=current,
             )
 
@@ -5500,8 +5879,11 @@ class SemiSignalEngine:
                 )
                 downgrade_to_watch = True
 
-            # [P1-Y2] 近 60m 实时结算周期跳变降 WATCH
-            if regime.buy_leg.interval_changed_from is not None or regime.sell_leg.interval_changed_from is not None:
+            # [P1-Y2] 近 60m 实时结算周期跳变降 WATCH（若为 JUST_REVERTED 且切后同频 INTERVAL_REVERTED_ALIGNED 则利好豁免）
+            if (
+                (regime.buy_leg.interval_changed_from is not None or regime.sell_leg.interval_changed_from is not None)
+                and regime.interval_transition_signal != "INTERVAL_REVERTED_ALIGNED"
+            ):
                 flags.append(
                     EventIntelRedFlag(
                         code=FUNDING_RULE_CHANGE_FLAG_CODE,
@@ -6157,6 +6539,1466 @@ class SemiSignalEngine:
         self._record_recent_watch(dedup_funding_watch)
         return actionable
 
+    def _get_symbol_transitions(
+        self,
+        sym_markets: list[MarketSnapshot],
+        *,
+        trading_schedule: Any = None,
+        now: datetime,
+    ) -> dict[tuple[str, str], LegIntervalTransitionState]:
+        if (
+            self.semi_interval_transition_mode == "off"
+            or self.interval_transition_tracker is None
+            or not self.interval_transition_tracker.enabled
+        ):
+            return {}
+        return self.interval_transition_tracker.build_transitions_map(
+            sym_markets, trading_schedule=trading_schedule, now=now
+        )
+
+    @staticmethod
+    def _lookup_leg_transition(
+        tr_map: dict[tuple[str, str], LegIntervalTransitionState],
+        mkt: MarketSnapshot | None,
+    ) -> LegIntervalTransitionState | None:
+        if mkt is None or mkt.market_type != MarketType.FUTURE:
+            return None
+        return tr_map.get((mkt.exchange.strip().lower(), mkt.raw_symbol.strip().upper()))
+
+    @staticmethod
+    def _is_headwind_accel_transition(
+        tr: LegIntervalTransitionState | None,
+        *,
+        side: str,
+        leg_rate_pct: float | None,
+    ) -> bool:
+        """判断某腿是否处于临切/刚加速且属于逆风付息腿（买腿正费付息，卖腿负费付息）。"""
+        if tr is None or leg_rate_pct is None or not isfinite(leg_rate_pct):
+            return False
+        is_accel_urgent = (
+            (tr.phase == "ESCALATING" and tr.urgency in {"imminent", "locked_imminent"})
+            or tr.phase == "JUST_ESCALATED"
+        )
+        if not is_accel_urgent:
+            return False
+        if side == "long":
+            return float(leg_rate_pct) > 1e-6
+        return float(leg_rate_pct) < -1e-6
+
+    @staticmethod
+    def _detect_1h_revert_window_closing(
+        buy_mkt: MarketSnapshot | None,
+        sell_mkt: MarketSnapshot | None,
+        buy_tr: LegIntervalTransitionState | None,
+        sell_tr: LegIntervalTransitionState | None,
+        *,
+        buy_rate_pct: float | None,
+        sell_rate_pct: float | None,
+        now: datetime,
+    ) -> tuple[str, dict[str, Any]] | None:
+        """检测活跃 1h 核心收息腿是否进入高置信即将切回阶段（P2-3 固定整点+整数进度文案，无每分钟抖动）。"""
+        candidates = (
+            ("long", buy_mkt, buy_tr, buy_rate_pct),
+            ("short", sell_mkt, sell_tr, sell_rate_pct),
+        )
+        for side, mkt, tr, rate in candidates:
+            if mkt is None or tr is None or rate is None or not isfinite(rate):
+                continue
+            if tr.current_interval_hours != 1 or tr.phase != "REVERTING":
+                continue
+            if tr.confidence != "high" or tr.switch_overdue or tr.current_bar_qualifies is not True:
+                continue
+            is_receiving = (side == "long" and float(rate) < -1e-6) or (side == "short" and float(rate) > 1e-6)
+            if not is_receiving:
+                continue
+            ex_low = mkt.exchange.strip().lower()
+            is_closing = False
+            if ex_low == "okx":
+                if tr.earliest_switch_at is not None and (tr.earliest_switch_at - now).total_seconds() <= 7200.0 + 60.0:
+                    is_closing = True
+            elif tr.settled_streak is not None and tr.settled_streak >= 14:
+                is_closing = True
+            if not is_closing:
+                continue
+            target_iv = tr.target_interval_hours or 4
+            clock_str = (
+                tr.earliest_switch_at.astimezone(BEIJING_TZ).strftime("%H:%M")
+                if tr.earliest_switch_at is not None
+                else ""
+            )
+            if ex_low == "okx":
+                q_int = int(round(tr.window_qualified_hours or 0.0))
+                hint = (
+                    f"OKX 1h 收息腿预计 {clock_str} CST 切回 {target_iv}h（{q_int}/12h）"
+                    if clock_str
+                    else f"OKX 1h 收息腿即将切回 {target_iv}h（{q_int}/12h）"
+                )
+            else:
+                streak_i = int(tr.settled_streak or 0)
+                hint = (
+                    f"{ex_low.upper()} 1h 收息腿预计 {clock_str} CST 切回 {target_iv}h（{streak_i}/16h）"
+                    if clock_str
+                    else f"{ex_low.upper()} 1h 收息腿即将切回 {target_iv}h（{streak_i}/16h）"
+                )
+            flag = EventIntelRedFlag(
+                code=INTERVAL_REVERT_WINDOW_CLOSING_FLAG_CODE,
+                severity="warning",
+                title="1h 吃息窗口即将关闭",
+                detail=f"{hint}，请提前规划收口或评估切回后收益",
+            ).to_dict()
+            return hint, flag
+        return None
+
+    async def evaluate_interval_transition_opportunities(
+        self,
+        opportunities: list[Opportunity],
+        markets: list[MarketSnapshot],
+        risk_settings: RiskSettings,
+        *,
+        fee_settings: FeeSettings | None = None,
+        trading_schedule: Any = None,
+        fake_scorer: FakeOpportunityScorer | None = None,
+        now: datetime | None = None,
+    ) -> list[SemiAutoSignalCandidate]:
+        """跨所资费周期变化套利评估（INTERVAL_ACCEL_ARB / INTERVAL_REVERT_ARB，D1 预判仅 WATCH / 实锤才 Push）。"""
+        if self.semi_interval_transition_mode == "off" or self.interval_transition_tracker is None or not self.interval_transition_tracker.enabled:
+            self._interval_watch_queue = []
+            return []
+
+        from app.services.triage_equilibrium import (
+            _notional_weights,
+            _peer_index_median,
+            _timeline_cumulative_cf,
+            project_leg_funding,
+            simulate_funding_timeline,
+            simulate_transition_aware_timeline,
+        )
+
+        current = now or datetime.now(UTC)
+        now_s = int(current.timestamp())
+        now_ms = int(current.timestamp() * 1000)
+        resolved_fee_settings = fee_settings or FeeSettings()
+        ignored = ignored_exchange_set(risk_settings)
+        effective_excluded = self._effective_excluded_exchanges(risk_settings)
+        anchor_max_age = max(30.0, float(risk_settings.stale_after_seconds))
+        frozen_keys = frozenset(fake_scorer.frozen) if fake_scorer is not None else frozenset()
+        th = self.thresholds
+
+        self.premium_funding_memory.observe_markets(
+            markets, excluded_exchanges=effective_excluded, now=current
+        )
+        markets_by_sym: dict[str, list[MarketSnapshot]] = {}
+        for m in markets:
+            markets_by_sym.setdefault(m.symbol.upper(), []).append(m)
+
+        # 仅对含至少 1 条非 STABLE 周期切换状态的币种做深扫，保持 30s 槽极低 CPU 开销
+        transitions_by_sym: dict[str, dict[tuple[str, str], LegIntervalTransitionState]] = {}
+        active_transition_syms: set[str] = set()
+        for sym_u, sym_mkts in markets_by_sym.items():
+            if len(sym_mkts) < 2:
+                continue
+            tr_map = self.interval_transition_tracker.build_transitions_map(
+                sym_mkts, trading_schedule=trading_schedule, now=current
+            )
+            if any(st.phase != "STABLE" for st in tr_map.values()):
+                transitions_by_sym[sym_u] = tr_map
+                active_transition_syms.add(sym_u)
+
+        if not active_transition_syms:
+            self._interval_watch_queue = []
+            return []
+
+        active_by_group: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        active_single_carry_syms: set[str] = set()
+        active_accel_syms: set[str] = set()
+        active_interval_keys: set[str] = set()
+        if self.repo is not None:
+            for sig in await self.repo.list_recent(active_only=True, limit=200, now_ms=now_ms):
+                sym_u = str(sig["symbol"]).upper()
+                st = str(sig["strategy_type"])
+                active_by_group.setdefault((sym_u, st), []).append(sig)
+                if st == "FUNDING_CARRY":
+                    tm = _normalize_trigger_mode(st, (sig.get("metrics") or {}).get("trigger_mode"))
+                    if tm == SINGLE_CARRY_TRIGGER_MODE:
+                        active_single_carry_syms.add(sym_u)
+                    elif tm == INTERVAL_ACCEL_TRIGGER_MODE:
+                        active_accel_syms.add(sym_u)
+                        active_interval_keys.add(str(sig["signal_key"]))
+                    elif tm == INTERVAL_REVERT_TRIGGER_MODE:
+                        active_interval_keys.add(str(sig["signal_key"]))
+
+        def _force_escalate_worst(
+            tr: LegIntervalTransitionState,
+            *,
+            fallback_switch_at: datetime | None = None,
+        ) -> LegIntervalTransitionState:
+            """M-03 对手腿处于 ESCALATING(likely) 或缺少切换时刻时强制补全为 imminent 副本用于最差动态 4h 推演。"""
+            if tr.phase == "ESCALATING" and (
+                tr.urgency == "likely"
+                or (tr.urgency in {"imminent", "locked_imminent"} and tr.earliest_switch_at is None)
+            ):
+                eff_switch_at = tr.earliest_switch_at or fallback_switch_at
+                return LegIntervalTransitionState(
+                    exchange=tr.exchange,
+                    symbol=tr.symbol,
+                    raw_symbol=tr.raw_symbol,
+                    current_interval_hours=tr.current_interval_hours,
+                    phase="ESCALATING",
+                    urgency="imminent" if tr.urgency == "likely" else tr.urgency,
+                    confidence="high" if tr.urgency == "likely" else tr.confidence,
+                    rule_family=tr.rule_family,
+                    default_interval_hours=tr.default_interval_hours,
+                    default_interval_assumed=tr.default_interval_assumed,
+                    target_interval_hours=tr.target_interval_hours or 1,
+                    previous_interval_hours=tr.previous_interval_hours,
+                    previous_cap_pct=tr.previous_cap_pct,
+                    current_cap_pct=tr.current_cap_pct,
+                    earliest_switch_at=eff_switch_at,
+                    dominant_fast_polarity=tr.dominant_fast_polarity,
+                    badge_text=tr.badge_text,
+                    badge_tone=tr.badge_tone,
+                    detail_text=tr.detail_text,
+                )
+            return tr
+
+        def _build_interval_cand(
+            *,
+            trigger_mode: str,
+            tier: str,
+            opp: Opportunity,
+            buy_mkt: MarketSnapshot,
+            sell_mkt: MarketSnapshot,
+            buy_proj: Any,
+            sell_proj: Any,
+            buy_tr: LegIntervalTransitionState | None,
+            sell_tr: LegIntervalTransitionState | None,
+            catalyst_leg: str,
+            catalyst_tr: LegIntervalTransitionState,
+            event_label: str,
+            trigger_tag: str,
+            is_confirmed_source: bool,
+            is_locked_okx: bool,
+            peer_co_escalating: bool,
+            opposing_note: str,
+            regime: ArbitrageRegimeReport,
+            fwd_stats: BaselineStats,
+            is_cross_stablecoin: bool,
+            dyn_4h_net_pct: float,
+            dyn_8h_net_pct: float,
+            static_next_cf: float | None,
+            imm_net_cf: float | None,
+            minutes_to_settlement: float | None,
+            next_settlement_time: datetime | None,
+            idx_diff_pct: float | None,
+            vol: float,
+            ladder: NotionalLadderResult | None,
+            exec_open_500_pct: float | None,
+            exec_close_500_pct: float | None,
+            book_width_500_pct: float,
+            rt_fee_pct: float,
+            rt_friction_pct: float,
+            reversion_anchor_pct: float | None,
+            reversion_net_room_pct: float | None,
+            net_edge_pct: float,
+            red_flags: list[dict[str, Any]],
+            score: float,
+            would_be_actionable: bool = False,
+        ) -> SemiAutoSignalCandidate:
+            epoch_tag = INTERVAL_ACCEL_EPOCH_TAG if trigger_mode == INTERVAL_ACCEL_TRIGGER_MODE else INTERVAL_REVERT_EPOCH_TAG
+            ttl_s = (
+                th.interval_accel_signal_ttl_seconds
+                if trigger_mode == INTERVAL_ACCEL_TRIGGER_MODE
+                else th.interval_revert_signal_ttl_seconds
+            )
+            sig_key = signal_key_for_route(
+                "FUNDING_CARRY",
+                "FF",
+                opp.symbol,
+                opp.buy_exchange,
+                opp.buy_market_type.value,
+                opp.sell_exchange,
+                opp.sell_market_type.value,
+                buy_hl_dex=opp.buy_dex or buy_mkt.dex,
+                sell_hl_dex=opp.sell_dex or sell_mkt.dex,
+                epoch_tag=epoch_tag,
+            )
+            buy_iv = _positive_hours(buy_proj.interval_hours)
+            sell_iv = _positive_hours(sell_proj.interval_hours)
+            buy_rate = (
+                regime.buy_leg.effective_funding_rate_pct
+                if _finite_float(regime.buy_leg.effective_funding_rate_pct) is not None
+                else buy_proj.projected_current_rate_pct
+            )
+            sell_rate = (
+                regime.sell_leg.effective_funding_rate_pct
+                if _finite_float(regime.sell_leg.effective_funding_rate_pct) is not None
+                else sell_proj.projected_current_rate_pct
+            )
+            buy_next_t = _advance_future_settlement(buy_proj.next_settlement_at, buy_iv, current)
+            sell_next_t = _advance_future_settlement(sell_proj.next_settlement_at, sell_iv, current)
+            steady_hr = (-buy_proj.steady_rate_pct / float(buy_iv or 8)) + (sell_proj.steady_rate_pct / float(sell_iv or 8))
+            metrics: dict[str, Any] = {
+                "trigger_mode": trigger_mode,
+                "transition_catalyst_leg": catalyst_leg,
+                "transition_catalyst_exchange": catalyst_tr.exchange,
+                "transition_catalyst_phase": catalyst_tr.phase,
+                "transition_catalyst_urgency": catalyst_tr.urgency,
+                "transition_catalyst_confidence": catalyst_tr.confidence,
+                "transition_catalyst_rule_family": catalyst_tr.rule_family,
+                "transition_event_label": event_label,
+                "transition_trigger_tag": trigger_tag,
+                "transition_confirmed_source": is_confirmed_source,
+                "transition_okx_locked": is_locked_okx,
+                "transition_peer_co_escalating": peer_co_escalating,
+                "opposing_leg_transition_note": opposing_note,
+                "buy_interval_transition": buy_tr.to_dict() if buy_tr is not None else None,
+                "sell_interval_transition": sell_tr.to_dict() if sell_tr is not None else None,
+                "open_spread_pct": round(opp.open_spread_pct, 4),
+                "close_spread_pct": round(opp.close_spread_pct, 4),
+                "executable_open_pct": round(exec_open_500_pct, 4) if exec_open_500_pct is not None else None,
+                "executable_close_pct": round(exec_close_500_pct, 4) if exec_close_500_pct is not None else None,
+                "book_width_500_pct": round(book_width_500_pct, 4),
+                "round_trip_taker_fee_pct": round(rt_fee_pct, 4),
+                "round_trip_friction_pct": round(rt_friction_pct, 4),
+                "conservative_net_edge_pct": round(net_edge_pct, 4),
+                "net_edge_pct": round(net_edge_pct, 4),
+                "expected_4h_net_funding_pct": round(dyn_4h_net_pct, 4),
+                "expected_8h_net_funding_pct": round(dyn_8h_net_pct, 4),
+                "steady_hourly_net_funding_pct": round(steady_hr, 4),
+                "hourly_net_funding_pct": round(steady_hr, 4),
+                "immediate_settlement_net_cashflow_pct": round(imm_net_cf, 5) if imm_net_cf is not None else None,
+                "static_next_settlement_cf_pct": round(static_next_cf, 5) if static_next_cf is not None else None,
+                "minutes_to_settlement": round(minutes_to_settlement, 1) if minutes_to_settlement is not None else None,
+                "next_settlement_time": next_settlement_time.isoformat() if next_settlement_time is not None else None,
+                "buy_funding_rate_pct": round(float(buy_rate), 4) if _finite_float(buy_rate) is not None else None,
+                "sell_funding_rate_pct": round(float(sell_rate), 4) if _finite_float(sell_rate) is not None else None,
+                "buy_funding_interval_hours": int(round(buy_iv)) if buy_iv is not None else None,
+                "sell_funding_interval_hours": int(round(sell_iv)) if sell_iv is not None else None,
+                "buy_next_settlement_time": buy_next_t.isoformat() if buy_next_t is not None else None,
+                "sell_next_settlement_time": sell_next_t.isoformat() if sell_next_t is not None else None,
+                "funding_interval_mismatch": regime.interval_mismatch,
+                "buy_sell_index_diff_pct": round(idx_diff_pct, 4) if _finite_float(idx_diff_pct) is not None else None,
+                "baseline_p50_pct": round(fwd_stats.p50, 4) if fwd_stats.p50 is not None else None,
+                "baseline_p90_pct": round(fwd_stats.p90, 4) if fwd_stats.p90 is not None else None,
+                "reversion_anchor_pct": round(reversion_anchor_pct, 4) if reversion_anchor_pct is not None else None,
+                "reversion_net_room_pct": round(reversion_net_room_pct, 4) if reversion_net_room_pct is not None else None,
+                "cross_stablecoin": is_cross_stablecoin,
+                "max_positive_edge_usdt": ladder.max_positive_edge_usdt if ladder is not None else None,
+                "min_depth_usdt": ladder.min_depth_usdt if ladder is not None else opp.min_open_depth_usdt,
+                "volume_24h_usdt": vol,
+                "regime_code": regime.code,
+                "regime_label": regime.label,
+                "direction_advice": regime.direction_advice,
+                "interval_transition_signal": regime.interval_transition_signal,
+                "recommended_leverage": 2,
+                "opportunity_id": opp.id,
+            }
+            if would_be_actionable:
+                metrics["interval_would_be_actionable"] = True
+            sig_id = (
+                watch_signal_id(
+                    sig_key,
+                    buy_raw_symbol=opp.buy_raw_symbol or buy_mkt.raw_symbol,
+                    sell_raw_symbol=opp.sell_raw_symbol or sell_mkt.raw_symbol,
+                )
+                if tier == "WATCH"
+                else uuid4().hex[:16]
+            )
+            return SemiAutoSignalCandidate(
+                signal_id=sig_id,
+                signal_key=sig_key,
+                strategy_type="FUNDING_CARRY",
+                tier=tier,
+                symbol=opp.symbol,
+                pair_type="FF",
+                route={
+                    "symbol": opp.symbol,
+                    "pair_type": "FF",
+                    "buy_exchange": opp.buy_exchange,
+                    "buy_market_type": opp.buy_market_type.value,
+                    "buy_raw_symbol": opp.buy_raw_symbol or buy_mkt.raw_symbol,
+                    "buy_hl_dex": opp.buy_dex or buy_mkt.dex,
+                    "sell_exchange": opp.sell_exchange,
+                    "sell_market_type": opp.sell_market_type.value,
+                    "sell_raw_symbol": opp.sell_raw_symbol or sell_mkt.raw_symbol,
+                    "sell_hl_dex": opp.sell_dex or sell_mkt.dex,
+                },
+                metrics=metrics,
+                red_flags=tuple(red_flags),
+                score=min(100.0, max(0.0, score)),
+                expires_at_ms=now_ms + ttl_s * 1000,
+                created_at_ms=now_ms,
+            )
+
+        pre_candidates: list[dict[str, Any]] = []
+        watch_items: list[SemiAutoSignalCandidate] = []
+
+        for opp in opportunities:
+            if opp.type != OpportunityType.FF:
+                continue
+            if opp.buy_market_type != MarketType.FUTURE or opp.sell_market_type != MarketType.FUTURE:
+                continue
+            sym_u = opp.symbol.upper()
+            if sym_u not in active_transition_syms:
+                continue
+            if symbol_is_excluded(opp.symbol, risk_settings):
+                continue
+            if big_spread_is_muted(opp, risk_settings, current):
+                continue
+            if {opp.buy_exchange.lower(), opp.sell_exchange.lower()} & effective_excluded:
+                continue
+            if not is_opportunity_tradable(opp, current):
+                continue
+            if opp.identity_enforced and (
+                opp.validation is None
+                or not opp.validation.capabilities.strategy_alert
+                or opp.validation.expires_at <= current
+            ):
+                continue
+            if self._is_frozen_leg(opp, fake_scorer):
+                continue
+
+            vol = known_volume_24h_usdt(opp)
+            if vol is None or not isfinite(vol) or vol < th.interval_min_volume_24h_usdt:
+                continue
+
+            sym_markets = markets_by_sym.get(sym_u, [])
+            buy_mkt = self._find_route_market(
+                sym_markets,
+                exchange=opp.buy_exchange,
+                market_type=MarketType.FUTURE,
+                raw_symbol=opp.buy_raw_symbol,
+                hl_dex=opp.buy_dex,
+            )
+            sell_mkt = self._find_route_market(
+                sym_markets,
+                exchange=opp.sell_exchange,
+                market_type=MarketType.FUTURE,
+                raw_symbol=opp.sell_raw_symbol,
+                hl_dex=opp.sell_dex,
+            )
+            if buy_mkt is None or sell_mkt is None:
+                continue
+            if is_tradfi_market(buy_mkt, peer_markets=sym_markets, trading_schedule=trading_schedule, now=current):
+                continue
+            if is_tradfi_market(sell_mkt, peer_markets=sym_markets, trading_schedule=trading_schedule, now=current):
+                continue
+
+            tr_map = transitions_by_sym[sym_u]
+            buy_tr = self._lookup_leg_transition(tr_map, buy_mkt)
+            sell_tr = self._lookup_leg_transition(tr_map, sell_mkt)
+            if (buy_tr is None or buy_tr.phase == "STABLE") and (sell_tr is None or sell_tr.phase == "STABLE"):
+                continue
+
+            w_buy, w_sell = _notional_weights(buy_mkt, sell_mkt)
+            peer_med_buy = _peer_index_median(sym_markets, target_leg=buy_mkt)
+            peer_med_sell = _peer_index_median(sym_markets, target_leg=sell_mkt)
+            buy_proj = project_leg_funding(
+                buy_mkt,
+                side="long",
+                now=current,
+                notional_weight=w_buy,
+                peer_index_median=peer_med_buy,
+                trading_schedule=trading_schedule,
+            )
+            sell_proj = project_leg_funding(
+                sell_mkt,
+                side="short",
+                now=current,
+                notional_weight=w_sell,
+                peer_index_median=peer_med_sell,
+                trading_schedule=trading_schedule,
+            )
+            if buy_proj.offhours_half_premium or sell_proj.offhours_half_premium:
+                continue
+
+            route_k = baseline_route_key("FF", opp.symbol, opp.buy_exchange, "future", opp.sell_exchange, "future")
+            fwd_stats = self.baseline.stats(route_k, current_spread_pct=opp.open_spread_pct, now_s=now_s)
+            regime = analyze_arb_regime(
+                symbol=opp.symbol,
+                buy_exchange=opp.buy_exchange,
+                buy_market_type=MarketType.FUTURE,
+                sell_exchange=opp.sell_exchange,
+                sell_market_type=MarketType.FUTURE,
+                markets=sym_markets,
+                opp=opp,
+                buy_market=buy_mkt,
+                sell_market=sell_mkt,
+                baseline_p50_pct=fwd_stats.p50,
+                delta_from_p50_pct=fwd_stats.delta_from_p50_pct,
+                strategy_type="FUNDING_CARRY",
+                memory=self.premium_funding_memory,
+                funding_rule_index=self.funding_rule_index,
+                excluded_exchanges=effective_excluded,
+                buy_transition=buy_tr,
+                sell_transition=sell_tr,
+                now=current,
+            )
+            buy_eff_rate = (
+                float(regime.buy_leg.effective_funding_rate_pct)
+                if _finite_float(regime.buy_leg.effective_funding_rate_pct) is not None
+                else float(buy_proj.projected_current_rate_pct)
+            )
+            sell_eff_rate = (
+                float(regime.sell_leg.effective_funding_rate_pct)
+                if _finite_float(regime.sell_leg.effective_funding_rate_pct) is not None
+                else float(sell_proj.projected_current_rate_pct)
+            )
+
+            # 判定本路线匹配的周期切换催化（优先实锤加速 > 实锤恢复 > 非锁死预判 WATCH）
+            chosen_mode: str | None = None
+            catalyst_leg = ""
+            catalyst_tr: LegIntervalTransitionState | None = None
+            opposing_tr: LegIntervalTransitionState | None = None
+            is_confirmed_source = False
+            is_locked_okx = False
+            event_label = ""
+            trigger_tag = ""
+
+            # 1) 检查加速催化（方向锁死：负费买加速腿，正费卖加速腿）
+            accel_matches: list[tuple[int, str, LegIntervalTransitionState, LegIntervalTransitionState | None, bool, bool, str, str]] = []
+            for leg_name, leg_tr, opp_tr, leg_rate in (
+                ("buy", buy_tr, sell_tr, buy_eff_rate),
+                ("sell", sell_tr, buy_tr, sell_eff_rate),
+            ):
+                if leg_tr is None:
+                    continue
+                direction_ok = (leg_name == "buy" and leg_rate < -1e-6) or (leg_name == "sell" and leg_rate > 1e-6)
+                if not direction_ok:
+                    continue
+                ex_up = leg_tr.exchange.upper()
+                if leg_tr.phase == "JUST_ESCALATED" and (leg_tr.age_minutes is None or leg_tr.age_minutes <= 15.0):
+                    prev_iv = leg_tr.previous_interval_hours or 4
+                    accel_matches.append((
+                        3, leg_name, leg_tr, opp_tr, True, False,
+                        f"{ex_up} 刚切 {prev_iv}h→{leg_tr.current_interval_hours}h 顺风收息",
+                        f"刚切{prev_iv}→{leg_tr.current_interval_hours}h",
+                    ))
+                elif leg_tr.phase == "CAP_EXPANDED" and (leg_tr.age_minutes is None or leg_tr.age_minutes <= 30.0):
+                    ratio_txt = (
+                        f"{abs(leg_tr.current_cap_pct) / abs(leg_tr.previous_cap_pct):.1f}×"
+                        if (leg_tr.current_cap_pct and leg_tr.previous_cap_pct and abs(leg_tr.previous_cap_pct) > 1e-9)
+                        else "扩容"
+                    )
+                    accel_matches.append((
+                        3, leg_name, leg_tr, opp_tr, True, False,
+                        f"{ex_up} 费率上限放宽 {ratio_txt} 顺风收息",
+                        "上限扩容",
+                    ))
+                elif leg_tr.phase == "ESCALATING" and leg_tr.urgency == "locked_imminent":
+                    tgt_iv = leg_tr.target_interval_hours or max(1, leg_tr.current_interval_hours // 2)
+                    accel_matches.append((
+                        3, leg_name, leg_tr, opp_tr, True, True,
+                        f"OKX 当期锁死触顶·100% 切 {leg_tr.current_interval_hours}h→{tgt_iv}h",
+                        "OKX锁死升频",
+                    ))
+                elif leg_tr.phase == "ESCALATING" and leg_tr.urgency in {"imminent", "likely"}:
+                    tgt_iv = leg_tr.target_interval_hours or 1
+                    accel_matches.append((
+                        1, leg_name, leg_tr, opp_tr, False, False,
+                        f"{ex_up} 临切 {tgt_iv}h 预判观察（{leg_tr.badge_text or leg_tr.urgency}）",
+                        "临切预判",
+                    ))
+
+            if accel_matches:
+                accel_matches.sort(key=lambda x: x[0], reverse=True)
+                _, catalyst_leg, catalyst_tr, opposing_tr, is_confirmed_source, is_locked_okx, event_label, trigger_tag = accel_matches[0]
+                chosen_mode = INTERVAL_ACCEL_TRIGGER_MODE
+
+            # 2) 若无加速实锤，检查恢复回归催化（M-02 因果极性锁死）
+            if chosen_mode is None or not is_confirmed_source:
+                revert_matches: list[tuple[int, str, LegIntervalTransitionState, LegIntervalTransitionState | None, bool, str, str]] = []
+                for leg_name, leg_tr, opp_tr, leg_mkt, leg_rate in (
+                    ("buy", buy_tr, sell_tr, buy_mkt, buy_eff_rate),
+                    ("sell", sell_tr, buy_tr, sell_mkt, sell_eff_rate),
+                ):
+                    if leg_tr is None:
+                        continue
+                    # M-02 因果极性：优先读 tracker 记录的 dominant_fast_polarity，缺失时回退 60m 内存极性
+                    dom_pol = int(leg_tr.dominant_fast_polarity or 0)
+                    if dom_pol == 0:
+                        pf_k = _market_pf_key(leg_mkt.exchange, MarketType.FUTURE, opp.symbol, leg_mkt.raw_symbol, leg_mkt.dex)
+                        dom_pol = self.premium_funding_memory.dominant_polarity_60m(pf_k, now_s=now_s)
+                    if dom_pol == 0 and abs(leg_rate) > 1e-4:
+                        dom_pol = -1 if leg_rate < 0 else 1
+                    polarity_ok = (leg_name == "buy" and dom_pol < 0) or (leg_name == "sell" and dom_pol > 0)
+                    if not polarity_ok:
+                        continue
+                    ex_up = leg_tr.exchange.upper()
+                    if leg_tr.phase == "JUST_REVERTED" and (leg_tr.age_minutes is None or leg_tr.age_minutes <= 30.0):
+                        prev_iv = leg_tr.previous_interval_hours or 1
+                        revert_matches.append((
+                            2, leg_name, leg_tr, opp_tr, True,
+                            f"{ex_up} 刚由 {prev_iv}h 恢复 {leg_tr.current_interval_hours}h 催化回归",
+                            f"刚回{leg_tr.current_interval_hours}h",
+                        ))
+                    elif leg_tr.phase == "REVERTING" and (
+                        leg_tr.urgency in {"imminent", "pending_follow"}
+                        or (leg_tr.settled_streak is not None and leg_tr.settled_streak >= 14 and leg_tr.current_bar_qualifies)
+                    ):
+                        tgt_iv = leg_tr.target_interval_hours or 4
+                        revert_matches.append((
+                            1, leg_name, leg_tr, opp_tr, False,
+                            f"{ex_up} 接近切回 {tgt_iv}h 回归观察（{leg_tr.badge_text or leg_tr.urgency}）",
+                            "临回预判",
+                        ))
+                if revert_matches:
+                    revert_matches.sort(key=lambda x: x[0], reverse=True)
+                    best_rev = revert_matches[0]
+                    if chosen_mode is None or best_rev[4]:
+                        _, catalyst_leg, catalyst_tr, opposing_tr, is_confirmed_source, event_label, trigger_tag = best_rev
+                        is_locked_okx = False
+                        chosen_mode = INTERVAL_REVERT_TRIGGER_MODE
+
+            if chosen_mode is None or catalyst_tr is None:
+                continue
+
+            # 计算静态与动态时间轴（含 M-03 对手腿同切/已处高速逆风/上限扩容最差动态推演）
+            opp_mkt_obj = sell_mkt if catalyst_leg == "buy" else buy_mkt
+            opp_iv = int(opp_mkt_obj.funding_interval_hours or 8)
+            opp_eff_rate = sell_eff_rate if catalyst_leg == "buy" else buy_eff_rate
+            opp_is_adverse = (catalyst_leg == "buy" and opp_eff_rate < -1e-6) or (
+                catalyst_leg == "sell" and opp_eff_rate > 1e-6
+            )
+            opp_already_fast_adverse = opp_iv <= 2 and opp_is_adverse
+            opp_tr_escalating = bool(
+                opposing_tr is not None
+                and (
+                    (opposing_tr.phase == "ESCALATING" and opposing_tr.urgency in {"likely", "imminent", "locked_imminent"})
+                    or opposing_tr.phase in {"JUST_ESCALATED", "CAP_EXPANDED"}
+                )
+            )
+            peer_co_escalating = bool(
+                chosen_mode == INTERVAL_ACCEL_TRIGGER_MODE
+                and (opp_tr_escalating or opp_already_fast_adverse)
+            )
+            opposing_note = ""
+            eff_buy_tr = buy_tr
+            eff_sell_tr = sell_tr
+            if peer_co_escalating:
+                if opp_tr_escalating and opposing_tr is not None:
+                    opposing_note = f"对手腿 {opposing_tr.exchange.upper()} 同步存在切频/扩容风险（{opposing_tr.badge_text or opposing_tr.phase}）"
+                    opp_next_t = opp_mkt_obj.funding_next_time
+                    opp_fallback_switch = (
+                        opp_next_t
+                        if (opp_next_t is not None and opp_next_t > current and (opp_next_t - current) <= timedelta(hours=2))
+                        else (current + timedelta(minutes=15))
+                    )
+                    if catalyst_leg == "buy" and sell_tr is not None:
+                        eff_sell_tr = _force_escalate_worst(sell_tr, fallback_switch_at=opp_fallback_switch)
+                    elif catalyst_leg == "sell" and buy_tr is not None:
+                        eff_buy_tr = _force_escalate_worst(buy_tr, fallback_switch_at=opp_fallback_switch)
+                else:
+                    opposing_note = f"对手腿 {opp_mkt_obj.exchange.upper()} 已处 {opp_iv}h 逆风周期（{opp_eff_rate:+.3f}%）"
+
+            static_tl = simulate_funding_timeline(
+                buy_proj, sell_proj, buy_mkt, sell_mkt, now=current, horizon_hours=8
+            )
+            dyn_tl = simulate_transition_aware_timeline(
+                buy_proj,
+                sell_proj,
+                buy_mkt,
+                sell_mkt,
+                now=current,
+                buy_transition=eff_buy_tr,
+                sell_transition=eff_sell_tr,
+                horizon_hours=8,
+            )
+            static_next_cf = float(static_tl[0].net_cf_pct) if static_tl else None
+            imm_net_cf = float(dyn_tl[0].net_cf_pct) if dyn_tl else static_next_cf
+            minutes_to_settlement = float(dyn_tl[0].offset_minutes) if dyn_tl else None
+            next_settlement_time = (
+                datetime.fromtimestamp(dyn_tl[0].at_ms / 1000.0, tz=UTC) if dyn_tl else None
+            )
+            dyn_4h_net_pct = float(_timeline_cumulative_cf(dyn_tl, 240.0)) if dyn_tl else 0.0
+            dyn_8h_net_pct = float(dyn_tl[-1].cumulative_net_cf_pct) if dyn_tl else 0.0
+
+            is_cross_stablecoin = _effective_settlement_quote(buy_mkt) != _effective_settlement_quote(sell_mkt)
+            rt_fee_pct = 2.0 * (
+                _leg_fee_pct(resolved_fee_settings, buy_mkt.exchange, MarketType.FUTURE)
+                + _leg_fee_pct(resolved_fee_settings, sell_mkt.exchange, MarketType.FUTURE)
+            )
+            coarse_book_width = max(0.0, float(opp.close_spread_pct) - float(opp.open_spread_pct))
+            coarse_friction = coarse_book_width + rt_fee_pct
+
+            anchor = build_venue_anchor(
+                sym_markets,
+                symbol=opp.symbol,
+                buy_exchange=opp.buy_exchange,
+                buy_market_type=MarketType.FUTURE,
+                sell_exchange=opp.sell_exchange,
+                sell_market_type=MarketType.FUTURE,
+                buy_raw_symbol=opp.buy_raw_symbol or buy_mkt.raw_symbol,
+                sell_raw_symbol=opp.sell_raw_symbol or sell_mkt.raw_symbol,
+                buy_hl_dex=opp.buy_dex or buy_mkt.dex,
+                sell_hl_dex=opp.sell_dex or sell_mkt.dex,
+                now=current,
+                ignored_exchanges=ignored,
+                excluded_ref_exchanges=self.excluded_ref_exchanges | self.excluded_signal_exchanges,
+                max_age_seconds=anchor_max_age,
+                frozen_market_keys=frozen_keys,
+            )
+            idx_diff_pct = anchor.buy_sell_index_diff_pct
+            if (
+                idx_diff_pct is None
+                and _finite_float(buy_mkt.index_price) is not None
+                and _finite_float(sell_mkt.index_price) is not None
+                and float(buy_mkt.index_price) > 0
+                and float(sell_mkt.index_price) > 0
+            ):
+                b_ip = float(buy_mkt.index_price)
+                s_ip = float(sell_mkt.index_price)
+                idx_diff_pct = 2.0 * (s_ip - b_ip) / (s_ip + b_ip) * 100.0
+
+            intel_ctx = self.event_intel.get_symbol_context(
+                opp.symbol,
+                exchanges=(opp.buy_exchange, opp.sell_exchange),
+                buy_raw_symbol=opp.buy_raw_symbol or buy_mkt.raw_symbol,
+                sell_raw_symbol=opp.sell_raw_symbol or sell_mkt.raw_symbol,
+                buy_hl_dex=opp.buy_dex or buy_mkt.dex,
+                sell_hl_dex=opp.sell_dex or sell_mkt.dex,
+                now_ms=now_ms,
+            )
+            flags: list[dict[str, Any]] = [f.to_dict() for f in intel_ctx.red_flags]
+            downgrade_to_watch = any(f.severity == "hard" for f in intel_ctx.red_flags)
+
+            if self.delisting_index is not None:
+                delist_flag = self.delisting_index.build_red_flag(
+                    opp.symbol,
+                    buy_exchange=opp.buy_exchange,
+                    buy_market_type="future",
+                    sell_exchange=opp.sell_exchange,
+                    sell_market_type="future",
+                    buy_raw_symbol=opp.buy_raw_symbol or buy_mkt.raw_symbol,
+                    sell_raw_symbol=opp.sell_raw_symbol or sell_mkt.raw_symbol,
+                    now=current,
+                )
+                if delist_flag is not None:
+                    flags.insert(0, delist_flag)
+                    downgrade_to_watch = True
+
+            gate_pre = self._evaluate_route_open_gate(
+                sym_markets=sym_markets,
+                buy_exchange=opp.buy_exchange,
+                buy_market_type=MarketType.FUTURE,
+                buy_raw_symbol=opp.buy_raw_symbol or buy_mkt.raw_symbol,
+                buy_ask=opp.buy_ask,
+                sell_exchange=opp.sell_exchange,
+                sell_market_type=MarketType.FUTURE,
+                sell_raw_symbol=opp.sell_raw_symbol or sell_mkt.raw_symbol,
+                sell_bid=opp.sell_bid,
+                buy_dex=opp.buy_dex or buy_mkt.dex,
+                sell_dex=opp.sell_dex or sell_mkt.dex,
+                buy_market=buy_mkt,
+                sell_market=sell_mkt,
+                regime=regime,
+                now=current,
+            )
+            if gate_pre is not None:
+                gate_flags = [*gate_pre.hard_flags(), *gate_pre.soft_warnings()]
+                if gate_flags:
+                    flags = _insert_open_gate_flags(flags, gate_flags)
+                if gate_pre.is_blocked:
+                    downgrade_to_watch = True
+
+            reversion_anchor = fwd_stats.p50 if fwd_stats.p50 is not None else 0.0
+            coarse_exit_w = coarse_book_width * 0.5
+            coarse_rev_room: float | None = None
+
+            if chosen_mode == INTERVAL_ACCEL_TRIGGER_MODE:
+                # D1 硬纪律：非锁死预判一律仅落 WATCH，不进 depth20 / 不发 Push
+                if not is_confirmed_source:
+                    downgrade_to_watch = True
+                if not isfinite(opp.open_spread_pct) or opp.open_spread_pct < th.interval_accel_hard_min_open_spread_pct:
+                    continue
+                if regime.code == "PRICED_IN_FUNDING_TRAP" or regime.interval_transition_signal == "INTERVAL_ACCEL_HEADWIND":
+                    flags.append(
+                        EventIntelRedFlag(
+                            code="INTERVAL_ACCEL_REGIME_BLOCKED",
+                            severity="warning",
+                            title="体制判定为高溢价僵局或逆风切频",
+                            detail=f"regime={regime.code}, transition_signal={regime.interval_transition_signal or 'none'}，已降级观察",
+                        ).to_dict()
+                    )
+                    downgrade_to_watch = True
+                if dyn_4h_net_pct <= 0.0 or (imm_net_cf is not None and imm_net_cf <= 0.0):
+                    flags.append(
+                        EventIntelRedFlag(
+                            code="INTERVAL_ACCEL_ADVERSE_FUNDING",
+                            severity="warning",
+                            title="周期加速净资费非正",
+                            detail=f"动态 4h 净息 {dyn_4h_net_pct:+.2f}% / 下期净息 {(imm_net_cf if imm_net_cf is not None else 0.0):+.2f}% <= 0，已降级观察",
+                        ).to_dict()
+                    )
+                    downgrade_to_watch = True
+                elif (opp.open_spread_pct + dyn_4h_net_pct - coarse_friction) <= 0.0:
+                    flags.append(
+                        EventIntelRedFlag(
+                            code="INTERVAL_ACCEL_NET_EDGE_NEGATIVE",
+                            severity="warning",
+                            title="周期加速综合净边际非正",
+                            detail=f"基差 {opp.open_spread_pct:+.2f}% + 4h 净息 {dyn_4h_net_pct:+.2f}% - 摩擦 {coarse_friction:.2f}% <= 0，已降级观察",
+                        ).to_dict()
+                    )
+                    downgrade_to_watch = True
+                if idx_diff_pct is not None and abs(idx_diff_pct) >= th.interval_accel_max_index_diff_pct:
+                    flags.append(
+                        EventIntelRedFlag(
+                            code="INDEX_ANCHOR_DIVERGENCE",
+                            severity="warning",
+                            title="跨所指数差超限",
+                            detail=f"双所指数差 {idx_diff_pct:+.2f}% >= {th.interval_accel_max_index_diff_pct:.2f}%，已降级观察",
+                        ).to_dict()
+                    )
+                    downgrade_to_watch = True
+                if peer_co_escalating and dyn_4h_net_pct < th.interval_accel_co_escalate_min_4h_net_pct:
+                    flags.append(
+                        EventIntelRedFlag(
+                            code="OPPOSING_LEG_CO_ESCALATING",
+                            severity="warning",
+                            title="对手腿同步临切/已加速",
+                            detail=f"{opposing_note}，最差 4h 动态净息 {dyn_4h_net_pct:+.2f}% < +{th.interval_accel_co_escalate_min_4h_net_pct:.2f}%",
+                        ).to_dict()
+                    )
+                    downgrade_to_watch = True
+                if sym_u in active_single_carry_syms:
+                    downgrade_to_watch = True
+                coarse_net = dyn_4h_net_pct - coarse_friction
+                coarse_score = _score_interval_accel(
+                    exec_open_500_pct=opp.open_spread_pct,
+                    dyn_4h_net_after_friction_pct=coarse_net,
+                    min_depth_usdt=float(opp.min_open_depth_usdt or 500.0),
+                    volume_24h_usdt=vol,
+                    is_locked_okx=is_locked_okx,
+                )
+            else:
+                # INTERVAL_REVERT_ARB
+                if not is_confirmed_source:
+                    downgrade_to_watch = True
+                min_rev_open = th.interval_revert_min_open_spread_pct + (
+                    th.interval_revert_cross_stablecoin_extra_open_pct if is_cross_stablecoin else 0.0
+                )
+                if not isfinite(opp.open_spread_pct) or opp.open_spread_pct < min_rev_open:
+                    if not is_confirmed_source and opp.open_spread_pct >= 0.45:
+                        downgrade_to_watch = True
+                    else:
+                        continue
+                # 同频 / 顺风锁死（严禁放行 1h vs 1h -> 4h vs 1h 逆风新错配）
+                b_iv_int = int(buy_proj.interval_hours or 8)
+                s_iv_int = int(sell_proj.interval_hours or 8)
+                if b_iv_int != s_iv_int and dyn_8h_net_pct < th.interval_revert_min_8h_net_cf_when_mismatched_pct:
+                    if not is_confirmed_source:
+                        continue
+                    flags.append(
+                        EventIntelRedFlag(
+                            code="INTERVAL_REVERT_ADVERSE_MISMATCH",
+                            severity="warning",
+                            title="切后仍存在逆风周期错配",
+                            detail=f"切后双腿周期 {b_iv_int}h vs {s_iv_int}h 且 8h 净息 {dyn_8h_net_pct:+.2f}% < +{th.interval_revert_min_8h_net_cf_when_mismatched_pct:.2f}%",
+                        ).to_dict()
+                    )
+                    downgrade_to_watch = True
+                if idx_diff_pct is not None and abs(idx_diff_pct) >= th.interval_revert_max_index_diff_pct:
+                    flags.append(
+                        EventIntelRedFlag(
+                            code="INDEX_ANCHOR_DIVERGENCE",
+                            severity="warning",
+                            title="跨所指数差超限",
+                            detail=f"双所指数差 {idx_diff_pct:+.2f}% >= {th.interval_revert_max_index_diff_pct:.2f}%",
+                        ).to_dict()
+                    )
+                    downgrade_to_watch = True
+                if fwd_stats.new_listing_no_baseline or fwd_stats.p50 is None or fwd_stats.sample_count < 12:
+                    flags.append(
+                        EventIntelRedFlag(
+                            code="NEW_LISTING_NO_BASELINE",
+                            severity="warning",
+                            title="24h 历史回归基线覆盖不足",
+                            detail="缺少可靠 24h 基线锚点，周期恢复降级观察",
+                        ).to_dict()
+                    )
+                    downgrade_to_watch = True
+                if sym_u in active_single_carry_syms or sym_u in active_accel_syms:
+                    downgrade_to_watch = True
+                coarse_rev_room = (
+                    opp.open_spread_pct
+                    - max(0.0, reversion_anchor + coarse_exit_w)
+                    - rt_fee_pct
+                    + min(0.0, dyn_4h_net_pct)
+                )
+                coarse_net = coarse_rev_room
+                coarse_score = _score_interval_revert(
+                    reversion_net_room_pct=coarse_rev_room,
+                    dyn_8h_net_cf_pct=dyn_8h_net_pct,
+                    min_depth_usdt=float(opp.min_open_depth_usdt or 500.0),
+                    volume_24h_usdt=vol,
+                )
+
+            if downgrade_to_watch:
+                watch_items.append(
+                    _build_interval_cand(
+                        trigger_mode=chosen_mode,
+                        tier="WATCH",
+                        opp=opp,
+                        buy_mkt=buy_mkt,
+                        sell_mkt=sell_mkt,
+                        buy_proj=buy_proj,
+                        sell_proj=sell_proj,
+                        buy_tr=buy_tr,
+                        sell_tr=sell_tr,
+                        catalyst_leg=catalyst_leg,
+                        catalyst_tr=catalyst_tr,
+                        event_label=event_label,
+                        trigger_tag=trigger_tag,
+                        is_confirmed_source=is_confirmed_source,
+                        is_locked_okx=is_locked_okx,
+                        peer_co_escalating=peer_co_escalating,
+                        opposing_note=opposing_note,
+                        regime=regime,
+                        fwd_stats=fwd_stats,
+                        is_cross_stablecoin=is_cross_stablecoin,
+                        dyn_4h_net_pct=dyn_4h_net_pct,
+                        dyn_8h_net_pct=dyn_8h_net_pct,
+                        static_next_cf=static_next_cf,
+                        imm_net_cf=imm_net_cf,
+                        minutes_to_settlement=minutes_to_settlement,
+                        next_settlement_time=next_settlement_time,
+                        idx_diff_pct=idx_diff_pct,
+                        vol=vol,
+                        ladder=None,
+                        exec_open_500_pct=None,
+                        exec_close_500_pct=None,
+                        book_width_500_pct=coarse_book_width,
+                        rt_fee_pct=rt_fee_pct,
+                        rt_friction_pct=coarse_friction,
+                        reversion_anchor_pct=reversion_anchor,
+                        reversion_net_room_pct=coarse_rev_room,
+                        net_edge_pct=coarse_net,
+                        red_flags=flags,
+                        score=max(5.0, coarse_score - (10.0 if not is_confirmed_source else 20.0)),
+                    )
+                )
+                continue
+
+            epoch_tag_pre = (
+                INTERVAL_ACCEL_EPOCH_TAG if chosen_mode == INTERVAL_ACCEL_TRIGGER_MODE else INTERVAL_REVERT_EPOCH_TAG
+            )
+            sig_key_pre = signal_key_for_route(
+                "FUNDING_CARRY",
+                "FF",
+                opp.symbol,
+                opp.buy_exchange,
+                "future",
+                opp.sell_exchange,
+                "future",
+                buy_hl_dex=opp.buy_dex or buy_mkt.dex,
+                sell_hl_dex=opp.sell_dex or sell_mkt.dex,
+                epoch_tag=epoch_tag_pre,
+            )
+            pre_candidates.append({
+                "coarse_score": coarse_score,
+                "is_incumbent": sig_key_pre in active_interval_keys,
+                "trigger_mode": chosen_mode,
+                "opp": opp,
+                "buy_mkt": buy_mkt,
+                "sell_mkt": sell_mkt,
+                "buy_proj": buy_proj,
+                "sell_proj": sell_proj,
+                "buy_tr": buy_tr,
+                "sell_tr": sell_tr,
+                "catalyst_leg": catalyst_leg,
+                "catalyst_tr": catalyst_tr,
+                "event_label": event_label,
+                "trigger_tag": trigger_tag,
+                "is_confirmed_source": is_confirmed_source,
+                "is_locked_okx": is_locked_okx,
+                "peer_co_escalating": peer_co_escalating,
+                "opposing_note": opposing_note,
+                "regime": regime,
+                "fwd_stats": fwd_stats,
+                "is_cross_stablecoin": is_cross_stablecoin,
+                "dyn_4h_net_pct": dyn_4h_net_pct,
+                "dyn_8h_net_pct": dyn_8h_net_pct,
+                "static_next_cf": static_next_cf,
+                "imm_net_cf": imm_net_cf,
+                "minutes_to_settlement": minutes_to_settlement,
+                "next_settlement_time": next_settlement_time,
+                "idx_diff_pct": idx_diff_pct,
+                "vol": vol,
+                "rt_fee_pct": rt_fee_pct,
+                "coarse_book_width": coarse_book_width,
+                "coarse_friction": coarse_friction,
+                "reversion_anchor": reversion_anchor,
+                "coarse_rev_room": coarse_rev_room,
+                "coarse_net": coarse_net,
+                "flags": flags,
+            })
+
+        # 每轮最多 Top-3 候选并发执行 500U depth20 复核（总预算 <= 2.0s）
+        pre_candidates.sort(
+            key=lambda x: (1 if not x["is_incumbent"] else 0, float(x["coarse_score"])),
+            reverse=True,
+        )
+        max_depth_checks = max(0, int(th.interval_max_depth_checks_per_round))
+        top_items = pre_candidates[:max_depth_checks]
+        overflow_items = pre_candidates[max_depth_checks:]
+
+        for item in overflow_items:
+            watch_items.append(
+                _build_interval_cand(
+                    trigger_mode=item["trigger_mode"],
+                    tier="WATCH",
+                    opp=item["opp"],
+                    buy_mkt=item["buy_mkt"],
+                    sell_mkt=item["sell_mkt"],
+                    buy_proj=item["buy_proj"],
+                    sell_proj=item["sell_proj"],
+                    buy_tr=item["buy_tr"],
+                    sell_tr=item["sell_tr"],
+                    catalyst_leg=item["catalyst_leg"],
+                    catalyst_tr=item["catalyst_tr"],
+                    event_label=item["event_label"],
+                    trigger_tag=item["trigger_tag"],
+                    is_confirmed_source=item["is_confirmed_source"],
+                    is_locked_okx=item["is_locked_okx"],
+                    peer_co_escalating=item["peer_co_escalating"],
+                    opposing_note=item["opposing_note"],
+                    regime=item["regime"],
+                    fwd_stats=item["fwd_stats"],
+                    is_cross_stablecoin=item["is_cross_stablecoin"],
+                    dyn_4h_net_pct=item["dyn_4h_net_pct"],
+                    dyn_8h_net_pct=item["dyn_8h_net_pct"],
+                    static_next_cf=item["static_next_cf"],
+                    imm_net_cf=item["imm_net_cf"],
+                    minutes_to_settlement=item["minutes_to_settlement"],
+                    next_settlement_time=item["next_settlement_time"],
+                    idx_diff_pct=item["idx_diff_pct"],
+                    vol=item["vol"],
+                    ladder=None,
+                    exec_open_500_pct=None,
+                    exec_close_500_pct=None,
+                    book_width_500_pct=item["coarse_book_width"],
+                    rt_fee_pct=item["rt_fee_pct"],
+                    rt_friction_pct=item["coarse_friction"],
+                    reversion_anchor_pct=item["reversion_anchor"],
+                    reversion_net_room_pct=item["coarse_rev_room"],
+                    net_edge_pct=item["coarse_net"],
+                    red_flags=item["flags"],
+                    score=item["coarse_score"],
+                )
+            )
+
+        ladders: list[NotionalLadderResult | None] = [None] * len(top_items)
+        if self.orderbook_validator is not None and top_items:
+            depth_budget_s = max(0.2, float(th.interval_depth_total_timeout_seconds))
+
+            async def _fetch_iv_depth(target_opp: Opportunity) -> NotionalLadderResult | None:
+                try:
+                    return await asyncio.wait_for(
+                        self.orderbook_validator.evaluate_notional_ladder(  # type: ignore[union-attr]
+                            target_opp,
+                            risk_settings,
+                            notionals=DEFAULT_LADDER_NOTIONALS,
+                            leg_timeout_seconds=min(1.8, depth_budget_s),
+                        ),
+                        timeout=depth_budget_s,
+                    )
+                except Exception:  # noqa: BLE001
+                    return None
+
+            gathered = await asyncio.gather(
+                *(_fetch_iv_depth(item["opp"]) for item in top_items),
+                return_exceptions=True,
+            )
+            for idx, res in enumerate(gathered):
+                if isinstance(res, NotionalLadderResult):
+                    ladders[idx] = res
+
+        raw_actionable: list[SemiAutoSignalCandidate] = []
+        for item, ladder in zip(top_items, ladders, strict=True):
+            opp = item["opp"]
+            trigger_mode = item["trigger_mode"]
+            buy_mkt = item["buy_mkt"]
+            sell_mkt = item["sell_mkt"]
+            flags = list(item["flags"])
+            rt_fee = float(item["rt_fee_pct"])
+            dyn_4h = float(item["dyn_4h_net_pct"])
+            dyn_8h = float(item["dyn_8h_net_pct"])
+            static_next_cf = item["static_next_cf"]
+            reversion_anchor = float(item["reversion_anchor"])
+            passed = True
+            exec_open_500: float | None = None
+            exec_close_500: float | None = None
+            book_width_500 = float(item["coarse_book_width"])
+            rt_friction = float(item["coarse_friction"])
+            rev_room: float | None = item["coarse_rev_room"]
+
+            if self.orderbook_validator is None or ladder is None or not ladder.ok:
+                passed = False
+                flags.append(
+                    EventIntelRedFlag(
+                        code="INTERVAL_DEPTH_UNAVAILABLE",
+                        severity="warning",
+                        title="500U 深度复核不可用",
+                        detail="未获取有效双簿 depth20 阶梯，周期切换信号已降级观察",
+                    ).to_dict()
+                )
+            else:
+                tier_500 = self._pick_reference_tier(ladder, 500.0)
+                if (
+                    tier_500 is None
+                    or not tier_500.fully_filled
+                    or tier_500.executable_open_pct is None
+                    or not isfinite(tier_500.executable_open_pct)
+                ):
+                    passed = False
+                    flags.append(
+                        EventIntelRedFlag(
+                            code="INTERVAL_DEPTH_INSUFFICIENT",
+                            severity="warning",
+                            title="500U 双簿深度不足",
+                            detail="500U 档位未完整成交，周期切换信号已降级观察",
+                        ).to_dict()
+                    )
+                elif (
+                    not ladder.reverse_fully_filled
+                    or ladder.reverse_buy_vwap is None
+                    or ladder.reverse_sell_vwap is None
+                    or not isfinite(ladder.reverse_buy_vwap)
+                    or not isfinite(ladder.reverse_sell_vwap)
+                    or (ladder.reverse_buy_vwap + ladder.reverse_sell_vwap) <= 0
+                ):
+                    passed = False
+                    flags.append(
+                        EventIntelRedFlag(
+                            code="INTERVAL_REVERSE_DEPTH_THIN",
+                            severity="warning",
+                            title="反向 500U 平仓深度不足",
+                            detail="反向平仓 500U 档未吃满，平仓滑点不可控，已降级观察",
+                        ).to_dict()
+                    )
+                else:
+                    if (
+                        tier_500.buy_vwap is not None
+                        and tier_500.sell_vwap is not None
+                        and isfinite(tier_500.buy_vwap)
+                        and isfinite(tier_500.sell_vwap)
+                        and (tier_500.buy_vwap + tier_500.sell_vwap) > 0
+                    ):
+                        exec_open_500 = (
+                            2.0 * (tier_500.sell_vwap - tier_500.buy_vwap)
+                            / (tier_500.buy_vwap + tier_500.sell_vwap)
+                            * 100.0
+                        )
+                    else:
+                        exec_open_500 = float(tier_500.executable_open_pct)
+                    exec_close_500 = (
+                        2.0 * (ladder.reverse_buy_vwap - ladder.reverse_sell_vwap)
+                        / (ladder.reverse_buy_vwap + ladder.reverse_sell_vwap)
+                        * 100.0
+                    )
+                    book_width_500 = max(0.0, exec_close_500 - exec_open_500)
+                    rt_friction = book_width_500 + rt_fee
+                    exit_width = book_width_500 * 0.5
+
+                    if trigger_mode == INTERVAL_ACCEL_TRIGGER_MODE:
+                        imm_cf_val = item["imm_net_cf"]
+                        if exec_open_500 < th.interval_accel_hard_min_open_spread_pct:
+                            passed = False
+                            flags.append(
+                                EventIntelRedFlag(
+                                    code="INTERVAL_ACCEL_CHASE_BLOCKED",
+                                    severity="warning",
+                                    title="开仓盘口倒挂禁追高",
+                                    detail=f"500U 可执行基差 {exec_open_500:+.2f}% < {th.interval_accel_hard_min_open_spread_pct:+.2f}%",
+                                ).to_dict()
+                            )
+                        elif dyn_4h <= 0.0 or (imm_cf_val is not None and float(imm_cf_val) <= 0.0):
+                            passed = False
+                            flags.append(
+                                EventIntelRedFlag(
+                                    code="INTERVAL_ACCEL_ADVERSE_FUNDING",
+                                    severity="warning",
+                                    title="周期加速净资费非正",
+                                    detail=(
+                                        f"动态 4h 净息 {dyn_4h:+.2f}% / 下期净息 "
+                                        f"{(float(imm_cf_val) if imm_cf_val is not None else 0.0):+.2f}% <= 0"
+                                    ),
+                                ).to_dict()
+                            )
+                        elif (exec_open_500 + dyn_4h - rt_friction) <= 0.0:
+                            passed = False
+                            flags.append(
+                                EventIntelRedFlag(
+                                    code="INTERVAL_ACCEL_NET_EDGE_NEGATIVE",
+                                    severity="warning",
+                                    title="周期加速综合净边际非正",
+                                    detail=(
+                                        f"500U 基差 {exec_open_500:+.2f}% + 4h 净息 {dyn_4h:+.2f}% - 摩擦 {rt_friction:.2f}% <= 0"
+                                    ),
+                                ).to_dict()
+                            )
+                        elif (
+                            exec_open_500 < th.interval_accel_min_open_spread_pct
+                            and (dyn_4h - rt_fee - book_width_500) < th.interval_accel_alt_min_4h_net_after_friction_pct
+                        ):
+                            passed = False
+                            flags.append(
+                                EventIntelRedFlag(
+                                    code="INTERVAL_ACCEL_EDGE_INSUFFICIENT",
+                                    severity="warning",
+                                    title="周期加速净边际不足",
+                                    detail=(
+                                        f"500U 基差 {exec_open_500:+.2f}% < +{th.interval_accel_min_open_spread_pct:.2f}% 且 "
+                                        f"4h 扣摩擦净息 {dyn_4h - rt_friction:+.2f}% < +{th.interval_accel_alt_min_4h_net_after_friction_pct:.2f}%"
+                                    ),
+                                ).to_dict()
+                            )
+                        if passed and item["is_locked_okx"]:
+                            okx_floor = (
+                                exec_open_500
+                                - max(0.0, reversion_anchor + exit_width)
+                                + float(static_next_cf if static_next_cf is not None else 0.0)
+                                - rt_fee
+                            )
+                            if okx_floor < th.interval_accel_okx_locked_min_floor_pct:
+                                passed = False
+                                flags.append(
+                                    EventIntelRedFlag(
+                                        code="OKX_LOCKED_FLOOR_INSUFFICIENT",
+                                        severity="warning",
+                                        title="OKX 锁死单期保底不足",
+                                        detail=f"保底净值 {okx_floor:+.2f}% < +{th.interval_accel_okx_locked_min_floor_pct:.2f}%",
+                                    ).to_dict()
+                                )
+                    else:
+                        min_rev_open = th.interval_revert_min_open_spread_pct + (
+                            th.interval_revert_cross_stablecoin_extra_open_pct if item["is_cross_stablecoin"] else 0.0
+                        )
+                        rev_room = (
+                            exec_open_500
+                            - max(0.0, reversion_anchor + exit_width)
+                            - rt_fee
+                            + min(0.0, dyn_4h)
+                        )
+                        if exec_open_500 < min_rev_open:
+                            passed = False
+                            flags.append(
+                                EventIntelRedFlag(
+                                    code="INTERVAL_REVERT_OPEN_INSUFFICIENT",
+                                    severity="warning",
+                                    title="500U 回归开仓基差不足",
+                                    detail=f"500U 基差 {exec_open_500:+.2f}% < +{min_rev_open:.2f}%",
+                                ).to_dict()
+                            )
+                        elif book_width_500 > th.interval_revert_max_book_width_500_pct:
+                            passed = False
+                            flags.append(
+                                EventIntelRedFlag(
+                                    code="INTERVAL_REVERT_BOOK_TOO_WIDE",
+                                    severity="warning",
+                                    title="500U 盘口宽度超限",
+                                    detail=f"500U 盘口宽 {book_width_500:.2f}% > {th.interval_revert_max_book_width_500_pct:.2f}%",
+                                ).to_dict()
+                            )
+                        elif rev_room < th.interval_revert_min_reversion_net_room_pct:
+                            passed = False
+                            flags.append(
+                                EventIntelRedFlag(
+                                    code="INTERVAL_REVERT_ROOM_INSUFFICIENT",
+                                    severity="warning",
+                                    title="扣除回归锚后净空间不足",
+                                    detail=f"回归净空间 {rev_room:+.2f}% < +{th.interval_revert_min_reversion_net_room_pct:.2f}%",
+                                ).to_dict()
+                            )
+
+            if passed and self.open_gate_index is not None:
+                b_probe, s_probe = await self.open_gate_index.probe_route_live(
+                    buy_exchange=opp.buy_exchange,
+                    buy_market_type="future",
+                    buy_raw_symbol=opp.buy_raw_symbol or buy_mkt.raw_symbol,
+                    sell_exchange=opp.sell_exchange,
+                    sell_market_type="future",
+                    sell_raw_symbol=opp.sell_raw_symbol or sell_mkt.raw_symbol,
+                    buy_dex=opp.buy_dex or buy_mkt.dex,
+                    sell_dex=opp.sell_dex or sell_mkt.dex,
+                    now=current,
+                )
+                gate_post = self._evaluate_route_open_gate(
+                    sym_markets=markets_by_sym.get(opp.symbol.upper(), []),
+                    buy_exchange=opp.buy_exchange,
+                    buy_market_type=MarketType.FUTURE,
+                    buy_raw_symbol=opp.buy_raw_symbol or buy_mkt.raw_symbol,
+                    buy_ask=opp.buy_ask,
+                    sell_exchange=opp.sell_exchange,
+                    sell_market_type=MarketType.FUTURE,
+                    sell_raw_symbol=opp.sell_raw_symbol or sell_mkt.raw_symbol,
+                    sell_bid=opp.sell_bid,
+                    buy_dex=opp.buy_dex or buy_mkt.dex,
+                    sell_dex=opp.sell_dex or sell_mkt.dex,
+                    buy_market=buy_mkt,
+                    sell_market=sell_mkt,
+                    regime=item["regime"],
+                    buy_probe=b_probe,
+                    sell_probe=s_probe,
+                    now=current,
+                )
+                if gate_post is not None:
+                    g_flags = [*gate_post.hard_flags(), *gate_post.soft_warnings()]
+                    if g_flags:
+                        flags = _insert_open_gate_flags(flags, g_flags)
+                    if gate_post.is_blocked:
+                        passed = False
+
+            eff_open = exec_open_500 if exec_open_500 is not None else float(opp.open_spread_pct)
+            min_depth_val = float(ladder.min_depth_usdt) if (ladder is not None and ladder.min_depth_usdt is not None) else float(opp.min_open_depth_usdt or 500.0)
+            if trigger_mode == INTERVAL_ACCEL_TRIGGER_MODE:
+                final_net = dyn_4h - rt_friction
+                final_score = _score_interval_accel(
+                    exec_open_500_pct=eff_open,
+                    dyn_4h_net_after_friction_pct=final_net,
+                    min_depth_usdt=min_depth_val,
+                    volume_24h_usdt=float(item["vol"]),
+                    is_locked_okx=bool(item["is_locked_okx"]),
+                )
+            else:
+                final_net = float(rev_room if rev_room is not None else item["coarse_net"])
+                final_score = _score_interval_revert(
+                    reversion_net_room_pct=final_net,
+                    dyn_8h_net_cf_pct=dyn_8h,
+                    min_depth_usdt=min_depth_val,
+                    volume_24h_usdt=float(item["vol"]),
+                )
+
+            if passed and self.semi_interval_transition_mode == "active":
+                raw_actionable.append(
+                    _build_interval_cand(
+                        trigger_mode=trigger_mode,
+                        tier="ACTIONABLE",
+                        opp=opp,
+                        buy_mkt=buy_mkt,
+                        sell_mkt=sell_mkt,
+                        buy_proj=item["buy_proj"],
+                        sell_proj=item["sell_proj"],
+                        buy_tr=item["buy_tr"],
+                        sell_tr=item["sell_tr"],
+                        catalyst_leg=item["catalyst_leg"],
+                        catalyst_tr=item["catalyst_tr"],
+                        event_label=item["event_label"],
+                        trigger_tag=item["trigger_tag"],
+                        is_confirmed_source=True,
+                        is_locked_okx=bool(item["is_locked_okx"]),
+                        peer_co_escalating=bool(item["peer_co_escalating"]),
+                        opposing_note=item["opposing_note"],
+                        regime=item["regime"],
+                        fwd_stats=item["fwd_stats"],
+                        is_cross_stablecoin=item["is_cross_stablecoin"],
+                        dyn_4h_net_pct=dyn_4h,
+                        dyn_8h_net_pct=dyn_8h,
+                        static_next_cf=static_next_cf,
+                        imm_net_cf=item["imm_net_cf"],
+                        minutes_to_settlement=item["minutes_to_settlement"],
+                        next_settlement_time=item["next_settlement_time"],
+                        idx_diff_pct=item["idx_diff_pct"],
+                        vol=float(item["vol"]),
+                        ladder=ladder,
+                        exec_open_500_pct=exec_open_500,
+                        exec_close_500_pct=exec_close_500,
+                        book_width_500_pct=book_width_500,
+                        rt_fee_pct=rt_fee,
+                        rt_friction_pct=rt_friction,
+                        reversion_anchor_pct=reversion_anchor,
+                        reversion_net_room_pct=rev_room,
+                        net_edge_pct=final_net,
+                        red_flags=flags,
+                        score=final_score,
+                        would_be_actionable=True,
+                    )
+                )
+            else:
+                watch_items.append(
+                    _build_interval_cand(
+                        trigger_mode=trigger_mode,
+                        tier="WATCH",
+                        opp=opp,
+                        buy_mkt=buy_mkt,
+                        sell_mkt=sell_mkt,
+                        buy_proj=item["buy_proj"],
+                        sell_proj=item["sell_proj"],
+                        buy_tr=item["buy_tr"],
+                        sell_tr=item["sell_tr"],
+                        catalyst_leg=item["catalyst_leg"],
+                        catalyst_tr=item["catalyst_tr"],
+                        event_label=item["event_label"],
+                        trigger_tag=item["trigger_tag"],
+                        is_confirmed_source=bool(item["is_confirmed_source"]),
+                        is_locked_okx=bool(item["is_locked_okx"]),
+                        peer_co_escalating=bool(item["peer_co_escalating"]),
+                        opposing_note=item["opposing_note"],
+                        regime=item["regime"],
+                        fwd_stats=item["fwd_stats"],
+                        is_cross_stablecoin=item["is_cross_stablecoin"],
+                        dyn_4h_net_pct=dyn_4h,
+                        dyn_8h_net_pct=dyn_8h,
+                        static_next_cf=static_next_cf,
+                        imm_net_cf=item["imm_net_cf"],
+                        minutes_to_settlement=item["minutes_to_settlement"],
+                        next_settlement_time=item["next_settlement_time"],
+                        idx_diff_pct=item["idx_diff_pct"],
+                        vol=float(item["vol"]),
+                        ladder=ladder,
+                        exec_open_500_pct=exec_open_500,
+                        exec_close_500_pct=exec_close_500,
+                        book_width_500_pct=book_width_500,
+                        rt_fee_pct=rt_fee,
+                        rt_friction_pct=rt_friction,
+                        reversion_anchor_pct=reversion_anchor,
+                        reversion_net_room_pct=rev_room,
+                        net_edge_pct=final_net,
+                        red_flags=flags,
+                        score=final_score if passed else max(5.0, final_score - 15.0),
+                        would_be_actionable=passed,
+                    )
+                )
+
+        if self._runtime_mutes or self._runtime_muted_exchanges:
+            filter_now = datetime.now(UTC)
+            raw_actionable = [c for c in raw_actionable if not self._matches_runtime_mutes(c, filter_now)]
+            watch_items = [c for c in watch_items if not self._matches_runtime_mutes(c, filter_now)]
+
+        actionable: list[SemiAutoSignalCandidate] = []
+        cooldown_suppressed: list[SemiAutoSignalCandidate] = []
+        if raw_actionable:
+            iv_blocked_keys, iv_blocked_legs, iv_block_reasons = await self._collect_blocked_incumbents(
+                "FUNDING_CARRY", active_by_group, markets_by_sym, now=current
+            )
+            actionable = await self._dedupe_and_persist_group_winners(
+                "FUNDING_CARRY",
+                raw_actionable,
+                active_by_group,
+                now_ms=now_ms,
+                suppressed_out=cooldown_suppressed,
+                incumbent_blocked_keys=iv_blocked_keys,
+                incumbent_blocked_legs_map=iv_blocked_legs,
+                incumbent_block_reasons=iv_block_reasons,
+            )
+        if cooldown_suppressed:
+            watch_items.extend(cooldown_suppressed)
+
+        watch_items.sort(key=lambda item: item.score, reverse=True)
+        dedup_interval_watch: list[SemiAutoSignalCandidate] = []
+        seen_ids: set[str] = set()
+        for item in watch_items:
+            if item.signal_id in seen_ids:
+                continue
+            seen_ids.add(item.signal_id)
+            dedup_interval_watch.append(item)
+            if len(dedup_interval_watch) >= MAX_WATCH_IN_MEMORY:
+                break
+        self._interval_watch_queue = dedup_interval_watch
+        self._record_recent_watch(dedup_interval_watch)
+        return actionable
+
     async def reconcile_active_signals(
         self,
         opportunities: list[Opportunity],
@@ -6197,6 +8039,34 @@ class SemiSignalEngine:
         dismissed = 0
         seen_active_ids: set[str] = set()
         confirm_ticks = max(1, int(self.thresholds.invalidation_confirm_ticks))
+        sym_transitions_cache: dict[str, dict[tuple[str, str], LegIntervalTransitionState]] = {}
+
+        def _sym_tr_map(sym_key: str) -> dict[tuple[str, str], LegIntervalTransitionState]:
+            su = sym_key.upper()
+            if su not in sym_transitions_cache:
+                sym_transitions_cache[su] = self._get_symbol_transitions(
+                    markets_by_sym.get(su, []),
+                    trading_schedule=trading_schedule,
+                    now=current,
+                )
+            return sym_transitions_cache[su]
+
+        def _merge_closing_flag(
+            existing_flags: Any,
+            closing_flag: dict[str, Any] | None,
+        ) -> tuple[list[dict[str, Any]], bool]:
+            base = [dict(f) for f in existing_flags if isinstance(f, dict)] if isinstance(existing_flags, (list, tuple)) else []
+            had = any(f.get("code") == INTERVAL_REVERT_WINDOW_CLOSING_FLAG_CODE for f in base)
+            cleaned = [f for f in base if f.get("code") != INTERVAL_REVERT_WINDOW_CLOSING_FLAG_CODE]
+            if closing_flag is not None:
+                cleaned.append(closing_flag)
+                changed = (not had) or any(
+                    f.get("code") == INTERVAL_REVERT_WINDOW_CLOSING_FLAG_CODE and f.get("detail") != closing_flag.get("detail")
+                    for f in base
+                )
+                return cleaned, changed
+            return cleaned, had
+
         for sig in active:
             if sig["status"] != "ACTIVE":
                 continue
@@ -6204,6 +8074,7 @@ class SemiSignalEngine:
             if int(sig["expires_at_ms"]) <= now_ms:
                 self._spread_drop_streaks.pop(sig_id, None)
                 self._funding_drop_streaks.pop(sig_id, None)
+                self._interval_drop_streaks.pop(sig_id, None)
                 await self.repo.mark_pending_dismiss(
                     sig_id, status="EXPIRED", reason="已超过有效时间窗口", now_ms=now_ms
                 )
@@ -6216,6 +8087,7 @@ class SemiSignalEngine:
             if {buy_ex, sell_ex} & effective_excluded:
                 self._spread_drop_streaks.pop(sig_id, None)
                 self._funding_drop_streaks.pop(sig_id, None)
+                self._interval_drop_streaks.pop(sig_id, None)
                 await self.repo.mark_pending_dismiss(
                     sig_id, status="INVALIDATED", reason="交易所已被排除/忽略", now_ms=now_ms
                 )
@@ -6352,13 +8224,31 @@ class SemiSignalEngine:
                 # 硬陷阱判定（PRICED_IN_FUNDING_TRAP）不走防抖，优先于软价差回落立刻撤旧
                 if markets is not None and latest is not None:
                     base_st = self.baseline.stats(rk, current_spread_pct=latest.open_spread_pct, now_s=now_s)
+                    sp_sym_mkts = markets_by_sym.get(latest.symbol.upper(), [])
+                    sp_tr_map = _sym_tr_map(latest.symbol)
+                    sp_b_mkt = self._find_route_market(
+                        sp_sym_mkts,
+                        exchange=buy_ex,
+                        market_type=MarketType(str(route.get("buy_market_type") or "future")),
+                        raw_symbol=route.get("buy_raw_symbol"),
+                        hl_dex=route.get("buy_hl_dex"),
+                    )
+                    sp_s_mkt = self._find_route_market(
+                        sp_sym_mkts,
+                        exchange=sell_ex,
+                        market_type=MarketType(str(route.get("sell_market_type") or "future")),
+                        raw_symbol=route.get("sell_raw_symbol"),
+                        hl_dex=route.get("sell_hl_dex"),
+                    )
+                    sp_b_tr = self._lookup_leg_transition(sp_tr_map, sp_b_mkt)
+                    sp_s_tr = self._lookup_leg_transition(sp_tr_map, sp_s_mkt)
                     live_regime = analyze_arb_regime(
                         symbol=latest.symbol,
                         buy_exchange=latest.buy_exchange,
                         buy_market_type=latest.buy_market_type,
                         sell_exchange=latest.sell_exchange,
                         sell_market_type=latest.sell_market_type,
-                        markets=markets_by_sym.get(latest.symbol.upper(), []),
+                        markets=sp_sym_mkts,
                         opp=latest,
                         baseline_p50_pct=base_st.p50,
                         delta_from_p50_pct=base_st.delta_from_p50_pct,
@@ -6366,6 +8256,8 @@ class SemiSignalEngine:
                         memory=self.premium_funding_memory,
                         funding_rule_index=self.funding_rule_index,
                         excluded_exchanges=effective_excluded,
+                        buy_transition=sp_b_tr,
+                        sell_transition=sp_s_tr,
                         now=current,
                     )
                     if live_regime.code == "PRICED_IN_FUNDING_TRAP":
@@ -6378,6 +8270,69 @@ class SemiSignalEngine:
                         )
                         dismissed += 1
                         continue
+                    # 始终启用的双向防守：逆风腿进入 ESCALATING(imminent/locked_imminent) 或 JUST_ESCALATED 且动态 4h 净边际击穿 0% 立即撤旧
+                    if sp_b_mkt is not None and sp_s_mkt is not None and (
+                        self._is_headwind_accel_transition(
+                            sp_b_tr, side="long", leg_rate_pct=live_regime.buy_leg.effective_funding_rate_pct
+                        )
+                        or self._is_headwind_accel_transition(
+                            sp_s_tr, side="short", leg_rate_pct=live_regime.sell_leg.effective_funding_rate_pct
+                        )
+                    ):
+                        from app.services.triage_equilibrium import (
+                            _notional_weights,
+                            _peer_index_median,
+                            _timeline_cumulative_cf,
+                            project_leg_funding,
+                            simulate_transition_aware_timeline,
+                        )
+
+                        w_b_sp, w_s_sp = _notional_weights(sp_b_mkt, sp_s_mkt)
+                        b_proj_sp = project_leg_funding(
+                            sp_b_mkt,
+                            side="long",
+                            now=current,
+                            notional_weight=w_b_sp,
+                            peer_index_median=_peer_index_median(sp_sym_mkts, target_leg=sp_b_mkt),
+                            trading_schedule=trading_schedule,
+                        )
+                        s_proj_sp = project_leg_funding(
+                            sp_s_mkt,
+                            side="short",
+                            now=current,
+                            notional_weight=w_s_sp,
+                            peer_index_median=_peer_index_median(sp_sym_mkts, target_leg=sp_s_mkt),
+                            trading_schedule=trading_schedule,
+                        )
+                        dyn_tl_sp = simulate_transition_aware_timeline(
+                            b_proj_sp,
+                            s_proj_sp,
+                            sp_b_mkt,
+                            sp_s_mkt,
+                            now=current,
+                            buy_transition=sp_b_tr,
+                            sell_transition=sp_s_tr,
+                            horizon_hours=8,
+                        )
+                        dyn_4h_sp = float(_timeline_cumulative_cf(dyn_tl_sp, 240.0)) if dyn_tl_sp else 0.0
+                        rt_fee_sp = 2.0 * (
+                            _leg_fee_pct(resolved_fee_settings, sp_b_mkt.exchange, sp_b_mkt.market_type)
+                            + _leg_fee_pct(resolved_fee_settings, sp_s_mkt.exchange, sp_s_mkt.market_type)
+                        )
+                        if (latest.open_spread_pct + min(0.0, dyn_4h_sp) - rt_fee_sp) <= 0.0:
+                            hw_leg = sp_b_tr if self._is_headwind_accel_transition(
+                                sp_b_tr, side="long", leg_rate_pct=live_regime.buy_leg.effective_funding_rate_pct
+                            ) else sp_s_tr
+                            hw_ex = hw_leg.exchange.upper() if hw_leg is not None else "逆风腿"
+                            self._spread_drop_streaks.pop(sig_id, None)
+                            await self.repo.mark_pending_dismiss(
+                                sig_id,
+                                status="INVALIDATED",
+                                reason=f"逆风腿 {hw_ex} 临切/刚加速切 1h，动态 4h 资费拖累({dyn_4h_sp:+.2f}%)击穿净边际提前撤旧",
+                                now_ms=now_ms,
+                            )
+                            dismissed += 1
+                            continue
 
                 trigger_spread = _finite_float(sig["metrics"].get("open_spread_pct")) or 0.0
                 invalidation_floor = max(
@@ -6441,7 +8396,341 @@ class SemiSignalEngine:
                     raw_symbol=route.get("sell_raw_symbol"),
                     hl_dex=route.get("sell_hl_dex"),
                 )
-                if _is_confluence_metrics(sig.get("metrics")):
+                fc_tr_map = _sym_tr_map(str(sig["symbol"]))
+                fc_buy_tr = self._lookup_leg_transition(fc_tr_map, long_mkt)
+                fc_sell_tr = self._lookup_leg_transition(fc_tr_map, short_mkt)
+                fc_trigger_mode = _normalize_trigger_mode("FUNDING_CARRY", (sig.get("metrics") or {}).get("trigger_mode"))
+
+                if fc_trigger_mode == INTERVAL_ACCEL_TRIGGER_MODE:
+                    # 周期加速专属撤旧：1 拍硬撤（下架 / 倒挂 <-0.20% / 对手腿也切 1h 致动态 4h < +0.10%）；2 拍软撤（>45m 且基差 <0.30% 且下期净息 <+0.15%）
+                    if self.delisting_index is not None:
+                        live_delist = self.delisting_index.build_red_flag(
+                            str(sig["symbol"]),
+                            buy_exchange=buy_ex,
+                            buy_market_type=b_mt.value,
+                            sell_exchange=sell_ex,
+                            sell_market_type=s_mt.value,
+                            buy_raw_symbol=route.get("buy_raw_symbol"),
+                            sell_raw_symbol=route.get("sell_raw_symbol"),
+                            now=current,
+                        )
+                        if live_delist is not None:
+                            self._interval_drop_streaks.pop(sig_id, None)
+                            await self.repo.mark_pending_dismiss(
+                                sig_id,
+                                status="INVALIDATED",
+                                reason=f"标的突发下架公告：{str(live_delist.get('title') or '存在交易所下架公告')}",
+                                now_ms=now_ms,
+                            )
+                            dismissed += 1
+                            continue
+                    valid_iv_books = (
+                        long_mkt is not None
+                        and short_mkt is not None
+                        and isfinite(long_mkt.bid)
+                        and isfinite(long_mkt.ask)
+                        and isfinite(short_mkt.bid)
+                        and isfinite(short_mkt.ask)
+                        and long_mkt.bid > 0
+                        and long_mkt.ask > 0
+                        and short_mkt.bid > 0
+                        and short_mkt.ask > 0
+                        and long_mkt.bid <= long_mkt.ask
+                        and short_mkt.bid <= short_mkt.ask
+                    )
+                    if not valid_iv_books:
+                        self._interval_drop_streaks.pop(sig_id, None)
+                        await self.repo.mark_pending_dismiss(
+                            sig_id, status="INVALIDATED", reason="周期加速行情缺失或盘口失效", now_ms=now_ms
+                        )
+                        dismissed += 1
+                        continue
+                    assert long_mkt is not None and short_mkt is not None
+                    from app.services.triage_equilibrium import (
+                        _notional_weights,
+                        _peer_index_median,
+                        _timeline_cumulative_cf,
+                        project_leg_funding,
+                        simulate_transition_aware_timeline,
+                    )
+
+                    live_open_sp = 2.0 * (short_mkt.bid - long_mkt.ask) / (short_mkt.bid + long_mkt.ask) * 100.0
+                    live_close_sp = 2.0 * (short_mkt.ask - long_mkt.bid) / (short_mkt.ask + long_mkt.bid) * 100.0
+                    if live_open_sp < self.thresholds.interval_accel_dismiss_min_open_pct:
+                        self._interval_drop_streaks.pop(sig_id, None)
+                        await self.repo.mark_pending_dismiss(
+                            sig_id,
+                            status="INVALIDATED",
+                            reason=f"周期加速盘口倒挂（{live_open_sp:+.2f}% < {self.thresholds.interval_accel_dismiss_min_open_pct:+.2f}%），1拍硬撤",
+                            now_ms=now_ms,
+                        )
+                        dismissed += 1
+                        continue
+                    w_b_iv, w_s_iv = _notional_weights(long_mkt, short_mkt)
+                    b_proj_iv = project_leg_funding(
+                        long_mkt,
+                        side="long",
+                        now=current,
+                        notional_weight=w_b_iv,
+                        peer_index_median=_peer_index_median(sym_mkts, target_leg=long_mkt),
+                        trading_schedule=trading_schedule,
+                    )
+                    s_proj_iv = project_leg_funding(
+                        short_mkt,
+                        side="short",
+                        now=current,
+                        notional_weight=w_s_iv,
+                        peer_index_median=_peer_index_median(sym_mkts, target_leg=short_mkt),
+                        trading_schedule=trading_schedule,
+                    )
+                    dyn_tl_iv = simulate_transition_aware_timeline(
+                        b_proj_iv,
+                        s_proj_iv,
+                        long_mkt,
+                        short_mkt,
+                        now=current,
+                        buy_transition=fc_buy_tr,
+                        sell_transition=fc_sell_tr,
+                        horizon_hours=8,
+                    )
+                    dyn_4h_iv = float(_timeline_cumulative_cf(dyn_tl_iv, 240.0)) if dyn_tl_iv else 0.0
+                    dyn_8h_iv = float(dyn_tl_iv[-1].cumulative_net_cf_pct) if dyn_tl_iv else 0.0
+                    imm_cf_iv = float(dyn_tl_iv[0].net_cf_pct) if dyn_tl_iv else 0.0
+                    cat_leg = str((sig.get("metrics") or {}).get("transition_catalyst_leg") or "")
+                    opp_mkt = short_mkt if cat_leg == "buy" else (long_mkt if cat_leg == "sell" else None)
+                    opp_tr_live = fc_sell_tr if cat_leg == "buy" else (fc_buy_tr if cat_leg == "sell" else None)
+                    opp_switched_1h = bool(
+                        (opp_mkt is not None and int(opp_mkt.funding_interval_hours or 8) == 1)
+                        or (opp_tr_live is not None and opp_tr_live.phase in {"JUST_ESCALATED", "CAP_EXPANDED"})
+                    )
+                    if opp_switched_1h and dyn_4h_iv < self.thresholds.interval_accel_dismiss_co_escalate_4h_net_pct:
+                        self._interval_drop_streaks.pop(sig_id, None)
+                        await self.repo.mark_pending_dismiss(
+                            sig_id,
+                            status="INVALIDATED",
+                            reason=f"对手腿同步切频/扩容致动态 4h 净息跌至 {dyn_4h_iv:+.2f}% (<+{self.thresholds.interval_accel_dismiss_co_escalate_4h_net_pct:.2f}%)，1拍硬撤",
+                            now_ms=now_ms,
+                        )
+                        dismissed += 1
+                        continue
+                    if dyn_4h_iv <= 0.0 and imm_cf_iv <= 0.0:
+                        self._interval_drop_streaks.pop(sig_id, None)
+                        await self.repo.mark_pending_dismiss(
+                            sig_id,
+                            status="INVALIDATED",
+                            reason=f"周期加速动态 4h 净息({dyn_4h_iv:+.2f}%)与下期净息({imm_cf_iv:+.2f}%)同时非正，1拍硬撤",
+                            now_ms=now_ms,
+                        )
+                        dismissed += 1
+                        continue
+
+                    first_ms = _valid_epoch_ms((sig.get("metrics") or {}).get("first_triggered_at_ms")) or int(sig.get("created_at_ms") or now_ms)
+                    age_min = max(0.0, (now_ms - first_ms) / 60_000.0)
+                    soft_drop = (
+                        age_min > self.thresholds.interval_accel_dismiss_late_minutes
+                        and live_open_sp < self.thresholds.interval_accel_dismiss_late_open_pct
+                        and imm_cf_iv < self.thresholds.interval_accel_dismiss_late_next_cf_pct
+                    )
+                    if soft_drop:
+                        sig_ver = int(sig.get("source_version") or 0)
+                        prev_ver, prev_cnt = self._interval_drop_streaks.get(sig_id, (-1, 0))
+                        streak = (prev_cnt + 1) if prev_ver == sig_ver else 1
+                        if streak < max(1, int(self.thresholds.interval_accel_dismiss_confirm_ticks)):
+                            self._interval_drop_streaks[sig_id] = (sig_ver, streak)
+                            seen_active_ids.add(sig_id)
+                            continue
+                        self._interval_drop_streaks.pop(sig_id, None)
+                        await self.repo.mark_pending_dismiss(
+                            sig_id,
+                            status="INVALIDATED",
+                            reason=f"周期加速触发超 {int(self.thresholds.interval_accel_dismiss_late_minutes)}m 且基差({live_open_sp:+.2f}%)/下期净息({imm_cf_iv:+.2f}%)回落（连续{streak}拍）",
+                            now_ms=now_ms,
+                        )
+                        dismissed += 1
+                        continue
+                    self._interval_drop_streaks.pop(sig_id, None)
+                    seen_active_ids.add(sig_id)
+                    rt_f = _finite_float((sig.get("metrics") or {}).get("round_trip_friction_pct")) or (
+                        max(0.0, live_close_sp - live_open_sp)
+                        + 2.0 * (
+                            _leg_fee_pct(resolved_fee_settings, long_mkt.exchange, b_mt)
+                            + _leg_fee_pct(resolved_fee_settings, short_mkt.exchange, s_mt)
+                        )
+                    )
+                    accel_patch = {
+                        "open_spread_pct": round(live_open_sp, 4),
+                        "close_spread_pct": round(live_close_sp, 4),
+                        "expected_4h_net_funding_pct": round(dyn_4h_iv, 4),
+                        "expected_8h_net_funding_pct": round(dyn_8h_iv, 4),
+                        "immediate_settlement_net_cashflow_pct": round(imm_cf_iv, 5),
+                        "conservative_net_edge_pct": round(dyn_4h_iv - rt_f, 4),
+                        "net_edge_pct": round(dyn_4h_iv - rt_f, 4),
+                    }
+                    if self._funding_metrics_need_refresh(
+                        sig["metrics"],
+                        float(sig.get("score") or 0.0),
+                        int(sig.get("updated_at_ms") or 0),
+                        accel_patch,
+                        float(sig.get("score") or 0.0),
+                        (),
+                        now_ms,
+                    ):
+                        await self.repo.refresh_active_metrics(sig_id, metrics_patch=accel_patch, now_ms=now_ms)
+                    continue
+
+                if fc_trigger_mode == INTERVAL_REVERT_TRIGGER_MODE:
+                    # 周期恢复专属撤旧：1 拍硬撤（下架 / 恢复腿再次跳回 1h）；3 拍软撤（基差 < max(0.35%, trigger*0.50) 或动态 8h 净息 < -0.15%）
+                    if self.delisting_index is not None:
+                        live_delist = self.delisting_index.build_red_flag(
+                            str(sig["symbol"]),
+                            buy_exchange=buy_ex,
+                            buy_market_type=b_mt.value,
+                            sell_exchange=sell_ex,
+                            sell_market_type=s_mt.value,
+                            buy_raw_symbol=route.get("buy_raw_symbol"),
+                            sell_raw_symbol=route.get("sell_raw_symbol"),
+                            now=current,
+                        )
+                        if live_delist is not None:
+                            self._interval_drop_streaks.pop(sig_id, None)
+                            await self.repo.mark_pending_dismiss(
+                                sig_id,
+                                status="INVALIDATED",
+                                reason=f"标的突发下架公告：{str(live_delist.get('title') or '存在交易所下架公告')}",
+                                now_ms=now_ms,
+                            )
+                            dismissed += 1
+                            continue
+                    cat_leg = str((sig.get("metrics") or {}).get("transition_catalyst_leg") or "")
+                    cat_mkt = long_mkt if cat_leg == "buy" else (short_mkt if cat_leg == "sell" else None)
+                    cat_tr_live = fc_buy_tr if cat_leg == "buy" else (fc_sell_tr if cat_leg == "sell" else None)
+                    jumped_back_1h = bool(
+                        (cat_mkt is not None and int(cat_mkt.funding_interval_hours or 8) == 1)
+                        or (cat_tr_live is not None and cat_tr_live.phase == "JUST_ESCALATED")
+                    )
+                    if jumped_back_1h:
+                        self._interval_drop_streaks.pop(sig_id, None)
+                        await self.repo.mark_pending_dismiss(
+                            sig_id,
+                            status="INVALIDATED",
+                            reason="原恢复腿再次跳回 1h 周期，1拍硬撤",
+                            now_ms=now_ms,
+                        )
+                        dismissed += 1
+                        continue
+                    valid_rv_books = (
+                        long_mkt is not None
+                        and short_mkt is not None
+                        and isfinite(long_mkt.bid)
+                        and isfinite(long_mkt.ask)
+                        and isfinite(short_mkt.bid)
+                        and isfinite(short_mkt.ask)
+                        and long_mkt.bid > 0
+                        and long_mkt.ask > 0
+                        and short_mkt.bid > 0
+                        and short_mkt.ask > 0
+                        and long_mkt.bid <= long_mkt.ask
+                        and short_mkt.bid <= short_mkt.ask
+                    )
+                    rv_drop_reason = ""
+                    rv_patch: dict[str, Any] | None = None
+                    if not valid_rv_books:
+                        rv_drop_reason = "周期恢复行情缺失或盘口失效"
+                    else:
+                        assert long_mkt is not None and short_mkt is not None
+                        from app.services.triage_equilibrium import (
+                            _notional_weights,
+                            _peer_index_median,
+                            _timeline_cumulative_cf,
+                            project_leg_funding,
+                            simulate_transition_aware_timeline,
+                        )
+
+                        live_open_rv = 2.0 * (short_mkt.bid - long_mkt.ask) / (short_mkt.bid + long_mkt.ask) * 100.0
+                        live_close_rv = 2.0 * (short_mkt.ask - long_mkt.bid) / (short_mkt.ask + long_mkt.bid) * 100.0
+                        w_b_rv, w_s_rv = _notional_weights(long_mkt, short_mkt)
+                        b_proj_rv = project_leg_funding(
+                            long_mkt,
+                            side="long",
+                            now=current,
+                            notional_weight=w_b_rv,
+                            peer_index_median=_peer_index_median(sym_mkts, target_leg=long_mkt),
+                            trading_schedule=trading_schedule,
+                        )
+                        s_proj_rv = project_leg_funding(
+                            short_mkt,
+                            side="short",
+                            now=current,
+                            notional_weight=w_s_rv,
+                            peer_index_median=_peer_index_median(sym_mkts, target_leg=short_mkt),
+                            trading_schedule=trading_schedule,
+                        )
+                        dyn_tl_rv = simulate_transition_aware_timeline(
+                            b_proj_rv,
+                            s_proj_rv,
+                            long_mkt,
+                            short_mkt,
+                            now=current,
+                            buy_transition=fc_buy_tr,
+                            sell_transition=fc_sell_tr,
+                            horizon_hours=8,
+                        )
+                        dyn_4h_rv = float(_timeline_cumulative_cf(dyn_tl_rv, 240.0)) if dyn_tl_rv else 0.0
+                        dyn_8h_rv = float(dyn_tl_rv[-1].cumulative_net_cf_pct) if dyn_tl_rv else 0.0
+                        locked_trigger_rv = (
+                            _finite_float(sig.get("trigger_open_spread_pct"))
+                            or _finite_float((sig.get("metrics") or {}).get("trigger_open_spread_pct"))
+                            or _finite_float((sig.get("metrics") or {}).get("executable_open_pct"))
+                            or _finite_float((sig.get("metrics") or {}).get("open_spread_pct"))
+                            or 0.0
+                        )
+                        open_floor_rv = max(
+                            self.thresholds.interval_revert_dismiss_min_open_pct,
+                            locked_trigger_rv * self.thresholds.interval_revert_dismiss_open_ratio,
+                        )
+                        rv_patch = {
+                            "open_spread_pct": round(live_open_rv, 4),
+                            "close_spread_pct": round(live_close_rv, 4),
+                            "expected_4h_net_funding_pct": round(dyn_4h_rv, 4),
+                            "expected_8h_net_funding_pct": round(dyn_8h_rv, 4),
+                        }
+                        if live_open_rv < open_floor_rv:
+                            rv_drop_reason = f"周期恢复基差已收敛回落（当前 {live_open_rv:+.2f}% < 撤旧线 {open_floor_rv:.2f}%）"
+                        elif dyn_8h_rv < self.thresholds.interval_revert_dismiss_min_8h_net_cf_pct:
+                            rv_drop_reason = f"周期恢复动态 8h 净息恶化（{dyn_8h_rv:+.2f}% < {self.thresholds.interval_revert_dismiss_min_8h_net_cf_pct:+.2f}%）"
+                    if rv_drop_reason:
+                        sig_ver = int(sig.get("source_version") or 0)
+                        prev_ver, prev_cnt = self._interval_drop_streaks.get(sig_id, (-1, 0))
+                        streak = (prev_cnt + 1) if prev_ver == sig_ver else 1
+                        if streak < confirm_ticks:
+                            self._interval_drop_streaks[sig_id] = (sig_ver, streak)
+                            seen_active_ids.add(sig_id)
+                            continue
+                        self._interval_drop_streaks.pop(sig_id, None)
+                        streak_note = f"（连续 {streak} 拍）" if confirm_ticks > 1 else ""
+                        await self.repo.mark_pending_dismiss(
+                            sig_id,
+                            status="INVALIDATED",
+                            reason=f"{rv_drop_reason}{streak_note}",
+                            now_ms=now_ms,
+                        )
+                        dismissed += 1
+                        continue
+                    self._interval_drop_streaks.pop(sig_id, None)
+                    seen_active_ids.add(sig_id)
+                    if rv_patch is not None and self._funding_metrics_need_refresh(
+                        sig["metrics"],
+                        float(sig.get("score") or 0.0),
+                        int(sig.get("updated_at_ms") or 0),
+                        rv_patch,
+                        float(sig.get("score") or 0.0),
+                        (),
+                        now_ms,
+                    ):
+                        await self.repo.refresh_active_metrics(sig_id, metrics_patch=rv_patch, now_ms=now_ms)
+                    continue
+
+                if fc_trigger_mode == CONFLUENCE_TRIGGER_MODE:
                     # 双正共振专属撤旧巡检：先检 1 拍硬撤旧（突发下架公告 / 跨入 TradFi 休市半价溢价），
                     # 再跳过单期 cons_pnl < +0.15% 校验，按锁死 _trigger_open_spread_pct + 稳态净息/8h 衰减 3 拍软撤旧
                     if self.delisting_index is not None:
@@ -6489,6 +8778,7 @@ class SemiSignalEngine:
                         _timeline_cumulative_cf,
                         project_leg_funding,
                         simulate_funding_timeline,
+                        simulate_transition_aware_timeline,
                     )
 
                     th = self.thresholds
@@ -6505,6 +8795,8 @@ class SemiSignalEngine:
                     conf_drop_reason = ""
                     conf_live_metrics: dict[str, Any] | None = None
                     conf_live_score: float | None = None
+                    conf_merged_flags: list[dict[str, Any]] = []
+                    conf_flags_changed = False
                     valid_books = (
                         long_mkt is not None
                         and short_mkt is not None
@@ -6549,6 +8841,8 @@ class SemiSignalEngine:
                             memory=self.premium_funding_memory,
                             funding_rule_index=self.funding_rule_index,
                             excluded_exchanges=effective_excluded,
+                            buy_transition=fc_buy_tr,
+                            sell_transition=fc_sell_tr,
                             now=current,
                         )
                         w_b, w_s = _notional_weights(long_mkt, short_mkt)
@@ -6592,6 +8886,54 @@ class SemiSignalEngine:
                         sell_min_hr = min(float(sell_eff_r) / s_iv, float(s_proj.steady_rate_pct) / s_iv)
                         any_capped = bool(live_fc_regime.buy_leg.is_capped or live_fc_regime.sell_leg.is_capped)
 
+                        # 始终启用的双向防守：逆风腿临切/刚切 1h 且动态时间轴击穿共振撤旧线时立即 1 拍撤旧
+                        if self._is_headwind_accel_transition(
+                            fc_buy_tr, side="long", leg_rate_pct=buy_eff_r
+                        ) or self._is_headwind_accel_transition(
+                            fc_sell_tr, side="short", leg_rate_pct=sell_eff_r
+                        ):
+                            dyn_tl_cf = simulate_transition_aware_timeline(
+                                b_proj,
+                                s_proj,
+                                long_mkt,
+                                short_mkt,
+                                now=current,
+                                buy_transition=fc_buy_tr,
+                                sell_transition=fc_sell_tr,
+                                horizon_hours=8,
+                            )
+                            dyn_imm_cf = float(dyn_tl_cf[0].net_cf_pct) if dyn_tl_cf else 0.0
+                            dyn_8h_cf = float(dyn_tl_cf[-1].cumulative_net_cf_pct) if dyn_tl_cf else 0.0
+                            if dyn_imm_cf <= 0.0 or dyn_8h_cf < th.confluence_dismiss_min_expected_8h_net_pct:
+                                hw_leg = fc_buy_tr if self._is_headwind_accel_transition(
+                                    fc_buy_tr, side="long", leg_rate_pct=buy_eff_r
+                                ) else fc_sell_tr
+                                hw_ex = hw_leg.exchange.upper() if hw_leg is not None else "逆风腿"
+                                self._funding_drop_streaks.pop(sig_id, None)
+                                await self.repo.mark_pending_dismiss(
+                                    sig_id,
+                                    status="INVALIDATED",
+                                    reason=f"逆风腿 {hw_ex} 临切/刚加速切 1h，双正共振动态 8h 净息({dyn_8h_cf:+.2f}%)击穿底线提前撤旧",
+                                    now_ms=now_ms,
+                                )
+                                dismissed += 1
+                                continue
+
+                        # 1h 核心收息腿高置信即将切回橙标提示（静默刷新，不改 source_version）
+                        conf_closing_info = self._detect_1h_revert_window_closing(
+                            long_mkt,
+                            short_mkt,
+                            fc_buy_tr,
+                            fc_sell_tr,
+                            buy_rate_pct=buy_eff_r,
+                            sell_rate_pct=sell_eff_r,
+                            now=current,
+                        )
+                        conf_merged_flags, conf_flags_changed = _merge_closing_flag(
+                            sig.get("red_flags"),
+                            conf_closing_info[1] if conf_closing_info is not None else None,
+                        )
+
                         locked_trigger_open = _finite_float(sig.get("trigger_open_spread_pct"))
                         if locked_trigger_open is None:
                             locked_trigger_open = _finite_float(sig["metrics"].get("trigger_open_spread_pct"))
@@ -6627,6 +8969,8 @@ class SemiSignalEngine:
                             "sell_funding_rate_pct": round(float(sell_eff_r), 4),
                             "regime_code": live_fc_regime.code,
                             "regime_label": live_fc_regime.label,
+                            "interval_revert_window_closing": conf_closing_info is not None,
+                            "interval_revert_hint": conf_closing_info[0] if conf_closing_info is not None else "",
                         }
                         if steady_hr > 0:
                             conf_live_metrics["breakeven_hours"] = round(rt_friction_stored / steady_hr, 2)
@@ -6660,20 +9004,24 @@ class SemiSignalEngine:
                                 sig.get("delivery_state") == "active_pushed"
                                 and conf_live_metrics is not None
                                 and conf_live_score is not None
-                                and self._funding_metrics_need_refresh(
-                                    sig["metrics"],
-                                    float(sig.get("score") or 0.0),
-                                    int(sig.get("updated_at_ms") or 0),
-                                    conf_live_metrics,
-                                    conf_live_score,
-                                    (),
-                                    now_ms,
+                                and (
+                                    conf_flags_changed
+                                    or self._funding_metrics_need_refresh(
+                                        sig["metrics"],
+                                        float(sig.get("score") or 0.0),
+                                        int(sig.get("updated_at_ms") or 0),
+                                        conf_live_metrics,
+                                        conf_live_score,
+                                        (),
+                                        now_ms,
+                                    )
                                 )
                             ):
                                 await self.repo.refresh_active_metrics(
                                     sig_id,
                                     metrics_patch=conf_live_metrics,
                                     score=conf_live_score,
+                                    red_flags=conf_merged_flags if conf_flags_changed else None,
                                     now_ms=now_ms,
                                 )
                             continue
@@ -6693,20 +9041,24 @@ class SemiSignalEngine:
                     if (
                         conf_live_metrics is not None
                         and conf_live_score is not None
-                        and self._funding_metrics_need_refresh(
-                            sig["metrics"],
-                            float(sig.get("score") or 0.0),
-                            int(sig.get("updated_at_ms") or 0),
-                            conf_live_metrics,
-                            conf_live_score,
-                            (),
-                            now_ms,
+                        and (
+                            conf_flags_changed
+                            or self._funding_metrics_need_refresh(
+                                sig["metrics"],
+                                float(sig.get("score") or 0.0),
+                                int(sig.get("updated_at_ms") or 0),
+                                conf_live_metrics,
+                                conf_live_score,
+                                (),
+                                now_ms,
+                            )
                         )
                     ):
                         await self.repo.refresh_active_metrics(
                             sig_id,
                             metrics_patch=conf_live_metrics,
                             score=conf_live_score,
+                            red_flags=conf_merged_flags if conf_flags_changed else None,
                             now_ms=now_ms,
                         )
                     continue
@@ -6725,6 +9077,8 @@ class SemiSignalEngine:
                     memory=self.premium_funding_memory,
                     funding_rule_index=self.funding_rule_index,
                     excluded_exchanges=effective_excluded,
+                    buy_transition=fc_buy_tr,
+                    sell_transition=fc_sell_tr,
                     now=current,
                 )
                 if live_fc_regime.code == "PRICED_IN_FUNDING_TRAP":
@@ -6737,6 +9091,81 @@ class SemiSignalEngine:
                     )
                     dismissed += 1
                     continue
+
+                # 始终启用的双向防守（单期资费）：逆风腿临切/刚加速切 1h 时用动态时间轴复核，击穿底线 1 拍撤旧
+                if long_mkt is not None and short_mkt is not None and (
+                    self._is_headwind_accel_transition(
+                        fc_buy_tr, side="long", leg_rate_pct=live_fc_regime.buy_leg.effective_funding_rate_pct
+                    )
+                    or self._is_headwind_accel_transition(
+                        fc_sell_tr, side="short", leg_rate_pct=live_fc_regime.sell_leg.effective_funding_rate_pct
+                    )
+                ):
+                    from app.services.triage_equilibrium import (
+                        _notional_weights,
+                        _peer_index_median,
+                        _timeline_cumulative_cf,
+                        project_leg_funding,
+                        simulate_transition_aware_timeline,
+                    )
+
+                    w_b_sc, w_s_sc = _notional_weights(long_mkt, short_mkt)
+                    b_proj_sc = project_leg_funding(
+                        long_mkt,
+                        side="long",
+                        now=current,
+                        notional_weight=w_b_sc,
+                        peer_index_median=_peer_index_median(sym_mkts, target_leg=long_mkt),
+                        trading_schedule=trading_schedule,
+                    )
+                    s_proj_sc = project_leg_funding(
+                        short_mkt,
+                        side="short",
+                        now=current,
+                        notional_weight=w_s_sc,
+                        peer_index_median=_peer_index_median(sym_mkts, target_leg=short_mkt),
+                        trading_schedule=trading_schedule,
+                    )
+                    dyn_tl_sc = simulate_transition_aware_timeline(
+                        b_proj_sc,
+                        s_proj_sc,
+                        long_mkt,
+                        short_mkt,
+                        now=current,
+                        buy_transition=fc_buy_tr,
+                        sell_transition=fc_sell_tr,
+                        horizon_hours=8,
+                    )
+                    dyn_imm_sc = float(dyn_tl_sc[0].net_cf_pct) if dyn_tl_sc else 0.0
+                    dyn_4h_sc = float(_timeline_cumulative_cf(dyn_tl_sc, 240.0)) if dyn_tl_sc else 0.0
+                    if dyn_imm_sc <= 0.0 or dyn_4h_sc < 0.0:
+                        hw_leg = fc_buy_tr if self._is_headwind_accel_transition(
+                            fc_buy_tr, side="long", leg_rate_pct=live_fc_regime.buy_leg.effective_funding_rate_pct
+                        ) else fc_sell_tr
+                        hw_ex = hw_leg.exchange.upper() if hw_leg is not None else "逆风腿"
+                        self._funding_drop_streaks.pop(sig_id, None)
+                        await self.repo.mark_pending_dismiss(
+                            sig_id,
+                            status="INVALIDATED",
+                            reason=f"逆风腿 {hw_ex} 临切/刚加速切 1h，动态 4h 净息({dyn_4h_sc:+.2f}%)转负提前防守撤旧",
+                            now_ms=now_ms,
+                        )
+                        dismissed += 1
+                        continue
+
+                sc_closing_info = self._detect_1h_revert_window_closing(
+                    long_mkt,
+                    short_mkt,
+                    fc_buy_tr,
+                    fc_sell_tr,
+                    buy_rate_pct=live_fc_regime.buy_leg.effective_funding_rate_pct,
+                    sell_rate_pct=live_fc_regime.sell_leg.effective_funding_rate_pct,
+                    now=current,
+                )
+                sc_merged_flags, sc_flags_changed = _merge_closing_flag(
+                    sig.get("red_flags"),
+                    sc_closing_info[1] if sc_closing_info is not None else None,
+                )
 
                 live_cand: FundingArbitrageCandidate | None = None
                 live_settle: ImmediateSettlementCheck | None = None
@@ -6817,21 +9246,27 @@ class SemiSignalEngine:
                             sig.get("delivery_state") == "active_pushed"
                             and live_metrics is not None
                             and live_score is not None
-                            and self._funding_metrics_need_refresh(
-                                sig["metrics"],
-                                float(sig.get("score") or 0.0),
-                                int(sig.get("updated_at_ms") or 0),
-                                live_metrics,
-                                live_score,
-                                unset_keys,
-                                now_ms,
+                            and (
+                                sc_flags_changed
+                                or self._funding_metrics_need_refresh(
+                                    sig["metrics"],
+                                    float(sig.get("score") or 0.0),
+                                    int(sig.get("updated_at_ms") or 0),
+                                    live_metrics,
+                                    live_score,
+                                    unset_keys,
+                                    now_ms,
+                                )
                             )
                         ):
+                            live_metrics["interval_revert_window_closing"] = sc_closing_info is not None
+                            live_metrics["interval_revert_hint"] = sc_closing_info[0] if sc_closing_info is not None else ""
                             await self.repo.refresh_active_metrics(
                                 sig_id,
                                 metrics_patch=live_metrics,
                                 score=live_score,
                                 unset_keys=unset_keys,
+                                red_flags=sc_merged_flags if sc_flags_changed else None,
                                 now_ms=now_ms,
                             )
                         continue
@@ -6858,17 +9293,23 @@ class SemiSignalEngine:
 
                 self._funding_drop_streaks.pop(sig_id, None)
                 seen_active_ids.add(sig_id)
+                if live_metrics is not None:
+                    live_metrics["interval_revert_window_closing"] = sc_closing_info is not None
+                    live_metrics["interval_revert_hint"] = sc_closing_info[0] if sc_closing_info is not None else ""
                 if (
                     live_metrics is not None
                     and live_score is not None
-                    and self._funding_metrics_need_refresh(
-                        sig["metrics"],
-                        float(sig.get("score") or 0.0),
-                        int(sig.get("updated_at_ms") or 0),
-                        live_metrics,
-                        live_score,
-                        unset_keys,
-                        now_ms,
+                    and (
+                        sc_flags_changed
+                        or self._funding_metrics_need_refresh(
+                            sig["metrics"],
+                            float(sig.get("score") or 0.0),
+                            int(sig.get("updated_at_ms") or 0),
+                            live_metrics,
+                            live_score,
+                            unset_keys,
+                            now_ms,
+                        )
                     )
                 ):
                     await self.repo.refresh_active_metrics(
@@ -6876,6 +9317,7 @@ class SemiSignalEngine:
                         metrics_patch=live_metrics,
                         score=live_score,
                         unset_keys=unset_keys,
+                        red_flags=sc_merged_flags if sc_flags_changed else None,
                         now_ms=now_ms,
                     )
         if self._spread_drop_streaks:
@@ -6884,6 +9326,9 @@ class SemiSignalEngine:
         if self._funding_drop_streaks:
             for stale_id in [sid for sid in self._funding_drop_streaks if sid not in seen_active_ids]:
                 self._funding_drop_streaks.pop(stale_id, None)
+        if self._interval_drop_streaks:
+            for stale_id in [sid for sid in self._interval_drop_streaks if sid not in seen_active_ids]:
+                self._interval_drop_streaks.pop(stale_id, None)
         if self._price_limit_block_streaks:
             for stale_id in [sid for sid in self._price_limit_block_streaks if sid not in seen_active_ids]:
                 self._price_limit_block_streaks.pop(stale_id, None)

@@ -48,6 +48,7 @@ export interface TriageAltRoute {
   symbol?: string;
   pair_type?: string;
   strategy_type?: string;
+  trigger_mode?: string | null;
   buy_exchange: string;
   buy_market_type: MarketType | string;
   buy_raw_symbol?: string | null;
@@ -119,6 +120,50 @@ export interface TriageDepthBlock {
   tiers: TriageDepthTier[];
 }
 
+export interface TriageLegIntervalTransition {
+  exchange: string;
+  symbol: string;
+  raw_symbol: string;
+  current_interval_hours: number;
+  phase:
+    | "STABLE"
+    | "ESCALATING"
+    | "JUST_ESCALATED"
+    | "CAP_EXPANDED"
+    | "REVERTING"
+    | "JUST_REVERTED"
+    | "STUCK_1H_LAG_BN"
+    | string;
+  urgency: string;
+  confidence: string;
+  rule_family: string;
+  default_interval_hours?: number | null;
+  default_interval_assumed?: boolean;
+  target_interval_hours?: number | null;
+  previous_interval_hours?: number | null;
+  previous_cap_pct?: number | null;
+  current_cap_pct?: number | null;
+  settled_streak?: number | null;
+  required_streak?: number | null;
+  current_bar_qualifies?: boolean | null;
+  window_qualified_hours?: number | null;
+  window_required_hours?: number | null;
+  earliest_switch_at_ms?: number | null;
+  earliest_switch_cst?: string | null;
+  switch_overdue?: boolean;
+  confirmed_at_ms?: number | null;
+  age_minutes?: number | null;
+  dominant_fast_polarity?: number;
+  anchor_exchange?: string | null;
+  anchor_interval_hours?: number | null;
+  anchor_streak?: number | null;
+  is_tradfi?: boolean;
+  history_ready?: boolean;
+  badge_text: string;
+  badge_tone: string;
+  detail_text: string;
+}
+
 export interface TriageRegimeLegState {
   exchange: string;
   market_type: string;
@@ -135,6 +180,7 @@ export interface TriageRegimeLegState {
   cap_source: string;
   reset_suspected: boolean;
   interval_changed_from?: number | null;
+  interval_transition?: TriageLegIntervalTransition | null;
   premium_delta_15m_pct?: number | null;
   premium_delta_span_min?: number | null;
   index_price?: number | null;
@@ -173,6 +219,7 @@ export interface TriageRegimeAnalysis {
   ladder_funding_label: string;
   below_baseline_p50: boolean;
   structural_high_p50: boolean;
+  interval_transition_signal?: string | null;
 }
 
 export interface VenueAnchorEntry {
@@ -456,6 +503,30 @@ export interface TriageEquilibriumPeerRow {
   twap_ramping_warning: boolean;
 }
 
+export interface TriageTransitionSwitchEvent {
+  leg: "buy" | "sell" | string;
+  exchange: string;
+  from_hours: number | null;
+  to_hours: number;
+  switch_at_ms: number;
+  phase: string;
+}
+
+export interface TriageTransitionComparison {
+  has_material_change: boolean;
+  impact: "adverse" | "favorable" | "mixed" | string;
+  summary_zh: string;
+  switch_events: TriageTransitionSwitchEvent[];
+  static_4h_cf_pct: number;
+  dynamic_4h_cf_pct: number;
+  static_8h_cf_pct: number;
+  dynamic_8h_cf_pct: number;
+  static_be_pct: number;
+  dynamic_be_pct: number;
+  static_rr: number | null;
+  dynamic_rr: number | null;
+}
+
 export interface TriageEquilibriumAnalysis {
   status: TriageSectionStatus;
   target_rr: number;
@@ -501,6 +572,7 @@ export interface TriageEquilibriumAnalysis {
   presets?: TriageEquilibriumPreset[];
   reverse_evaluation?: TriageEquilibriumReverseEval;
   peer_comparison?: TriageEquilibriumPeerRow[];
+  transition_comparison?: TriageTransitionComparison | null;
   warnings?: string[];
   rationale?: string[];
   error?: string;
@@ -646,6 +718,7 @@ export interface TriageDossierResponse {
     status: TriageSectionStatus;
     fetched_at_ms: number;
     strategy_type: string;
+    trigger_mode?: string | null;
     level: TriageVerdictLevel;
     label: string;
     muted: boolean;
@@ -678,6 +751,7 @@ export interface TriageDossierQuery {
   buy_hl_dex?: string | null;
   sell_hl_dex?: string | null;
   strategy_type?: string | null;
+  trigger_mode?: string | null;
   deadline_ms?: number | null;
   hours?: number;
   target_rr?: number;
@@ -1019,6 +1093,7 @@ export function getTriageDossier(
       buy_hl_dex: query.buy_hl_dex,
       sell_hl_dex: query.sell_hl_dex,
       strategy_type: query.strategy_type,
+      trigger_mode: query.trigger_mode,
       hours: query.hours,
       target_rr: query.target_rr,
       force_refresh: query.force_refresh ? true : undefined
@@ -1103,6 +1178,7 @@ export const TRIAGE_QUERY_KEYS = [
   "buy_hl_dex",
   "sell_hl_dex",
   "strategy_type",
+  "trigger_mode",
   "deadline_ms"
 ] as const;
 
@@ -1122,7 +1198,8 @@ export function buildTriageDestination(query: TriageDossierQuery): string {
     ["sell_raw_symbol", query.sell_raw_symbol],
     ["buy_hl_dex", query.buy_hl_dex],
     ["sell_hl_dex", query.sell_hl_dex],
-    ["strategy_type", query.strategy_type]
+    ["strategy_type", query.strategy_type],
+    ["trigger_mode", query.trigger_mode]
   ];
   for (const [k, v] of entries) {
     if (v !== undefined && v !== null && v !== "") {

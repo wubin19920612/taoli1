@@ -30,6 +30,7 @@ class BinanceAdapter(ExchangeAdapter):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self._open_rules: dict[tuple[str, str], ContractOpenRule] = {}
+        self._last_known_funding_meta: dict[str, tuple[int | None, float | None, float | None]] = {}
 
     async def fetch_spot_tickers(self) -> list[MarketSnapshot]:
         data = await self.get_json(f"{self.spot_base_url}/api/v3/ticker/bookTicker")
@@ -42,9 +43,20 @@ class BinanceAdapter(ExchangeAdapter):
             funding_info = await self._fetch_funding_info()
             interval_by_symbol = {sym: info[0] for sym, info in funding_info.items() if info[0] is not None}
             caps_by_symbol = {sym: (info[1], info[2]) for sym, info in funding_info.items()}
+            for sym, (iv, cap, floor) in funding_info.items():
+                prev_iv, prev_cap, prev_floor = self._last_known_funding_meta.get(sym, (None, None, None))
+                self._last_known_funding_meta[sym] = (
+                    iv if iv is not None else prev_iv,
+                    cap if cap is not None else prev_cap,
+                    floor if floor is not None else prev_floor,
+                )
         else:
             interval_by_symbol = await self._fetch_funding_intervals()
             caps_by_symbol = {}
+            for sym, iv in interval_by_symbol.items():
+                if iv is not None and iv > 0:
+                    _, prev_cap, prev_floor = self._last_known_funding_meta.get(sym, (None, None, None))
+                    self._last_known_funding_meta[sym] = (iv, prev_cap, prev_floor)
         volume_by_symbol = await self._fetch_future_24h_volumes()
         contract_multipliers = await self._fetch_contract_multipliers()
         tradfi_underlying_types = getattr(contract_multipliers, "tradfi_underlying_types", {})
@@ -58,8 +70,12 @@ class BinanceAdapter(ExchangeAdapter):
                 continue
             item = premium_by_symbol.get(snapshot.raw_symbol, {})
             funding = parse_float(item.get("lastFundingRate"))
-            interval_hours = interval_by_symbol.get(snapshot.raw_symbol, 8)
-            cap_pct, floor_pct = caps_by_symbol.get(snapshot.raw_symbol, (None, None))
+            cached_meta = self._last_known_funding_meta.get(snapshot.raw_symbol)
+            fresh_iv = interval_by_symbol.get(snapshot.raw_symbol)
+            interval_hours = fresh_iv or (cached_meta[0] if cached_meta and cached_meta[0] else None) or 8
+            fresh_cap, fresh_floor = caps_by_symbol.get(snapshot.raw_symbol, (None, None))
+            cap_pct = fresh_cap if fresh_cap is not None else (cached_meta[1] if cached_meta else None)
+            floor_pct = fresh_floor if fresh_floor is not None else (cached_meta[2] if cached_meta else None)
             next_time = parse_datetime_ms(item.get("nextFundingTime")) or next_aligned_funding_time(
                 now,
                 interval_hours,

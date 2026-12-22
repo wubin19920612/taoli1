@@ -16,6 +16,7 @@ import type {
   TriageEquilibriumReverseTarget,
   TriageEquilibriumTimelineEvent,
   TriageFundingAndEventsBlock,
+  TriageLegIntervalTransition,
   TriageRegimeAnalysis,
   TriageRegimeLegState,
   TriageVenueAnchorBlock
@@ -42,6 +43,7 @@ interface LegTableRow {
   hlDex?: string | null;
   intervalHours: number | null;
   intervalChangedFrom: number | null;
+  intervalTransition: TriageLegIntervalTransition | null;
   minutesToSettlement: number | null;
   nextSettlementMs: number | null;
   reportedRatePct: number | null;
@@ -188,6 +190,7 @@ function buildLegRow(
     hlDex: fallbackHlDex,
     intervalHours: isSpot ? null : (eqLeg?.interval_hours ?? regLeg?.interval_hours ?? fallbackInterval ?? null),
     intervalChangedFrom: regLeg?.interval_changed_from ?? null,
+    intervalTransition: isSpot ? null : (regLeg?.interval_transition ?? null),
     minutesToSettlement: isSpot ? null : (eqLeg?.minutes_to_settlement ?? regLeg?.minutes_to_settlement ?? null),
     nextSettlementMs: isSpot ? null : (eqLeg?.next_settlement_ms ?? null),
     reportedRatePct: reported,
@@ -395,13 +398,37 @@ export function TriageEquilibriumCard({
           const iv = r.intervalHours ? `${r.intervalHours}h` : "—";
           const eta = isFiniteNum(r.minutesToSettlement) ? `剩 ${Math.max(0, Math.round(r.minutesToSettlement))}m` : "—";
           const hm = fmtClockHm(r.nextSettlementMs);
+          const tr = r.intervalTransition;
+          const showCapsule = Boolean(tr && tr.phase !== "STABLE" && tr.badge_text);
+          const capsuleColor =
+            tr?.badge_tone === "red"
+              ? "red"
+              : tr?.badge_tone === "orange"
+                ? "orange"
+                : tr?.badge_tone === "green"
+                  ? "green"
+                  : tr?.badge_tone === "blue"
+                    ? "blue"
+                    : tr?.badge_tone === "purple"
+                      ? "purple"
+                      : "default";
           return (
             <Space size={4} wrap className="triage-mono">
               <span>
                 {iv} · {eta}
                 {hm ? ` (${hm})` : ""}
               </span>
-              {r.intervalChangedFrom ? (
+              {showCapsule && tr ? (
+                <Tooltip title={tr.detail_text || tr.badge_text}>
+                  <Tag
+                    color={capsuleColor}
+                    style={{ marginInlineEnd: 0 }}
+                    data-testid={`triage-interval-capsule-${r.key}`}
+                  >
+                    {tr.badge_text}
+                  </Tag>
+                </Tooltip>
+              ) : r.intervalChangedFrom ? (
                 <Tag color="orange" style={{ marginInlineEnd: 0 }}>
                   原{r.intervalChangedFrom}h
                 </Tag>
@@ -706,6 +733,7 @@ export function TriageEquilibriumCard({
     && rev?.reverse_target_query
   );
   const maxTimelineHours = timeline.length > 0 ? Math.max(1, Math.round(timeline[timeline.length - 1].offset_minutes / 60)) : 4;
+  const transCmp = analysis?.transition_comparison?.has_material_change ? analysis.transition_comparison : null;
 
   return (
     <Card
@@ -824,6 +852,77 @@ export function TriageEquilibriumCard({
             >
               切反手研判
             </Button>
+          </div>
+        ) : null}
+
+        {/* 周期切换影响对比条（仅存在实质切换预期时按需渲染，常规币种零额外元素） */}
+        {transCmp ? (
+          <div
+            className={`triage-transition-comparison ${
+              transCmp.impact === "adverse"
+                ? "is-adverse"
+                : transCmp.impact === "favorable"
+                  ? "is-favorable"
+                  : ""
+            }`}
+            data-testid="triage-transition-comparison"
+          >
+            <div className="triage-transition-comparison-head triage-mono">
+              <Space size={6} wrap>
+                <Tag
+                  color={
+                    transCmp.impact === "adverse"
+                      ? "red"
+                      : transCmp.impact === "favorable"
+                        ? "green"
+                        : "orange"
+                  }
+                  style={{ marginInlineEnd: 0 }}
+                >
+                  {transCmp.impact === "adverse"
+                    ? "周期切换·逆风"
+                    : transCmp.impact === "favorable"
+                      ? "周期切换·顺风"
+                      : "周期切换影响"}
+                </Tag>
+                {transCmp.switch_events?.map((ev, idx) => (
+                  <span key={`${ev.leg}-${ev.exchange}-${idx}`}>
+                    <strong>{ev.exchange}</strong>{" "}
+                    {ev.from_hours ? `${ev.from_hours}h→` : ""}
+                    {ev.to_hours}h
+                    {isFiniteNum(ev.switch_at_ms) ? ` (${fmtClockHm(ev.switch_at_ms)})` : ""}
+                  </span>
+                ))}
+              </Space>
+              <Space size={10} wrap>
+                <span>
+                  8h净息{" "}
+                  <strong>{fmtPct(transCmp.static_8h_cf_pct)}</strong>
+                  {" → "}
+                  <strong
+                    style={{
+                      color:
+                        transCmp.dynamic_8h_cf_pct < transCmp.static_8h_cf_pct
+                          ? "#ef4444"
+                          : transCmp.dynamic_8h_cf_pct > transCmp.static_8h_cf_pct
+                            ? "#10b981"
+                            : undefined
+                    }}
+                  >
+                    {fmtPct(transCmp.dynamic_8h_cf_pct)}
+                  </strong>
+                </span>
+                <span>
+                  保本线{" "}
+                  <strong>{fmtPct(transCmp.static_be_pct)}</strong>
+                  {" → "}
+                  <strong>{fmtPct(transCmp.dynamic_be_pct)}</strong>
+                </span>
+              </Space>
+            </div>
+            {transCmp.summary_zh ? (
+              <div className="triage-transition-comparison-note">{transCmp.summary_zh}</div>
+            ) : null}
           </div>
         ) : null}
 

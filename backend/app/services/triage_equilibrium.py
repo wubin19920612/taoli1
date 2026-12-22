@@ -295,6 +295,7 @@ class EquilibriumAnalysis:
     warnings: tuple[str, ...]
     rationale: tuple[str, ...]
     error: str = ""
+    transition_comparison: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -349,6 +350,7 @@ class EquilibriumAnalysis:
             "warnings": list(self.warnings),
             "rationale": list(self.rationale),
             "error": self.error,
+            "transition_comparison": dict(self.transition_comparison) if self.transition_comparison is not None else None,
         }
 
 
@@ -754,6 +756,245 @@ def simulate_funding_timeline(
             raw_events.append((t, leg_side, rate, cf))
             t = t + timedelta(hours=proj.interval_hours)
             idx += 1
+
+    raw_events.sort(key=lambda item: item[0])
+    merged: list[SettlementEvent] = []
+    cum = 0.0
+    i = 0
+    while i < len(raw_events):
+        anchor_t = raw_events[i][0]
+        b_set = False
+        s_set = False
+        b_rate: float | None = None
+        s_rate: float | None = None
+        b_cf = 0.0
+        s_cf = 0.0
+        j = i
+        while j < len(raw_events) and (raw_events[j][0] - anchor_t).total_seconds() <= EVENT_MERGE_TOLERANCE_SECONDS:
+            _, leg_side, rate, cf = raw_events[j]
+            if leg_side == "buy":
+                b_set = True
+                b_rate = rate
+                b_cf += cf
+            else:
+                s_set = True
+                s_rate = rate
+                s_cf += cf
+            j += 1
+        net = b_cf + s_cf
+        cum += net
+        merged.append(
+            SettlementEvent(
+                offset_minutes=max(0.0, (anchor_t - now_u).total_seconds() / 60.0),
+                at_ms=int(anchor_t.timestamp() * 1000),
+                buy_leg_settled=b_set,
+                sell_leg_settled=s_set,
+                buy_leg_rate_pct=b_rate,
+                sell_leg_rate_pct=s_rate,
+                buy_leg_cf_pct=b_cf,
+                sell_leg_cf_pct=s_cf,
+                net_cf_pct=net,
+                cumulative_net_cf_pct=cum,
+            )
+        )
+        i = j
+    return tuple(merged)
+
+
+def _lookup_leg_transition(
+    transitions_by_leg_key: dict[tuple[str, str], Any] | None,
+    leg: MarketSnapshot | None,
+) -> Any:
+    if not transitions_by_leg_key or leg is None or leg.market_type != MarketType.FUTURE:
+        return None
+    ex = leg.exchange.strip().lower()
+    raw = leg.raw_symbol.strip().upper()
+    hit = transitions_by_leg_key.get((ex, raw))
+    if hit is not None:
+        return hit
+    return transitions_by_leg_key.get((ex, leg.symbol.strip().upper()))
+
+
+def _extract_transition_switch_spec(
+    transition: Any,
+    *,
+    now_u: datetime,
+    end_u: datetime,
+    current_interval_hours: int,
+) -> tuple[datetime, int, str] | None:
+    """仅对高置信且切换时刻落入 (now, end] 的单腿返回 `(switch_at, target_iv, phase)`。"""
+    if transition is None:
+        return None
+    phase = str(getattr(transition, "phase", "") or "")
+    urgency = str(getattr(transition, "urgency", "") or "")
+    confidence = str(getattr(transition, "confidence", "") or "")
+    target_iv = getattr(transition, "target_interval_hours", None)
+    switch_at = getattr(transition, "earliest_switch_at", None)
+    overdue = bool(getattr(transition, "switch_overdue", False))
+    cur_ok = getattr(transition, "current_bar_qualifies", None)
+    if target_iv is None or int(target_iv) <= 0 or int(target_iv) == int(current_interval_hours):
+        return None
+    if switch_at is None:
+        return None
+    switch_u = _as_utc(switch_at)
+    if not (now_u < switch_u <= end_u):
+        return None
+
+    if phase == "ESCALATING" and urgency in {"locked_imminent", "imminent"}:
+        return switch_u, int(target_iv), phase
+    if phase == "REVERTING" and confidence == "high" and cur_ok is True and not overdue:
+        return switch_u, int(target_iv), phase
+    return None
+
+
+def _post_transition_leg_rate_at_hours(
+    proj: LegFundingProjection,
+    leg: MarketSnapshot,
+    *,
+    target_interval_hours: int,
+    delta_hours: float,
+) -> float:
+    """周期切换后的单次结算费率物理公式（M-05 / P1-1）：
+
+    - 单次上下限 cap_pct / floor_pct 保持原合约值不变（严禁乘 N/8！）；
+    - 有 premium_index_pct 时以 target_interval_hours 重算 _formula_steady_rate_pct 再 clamp；
+    - 无 premium_index_pct（reported_only 兜底）时按 target_iv / old_iv 折算再 clamp；
+      若原处于封顶态采用非对称保守：逆风付息腿维持封顶预期不缩小，顺风收息腿按比例折算防虚增；
+    - 切入 1h 的收息腿对 delta_hours >= 2.0 激活 0.85 回弹折扣。
+    """
+    if proj.market_type == MarketType.SPOT.value or target_interval_hours <= 0:
+        return 0.0
+    floor_pct = proj.floor_pct if proj.floor_pct is not None else -2.0
+    cap_pct = proj.cap_pct if proj.cap_pct is not None else 2.0
+    old_iv = max(1, int(proj.interval_hours or 8))
+    new_iv = max(1, int(target_interval_hours))
+    rebound_active = (
+        new_iv == 1
+        and proj.exchange in {"binance", "bybit", "bitget"}
+    )
+
+    if proj.premium_index_pct is not None and isfinite(proj.premium_index_pct):
+        new_steady = _formula_steady_rate_pct(
+            proj.exchange,
+            premium_pct=proj.premium_index_pct,
+            interval_hours=new_iv,
+            floor_pct=floor_pct,
+            cap_pct=cap_pct,
+            formula_type=leg.funding_formula_type,
+        )
+        is_receiving = _cashflow_for_side(new_steady, proj.side) > 0
+        if not is_receiving:
+            return _clamp(new_steady, floor_pct, cap_pct)
+        gamma = max(0.25, 1.0 - 0.18 * max(0.0, delta_hours - 1.0))
+        if rebound_active and delta_hours >= 2.0:
+            gamma *= 0.85
+        decayed = _formula_steady_rate_pct(
+            proj.exchange,
+            premium_pct=proj.premium_index_pct * gamma,
+            interval_hours=new_iv,
+            floor_pct=floor_pct,
+            cap_pct=cap_pct,
+            formula_type=leg.funding_formula_type,
+        )
+        return _clamp(decayed, floor_pct, cap_pct)
+
+    # reported_only 兜底路径
+    base_steady = float(proj.steady_rate_pct)
+    cap_mag = max(abs(cap_pct), abs(floor_pct), 0.1)
+    was_capped = abs(base_steady) >= 0.95 * cap_mag
+    is_receiving = _cashflow_for_side(base_steady, proj.side) > 0
+    if not is_receiving:
+        if was_capped:
+            # 逆风付息腿原已封顶，切换后保守维持封顶预期不缩小
+            return _clamp(base_steady, floor_pct, cap_pct)
+        return _clamp(base_steady * (float(new_iv) / float(old_iv)), floor_pct, cap_pct)
+
+    # 顺风收息腿按新旧周期比折算防虚增（如 4h→1h 不会把 4h 单次费率直接 4× 放大）
+    scaled = _clamp(base_steady * (float(new_iv) / float(old_iv)), floor_pct, cap_pct)
+    gamma = max(0.25, 1.0 - 0.18 * max(0.0, delta_hours - 1.0))
+    if rebound_active and delta_hours >= 2.0:
+        gamma *= 0.85
+    return _clamp(scaled * gamma, floor_pct, cap_pct)
+
+
+def simulate_transition_aware_timeline(
+    buy_proj: LegFundingProjection,
+    sell_proj: LegFundingProjection,
+    buy_leg: MarketSnapshot,
+    sell_leg: MarketSnapshot,
+    *,
+    now: datetime,
+    buy_transition: Any = None,
+    sell_transition: Any = None,
+    horizon_hours: int = TIMELINE_HORIZON_HOURS,
+) -> tuple[SettlementEvent, ...]:
+    """在保持 simulate_funding_timeline 100% 不变基础上，按高置信周期切换时刻动态切网格与费率公式。"""
+    now_u = _as_utc(now)
+    end_u = now_u + timedelta(hours=horizon_hours)
+    b_spec = (
+        _extract_transition_switch_spec(
+            buy_transition, now_u=now_u, end_u=end_u, current_interval_hours=buy_proj.interval_hours or 8
+        )
+        if buy_proj.market_type != MarketType.SPOT.value
+        else None
+    )
+    s_spec = (
+        _extract_transition_switch_spec(
+            sell_transition, now_u=now_u, end_u=end_u, current_interval_hours=sell_proj.interval_hours or 8
+        )
+        if sell_proj.market_type != MarketType.SPOT.value
+        else None
+    )
+    if b_spec is None and s_spec is None:
+        return simulate_funding_timeline(
+            buy_proj, sell_proj, buy_leg, sell_leg, now=now_u, horizon_hours=horizon_hours
+        )
+
+    raw_events: list[tuple[datetime, str, float, float]] = []
+    for leg_side, proj, leg, spec in (
+        ("buy", buy_proj, buy_leg, b_spec),
+        ("sell", sell_proj, sell_leg, s_spec),
+    ):
+        if proj.market_type == MarketType.SPOT.value or proj.next_settlement_at is None or not proj.interval_hours:
+            continue
+        old_iv = int(proj.interval_hours)
+        if spec is None:
+            t = proj.next_settlement_at
+            idx = 0
+            while t <= end_u + timedelta(seconds=1):
+                dh = max(0.0, (t - now_u).total_seconds() / 3600.0)
+                rate = _future_leg_rate_at_hours(proj, leg, delta_hours=dh, settlement_index=idx)
+                cf = _cashflow_for_side(rate, proj.side) * proj.notional_weight
+                raw_events.append((t, leg_side, rate, cf))
+                t = t + timedelta(hours=old_iv)
+                idx += 1
+        else:
+            switch_at, target_iv, _phase = spec
+            t = proj.next_settlement_at
+            idx = 0
+            last_t: datetime | None = None
+            while t <= switch_at + timedelta(seconds=1) and t <= end_u + timedelta(seconds=1):
+                dh = max(0.0, (t - now_u).total_seconds() / 3600.0)
+                rate = _future_leg_rate_at_hours(proj, leg, delta_hours=dh, settlement_index=idx)
+                cf = _cashflow_for_side(rate, proj.side) * proj.notional_weight
+                raw_events.append((t, leg_side, rate, cf))
+                last_t = t
+                t = t + timedelta(hours=old_iv)
+                idx += 1
+            t_post = next_aligned_funding_time(switch_at, target_iv)
+            while last_t is not None and (t_post - last_t).total_seconds() <= EVENT_MERGE_TOLERANCE_SECONDS:
+                t_post = t_post + timedelta(hours=target_iv)
+            while t_post <= end_u + timedelta(seconds=1):
+                dh = max(0.0, (t_post - now_u).total_seconds() / 3600.0)
+                rate = _post_transition_leg_rate_at_hours(
+                    proj,
+                    leg,
+                    target_interval_hours=target_iv,
+                    delta_hours=dh,
+                )
+                cf = _cashflow_for_side(rate, proj.side) * proj.notional_weight
+                raw_events.append((t_post, leg_side, rate, cf))
+                t_post = t_post + timedelta(hours=target_iv)
 
     raw_events.sort(key=lambda item: item[0])
     merged: list[SettlementEvent] = []
@@ -1322,6 +1563,7 @@ def _evaluate_reverse_direction(
     hard_blocked: bool,
     non_convergent_reason: str,
     trading_schedule: BinanceTradingScheduleSnapshot | None,
+    transitions_by_leg_key: dict[tuple[str, str], Any] | None = None,
 ) -> dict[str, Any]:
     """反手综合博弈独立闭式评估（P0-3 原坐标统一 + P1-6 真实反向盘口 + SF 护栏）。"""
     is_sf = opp.type == OpportunityType.SF or buy_leg.market_type == MarketType.SPOT or sell_leg.market_type == MarketType.SPOT
@@ -1392,7 +1634,23 @@ def _evaluate_reverse_direction(
         peer_index_median=peer_med_buy,
         trading_schedule=trading_schedule,
     )
-    rev_events = simulate_funding_timeline(rev_buy_proj, rev_sell_proj, sell_leg, buy_leg, now=now)
+    rev_static_events = simulate_funding_timeline(rev_buy_proj, rev_sell_proj, sell_leg, buy_leg, now=now)
+    rev_buy_tr = _lookup_leg_transition(transitions_by_leg_key, sell_leg)
+    rev_sell_tr = _lookup_leg_transition(transitions_by_leg_key, buy_leg)
+    rev_dyn_events = (
+        simulate_transition_aware_timeline(
+            rev_buy_proj,
+            rev_sell_proj,
+            sell_leg,
+            buy_leg,
+            now=now,
+            buy_transition=rev_buy_tr,
+            sell_transition=rev_sell_tr,
+        )
+        if (rev_buy_tr is not None or rev_sell_tr is not None)
+        else rev_static_events
+    )
+    rev_events = rev_static_events
 
     i_buy = rev_buy_proj.interval_hours or 8
     i_sell = rev_sell_proj.interval_hours or 8
@@ -1401,8 +1659,15 @@ def _evaluate_reverse_direction(
     first_offset = rev_events[0].offset_minutes if rev_events else 60.0
     hold_minutes = max(float(align_hours * 60), first_offset + 1.0)
     hold_minutes = min(hold_minutes, float(TIMELINE_HORIZON_HOURS * 60))
-    cf_hold_rev = _timeline_cumulative_cf(rev_events, hold_minutes)
-    cf_1h_rev = _timeline_cumulative_cf(rev_events, max(60.0, first_offset + 1.0))
+    # 反手同样执行非对称保守：若周期切换导致反手净息恶化，立即覆写为更差的动态净息
+    cf_hold_rev = min(
+        _timeline_cumulative_cf(rev_static_events, hold_minutes),
+        _timeline_cumulative_cf(rev_dyn_events, hold_minutes),
+    )
+    cf_1h_rev = min(
+        _timeline_cumulative_cf(rev_static_events, max(60.0, first_offset + 1.0)),
+        _timeline_cumulative_cf(rev_dyn_events, max(60.0, first_offset + 1.0)),
+    )
 
     # 原坐标统一反手公式（Opus P0-3）：
     # S = opp.open_spread_pct，A = hist.reversion_anchor_open，P_low = 低分位下沿
@@ -1508,6 +1773,7 @@ def _build_peer_comparison(
     target_rr: float,
     current_row: dict[str, Any],
     trading_schedule: BinanceTradingScheduleSnapshot | None,
+    transitions_by_leg_key: dict[tuple[str, str], Any] | None = None,
 ) -> tuple[dict[str, Any], ...]:
     """零额外网络开销生成同币 Top-6 合法合约路线横向 PK（复现同币多所对比）。"""
     if buy_leg.market_type != MarketType.FUTURE or sell_leg.market_type != MarketType.FUTURE:
@@ -1596,12 +1862,30 @@ def _build_peer_comparison(
         med_b = _peer_index_median(peer_markets, target_leg=b)
         bp = project_leg_funding(a, side="long", now=now, notional_weight=wb, peer_index_median=med_a, trading_schedule=trading_schedule)
         sp_leg = project_leg_funding(b, side="short", now=now, notional_weight=ws, peer_index_median=med_b, trading_schedule=trading_schedule)
-        evs = simulate_funding_timeline(bp, sp_leg, a, b, now=now)
-
+        evs_static = simulate_funding_timeline(bp, sp_leg, a, b, now=now)
+        a_tr = _lookup_leg_transition(transitions_by_leg_key, a)
+        b_tr = _lookup_leg_transition(transitions_by_leg_key, b)
+        evs_dyn = (
+            simulate_transition_aware_timeline(
+                bp, sp_leg, a, b, now=now, buy_transition=a_tr, sell_transition=b_tr
+            )
+            if (a_tr is not None or b_tr is not None)
+            else evs_static
+        )
         i_min = min(bp.interval_hours or 8, sp_leg.interval_hours or 8)
         align_h = min(TIMELINE_HORIZON_HOURS, _lcm(bp.interval_hours or 8, sp_leg.interval_hours or 8))
-        cf_1h = _timeline_cumulative_cf(evs, max(60.0, (evs[0].offset_minutes + 1.0) if evs else 60.0))
-        cf_align = _timeline_cumulative_cf(evs, float(align_h * 60))
+        cf_1h_w = max(60.0, (evs_static[0].offset_minutes + 1.0) if evs_static else 60.0)
+        cf_1h = min(_timeline_cumulative_cf(evs_static, cf_1h_w), _timeline_cumulative_cf(evs_dyn, cf_1h_w))
+        cf_align = min(
+            _timeline_cumulative_cf(evs_static, float(align_h * 60)),
+            _timeline_cumulative_cf(evs_dyn, float(align_h * 60)),
+        )
+        evs = (
+            evs_dyn
+            if _timeline_cumulative_cf(evs_dyn, float(TIMELINE_HORIZON_HOURS * 60))
+            < _timeline_cumulative_cf(evs_static, float(TIMELINE_HORIZON_HOURS * 60)) - 1e-6
+            else evs_static
+        )
 
         # 联合正反向内存 baseline 消除 >0 左截断（P0-5），HL 多子 DEX 不混用无 dex 键
         use_base = baseline is not None and not ((a.dex and a.dex != "main") or (b.dex and b.dex != "main"))
@@ -1732,6 +2016,7 @@ def analyze_route_equilibrium(
     non_convergent_reason: str = "",
     trading_schedule: BinanceTradingScheduleSnapshot | None = None,
     strategy_type: str = "SPREAD_REVERSION",
+    transitions_by_leg_key: dict[tuple[str, str], Any] | None = None,
 ) -> EquilibriumAnalysis:
     """核心入口：计算单路线终值资费时间轴、保本线、最优平衡开仓点、三档预设、反手博弈与同币 PK。"""
     current = _as_utc(now or datetime.now(UTC))
@@ -1765,7 +2050,41 @@ def analyze_route_equilibrium(
         peer_index_median=peer_med_sell,
         trading_schedule=trading_schedule,
     )
-    timeline = simulate_funding_timeline(buy_proj, sell_proj, buy_leg, sell_leg, now=current)
+    static_timeline = simulate_funding_timeline(buy_proj, sell_proj, buy_leg, sell_leg, now=current)
+    buy_tr = _lookup_leg_transition(transitions_by_leg_key, buy_leg)
+    sell_tr = _lookup_leg_transition(transitions_by_leg_key, sell_leg)
+    end_8h_u = current + timedelta(hours=TIMELINE_HORIZON_HOURS)
+    buy_sw_spec = (
+        _extract_transition_switch_spec(
+            buy_tr, now_u=current, end_u=end_8h_u, current_interval_hours=buy_proj.interval_hours or 8
+        )
+        if buy_proj.market_type != MarketType.SPOT.value
+        else None
+    )
+    sell_sw_spec = (
+        _extract_transition_switch_spec(
+            sell_tr, now_u=current, end_u=end_8h_u, current_interval_hours=sell_proj.interval_hours or 8
+        )
+        if sell_proj.market_type != MarketType.SPOT.value
+        else None
+    )
+    has_dyn_switch = (buy_sw_spec is not None) or (sell_sw_spec is not None)
+    dynamic_timeline = (
+        simulate_transition_aware_timeline(
+            buy_proj,
+            sell_proj,
+            buy_leg,
+            sell_leg,
+            now=current,
+            buy_transition=buy_tr,
+            sell_transition=sell_tr,
+        )
+        if has_dyn_switch
+        else static_timeline
+    )
+    static_8h_cf = _timeline_cumulative_cf(static_timeline, float(TIMELINE_HORIZON_HOURS * 60))
+    dynamic_8h_cf = _timeline_cumulative_cf(dynamic_timeline, float(TIMELINE_HORIZON_HOURS * 60))
+    timeline = dynamic_timeline if (has_dyn_switch and dynamic_8h_cf < static_8h_cf - 1e-6) else static_timeline
 
     intervals = [iv for iv in (buy_proj.interval_hours, sell_proj.interval_hours) if iv is not None and iv > 0]
     min_iv = min(intervals) if intervals else 8
@@ -1802,9 +2121,13 @@ def analyze_route_equilibrium(
     # 4) 预期清仓线 S_exit*（P0-5：与推荐器 100% 同源）与持有期资费成本
     expected_exit = hist.reversion_anchor_open + hist.exit_book_width_pct
 
-    # 实时进场 vs 挂单未知入场双视角保守取资费（P1-5）
-    cf_exp_now = _timeline_cumulative_cf(timeline, t_exp)
-    cf_worst_now = _timeline_cumulative_cf(timeline, t_worst)
+    # 实时进场 vs 挂单未知入场双视角保守取资费（P1-5）+ 非对称动态切换保守合并（模块 2.2）
+    static_cf_exp_now = _timeline_cumulative_cf(static_timeline, t_exp)
+    static_cf_worst_now = _timeline_cumulative_cf(static_timeline, t_worst)
+    dyn_cf_exp_now = _timeline_cumulative_cf(dynamic_timeline, t_exp)
+    dyn_cf_worst_now = _timeline_cumulative_cf(dynamic_timeline, t_worst)
+    cf_exp_now = min(static_cf_exp_now, dyn_cf_exp_now) if has_dyn_switch else static_cf_exp_now
+    cf_worst_now = min(static_cf_worst_now, dyn_cf_worst_now) if has_dyn_switch else static_cf_worst_now
     cf_exp_unknown = _unknown_entry_funding_cf(buy_proj, sell_proj, buy_leg, sell_leg, t_exp)
     cf_worst_unknown = _unknown_entry_funding_cf(buy_proj, sell_proj, buy_leg, sell_leg, t_worst)
 
@@ -2113,6 +2436,90 @@ def analyze_route_equilibrium(
         )
     )
 
+    # 若存在实质周期切换预期（逆风恶化或顺风催化），并排生成静态 vs 切换后动态对比块（模块 2.2）
+    transition_comparison: dict[str, Any] | None = None
+    if has_dyn_switch:
+        static_4h_cf = _timeline_cumulative_cf(static_timeline, 240.0)
+        dyn_4h_cf = _timeline_cumulative_cf(dynamic_timeline, 240.0)
+        static_f_exp = _funding_cost_from_cf(static_cf_exp_now)
+        dyn_f_exp = _funding_cost_from_cf(dyn_cf_exp_now)
+        static_be = expected_exit + total_trade_cost + static_f_exp
+        dyn_be = expected_exit + total_trade_cost + dyn_f_exp
+        static_over = max(0.0, (-static_cf_worst_now) - max(0.0, -static_cf_exp_now))
+        dyn_over = max(0.0, (-dyn_cf_worst_now) - max(0.0, -dyn_cf_exp_now))
+        static_rew = live_open_bbo - static_be
+        dyn_rew = live_open_bbo - dyn_be
+        static_risk = _positive_risk_at(
+            live_open_bbo,
+            p95_static=p95_static,
+            sigma_robust=hist.sigma_robust,
+            round_trip_fee_pct=round_trip_fee,
+            r_fixed=static_over + tail_risk,
+        )
+        dyn_risk = _positive_risk_at(
+            live_open_bbo,
+            p95_static=p95_static,
+            sigma_robust=hist.sigma_robust,
+            round_trip_fee_pct=round_trip_fee,
+            r_fixed=dyn_over + tail_risk,
+        )
+        static_rr_v = (static_rew / static_risk) if (static_rew > 0 and static_risk > 0) else None
+        dyn_rr_v = (dyn_rew / dyn_risk) if (dyn_rew > 0 and dyn_risk > 0) else None
+        delta_8h = dynamic_8h_cf - static_8h_cf
+        delta_exp = dyn_cf_exp_now - static_cf_exp_now
+        is_material = (
+            abs(delta_8h) >= 0.02
+            or abs(delta_exp) >= 0.02
+            or abs(dyn_4h_cf - static_4h_cf) >= 0.02
+            or abs(dyn_be - static_be) >= 0.02
+        )
+        if is_material:
+            if delta_8h < -0.01 or delta_exp < -0.01:
+                impact = "adverse"
+                summary_zh = (
+                    f"周期切换将致 8h 净资费恶化（{static_8h_cf:+.2f}% → {dynamic_8h_cf:+.2f}%），"
+                    "主保本线已按切换后最差路径保守上调"
+                )
+            elif delta_8h > 0.01 or delta_exp > 0.01:
+                impact = "favorable"
+                summary_zh = (
+                    f"切换落地后 8h 净资费有望改善（{static_8h_cf:+.2f}% → {dynamic_8h_cf:+.2f}%）；"
+                    "主保本线仍按现状静态审慎计提，防未切先透支"
+                )
+            else:
+                impact = "mixed"
+                summary_zh = "存在临近周期切换，已同步纳入双轨时间轴对比"
+            sw_events: list[dict[str, Any]] = []
+            for leg_key, proj_item, sw_spec in (
+                ("buy", buy_proj, buy_sw_spec),
+                ("sell", sell_proj, sell_sw_spec),
+            ):
+                if sw_spec is None:
+                    continue
+                sw_dt, sw_target, sw_phase = sw_spec
+                sw_events.append({
+                    "leg": leg_key,
+                    "exchange": proj_item.exchange,
+                    "from_hours": proj_item.interval_hours,
+                    "to_hours": sw_target,
+                    "switch_at_ms": int(sw_dt.timestamp() * 1000),
+                    "phase": sw_phase,
+                })
+            transition_comparison = {
+                "has_material_change": True,
+                "impact": impact,
+                "summary_zh": summary_zh,
+                "switch_events": sw_events,
+                "static_4h_cf_pct": round(static_4h_cf, 4),
+                "dynamic_4h_cf_pct": round(dyn_4h_cf, 4),
+                "static_8h_cf_pct": round(static_8h_cf, 4),
+                "dynamic_8h_cf_pct": round(dynamic_8h_cf, 4),
+                "static_be_pct": round(static_be, 4),
+                "dynamic_be_pct": round(dyn_be, 4),
+                "static_rr": round(static_rr_v, 2) if static_rr_v is not None else None,
+                "dynamic_rr": round(dyn_rr_v, 2) if dyn_rr_v is not None else None,
+            }
+
     # 7) 反手独立闭式博弈与方向裁决
     reverse_eval = _evaluate_reverse_direction(
         opp=opp,
@@ -2127,6 +2534,7 @@ def analyze_route_equilibrium(
         hard_blocked=hard_blocked,
         non_convergent_reason=non_convergent_reason,
         trading_schedule=trading_schedule,
+        transitions_by_leg_key=transitions_by_leg_key,
     )
     rev_rr = reverse_eval.get("rr_ratio")
     rev_reward = reverse_eval.get("reward_pct")
@@ -2186,6 +2594,7 @@ def analyze_route_equilibrium(
         target_rr=rr_target,
         current_row=current_pk_row,
         trading_schedule=trading_schedule,
+        transitions_by_leg_key=transitions_by_leg_key,
     )
 
     overall_status = "ok" if (hist.reliable and (ladder is not None and ladder.ok)) else "degraded"
@@ -2234,4 +2643,5 @@ def analyze_route_equilibrium(
         peer_comparison=peer_rows,
         warnings=tuple(dict.fromkeys(warnings)),
         rationale=tuple(dict.fromkeys(rationale)),
+        transition_comparison=transition_comparison,
     )

@@ -134,6 +134,8 @@ class Settings:
     semi_auto_push_enabled: bool = False
     semi_signal_supersede_legacy_spread_push: bool = False
     semi_confluence_mode: Literal["off", "watch_only", "active"] = "watch_only"
+    semi_interval_transition_mode: Literal["off", "watch_only", "active"] = "watch_only"
+    interval_transition_tracker_enabled: bool = True
     event_intel_export_dir: str = ""
     event_intel_stale_seconds: float = 30.0
     pingdeck_base_url: str = ""
@@ -247,6 +249,12 @@ class Settings:
         if confluence_mode not in {"off", "watch_only", "active"}:
             raise ValueError("SEMI_CONFLUENCE_MODE must be off, watch_only, or active")
         object.__setattr__(self, "semi_confluence_mode", confluence_mode)
+        interval_mode = str(self.semi_interval_transition_mode or "").strip().lower()
+        if interval_mode not in {"off", "watch_only", "active"}:
+            raise ValueError("SEMI_INTERVAL_TRANSITION_MODE must be off, watch_only, or active")
+        object.__setattr__(self, "semi_interval_transition_mode", interval_mode)
+        if type(self.interval_transition_tracker_enabled) is not bool:
+            raise ValueError("INTERVAL_TRANSITION_TRACKER_ENABLED must be boolean")
         limit = self.collector_max_due_adapters_per_cycle
         if type(limit) is not int or limit < 1:
             raise ValueError("collector_max_due_adapters_per_cycle must be a positive integer")
@@ -568,6 +576,8 @@ def get_settings() -> Settings:
             "SEMI_SIGNAL_SUPERSEDE_LEGACY_SPREAD_PUSH", False
         ),
         semi_confluence_mode=(os.getenv("SEMI_CONFLUENCE_MODE") or "watch_only").strip().lower(),
+        semi_interval_transition_mode=(os.getenv("SEMI_INTERVAL_TRANSITION_MODE") or "watch_only").strip().lower(),
+        interval_transition_tracker_enabled=bool_env("INTERVAL_TRANSITION_TRACKER_ENABLED", True),
         event_intel_export_dir=os.getenv("EVENT_INTEL_EXPORT_DIR", "").strip(),
         event_intel_stale_seconds=float(os.getenv("EVENT_INTEL_STALE_SECONDS", "30")),
         pingdeck_base_url=os.getenv("PINGDECK_BASE_URL", "").strip(),

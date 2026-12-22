@@ -325,13 +325,47 @@ def recommend_astro_params(
 
     norm_trigger_mode = str(trigger_mode or "").strip().upper() or None
     is_confluence = norm_trigger_mode == "BASIS_FUNDING_CONFLUENCE"
+    is_interval_accel = norm_trigger_mode == "INTERVAL_ACCEL_ARB"
+    is_interval_revert = norm_trigger_mode == "INTERVAL_REVERT_ARB"
 
-    if strategy_type == "FUNDING_CARRY":
+    if strategy_type == "FUNDING_CARRY" and not is_interval_revert:
         strategy_intent = "REVERSE_FUNDING_CAPTURE"
         # 顶档/适配档为正价差时，留 0.03% 吃单余量但不把正价差压成倒挂负值；仅真实倒挂负基差保留负开仓线
         open_pct = round(max(0.0, vwap_open - 0.03), 4) if vwap_open >= 0 else round(vwap_open - 0.03, 4)
         disable_close = True
-        if is_confluence:
+        if is_interval_accel:
+            # 周期加速（INTERVAL_ACCEL_ARB）：综合当前基差与 4h 切换净息，无条件 BE 托底 + 严防追高 + 2x 杠杆上限
+            if (
+                equilibrium is not None
+                and equilibrium.status in {"ok", "degraded"}
+                and isfinite(equilibrium.breakeven_open_pct)
+            ):
+                be_floor = round(equilibrium.breakeven_open_pct + max(0.05, min_net_edge_pct), 4)
+                if open_pct < -0.20:
+                    open_pct = round(max(-0.20, be_floor if be_floor <= 0.50 else -0.20), 4)
+                    warnings.append("周期加速严禁深负基差追高（<-0.20%），已将开仓线抬升至防追高底线")
+                elif open_pct < be_floor and live_spread < be_floor:
+                    open_pct = max(open_pct, round(equilibrium.breakeven_open_pct, 4))
+                    rationale.append(
+                        f"周期加速开仓线已参考无条件保本底线（BE {equilibrium.breakeven_open_pct:+.2f}%）防追高吃瘪"
+                    )
+            elif open_pct < -0.20:
+                open_pct = -0.20
+                warnings.append("周期加速严禁在倒挂基差 <-0.20% 追高裸吃息，已限制开仓底线")
+            close_pct, close_source = _anchor_carry_close_spread(
+                open_pct=open_pct,
+                equilibrium=equilibrium,
+                baseline=baseline,
+                close_floor_pct=settings.close_position_floor_pct,
+            )
+            if close_pct >= open_pct:
+                close_pct = round(open_pct - 0.05, 4)
+                close_source = "最小步长 0.05% 占位"
+            rationale.append(
+                f"周期加速模式（INTERVAL_ACCEL_ARB）：默认锁定禁止自动清仓（disableClose=True），清仓线 {close_pct:+.2f}% 为占位参考（{close_source}）；严防追高，建议结合 4h 切换后净息择机手动平仓"
+            )
+            warnings.append("周期加速行情波动剧烈：请严防追高并关注对手腿是否同步切入 1h，默认上限 2x 杠杆")
+        elif is_confluence:
             eq_width = (
                 float(equilibrium.exit_book_width_pct)
                 if (
@@ -383,7 +417,9 @@ def recommend_astro_params(
                         "平衡点引擎警示：当前资费套利预期盈亏比 < 1.0 或呈负期望，且本模式无自动退出机制，一旦资费翻转将持续流血"
                     )
     else:
-        # SPREAD_REVERSION / EVENT_DRIVEN 价差回归
+        # SPREAD_REVERSION / EVENT_DRIVEN / INTERVAL_REVERT_ARB 价差回归（绝不落入单期吃息负开仓分支）
+        if is_interval_revert:
+            rationale.append("周期恢复模式（INTERVAL_REVERT_ARB）：已走价差回归清仓锚路径，默认 2x 杠杆上限防残余波动")
         use_eq_exit = (
             equilibrium is not None
             and equilibrium.status in {"ok", "degraded"}
@@ -464,7 +500,7 @@ def recommend_astro_params(
 
     # 5) Astro 真实语义金额与杠杆保守自适应（maxTradeUSDT=总仓位上限，min/maxNotional=单笔拆单额）
     # 严格自顶向下单调钳位，100% 保证 0 < min_notional <= max_notional <= max_trade_usdt
-    semi_conservative_lev_cap = 2 if is_confluence else 3
+    semi_conservative_lev_cap = 2 if (is_confluence or is_interval_accel or is_interval_revert) else 3
     lev_ceiling = max(1, int(max_leverage_limit))
     global_leverage = max(1, min(int(settings.leverage), lev_ceiling))
     leverage = max(1, min(global_leverage, semi_conservative_lev_cap))
@@ -472,8 +508,14 @@ def recommend_astro_params(
         rationale.append(f"半自动默认杠杆已从全局 {global_leverage}x 保守收紧至 {leverage}x（可按需手动调高）")
     if is_confluence:
         rationale.append("中线跨所吃息持仓（4h~24h）默认上限 2x 杠杆，请重点关注双所隔离保证金水位防单边急拉强平/ADL")
+    elif is_interval_accel or is_interval_revert:
+        rationale.append("周期切换窗口默认收紧至 2x 杠杆上限，防范切频前后插针强平风险")
 
-    is_carry_mode = strategy_type == "FUNDING_CARRY" or strategy_intent == "REVERSE_FUNDING_CAPTURE" or open_pct < 0
+    is_carry_mode = (
+        (strategy_type == "FUNDING_CARRY" and not is_interval_revert)
+        or strategy_intent == "REVERSE_FUNDING_CAPTURE"
+        or open_pct < 0
+    )
     has_depth = False
     cap_anchor = 0.0
     if ladder is not None and ladder.ok:

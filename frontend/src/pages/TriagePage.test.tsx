@@ -2945,4 +2945,319 @@ describe("TriagePage & AstroDraftDrawer (Phase 2)", () => {
       vi.useRealTimers();
     }
   });
+
+  it("keeps zero extra interval-transition DOM on stable coins", async () => {
+    vi.mocked(listTriageSignals).mockResolvedValue(makeSignalsResp());
+    vi.mocked(getTriageDossier).mockResolvedValue(makeDossier());
+
+    render(<TriagePage />);
+    expect(await screen.findByText("双腿资费与溢价变化")).toBeTruthy();
+    expect(screen.queryByTestId("triage-interval-capsule-buy")).toBeNull();
+    expect(screen.queryByTestId("triage-interval-capsule-sell")).toBeNull();
+    expect(screen.queryByTestId("triage-transition-comparison")).toBeNull();
+  });
+
+  it("renders interval transition badges, leg progress capsules, and comparison strip when active", async () => {
+    const accelSig = {
+      ...makeSignalsResp().actionable[0],
+      signal_id: "sig-ivacc-1",
+      signal_key: "semi:funding_carry:BTWUSDT:FF:okx:future:main:bybit:future:main:ivacc",
+      strategy_type: "FUNDING_CARRY",
+      symbol: "BTWUSDT",
+      route: {
+        ...makeSignalsResp().actionable[0].route,
+        symbol: "BTWUSDT",
+        buy_exchange: "bybit",
+        sell_exchange: "okx"
+      },
+      metrics: {
+        trigger_mode: "INTERVAL_ACCEL_ARB",
+        transition_event_label: "OKX 当期锁死触顶·100% 切 4h→2h",
+        executable_open_pct: 0.65,
+        conservative_net_edge_pct: 1.12,
+        volume_24h_usdt: 8_500_000
+      }
+    };
+    const revertSig = {
+      ...makeSignalsResp().actionable[0],
+      signal_id: "sig-ivrev-1",
+      signal_key: "semi:funding_carry:IOTXUSDT:FF:binance:future:main:bybit:future:main:ivrev",
+      strategy_type: "FUNDING_CARRY",
+      symbol: "IOTXUSDT",
+      route: {
+        ...makeSignalsResp().actionable[0].route,
+        symbol: "IOTXUSDT",
+        buy_exchange: "bybit",
+        sell_exchange: "binance"
+      },
+      metrics: {
+        trigger_mode: "INTERVAL_REVERT_ARB",
+        transition_event_label: "BYBIT 刚由 1h 恢复 8h 催化回归",
+        executable_open_pct: 1.15,
+        conservative_net_edge_pct: 0.78,
+        volume_24h_usdt: 4_200_000
+      }
+    };
+
+    const baseDossier = makeDossier({
+      route: {
+        ...makeDossier().route,
+        symbol: "BTWUSDT",
+        buy_exchange: "bybit",
+        sell_exchange: "okx"
+      },
+      verdict: {
+        ...makeDossier().verdict,
+        strategy_type: "FUNDING_CARRY"
+      },
+      regime_analysis: {
+        code: "STRUCTURAL_PREMIUM_CARRY",
+        label: "资费周期切换中",
+        direction_advice: "FOLLOW_CURRENT",
+        confidence: "high",
+        headline: "Bybit 临回 4h，OKX 临切 2h",
+        reasons: [],
+        rule_change_active: true,
+        funding_rule_changes: [],
+        buy_leg: {
+          exchange: "bybit",
+          market_type: "future",
+          premium_pct: -0.12,
+          premium_source: "exchange_premium",
+          premium_peak_60m_pct: -0.25,
+          raw_funding_rate_pct: -0.015,
+          effective_funding_rate_pct: -0.015,
+          interval_hours: 1,
+          minutes_to_settlement: 24,
+          cap_pct: 2.0,
+          floor_pct: -2.0,
+          is_capped: false,
+          cap_source: "exchange",
+          reset_suspected: false,
+          interval_transition: {
+            exchange: "bybit",
+            symbol: "BTWUSDT",
+            raw_symbol: "BTWUSDT",
+            current_interval_hours: 1,
+            phase: "REVERTING",
+            urgency: "imminent",
+            confidence: "high",
+            rule_family: "bybit_16h_025_direct",
+            target_interval_hours: 4,
+            settled_streak: 14,
+            required_streak: 16,
+            current_bar_qualifies: true,
+            badge_text: "将回4h · 14/16h（最快00:04）",
+            badge_tone: "orange",
+            detail_text: "BYBIT 预计 00:04 CST 达标切回 4h（14/16h）"
+          }
+        },
+        sell_leg: {
+          exchange: "okx",
+          market_type: "future",
+          premium_pct: 2.1,
+          premium_source: "exchange_premium",
+          premium_peak_60m_pct: 2.4,
+          raw_funding_rate_pct: 1.5,
+          effective_funding_rate_pct: 1.5,
+          interval_hours: 4,
+          minutes_to_settlement: 24,
+          cap_pct: 1.5,
+          floor_pct: -1.5,
+          is_capped: true,
+          cap_source: "exchange",
+          reset_suspected: false,
+          interval_transition: {
+            exchange: "okx",
+            symbol: "BTWUSDT",
+            raw_symbol: "BTW-USDT-SWAP",
+            current_interval_hours: 4,
+            phase: "ESCALATING",
+            urgency: "locked_imminent",
+            confidence: "locked",
+            rule_family: "okx_step_escalate",
+            target_interval_hours: 2,
+            badge_text: "临切2h · 锁死触顶",
+            badge_tone: "red",
+            detail_text: "OKX 当期锁死触顶，结算后 100% 切 2h"
+          }
+        },
+        premium_gap_pct: 2.22,
+        premium_trend: "stable",
+        spot_spread_pct: null,
+        futures_minus_spot_basis_pct: null,
+        interval_mismatch: "1h vs 4h",
+        hourly_net_funding_pct: 0.39,
+        expected_1h_net_funding_pct: 0.015,
+        expected_4h_net_funding_pct: 1.56,
+        expected_8h_net_funding_pct: 3.12,
+        ladder_funding_override_pct: null,
+        ladder_funding_label: "",
+        below_baseline_p50: false,
+        structural_high_p50: false,
+        interval_transition_signal: "INTERVAL_ACCEL_TAILWIND"
+      },
+      equilibrium_analysis: {
+        status: "ok",
+        target_rr: 2.0,
+        live_open_spread_pct: 0.65,
+        breakeven_open_pct: 0.42,
+        buy_leg_funding: {
+          exchange: "bybit",
+          market_type: "future",
+          side: "long",
+          interval_hours: 1,
+          next_settlement_ms: NOW_MS + 24 * 60_000,
+          minutes_to_settlement: 24,
+          progress_ratio: 0.6,
+          reported_rate_pct: -0.015,
+          projected_current_rate_pct: -0.015,
+          steady_rate_pct: -0.015,
+          premium_index_pct: -0.12,
+          premium_source: "exchange_premium",
+          cap_pct: 2.0,
+          floor_pct: -2.0,
+          cap_source: "exchange",
+          formula_family: "bybit",
+          current_locked: false,
+          twap_ramping_warning: false,
+          offhours_half_premium: false,
+          near_cap_squeeze: false,
+          interval_rebound_warning: false,
+          notional_weight: 1.0
+        },
+        sell_leg_funding: {
+          exchange: "okx",
+          market_type: "future",
+          side: "short",
+          interval_hours: 4,
+          next_settlement_ms: NOW_MS + 24 * 60_000,
+          minutes_to_settlement: 24,
+          progress_ratio: 0.9,
+          reported_rate_pct: 1.5,
+          projected_current_rate_pct: 1.5,
+          steady_rate_pct: 1.5,
+          premium_index_pct: 2.1,
+          premium_source: "exchange_premium",
+          cap_pct: 1.5,
+          floor_pct: -1.5,
+          cap_source: "exchange",
+          formula_family: "okx",
+          current_locked: true,
+          twap_ramping_warning: false,
+          offhours_half_premium: false,
+          near_cap_squeeze: true,
+          interval_rebound_warning: false,
+          notional_weight: 1.0
+        },
+        funding_timeline: [
+          {
+            offset_minutes: 24,
+            at_ms: NOW_MS + 24 * 60_000,
+            buy_leg_settled: true,
+            sell_leg_settled: true,
+            buy_leg_rate_pct: -0.015,
+            sell_leg_rate_pct: 1.5,
+            buy_leg_cf_pct: 0.015,
+            sell_leg_cf_pct: 1.5,
+            net_cf_pct: 1.515,
+            cumulative_net_cf_pct: 1.515
+          }
+        ],
+        transition_comparison: {
+          has_material_change: true,
+          impact: "favorable",
+          summary_zh: "切换落地后 8h 净资费有望改善（+2.10% → +3.60%）；主保本线仍按现状静态审慎计提",
+          switch_events: [
+            {
+              leg: "sell",
+              exchange: "okx",
+              from_hours: 4,
+              to_hours: 2,
+              switch_at_ms: NOW_MS + 24 * 60_000,
+              phase: "ESCALATING"
+            }
+          ],
+          static_4h_cf_pct: 1.2,
+          dynamic_4h_cf_pct: 2.1,
+          static_8h_cf_pct: 2.1,
+          dynamic_8h_cf_pct: 3.6,
+          static_be_pct: 0.42,
+          dynamic_be_pct: 0.18,
+          static_rr: 1.8,
+          dynamic_rr: 2.9
+        }
+      }
+    });
+
+    vi.mocked(listTriageSignals).mockResolvedValue({
+      ...makeSignalsResp(),
+      actionable: [accelSig, revertSig]
+    });
+    vi.mocked(getTriageDossier).mockResolvedValue(baseDossier);
+
+    render(<TriagePage />);
+
+    // 左侧信号列表展示「周期加速」与「周期恢复」徽章，并且透传 trigger_mode
+    expect((await screen.findAllByText("周期加速")).length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText("周期恢复")).toBeTruthy();
+    await waitFor(() => {
+      expect(getTriageDossier).toHaveBeenCalledWith(
+        expect.objectContaining({
+          signal_id: "sig-ivacc-1",
+          trigger_mode: "INTERVAL_ACCEL_ARB"
+        }),
+        expect.any(AbortSignal)
+      );
+    });
+
+    // 双腿周期列渲染紧凑进度胶囊 + 8h 时间轴上方展示周期切换影响对比条
+    expect(await screen.findByTestId("triage-interval-capsule-buy")).toBeTruthy();
+    expect(screen.getByTestId("triage-interval-capsule-buy").textContent).toContain("将回4h · 14/16h");
+    expect(screen.getByTestId("triage-interval-capsule-sell").textContent).toContain("临切2h · 锁死触顶");
+    const cmpStrip = screen.getByTestId("triage-transition-comparison");
+    expect(cmpStrip.textContent).toContain("周期切换·顺风");
+    expect(cmpStrip.textContent).toContain("+2.10%");
+    expect(cmpStrip.textContent).toContain("+3.60%");
+  });
+
+  it("redteam P2: restores verdict trigger_mode badge from dossier on PingDeck deep-link without URL trigger_mode and syncs URL on selectSignal", async () => {
+    window.history.replaceState({}, "", "/?page=triage&signal_id=sig-deep-accel");
+    const deepDossier = makeDossier({
+      signal_id: "sig-deep-accel",
+      verdict: {
+        ...makeDossier().verdict,
+        strategy_type: "FUNDING_CARRY",
+        trigger_mode: "INTERVAL_ACCEL_ARB"
+      }
+    });
+    const revSig = {
+      ...makeSignalsResp().actionable[0],
+      signal_id: "sig-rev-click",
+      symbol: "KATUSDT",
+      strategy_type: "FUNDING_CARRY",
+      route: {
+        ...makeSignalsResp().actionable[0].route,
+        symbol: "KATUSDT"
+      },
+      metrics: { open_spread_pct: 1.0, trigger_mode: "INTERVAL_REVERT_ARB" }
+    };
+    vi.mocked(listTriageSignals).mockResolvedValue({
+      ...makeSignalsResp(),
+      actionable: [revSig]
+    });
+    vi.mocked(getTriageDossier).mockResolvedValue(deepDossier);
+
+    render(<TriagePage />);
+    // 深链 URL 未带 trigger_mode 时，顶栏仍按后端 dossier.verdict.trigger_mode 展示「周期加速」而非退化为普通「资费套利」
+    expect(await screen.findByText("周期加速")).toBeTruthy();
+
+    // 点击左侧周期恢复信号时，URL 参数同步写入 trigger_mode=INTERVAL_REVERT_ARB
+    const revCardBtn = screen.getByText("KATUSDT").closest("button");
+    expect(revCardBtn).toBeTruthy();
+    fireEvent.click(revCardBtn!);
+    await waitFor(() => {
+      expect(window.location.search).toContain("trigger_mode=INTERVAL_REVERT_ARB");
+    });
+  });
 });

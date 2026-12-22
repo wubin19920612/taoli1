@@ -35,6 +35,7 @@ class AsterAdapter(ExchangeAdapter):
         self._open_rules_refreshed_at: float | None = None
         self._open_rules_retry_after: float = 0.0
         self._open_rules_refresh_seconds = max(open_rules_refresh_seconds, 0.0)
+        self._last_known_funding_meta: dict[str, tuple[int | None, float | None, float | None]] = {}
 
     async def fetch_spot_tickers(self) -> list[MarketSnapshot]:
         data = await self.get_json(f"{self.spot_base_url}/api/v1/ticker/bookTicker")
@@ -53,20 +54,38 @@ class AsterAdapter(ExchangeAdapter):
         if use_info:
             intervals = {sym: info[0] for sym, info in funding_meta.items() if info[0] is not None}
             caps_by_symbol = {sym: (info[1], info[2]) for sym, info in funding_meta.items()}
+            for sym, (iv, cap, floor) in funding_meta.items():
+                prev_iv, prev_cap, prev_floor = self._last_known_funding_meta.get(sym, (None, None, None))
+                self._last_known_funding_meta[sym] = (
+                    iv if iv is not None else prev_iv,
+                    cap if cap is not None else prev_cap,
+                    floor if floor is not None else prev_floor,
+                )
         else:
             intervals = funding_meta
             caps_by_symbol = {}
+            for sym, iv in intervals.items():
+                if iv is not None and iv > 0:
+                    _, prev_cap, prev_floor = self._last_known_funding_meta.get(sym, (None, None, None))
+                    self._last_known_funding_meta[sym] = (iv, prev_cap, prev_floor)
         enriched: list[MarketSnapshot] = []
         for row in rows:
             item = premium.get(row.raw_symbol, {})
             funding = parse_float(item.get("lastFundingRate"))
-            cap_pct, floor_pct = caps_by_symbol.get(row.raw_symbol, (None, None))
+            cached_meta = self._last_known_funding_meta.get(row.raw_symbol)
+            fresh_iv = intervals.get(row.raw_symbol)
+            resolved_iv = (
+                fresh_iv
+                if (fresh_iv is not None and fresh_iv > 0)
+                else (cached_meta[0] if (cached_meta and cached_meta[0]) else row.funding_interval_hours)
+            )
+            fresh_cap, fresh_floor = caps_by_symbol.get(row.raw_symbol, (None, None))
+            cap_pct = fresh_cap if fresh_cap is not None else (cached_meta[1] if cached_meta else None)
+            floor_pct = fresh_floor if fresh_floor is not None else (cached_meta[2] if cached_meta else None)
             enriched.append(
                 row.model_copy(
                     update={
-                        "funding_interval_hours": intervals.get(
-                            row.raw_symbol, row.funding_interval_hours
-                        ),
+                        "funding_interval_hours": resolved_iv,
                         "funding_rate_pct": funding * 100 if funding is not None else None,
                         "funding_next_time": parse_datetime_ms(item.get("nextFundingTime")),
                         "funding_cap_pct": cap_pct,
