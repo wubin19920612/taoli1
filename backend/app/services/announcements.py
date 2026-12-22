@@ -2320,6 +2320,8 @@ class HyperliquidAnnouncementProvider(HttpAnnouncementProvider):
     source = "hyperliquid-meta-universe"
     base_url = "https://api.hyperliquid.xyz/info"
     docs_url = "https://hyperliquid.gitbook.io/hyperliquid-docs"
+    min_poll_interval_seconds = 300.0
+    rate_limit_backoff_seconds = 180.0
 
     def __init__(
         self,
@@ -2327,14 +2329,38 @@ class HyperliquidAnnouncementProvider(HttpAnnouncementProvider):
         *,
         repository: AnnouncementRepository | None = None,
         now_fn: Callable[[], datetime] | None = None,
+        min_poll_interval_seconds: float | None = None,
     ) -> None:
         super().__init__(client=client, now_fn=now_fn)
         self.repository = repository
+        self._min_poll_interval_seconds = (
+            self.min_poll_interval_seconds
+            if min_poll_interval_seconds is None
+            else max(0.0, float(min_poll_interval_seconds))
+        )
+        self._last_success_mono: float | None = None
+        self._rate_limit_until_mono: float = 0.0
 
     async def fetch(self) -> list[ExchangeAnnouncement]:
-        response = await self.client.post(self.base_url, json={"type": "meta"})
-        response.raise_for_status()
-        return await self._parse_payload(response.json())
+        now_mono = time.monotonic()
+        if now_mono < self._rate_limit_until_mono:
+            return []
+        if (
+            self._last_success_mono is not None
+            and self._min_poll_interval_seconds > 0
+            and (now_mono - self._last_success_mono) < self._min_poll_interval_seconds
+        ):
+            return []
+        try:
+            response = await self.client.post(self.base_url, json={"type": "meta"})
+            response.raise_for_status()
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 429:
+                self._rate_limit_until_mono = time.monotonic() + self.rate_limit_backoff_seconds
+            raise
+        rows = await self._parse_payload(response.json())
+        self._last_success_mono = time.monotonic()
+        return rows
 
     async def _parse_payload(self, payload: object) -> list[ExchangeAnnouncement]:
         if not isinstance(payload, dict):

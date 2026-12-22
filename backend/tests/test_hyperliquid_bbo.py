@@ -482,6 +482,8 @@ async def test_bbo_rate_limit_over_full_second_and_early_timer_wakeups(monkeypat
 
 
 async def test_hyperliquid_bbo_metadata_refresh_updates_coins_without_spot(monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr(hl_module, "monotonic", lambda: now[0])
     stream = HyperliquidBboStream()
     stream._connected = True
     set_coins = Mock(wraps=stream.set_coins)
@@ -489,12 +491,13 @@ async def test_hyperliquid_bbo_metadata_refresh_updates_coins_without_spot(monke
     adapter = HyperliquidAdapter(client=object(), bbo_stream=stream)
     adapter.post_json = AsyncMock(side_effect=[
         [], payload("BTC", "ETH"), [], [],
-        [], payload("ETH", "xyz:TSLA"), [],
+        payload("ETH", "xyz:TSLA"),
         [{"universe": []}, []],
     ])
     await adapter.fetch_future_tickers()
     stream.handle_message(message())
     assert stream.get_fresh("BTC") is not None
+    now[0] += hl_module.HL_MAIN_PERP_REFRESH_SECONDS + 1.0
     await adapter.fetch_future_tickers()
     assert stream.get_fresh("BTC") is None
     stream.handle_message(message("xyz:TSLA"))
@@ -503,7 +506,9 @@ async def test_hyperliquid_bbo_metadata_refresh_updates_coins_without_spot(monke
     assert set_coins.call_count == 2
 
 
-async def test_hyperliquid_bbo_failed_dex_retains_coins_until_successful_refresh(clock):
+async def test_hyperliquid_bbo_failed_dex_retains_coins_until_successful_refresh(clock, monkeypatch):
+    hl_now = [1000.0]
+    monkeypatch.setattr(hl_module, "monotonic", lambda: hl_now[0])
     stream = HyperliquidBboStream()
     stream._connected = True
     adapter = HyperliquidAdapter(client=object(), bbo_stream=stream)
@@ -521,6 +526,8 @@ async def test_hyperliquid_bbo_failed_dex_retains_coins_until_successful_refresh
             return dex_names
         if request["type"] == "predictedFundings":
             return []
+        if request["type"] == "perpsAtOpenInterestCap":
+            return []
         assert request["type"] == "metaAndAssetCtxs"
         result = responses[request.get("dex", "main")]
         if isinstance(result, Exception):
@@ -533,20 +540,27 @@ async def test_hyperliquid_bbo_failed_dex_retains_coins_until_successful_refresh
     stream.handle_message(message("xyz:TSLA"))
     stream.handle_message(message("cash:TSLA"))
 
+    # 推进适配器时钟超过主站与 HIP-3 刷新周期，xyz 瞬时失败时保留短期缓存行与 BBO 订阅不静默丢市场
+    hl_now[0] += hl_module.HL_HIP3_MIN_REFRESH_SECONDS + 5.0
     responses.update({
         "main": payload("ETH", "SOL"),
         "xyz": RuntimeError("DEX unavailable"),
         "cash": payload("cash:NEW"),
     })
     rows = await adapter.fetch_future_tickers()
-    assert {row.raw_symbol for row in rows} == {"ETH", "SOL", "cash:NEW"}
+    assert {row.raw_symbol for row in rows} == {"ETH", "SOL", "xyz:TSLA", "xyz:OLD", "cash:NEW"}
     assert stream._coins == {"ETH", "SOL", "xyz:TSLA", "xyz:OLD", "cash:NEW"}
     assert stream.get_fresh("xyz:TSLA") is not None
     assert stream.get_fresh("cash:TSLA") is None
 
+    # perpDexs 发现失败时沿用已知 DEX 列表且不丢弃既有 BBO 订阅
+    hl_now[0] += hl_module.HL_PERP_DEXS_REFRESH_SECONDS + 5.0
     dex_names = RuntimeError("discovery unavailable")
     await adapter.fetch_future_tickers()
     assert stream._coins == {"ETH", "SOL", "xyz:TSLA", "xyz:OLD", "cash:NEW"}
+
+    # 退避期过后恢复：xyz 更新为 xyz:NEW、cash 清空，旧币种订阅同步撤销
+    hl_now[0] += hl_module.HL_DEX_ERROR_BACKOFF_SECONDS + 5.0
     dex_names = [{"name": "xyz"}, {"name": "cash"}]
     responses.update({"xyz": payload("xyz:NEW"), "cash": payload()})
     await adapter.fetch_future_tickers()

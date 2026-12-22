@@ -103,6 +103,15 @@ def _is_http_legal_restriction(message: str) -> bool:
     )
 
 
+def _is_http_rate_limited(message: str) -> bool:
+    normalized = message.lower()
+    return "429" in normalized and (
+        "too many requests" in normalized
+        or "client error" in normalized
+        or "httpstatuserror" in normalized
+    )
+
+
 def _error_message(exc: BaseException) -> str:
     text = str(exc).strip()
     message = f"{exc.__class__.__name__}: {text}" if text else exc.__class__.__name__
@@ -517,7 +526,12 @@ class MarketCollector:
             markets=markets,
             errors=errors,
             should_cool_down=bool(errors)
-            and (pool_error_seen or self._has_http_timeout(errors) or not markets),
+            and (
+                pool_error_seen
+                or self._has_http_timeout(errors)
+                or self._has_http_rate_limit(errors)
+                or not markets
+            ),
             cooldown_seconds=(
                 LEGAL_RESTRICTION_COOLDOWN_SECONDS
                 if self._has_http_legal_restriction(errors)
@@ -543,6 +557,14 @@ class MarketCollector:
 
     def _has_http_legal_restriction(self, errors: dict[str, str]) -> bool:
         return any(_is_http_legal_restriction(message) for message in errors.values())
+
+    def _has_http_rate_limit(self, errors: dict[str, str]) -> bool:
+        # 仅当整所或市场级（如 hyperliquid / hyperliquid:spot / hyperliquid:future）撞 429 时触发整所冷却；
+        # 单币附加错误（如 hyperliquid:future:io:ANTH 的 l2Book 429）不得丢弃本轮整所健康快照或掐停 WS BBO。
+        return any(
+            key.count(":") <= 1 and _is_http_rate_limited(message)
+            for key, message in errors.items()
+        )
 
     async def _combined_exchange_markets(
         self, adapters: list[ExchangeAdapter], budget: YieldBudget,

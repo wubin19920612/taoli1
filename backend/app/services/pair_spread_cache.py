@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
 import time
 from collections import OrderedDict
@@ -13,6 +14,7 @@ from typing import Any, TypeVar
 
 from app.models.pair_spread import PairSpreadKlinePoint
 
+logger = logging.getLogger(__name__)
 _T = TypeVar("_T")
 
 DEFAULT_MAX_KLINE_SERIES = 48
@@ -95,8 +97,15 @@ class PairSpreadSharedCache:
         self._max_points_per_series = max(64, max_points_per_series)
         self._kline_ttl_seconds = max(1.0, kline_ttl_seconds)
         self._metadata: dict[Hashable, tuple[float, Any]] = {}
+        self._stale_since: dict[Hashable, float] = {}
+        self._generation: dict[Hashable, int] = {}
         self._pending_metadata: dict[Hashable, asyncio.Task[Any]] = {}
         self._klines: OrderedDict[tuple[str, str, str, str, int], _KlineSeriesEntry] = OrderedDict()
+
+    def _bump_generation(self, key: Hashable) -> int:
+        next_gen = self._generation.get(key, 0) + 1
+        self._generation[key] = next_gen
+        return next_gen
 
     def clear(self) -> None:
         pending = list(self._pending_metadata.values())
@@ -104,20 +113,37 @@ class PairSpreadSharedCache:
         for task in pending:
             if not task.done():
                 task.cancel()
+        for key in list(self._metadata) + list(self._stale_since) + list(self._generation):
+            self._bump_generation(key)
         self._metadata.clear()
+        self._stale_since.clear()
         self._klines.clear()
 
     def invalidate(self, key: Hashable) -> None:
+        self._bump_generation(key)
         self._metadata.pop(key, None)
+        self._stale_since.pop(key, None)
+        self._pending_metadata.pop(key, None)
 
     def put(self, key: Hashable, ttl_seconds: float, value: Any) -> None:
+        self._bump_generation(key)
         self._metadata[key] = (self._clock() + ttl_seconds, value)
+        self._stale_since.pop(key, None)
+
+    def get_fresh(self, key: Hashable) -> tuple[bool, Any]:
+        cached = self._metadata.get(key)
+        if cached is not None and cached[0] > self._clock():
+            return True, cached[1]
+        return False, None
 
     async def get_or_load(
         self,
         key: Hashable,
         ttl_seconds: float,
         loader: Callable[[], Awaitable[_T]],
+        *,
+        max_stale_on_error_seconds: float = 0.0,
+        stale_backoff_seconds: float = 30.0,
     ) -> _T:
         now = self._clock()
         cached = self._metadata.get(key)
@@ -128,9 +154,39 @@ class PairSpreadSharedCache:
         if task is not None and task is asyncio.current_task():
             raise RuntimeError(f"Reentrant get_or_load detected for key={key!r}")
         if task is None:
+            stale_entry = cached
+            start_gen = self._generation.get(key, 0)
+
             async def _run() -> _T:
-                value = await loader()
-                self._metadata[key] = (self._clock() + ttl_seconds, value)
+                try:
+                    value = await loader()
+                except Exception as exc:
+                    if stale_entry is not None and max_stale_on_error_seconds > 0:
+                        if self._generation.get(key, 0) != start_gen:
+                            # 并发期间已有 invalidate/put 发生，绝不用过期 stale_entry 复活或覆盖新值
+                            raise
+                        fail_now = self._clock()
+                        origin_expiry = self._stale_since.get(key, stale_entry[0])
+                        stale_age = max(0.0, fail_now - origin_expiry)
+                        if stale_age <= max_stale_on_error_seconds:
+                            self._stale_since[key] = origin_expiry
+                            remaining = max_stale_on_error_seconds - stale_age
+                            retry_delay = min(max(0.0, stale_backoff_seconds), remaining)
+                            if retry_delay > 0:
+                                self._metadata[key] = (fail_now + retry_delay, stale_entry[1])
+                            logger.warning(
+                                "pair_spread_cache refresh failed key=%r (stale_age=%.1fs); serving stale cache: %s",
+                                key,
+                                stale_age,
+                                exc,
+                            )
+                            return stale_entry[1]
+                        self._metadata.pop(key, None)
+                        self._stale_since.pop(key, None)
+                    raise
+                if self._generation.get(key, 0) == start_gen:
+                    self._metadata[key] = (self._clock() + ttl_seconds, value)
+                    self._stale_since.pop(key, None)
                 return value
 
             task = asyncio.create_task(_run())

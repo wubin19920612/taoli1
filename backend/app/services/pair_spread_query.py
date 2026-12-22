@@ -5,6 +5,7 @@ from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta, timezone
 from itertools import pairwise
 from math import ceil, isfinite
+from time import monotonic
 from typing import Any
 from urllib.parse import quote, urlsplit
 
@@ -86,9 +87,11 @@ KLINE_CHUNK_CONCURRENCY = 4
 OKX_HISTORY_CANDLES_LIMIT = 300
 BINANCE_CONTRACT_CACHE_TTL_SECONDS = 600.0
 BINANCE_FUNDING_CACHE_TTL_SECONDS = 300.0
-HYPERLIQUID_DEX_CACHE_TTL_SECONDS = 600.0
-HYPERLIQUID_COINS_CACHE_TTL_SECONDS = 300.0
-HYPERLIQUID_MARKETS_CACHE_TTL_SECONDS = 300.0
+HYPERLIQUID_DEX_CACHE_TTL_SECONDS = 900.0
+HYPERLIQUID_COINS_CACHE_TTL_SECONDS = 900.0
+HYPERLIQUID_MARKETS_CACHE_TTL_SECONDS = 900.0
+HYPERLIQUID_MARKETS_STALE_ON_ERROR_SECONDS = 3600.0
+HYPERLIQUID_META_CONCURRENCY = 3
 HYPERLIQUID_CANDLE_LIMIT = 5000
 PAIR_SPREAD_REALTIME_MAX_POINTS = 4000
 PAIR_SPREAD_HISTORICAL_INTERVAL_SECONDS = (60, 300, 900, 3_600, 14_400, 86_400)
@@ -1136,6 +1139,8 @@ class PairSpreadQueryService:
         self._hyperliquid_dex_names_task: asyncio.Task[list[str]] | None = None
         self._hyperliquid_dex_details: dict[str, str] = {}
         self._hyperliquid_meta_contexts_by_dex: dict[str, tuple[dict[str, Any], list[Any]]] = {}
+        self._hyperliquid_coins_fresh_at: dict[str, float] = {}
+        self._hyperliquid_upstream_fetched_at: dict[str, float] = {}
         self._hyperliquid_meta_tasks_by_dex: dict[
             str, asyncio.Task[tuple[dict[str, Any], list[Any]]]
         ] = {}
@@ -2559,6 +2564,29 @@ class PairSpreadQueryService:
         }
         return await handlers[exchange](symbol, start, end)
 
+    @staticmethod
+    def _rate_limit_retry_delay(exc: BaseException) -> float | None:
+        """HTTP 429 时仅在 Retry-After 明确且 <= 2s 时允许单次重试，否则返回 None 立即放弃。"""
+        if not isinstance(exc, httpx.HTTPStatusError) or exc.response.status_code != 429:
+            return 0.15
+        raw = exc.response.headers.get("Retry-After")
+        if raw is None:
+            return None
+        try:
+            delay = float(raw.strip())
+        except ValueError:
+            return None
+        if 0.0 < delay <= 2.0:
+            return delay
+        return None
+
+    @staticmethod
+    def _is_rate_limit_exception(exc: BaseException) -> bool:
+        if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 429:
+            return True
+        text = str(exc)
+        return "HTTP 429" in text or "429 Too Many Requests" in text
+
     async def _get_json(self, url: str) -> Any:
         endpoint = urlsplit(url)
         if endpoint.hostname == "www.okx.com" and endpoint.path == "/api/v5/market/history-candles":
@@ -2572,7 +2600,10 @@ class PairSpreadQueryService:
             except (httpx.TimeoutException, httpx.TransportError, httpx.HTTPStatusError, ValueError) as exc:
                 last_error = exc
                 if attempt == 0:
-                    await asyncio.sleep(0.15)
+                    delay = self._rate_limit_retry_delay(exc)
+                    if delay is None:
+                        break
+                    await asyncio.sleep(delay)
         raise RuntimeError(f"GET {_endpoint_label(url)}失败: {_exception_text(last_error)}")
 
     async def _get_json_optional(self, url: str) -> Any:
@@ -2591,7 +2622,10 @@ class PairSpreadQueryService:
             except (httpx.TimeoutException, httpx.TransportError, httpx.HTTPStatusError, ValueError) as exc:
                 last_error = exc
                 if attempt == 0:
-                    await asyncio.sleep(0.15)
+                    delay = self._rate_limit_retry_delay(exc)
+                    if delay is None:
+                        break
+                    await asyncio.sleep(delay)
         raise RuntimeError(f"POST {_endpoint_label(url)}失败: {_exception_text(last_error)}")
 
     async def _get_binance_alpha_payload(self, url: str) -> Any:
@@ -4301,6 +4335,7 @@ class PairSpreadQueryService:
                 ("hl_perp_dexs",),
                 HYPERLIQUID_DEX_CACHE_TTL_SECONDS,
                 _load_perp_dexs,
+                max_stale_on_error_seconds=HYPERLIQUID_MARKETS_STALE_ON_ERROR_SECONDS,
             )
             self._hyperliquid_dex_details.update(details)
             self._hyperliquid_dex_names = list(dex_names)
@@ -4326,14 +4361,251 @@ class PairSpreadQueryService:
 
         return await asyncio.shield(self._hyperliquid_dex_names_task)
 
+    def _replace_hyperliquid_dex_coins_local(
+        self,
+        dex: str,
+        coins: dict[str, tuple[str, str]],
+        *,
+        mark_fresh: bool = True,
+    ) -> None:
+        normalized_dex = _hyperliquid_api_dex(dex)
+        normalized_key = normalized_dex.strip().lower()
+        stale_keys = [k for k in self._hyperliquid_coin_by_base if k[0] == normalized_key]
+        for k in stale_keys:
+            self._hyperliquid_coin_by_base.pop(k, None)
+        for coin_key, resolved in coins.items():
+            self._hyperliquid_coin_by_base[(normalized_key, coin_key)] = resolved
+        if mark_fresh:
+            self._hyperliquid_coins_fresh_at[normalized_dex] = monotonic()
+
+    def _is_hyperliquid_dex_coins_fresh_local(self, dex: str) -> bool:
+        normalized_dex = _hyperliquid_api_dex(dex)
+        if self._can_use_shared_http_cache():
+            # 绑定共享缓存时（包括 main.py:1340 长驻单例）必须以 shared_cache TTL 为准，严禁实例态永久冻结
+            assert self._shared_cache is not None
+            is_fresh, _ = self._shared_cache.get_fresh(("hl_dex_coins", normalized_dex))
+            return is_fresh
+        if normalized_dex in self._hyperliquid_meta_contexts_by_dex:
+            return True
+        fresh_at = self._hyperliquid_coins_fresh_at.get(normalized_dex)
+        return fresh_at is not None and (monotonic() - fresh_at) < HYPERLIQUID_COINS_CACHE_TTL_SECONDS
+
+    def _fetched_upstream_recently(self, dex: str, window_seconds: float = 30.0) -> bool:
+        ts = self._hyperliquid_upstream_fetched_at.get(_hyperliquid_api_dex(dex))
+        return ts is not None and (monotonic() - ts) < window_seconds
+
+    def _record_hyperliquid_dex_coins(
+        self,
+        dex: str,
+        meta: dict[str, Any],
+        *,
+        from_upstream: bool = True,
+    ) -> dict[str, tuple[str, str]]:
+        normalized_dex = _hyperliquid_api_dex(dex)
+        coins = self._extract_hyperliquid_dex_coins(normalized_dex, meta)
+        self._replace_hyperliquid_dex_coins_local(normalized_dex, coins, mark_fresh=True)
+        if from_upstream:
+            self._hyperliquid_upstream_fetched_at[normalized_dex] = monotonic()
+        if self._can_use_shared_http_cache():
+            assert self._shared_cache is not None
+            self._shared_cache.put(
+                ("hl_dex_coins", normalized_dex),
+                HYPERLIQUID_COINS_CACHE_TTL_SECONDS,
+                coins,
+            )
+        return coins
+
+    async def _try_fetch_hyperliquid_all_perp_metas(
+        self,
+        dex_names: list[str],
+    ) -> dict[str, dict[str, Any]] | None:
+        """优先用单次 allPerpMetas（20 weight）替代按 DEX 扇出 N 次 metaAndAssetCtxs。"""
+        try:
+            payload = await self._post_json(
+                "https://api.hyperliquid.xyz/info",
+                {"type": "allPerpMetas"},
+            )
+        except (RuntimeError, ValueError, TypeError, httpx.HTTPError) as exc:
+            if self._is_rate_limit_exception(exc):
+                # 已经 429 时绝不降级成 11 次逐 DEX metaAndAssetCtxs 加剧限频
+                raise
+            return None
+        if not isinstance(payload, list) or len(payload) < len(dex_names):
+            return None
+
+        prefix_index: dict[str, tuple[int, dict[str, Any]]] = {}
+        empty_indices: list[int] = []
+        for idx, item in enumerate(payload):
+            if not isinstance(item, dict) or not isinstance(item.get("universe"), list):
+                return None
+            detected_dex: str | None = None
+            for asset in item["universe"]:
+                if isinstance(asset, dict):
+                    raw_name = str(asset.get("name", "")).strip()
+                    if raw_name:
+                        detected_dex = (
+                            raw_name.split(":", 1)[0].strip().lower()
+                            if ":" in raw_name
+                            else ""
+                        )
+                        break
+            if detected_dex is not None:
+                if detected_dex not in prefix_index:
+                    prefix_index[detected_dex] = (idx, item)
+            else:
+                empty_indices.append(idx)
+
+        used_indices: set[int] = set()
+        metas_by_dex: dict[str, dict[str, Any]] = {}
+        unresolved: list[tuple[int, str]] = []
+        for idx, dex in enumerate(dex_names):
+            norm_dex = _hyperliquid_api_dex(dex)
+            matched_pair = prefix_index.get(norm_dex)
+            if matched_pair is not None:
+                matched_idx, matched_item = matched_pair
+                used_indices.add(matched_idx)
+                metas_by_dex[norm_dex] = matched_item
+            else:
+                unresolved.append((idx, norm_dex))
+
+        empty_set = set(empty_indices)
+        remaining_empty = [i for i in empty_indices if i not in used_indices]
+        for idx, norm_dex in unresolved:
+            chosen_idx: int | None = None
+            if idx in empty_set and idx not in used_indices:
+                chosen_idx = idx
+                remaining_empty.remove(idx)
+            elif remaining_empty:
+                chosen_idx = remaining_empty.pop(0)
+            if chosen_idx is None:
+                return None
+            used_indices.add(chosen_idx)
+            metas_by_dex[norm_dex] = payload[chosen_idx]
+        return metas_by_dex
+
+    async def _ensure_all_hyperliquid_dex_coins(
+        self,
+        dex_names: list[str],
+        *,
+        force_refresh: bool = False,
+    ) -> None:
+        normalized_dexes = [_hyperliquid_api_dex(d) for d in dex_names]
+        if not force_refresh and self._can_use_shared_http_cache():
+            assert self._shared_cache is not None
+            missing: list[str] = []
+            for norm_dex in normalized_dexes:
+                is_fresh, cached_coins = self._shared_cache.get_fresh(("hl_dex_coins", norm_dex))
+                if is_fresh:
+                    self._replace_hyperliquid_dex_coins_local(norm_dex, cached_coins, mark_fresh=True)
+                    continue
+                missing.append(norm_dex)
+        elif not force_refresh:
+            missing = [
+                norm_dex
+                for norm_dex in normalized_dexes
+                if not self._is_hyperliquid_dex_coins_fresh_local(norm_dex)
+            ]
+        else:
+            missing = list(normalized_dexes)
+
+        if not missing:
+            return
+        if len(missing) == 1:
+            await self._ensure_hyperliquid_dex_coins(missing[0], force_refresh=force_refresh)
+            return
+
+        loaded_fresh = [False]
+
+        async def _load_all_coins_map() -> dict[str, dict[str, tuple[str, str]]]:
+            metas_by_dex = await self._try_fetch_hyperliquid_all_perp_metas(normalized_dexes)
+            if metas_by_dex is not None:
+                loaded_fresh[0] = True
+                return {
+                    norm_dex: self._extract_hyperliquid_dex_coins(norm_dex, meta)
+                    for norm_dex, meta in metas_by_dex.items()
+                }
+            semaphore = asyncio.Semaphore(HYPERLIQUID_META_CONCURRENCY)
+
+            async def _fetch_one(target_dex: str) -> tuple[str, dict[str, tuple[str, str]]]:
+                async with semaphore:
+                    meta, _ = await self._fetch_hyperliquid_meta_contexts(target_dex)
+                    return target_dex, self._extract_hyperliquid_dex_coins(target_dex, meta)
+
+            pairs = await asyncio.gather(*(_fetch_one(d) for d in normalized_dexes))
+            loaded_fresh[0] = True
+            return dict(pairs)
+
+        if self._can_use_shared_http_cache():
+            assert self._shared_cache is not None
+            batch_key = ("hl_all_dex_coins", tuple(normalized_dexes))
+            if force_refresh:
+                for norm_dex in normalized_dexes:
+                    self._hyperliquid_meta_contexts_by_dex.pop(norm_dex, None)
+                    self._hyperliquid_coins_fresh_at.pop(norm_dex, None)
+                # force_refresh 先尝试拉新，成功后再覆盖共享缓存，避免 429 时误毁有效旧缓存
+                coins_by_dex = await _load_all_coins_map()
+                self._shared_cache.put(batch_key, HYPERLIQUID_COINS_CACHE_TTL_SECONDS, coins_by_dex)
+            else:
+                coins_by_dex = await self._shared_cache.get_or_load(
+                    batch_key,
+                    HYPERLIQUID_COINS_CACHE_TTL_SECONDS,
+                    _load_all_coins_map,
+                    max_stale_on_error_seconds=HYPERLIQUID_MARKETS_STALE_ON_ERROR_SECONDS,
+                )
+            now_mono = monotonic()
+            for norm_dex, coins in coins_by_dex.items():
+                self._replace_hyperliquid_dex_coins_local(norm_dex, coins, mark_fresh=loaded_fresh[0])
+                if loaded_fresh[0]:
+                    self._hyperliquid_upstream_fetched_at[norm_dex] = now_mono
+                    # 仅在本次确实从上游拉到新鲜数据时回填单 DEX 键，绝不把 stale 兜底洗成 900s 新鲜缓存
+                    self._shared_cache.put(
+                        ("hl_dex_coins", norm_dex),
+                        HYPERLIQUID_COINS_CACHE_TTL_SECONDS,
+                        coins,
+                    )
+            return
+
+        coins_by_dex = await _load_all_coins_map()
+        now_mono = monotonic()
+        for norm_dex, coins in coins_by_dex.items():
+            self._replace_hyperliquid_dex_coins_local(norm_dex, coins, mark_fresh=True)
+            self._hyperliquid_upstream_fetched_at[norm_dex] = now_mono
+
     async def list_hyperliquid_markets(self) -> list[HyperliquidDexMarket]:
         async def _build_markets() -> list[HyperliquidDexMarket]:
             dex_names = await self._fetch_hyperliquid_dex_names()
-            meta_results = await asyncio.gather(
-                *(self._fetch_hyperliquid_meta_contexts(dex) for dex in dex_names)
-            )
+            metas_by_dex = await self._try_fetch_hyperliquid_all_perp_metas(dex_names)
+            if metas_by_dex is not None:
+                meta_pairs = [
+                    (dex, metas_by_dex[_hyperliquid_api_dex(dex)])
+                    for dex in dex_names
+                ]
+                all_coins_by_dex: dict[str, dict[str, tuple[str, str]]] = {}
+                for dex, meta in meta_pairs:
+                    norm_dex = _hyperliquid_api_dex(dex)
+                    all_coins_by_dex[norm_dex] = self._record_hyperliquid_dex_coins(dex, meta)
+                if self._can_use_shared_http_cache():
+                    assert self._shared_cache is not None
+                    self._shared_cache.put(
+                        ("hl_all_dex_coins", tuple(_hyperliquid_api_dex(d) for d in dex_names)),
+                        HYPERLIQUID_COINS_CACHE_TTL_SECONDS,
+                        all_coins_by_dex,
+                    )
+            else:
+                semaphore = asyncio.Semaphore(HYPERLIQUID_META_CONCURRENCY)
+
+                async def _fetch_limited(target_dex: str) -> tuple[dict[str, Any], list[Any]]:
+                    async with semaphore:
+                        return await self._fetch_hyperliquid_meta_contexts(target_dex)
+
+                meta_results = await asyncio.gather(
+                    *(_fetch_limited(dex) for dex in dex_names)
+                )
+                meta_pairs = [
+                    (dex, meta) for dex, (meta, _) in zip(dex_names, meta_results, strict=True)
+                ]
             markets: list[HyperliquidDexMarket] = []
-            for dex, (meta, _) in zip(dex_names, meta_results, strict=True):
+            for dex, meta in meta_pairs:
                 assets: list[HyperliquidMarketAsset] = []
                 for asset in meta.get("universe", []):
                     if not isinstance(asset, dict):
@@ -4372,6 +4644,7 @@ class PairSpreadQueryService:
                 ("hl_markets_list",),
                 HYPERLIQUID_MARKETS_CACHE_TTL_SECONDS,
                 _build_markets,
+                max_stale_on_error_seconds=HYPERLIQUID_MARKETS_STALE_ON_ERROR_SECONDS,
             )
             return [market.model_copy(deep=True) for market in cached_markets]
 
@@ -4412,9 +4685,8 @@ class PairSpreadQueryService:
                 contexts = payload[1] if isinstance(payload[1], list) else []
                 self._hyperliquid_meta_contexts_by_dex[normalized_dex] = (meta, contexts)
                 coins = self._extract_hyperliquid_dex_coins(normalized_dex, meta)
-                normalized_key = normalized_dex.strip().lower()
-                for coin_key, resolved in coins.items():
-                    self._hyperliquid_coin_by_base[(normalized_key, coin_key)] = resolved
+                self._replace_hyperliquid_dex_coins_local(normalized_dex, coins, mark_fresh=True)
+                self._hyperliquid_upstream_fetched_at[normalized_dex] = monotonic()
                 if self._can_use_shared_http_cache():
                     assert self._shared_cache is not None
                     self._shared_cache.put(
@@ -4444,8 +4716,7 @@ class PairSpreadQueryService:
         force_refresh: bool = False,
     ) -> None:
         normalized_dex = _hyperliquid_api_dex(dex)
-        normalized_key = normalized_dex.strip().lower()
-        if not force_refresh and normalized_dex in self._hyperliquid_meta_contexts_by_dex:
+        if not force_refresh and not self._can_use_shared_http_cache() and self._is_hyperliquid_dex_coins_fresh_local(normalized_dex):
             return
         if self._can_use_shared_http_cache():
             assert self._shared_cache is not None
@@ -4453,6 +4724,7 @@ class PairSpreadQueryService:
             if force_refresh:
                 self._shared_cache.invalidate(cache_key)
                 self._hyperliquid_meta_contexts_by_dex.pop(normalized_dex, None)
+                self._hyperliquid_coins_fresh_at.pop(normalized_dex, None)
 
             async def _load_coins() -> dict[str, tuple[str, str]]:
                 meta, _ = await self._fetch_hyperliquid_meta_contexts(normalized_dex)
@@ -4462,9 +4734,9 @@ class PairSpreadQueryService:
                 cache_key,
                 HYPERLIQUID_COINS_CACHE_TTL_SECONDS,
                 _load_coins,
+                max_stale_on_error_seconds=HYPERLIQUID_MARKETS_STALE_ON_ERROR_SECONDS,
             )
-            for coin_key, resolved in coins.items():
-                self._hyperliquid_coin_by_base[(normalized_key, coin_key)] = resolved
+            self._replace_hyperliquid_dex_coins_local(normalized_dex, coins, mark_fresh=True)
             return
 
         await self._fetch_hyperliquid_meta_contexts(normalized_dex)
@@ -4495,14 +4767,14 @@ class PairSpreadQueryService:
         requested_coin = _hyperliquid_coin(requested).upper()
 
         if requested_dex is not None:
-            was_fresh = requested_dex in self._hyperliquid_meta_contexts_by_dex
+            was_upstream_recent = self._fetched_upstream_recently(requested_dex)
             await self._ensure_hyperliquid_dex_coins(requested_dex)
             resolved = self._hyperliquid_coin_by_base.get((requested_dex, requested_coin))
             if (
                 resolved is None
                 and self._can_use_shared_http_cache()
-                and not was_fresh
-                and requested_dex not in self._hyperliquid_meta_contexts_by_dex
+                and not was_upstream_recent
+                and not self._fetched_upstream_recently(requested_dex)
             ):
                 await self._ensure_hyperliquid_dex_coins(requested_dex, force_refresh=True)
                 resolved = self._hyperliquid_coin_by_base.get((requested_dex, requested_coin))
@@ -4513,8 +4785,11 @@ class PairSpreadQueryService:
             )
 
         dex_names = await self._fetch_hyperliquid_dex_names()
-        had_all_fresh = all(d in self._hyperliquid_meta_contexts_by_dex for d in dex_names)
-        await asyncio.gather(*(self._ensure_hyperliquid_dex_coins(d) for d in dex_names))
+        had_all_upstream_recent = all(
+            self._fetched_upstream_recently(d)
+            for d in dex_names
+        )
+        await self._ensure_all_hyperliquid_dex_coins(dex_names)
         matches: list[tuple[str, str]] = []
         for candidate_dex in dex_names:
             resolved = self._hyperliquid_coin_by_base.get((candidate_dex, requested_coin))
@@ -4524,16 +4799,14 @@ class PairSpreadQueryService:
         if (
             not matches
             and self._can_use_shared_http_cache()
-            and not had_all_fresh
-            and any(d not in self._hyperliquid_meta_contexts_by_dex for d in dex_names)
+            and not had_all_upstream_recent
+            and any(not self._fetched_upstream_recently(d) for d in dex_names)
         ):
             assert self._shared_cache is not None
             self._shared_cache.invalidate(("hl_perp_dexs",))
             self._hyperliquid_dex_names = None
             dex_names = await self._fetch_hyperliquid_dex_names()
-            await asyncio.gather(
-                *(self._ensure_hyperliquid_dex_coins(d, force_refresh=True) for d in dex_names)
-            )
+            await self._ensure_all_hyperliquid_dex_coins(dex_names, force_refresh=True)
             for candidate_dex in dex_names:
                 resolved = self._hyperliquid_coin_by_base.get((candidate_dex, requested_coin))
                 if resolved is not None and resolved not in matches:
@@ -4570,8 +4843,11 @@ class PairSpreadQueryService:
                 if ("xyz", requested_coin) in self._hyperliquid_coin_by_base:
                     return "xyz"
 
-            had_all_fresh = all(d in self._hyperliquid_meta_contexts_by_dex for d in dex_names)
-            await asyncio.gather(*(self._ensure_hyperliquid_dex_coins(d) for d in dex_names))
+            had_all_upstream_recent = all(
+                self._fetched_upstream_recently(d)
+                for d in dex_names
+            )
+            await self._ensure_all_hyperliquid_dex_coins(dex_names)
             matched_dexes = [
                 _hyperliquid_public_dex(candidate_dex)
                 for candidate_dex in dex_names
@@ -4580,16 +4856,14 @@ class PairSpreadQueryService:
             if (
                 not matched_dexes
                 and self._can_use_shared_http_cache()
-                and not had_all_fresh
-                and any(d not in self._hyperliquid_meta_contexts_by_dex for d in dex_names)
+                and not had_all_upstream_recent
+                and any(not self._fetched_upstream_recently(d) for d in dex_names)
             ):
                 assert self._shared_cache is not None
                 self._shared_cache.invalidate(("hl_perp_dexs",))
                 self._hyperliquid_dex_names = None
                 dex_names = await self._fetch_hyperliquid_dex_names()
-                await asyncio.gather(
-                    *(self._ensure_hyperliquid_dex_coins(d, force_refresh=True) for d in dex_names)
-                )
+                await self._ensure_all_hyperliquid_dex_coins(dex_names, force_refresh=True)
                 matched_dexes = [
                     _hyperliquid_public_dex(candidate_dex)
                     for candidate_dex in dex_names

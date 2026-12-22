@@ -1476,15 +1476,10 @@ async def test_hyperliquid_klines_resolve_prefixed_hip3_coin() -> None:
         bodies.append(body)
         if body.get("type") == "perpDexs":
             return [None, {"name": "xyz"}]
-        if body.get("type") == "metaAndAssetCtxs":
-            if body.get("dex") == "xyz":
-                return [
-                    {"universe": [{"name": "xyz:SKHY"}]},
-                    [{"markPx": "10"}],
-                ]
+        if body.get("type") == "allPerpMetas":
             return [
                 {"universe": [{"name": "BTC"}]},
-                [{"markPx": "60000"}],
+                {"universe": [{"name": "xyz:SKHY"}]},
             ]
         if body.get("type") == "candleSnapshot":
             assert body["req"]["coin"] == "xyz:SKHY"
@@ -1500,8 +1495,7 @@ async def test_hyperliquid_klines_resolve_prefixed_hip3_coin() -> None:
     assert points == [PairSpreadKlinePoint(bucket_at=start, close=10)]
     assert [body.get("type") for body in bodies] == [
         "perpDexs",
-        "metaAndAssetCtxs",
-        "metaAndAssetCtxs",
+        "allPerpMetas",
         "candleSnapshot",
     ]
 
@@ -1608,15 +1602,12 @@ async def test_hyperliquid_without_dex_rejects_ambiguous_same_name_asset() -> No
     async def fake_post_json(url: str, body: dict[str, Any]):
         if body.get("type") == "perpDexs":
             return [{"name": "xyz"}, {"name": "io"}]
-        if body.get("type") == "metaAndAssetCtxs":
-            dex = body.get("dex")
-            if dex == "xyz":
-                raw_symbol = "xyz:COIN"
-            elif dex == "io":
-                raw_symbol = "io:COIN"
-            else:
-                raw_symbol = "BTC"
-            return [{"universe": [{"name": raw_symbol}]}, [{}]]
+        if body.get("type") == "allPerpMetas":
+            return [
+                {"universe": [{"name": "BTC"}]},
+                {"universe": [{"name": "xyz:COIN"}]},
+                {"universe": [{"name": "io:COIN"}]},
+            ]
         raise AssertionError(f"unexpected body: {body}")
 
     service._post_json = fake_post_json  # type: ignore[method-assign]
@@ -1634,18 +1625,12 @@ async def test_hyperliquid_without_dex_ignores_delisted_markets() -> None:
     async def fake_post_json(url: str, body: dict[str, Any]):
         if body.get("type") == "perpDexs":
             return [{"name": "para"}, {"name": "io"}]
-        if body.get("type") == "metaAndAssetCtxs":
-            if body.get("dex") == "para":
-                return [
-                    {"universe": [{"name": "para:ANTH", "isDelisted": True}]},
-                    [{}],
-                ]
-            if body.get("dex") == "io":
-                return [
-                    {"universe": [{"name": "io:ANTH", "isDelisted": False}]},
-                    [{}],
-                ]
-            return [{"universe": []}, []]
+        if body.get("type") == "allPerpMetas":
+            return [
+                {"universe": []},
+                {"universe": [{"name": "para:ANTH", "isDelisted": True}]},
+                {"universe": [{"name": "io:ANTH", "isDelisted": False}]},
+            ]
         raise AssertionError(f"unexpected body: {body}")
 
     service._post_json = fake_post_json  # type: ignore[method-assign]
@@ -1705,15 +1690,12 @@ async def test_list_hyperliquid_markets_returns_each_perp_dex() -> None:
                 {"name": "xyz", "fullName": "XYZ"},
                 {"name": "io", "fullName": "EntropyIO"},
             ]
-        if body.get("type") == "metaAndAssetCtxs":
-            dex = body.get("dex")
-            if dex == "xyz":
-                raw_symbol = "xyz:COIN"
-            elif dex == "io":
-                raw_symbol = "io:OAI"
-            else:
-                raw_symbol = "BTC"
-            return [{"universe": [{"name": raw_symbol}]}, [{}]]
+        if body.get("type") == "allPerpMetas":
+            return [
+                {"universe": [{"name": "BTC"}]},
+                {"universe": [{"name": "xyz:COIN"}]},
+                {"universe": [{"name": "io:OAI"}]},
+            ]
         raise AssertionError(f"unexpected body: {body}")
 
     service._post_json = fake_post_json  # type: ignore[method-assign]

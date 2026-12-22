@@ -4,6 +4,7 @@ import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
+from time import monotonic
 from typing import Any
 
 import aiosqlite
@@ -23,6 +24,11 @@ logger = logging.getLogger(__name__)
 
 INFO_URL = "https://api.hyperliquid.xyz/info"
 AlertSender = Callable[[str], Awaitable[None]]
+HL_STATUS_META_CACHE_TTL_SECONDS = 25.0
+HL_STATUS_OI_CAP_CACHE_TTL_SECONDS = 60.0
+HL_STATUS_DISCOVERY_CACHE_TTL_SECONDS = 300.0
+HL_STATUS_CACHE_MAX_ENTRIES = 64
+HL_STATUS_RATE_LIMIT_BACKOFF_SECONDS = 20.0
 
 
 class HyperliquidTradeStatusError(RuntimeError):
@@ -171,12 +177,27 @@ class HyperliquidTradeStatusService:
             trust_env=True,
         )
         self._owns_client = client is None
+        self._cache: dict[tuple[str, str], tuple[float, Any]] = {}
+        self._pending: dict[tuple[str, str], asyncio.Task[Any]] = {}
+        self._rate_limited_until: float = 0.0
 
     async def aclose(self) -> None:
+        pending = list(self._pending.values())
+        self._pending.clear()
+        for task in pending:
+            if not task.done():
+                task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
         if self._owns_client and not self._client.is_closed:
             await self._client.aclose()
 
     async def _post(self, payload: dict[str, Any]) -> Any:
+        now = monotonic()
+        if now < self._rate_limited_until:
+            raise HyperliquidTradeStatusError(
+                f"Hyperliquid {payload.get('type', 'info')} 请求失败：429 限频退避期内跳过"
+            )
         last_error: Exception | None = None
         for attempt in range(3):
             try:
@@ -185,12 +206,56 @@ class HyperliquidTradeStatusService:
                 return response.json()
             except (httpx.HTTPError, ValueError) as exc:
                 last_error = exc
+                if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 429:
+                    # 429 限频下禁止短隔 3 连撞并设置短退避窗，避免串行监控循环连续撞墙
+                    self._rate_limited_until = max(
+                        self._rate_limited_until,
+                        monotonic() + HL_STATUS_RATE_LIMIT_BACKOFF_SECONDS,
+                    )
+                    break
                 if attempt < 2:
                     await asyncio.sleep(0.25 * (attempt + 1))
         detail = f"{last_error.__class__.__name__}: {last_error}" if last_error else "unknown error"
         raise HyperliquidTradeStatusError(
             f"Hyperliquid {payload.get('type', 'info')} 请求失败：{detail}"
         ) from last_error
+
+    async def _post_cached(
+        self,
+        cache_key: tuple[str, str],
+        ttl_seconds: float,
+        payload: dict[str, Any],
+    ) -> Any:
+        now = monotonic()
+        cached = self._cache.get(cache_key)
+        if cached is not None and cached[0] > now:
+            return cached[1]
+        task = self._pending.get(cache_key)
+        if task is None:
+            async def _run() -> Any:
+                value = await self._post(payload)
+                done_now = monotonic()
+                if len(self._cache) >= HL_STATUS_CACHE_MAX_ENTRIES:
+                    expired = [k for k, (exp, _) in self._cache.items() if exp <= done_now]
+                    for k in expired:
+                        self._cache.pop(k, None)
+                    if len(self._cache) >= HL_STATUS_CACHE_MAX_ENTRIES:
+                        oldest_key = min(self._cache, key=lambda k: self._cache[k][0])
+                        self._cache.pop(oldest_key, None)
+                self._cache[cache_key] = (done_now + ttl_seconds, value)
+                return value
+
+            task = asyncio.create_task(_run())
+            self._pending[cache_key] = task
+
+            def _cleanup(done: asyncio.Task[Any]) -> None:
+                if self._pending.get(cache_key) is done:
+                    self._pending.pop(cache_key, None)
+                if not done.cancelled():
+                    done.exception()
+
+            task.add_done_callback(_cleanup)
+        return await asyncio.shield(task)
 
     async def fetch_status(
         self,
@@ -234,8 +299,16 @@ class HyperliquidTradeStatusService:
             return [selected_dex]
 
         dex_payload, metas_payload = await asyncio.gather(
-            self._post({"type": "perpDexs"}),
-            self._post({"type": "allPerpMetas"}),
+            self._post_cached(
+                ("perpDexs", ""),
+                HL_STATUS_DISCOVERY_CACHE_TTL_SECONDS,
+                {"type": "perpDexs"},
+            ),
+            self._post_cached(
+                ("allPerpMetas", ""),
+                HL_STATUS_DISCOVERY_CACHE_TTL_SECONDS,
+                {"type": "allPerpMetas"},
+            ),
         )
         dex_names = ["main"]
         if isinstance(dex_payload, list):
@@ -280,8 +353,16 @@ class HyperliquidTradeStatusService:
             meta_body["dex"] = dex_arg
             cap_body["dex"] = dex_arg
         meta_payload, cap_payload = await asyncio.gather(
-            self._post(meta_body),
-            self._post(cap_body),
+            self._post_cached(
+                ("metaAndAssetCtxs", dex),
+                HL_STATUS_META_CACHE_TTL_SECONDS,
+                meta_body,
+            ),
+            self._post_cached(
+                ("perpsAtOpenInterestCap", dex),
+                HL_STATUS_OI_CAP_CACHE_TTL_SECONDS,
+                cap_body,
+            ),
         )
         if not isinstance(meta_payload, list) or len(meta_payload) < 2:
             return []

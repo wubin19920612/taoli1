@@ -286,6 +286,9 @@ SERVICE_PATHS = (
     "astro_card_live_bbo._invalid_targets",
     "astro_alert_service._pair_locks",
     "astro_client._pairs_cache",
+    "hyperliquid_trade_status_service._cache",
+    "pair_spread_shared_cache._metadata",
+    "pair_spread_shared_cache._klines",
 
 )
 
@@ -360,11 +363,15 @@ def build_census_targets(app_services: object) -> list[CensusTarget]:
         ("market_collector.adapters", ("_markets", "_cached", "_rtoken_spot_symbols",
                                        "market_errors", "_collateral_names", "_open_rules",
                                        "_premium_cache", "_index_price_by_inst",
-                                       "_last_known_funding_meta")),
+                                       "_last_known_funding_meta",
+                                       "_spot_cache", "_perp_dex_rows_by_dex",
+                                       "_perp_universe_flags_by_dex", "_oi_cap_by_dex")),
         ("trade_availability_service.adapters", ("_markets", "_cached", "_rtoken_spot_symbols",
                                                  "market_errors", "_collateral_names", "_open_rules",
                                                  "_premium_cache", "_index_price_by_inst",
-                                                 "_last_known_funding_meta")),
+                                                 "_last_known_funding_meta",
+                                                 "_spot_cache", "_perp_dex_rows_by_dex",
+                                                 "_perp_universe_flags_by_dex", "_oi_cap_by_dex")),
         ("announcement_provider.providers", ("_localization._cache", "_localization._missing_until",
                                               "last_source_errors", "last_source_articles")),
     )

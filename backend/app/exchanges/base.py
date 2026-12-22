@@ -28,6 +28,21 @@ class ExchangeRequestError(RuntimeError):
         super().__init__(f"{method} {url} failed: {_exception_message(exc)}")
 
 
+def is_rate_limit_error(exc: BaseException | None) -> bool:
+    """判断异常或其直接原因链是否为上游 HTTP 429 限频。"""
+    current: BaseException | None = exc
+    seen: set[int] = set()
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, httpx.HTTPStatusError) and current.response.status_code == 429:
+            return True
+        if isinstance(current, ExchangeRequestError):
+            current = current.original
+            continue
+        current = getattr(current, "__cause__", None)
+    return False
+
+
 def parse_float(value: Any) -> float | None:
     if value in (None, "", "--"):
         return None
@@ -175,6 +190,9 @@ class ExchangeAdapter(ABC):
                 return response.json()
             except (httpx.TimeoutException, httpx.TransportError, httpx.HTTPStatusError, ValueError) as exc:
                 last_error = exc
+                if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 429:
+                    # 429 限频窗口内短睡 0.2s 立即重试只会翻倍消耗配额，直接向上交由退避逻辑处理
+                    break
                 if attempt == 0:
                     await asyncio.sleep(0.2)
             finally:
