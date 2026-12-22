@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 import logging
 from math import isfinite
@@ -1825,7 +1825,7 @@ class ArbSentinelService:
                 if fetched_dw:
                     for ex, dv in fetched_dw.items():
                         st.latest_dw_venues[ex] = dv
-            view.dw_venues = dict(st.latest_dw_venues)
+            view = replace(view, dw_venues=dict(st.latest_dw_venues))
 
             awaiting_first_dw = bool(has_dw_service and not st.dw_polled_once)
             events, added_iso, removed_iso = self.evaluate_symbol(
