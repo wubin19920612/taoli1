@@ -1,7 +1,7 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PairMonitorPage } from "../../pages/PairMonitorPage";
-import { chartFixture } from "./chartTestUtils";
+import { chartFixture, premiumSideFixture } from "./chartTestUtils";
 import type { RangeBacktestRequest } from "../../api/rangeBacktest";
 import { rangeBacktestFixture } from "../../../tests/fixtures/rangeBacktest";
 
@@ -27,6 +27,15 @@ beforeEach(() => {
     if (url.pathname.endsWith("/pair-spread/range-backtest")) {
       const req = JSON.parse(String(init?.body)) as RangeBacktestRequest;
       backtests.push(req); return Response.json(rangeBacktestFixture(req.leg1, req.leg2, req));
+    }
+    if (url.pathname.endsWith("/premium-index/query")) {
+      const exchange = url.searchParams.get("exchange") ?? "binance";
+      const symbol = url.searchParams.get("symbol") ?? "BTCUSDT";
+      return Response.json(premiumSideFixture(exchange, symbol, [
+        { offsetSec: 0, premium_pct: exchange === "binance" ? 0.05 : 0.95, index_price: 100 },
+        { offsetSec: 300, premium_pct: exchange === "binance" ? 0.1 : 1.05, index_price: 101 },
+        { offsetSec: 600, premium_pct: exchange === "binance" ? 0.08 : 1.0, index_price: 102 }
+      ]));
     }
     return Response.json({});
   }));
@@ -110,5 +119,31 @@ describe("PairMonitorPage v2 integration", () => {
     expect(backtests[0]).toMatchObject({ direction: "long1_short2", start_at: "2026-11-03T00:01:40.000Z", end_at: "2026-11-03T00:06:40.000Z" });
     fireEvent.keyDown(window, { key: "Escape" });
     expect(screen.queryByRole("region", { name: "区间回测结果" })).toBeNull();
+  });
+
+  it("toggles synchronized 3-pane premium overlay in v2, persists preference, and suppresses duplicate legacy card in v2", async () => {
+    render(<PairMonitorPage />);
+    await waitFor(() => expect(screen.getByRole("button", { name: "再加载 1 天" }).hasAttribute("disabled")).toBe(false));
+    expect(screen.getByTestId("pair-chart-v2").getAttribute("data-pane-mode")).toBe("2pane");
+    expect(requests.filter((r) => r.pathname.endsWith("/premium-index/query"))).toHaveLength(0);
+
+    fireEvent.click(screen.getByRole("button", { name: "溢价指数" }));
+    await waitFor(() => expect(screen.getByTestId("pair-chart-v2").getAttribute("data-pane-mode")).toBe("3pane"));
+    expect(localStorage.getItem("pair-chart-premium-compare")).toBe("true");
+    expect(requests.filter((r) => r.pathname.endsWith("/premium-index/query"))).toHaveLength(2);
+    // In v2 non-ratio mode, legacy standalone PairPremiumCompareChart is suppressed
+    expect(document.querySelector(".pair-premium-card")).toBeNull();
+
+    // Switching to v1 restores the standalone PairPremiumCompareChart
+    fireEvent.click(screen.getByText("原版", { exact: true }));
+    await waitFor(() => expect(document.querySelector(".pair-premium-card")).toBeTruthy());
+  });
+
+  it("preserves persisted premium compare preference across remount with URL query params", async () => {
+    localStorage.setItem("pair-chart-premium-compare", "true");
+    render(<PairMonitorPage />);
+    await waitFor(() => expect(screen.getByTestId("pair-chart-v2").getAttribute("data-pane-mode")).toBe("3pane"));
+    expect(requests.filter((r) => r.pathname.endsWith("/premium-index/query"))).toHaveLength(2);
+    expect(localStorage.getItem("pair-chart-premium-compare")).toBe("true");
   });
 });

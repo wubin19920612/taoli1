@@ -1,8 +1,8 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { createChart, HistogramSeries, LineSeries } from "lightweight-charts";
+import { BaselineSeries, createChart, HistogramSeries, LineSeries } from "lightweight-charts";
 import { PairChartV2 } from "./PairChartV2";
-import { binanceBybitFixture, chartFixture, chartMocks } from "./chartTestUtils";
+import { binanceBybitFixture, chartFixture, chartMocks, premiumCompareFixture } from "./chartTestUtils";
 
 beforeEach(() => { localStorage.clear(); chartMocks.length = 0; vi.mocked(createChart).mockClear(); });
 const props = () => {
@@ -164,5 +164,80 @@ describe("PairChartV2", () => {
     const chartOptions = vi.mocked(createChart).mock.calls[0][1]!;
     const time = Date.parse("2026-11-02T16:00:00Z") / 1000;
     expect((chartOptions.localization!.timeFormatter as (time: number) => string)(time)).toBe(local("2026-11-02T16:00:00Z"));
+  });
+
+  it("defaults to green/red net funding BaselineSeries and toggles split leg rates with persistence", () => {
+    const p = props();
+    render(<PairChartV2 {...p} />);
+    const chart = chartMocks[0];
+    expect(chart.addSeries).toHaveBeenNthCalledWith(7, BaselineSeries, expect.objectContaining({
+      baseValue: { type: "price", price: 0 },
+      topLineColor: "#22c55e",
+      bottomLineColor: "#ef4444"
+    }), 1);
+    expect(chart.series[6].applyOptions).toHaveBeenLastCalledWith({ visible: true });
+    expect(chart.series[3].applyOptions).toHaveBeenLastCalledWith({ visible: false });
+    expect(chart.series[4].applyOptions).toHaveBeenLastCalledWith({ visible: false });
+    expect(chart.series[5].applyOptions).toHaveBeenLastCalledWith({ visible: false });
+
+    fireEvent.click(screen.getByRole("button", { name: "拆看两腿费率" }));
+    expect(localStorage.getItem("pair-chart-v2-split-rates")).toBe("true");
+    expect(chart.series[6].applyOptions).toHaveBeenLastCalledWith({ visible: false });
+    expect(chart.series[3].applyOptions).toHaveBeenLastCalledWith({ visible: true });
+    expect(chart.series[4].applyOptions).toHaveBeenLastCalledWith({ visible: true });
+    expect(chart.series[5].applyOptions).toHaveBeenLastCalledWith({ visible: true });
+  });
+
+  it("upgrades 2pane to 3pane with premium overlay, preserves visible time range, rebinds range selection, and renders unified tooltip", () => {
+    const p = props();
+    const onTogglePremium = vi.fn();
+    const { rerender } = render(
+      <PairChartV2 {...p} premiumEnabled={false} premiumSupported={true} onTogglePremium={onTogglePremium} />
+    );
+    const firstChart = chartMocks[0];
+    expect(screen.getByTestId("pair-chart-v2").getAttribute("data-pane-mode")).toBe("2pane");
+    const customRange = { from: Date.parse("2026-11-03T00:02:00Z") / 1000, to: Date.parse("2026-11-03T00:08:00Z") / 1000 };
+    firstChart.scale.getVisibleRange.mockReturnValue(customRange);
+
+    rerender(
+      <PairChartV2
+        {...p}
+        premiumEnabled={true}
+        premiumSupported={true}
+        premiumCompare={premiumCompareFixture()}
+        onTogglePremium={onTogglePremium}
+      />
+    );
+    expect(chartMocks).toHaveLength(2);
+    const secondChart = chartMocks[1];
+    expect(screen.getByTestId("pair-chart-v2").getAttribute("data-pane-mode")).toBe("3pane");
+    expect(secondChart.panes()[0].setStretchFactor).toHaveBeenCalledWith(0.42);
+    expect(secondChart.panes()[1].setStretchFactor).toHaveBeenCalledWith(0.28);
+    expect(secondChart.panes()[2].setStretchFactor).toHaveBeenCalledWith(0.30);
+    // Zoom restoration via UTC Time range without being wiped by fitContent
+    expect(secondChart.scale.setVisibleRange).toHaveBeenCalledWith(customRange);
+    expect(secondChart.scale.fitContent).not.toHaveBeenCalled();
+    // 0% spot reference line created on middle pane
+    expect(secondChart.series[8].createPriceLine).toHaveBeenCalledWith(expect.objectContaining({ price: 0, title: "0% 现货基准" }));
+    // Range selection must still work on the recreated 3-pane chart!
+    const host = screen.getByTestId("pair-chart-v2-canvas");
+    fireEvent.mouseDown(host, { button: 0, shiftKey: true, clientX: 180, clientY: 50 });
+    fireEvent.mouseMove(window, { clientX: 480, clientY: 50 });
+    fireEvent.mouseUp(window, { button: 0, clientX: 480, clientY: 50 });
+    expect(p.onRangeSelect).toHaveBeenCalledTimes(1);
+
+    // Unified tooltip displays spread, leg premiums, premium diff, exact index diff & net funding
+    const hover = secondChart.subscribeCrosshairMove.mock.calls[0][0];
+    act(() => hover({ time: Date.parse("2026-11-03T00:05:00Z") / 1000, point: { x: 300, y: 30 } }));
+    const tooltip = screen.getByRole("status").textContent;
+    expect(tooltip).toContain("买腿(左)溢价：+0.1000% (溢价)");
+    expect(tooltip).toContain("卖腿(右)溢价：+1.0500% (溢价)");
+    expect(tooltip).toContain("溢价差（右−左）：+0.9500%");
+    expect(tooltip).toContain("参考指数差：");
+    expect(tooltip).toContain("实时净费率：+0.0200%（收息）");
+
+    // Toggling 溢价差虚线 hides series[7]
+    fireEvent.click(screen.getByRole("button", { name: "溢价差虚线" }));
+    expect(secondChart.series[7].applyOptions).toHaveBeenLastCalledWith({ visible: false });
   });
 });

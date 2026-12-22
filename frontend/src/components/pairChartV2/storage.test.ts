@@ -1,5 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { readThresholds, readVersion, writeThresholds, writeVersion } from "./storage";
+import {
+  readPremiumCompareEnabled, readShowPremiumDiff, readSplitFundingRates, readThresholds, readVersion,
+  writePremiumCompareEnabled, writeShowPremiumDiff, writeSplitFundingRates, writeThresholds, writeVersion
+} from "./storage";
 
 beforeEach(() => localStorage.clear());
 afterEach(() => { localStorage.clear(); });
@@ -27,6 +30,31 @@ describe("v2 chart preferences", () => {
     expect(readVersion()).toBe("v2"); expect(readThresholds()).toEqual({ open: null, close: null });
     expect(() => writeVersion("v1")).not.toThrow();
     expect(() => writeThresholds({ open: 1, close: null })).not.toThrow();
+    expect(readPremiumCompareEnabled()).toBe(false);
+    expect(readSplitFundingRates()).toBe(false);
+    expect(readShowPremiumDiff()).toBe(true);
+    expect(() => writePremiumCompareEnabled(true)).not.toThrow();
+    expect(() => writeSplitFundingRates(true)).not.toThrow();
+    expect(() => writeShowPremiumDiff(false)).not.toThrow();
     read.mockRestore(); write.mockRestore();
+  });
+
+  it("persists premium compare, split funding rates, and premium diff overlay preferences", () => {
+    expect(readPremiumCompareEnabled()).toBe(false);
+    writePremiumCompareEnabled(true);
+    expect(localStorage.getItem("pair-chart-premium-compare")).toBe("true");
+    expect(readPremiumCompareEnabled()).toBe(true);
+    writePremiumCompareEnabled(false);
+    expect(readPremiumCompareEnabled()).toBe(false);
+
+    expect(readSplitFundingRates()).toBe(false);
+    writeSplitFundingRates(true);
+    expect(readSplitFundingRates()).toBe(true);
+
+    expect(readShowPremiumDiff()).toBe(true);
+    writeShowPremiumDiff(false);
+    expect(readShowPremiumDiff()).toBe(false);
+    writeShowPremiumDiff(true);
+    expect(readShowPremiumDiff()).toBe(true);
   });
 });

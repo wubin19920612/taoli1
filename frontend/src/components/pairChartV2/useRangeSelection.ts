@@ -4,8 +4,14 @@ import type { IChartApi, UTCTimestamp } from "lightweight-charts";
 type Range = { start: UTCTimestamp; end: UTCTimestamp };
 type Box = { left: number; width: number; height: number };
 
-export function useRangeSelection(host: RefObject<HTMLDivElement>, chartRef: RefObject<IChartApi | null>,
-  enabled: boolean, onSelect: (start: number, end: number) => void, onClear: () => void) {
+export function useRangeSelection(
+  host: RefObject<HTMLDivElement>,
+  chartRef: RefObject<IChartApi | null>,
+  enabled: boolean,
+  onSelect: (start: number, end: number) => void,
+  onClear: () => void,
+  chartEpoch = 0
+) {
   const callbacks = useRef({ enabled, onSelect, onClear });
   callbacks.current = { enabled, onSelect, onClear };
   const selected = useRef<Range | null>(null);
@@ -23,6 +29,7 @@ export function useRangeSelection(host: RefObject<HTMLDivElement>, chartRef: Ref
     if (!chart || !element) return;
     const scale = chart.timeScale();
     let startX = 0;
+    const topPaneHeight = () => chart.panes()[0]?.getHeight() ?? 0;
     const draw = () => {
       const range = dragging.current ?? selected.current;
       if (!range) { setBox(null); return; }
@@ -30,7 +37,7 @@ export function useRangeSelection(host: RefObject<HTMLDivElement>, chartRef: Ref
       if (a === null || b === null) { setBox(null); return; }
       const left = Math.max(0, Math.min(scale.width(), Math.min(a, b)));
       const right = Math.max(0, Math.min(scale.width(), Math.max(a, b)));
-      setBox({ left: chart.priceScale("left").width() + left, width: right - left, height: chart.panes()[0].getHeight() });
+      setBox({ left: chart.priceScale("left").width() + left, width: right - left, height: topPaneHeight() });
     };
     const xOf = (event: MouseEvent) => event.clientX - element.getBoundingClientRect().left - chart.priceScale("left").width();
     const timeOf = (x: number) => {
@@ -41,7 +48,7 @@ export function useRangeSelection(host: RefObject<HTMLDivElement>, chartRef: Ref
     const down = (event: MouseEvent) => {
       if (event.button !== 0 || (!event.shiftKey && !callbacks.current.enabled)) return;
       const x = xOf(event), y = event.clientY - element.getBoundingClientRect().top;
-      if (x < 0 || x > scale.width() || y < 0 || y > chart.panes()[0].getHeight()) return;
+      if (x < 0 || x > scale.width() || y < 0 || y > topPaneHeight()) return;
       const time = timeOf(x);
       if (time === null) return;
       stop(event);
@@ -76,15 +83,21 @@ export function useRangeSelection(host: RefObject<HTMLDivElement>, chartRef: Ref
     window.addEventListener("blur", cancel);
     scale.subscribeVisibleLogicalRangeChange(draw);
     scale.subscribeSizeChange(draw);
+    // 2 Pane ↔ 3 Pane 重建 chart 实例后，立即按新 scale 重绘既有选区框
+    if (selected.current) draw();
     return () => {
       element.removeEventListener("mousedown", down, true);
       window.removeEventListener("mousemove", move, true);
       window.removeEventListener("mouseup", up, true);
       window.removeEventListener("keydown", key);
       window.removeEventListener("blur", cancel);
-      scale.unsubscribeVisibleLogicalRangeChange(draw);
-      scale.unsubscribeSizeChange(draw);
+      try {
+        scale.unsubscribeVisibleLogicalRangeChange(draw);
+        scale.unsubscribeSizeChange(draw);
+      } catch {
+        // 2 Pane ↔ 3 Pane 重建时旧 chart 实例可能已先被销毁
+      }
     };
-  }, [host, chartRef, clear]);
+  }, [host, chartRef, clear, chartEpoch]);
   return { box, clear };
 }

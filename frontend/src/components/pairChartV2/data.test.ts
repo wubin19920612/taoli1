@@ -1,7 +1,10 @@
 import { describe, expect, it } from "vitest";
 import type { UTCTimestamp } from "lightweight-charts";
-import { chartData, historyRates, indexPrices, latestAt, netSettlements, priceFormatFor, sortedTimed, thresholdMetric, utcSeconds } from "./data";
-import { binanceBybitFixture, chartFixture } from "./chartTestUtils";
+import {
+  chartData, historyRates, indexPrices, inferFundingIntervalHours, latestAt, netSettlements,
+  priceFormatFor, sameUnderlyingSymbol, sortedTimed, thresholdMetric, utcSeconds
+} from "./data";
+import { binanceBybitFixture, chartFixture, premiumCompareFixture, premiumSideFixture } from "./chartTestUtils";
 
 describe("v2 chart data", () => {
   it("converts UTC including naive dates, rejects invalid dates, sorts and deduplicates seconds", () => {
@@ -119,5 +122,109 @@ describe("v2 chart data", () => {
     expect(latestAt(rows, 9)).toBeUndefined();
     expect(latestAt(rows, 19)?.value).toBe(1);
     expect(latestAt(rows, 20)?.value).toBe(2);
+  });
+
+  it("normalizes mixed funding intervals to %/h even when current is null and never reuses raw net_rate_pct", () => {
+    const r = chartFixture();
+    r.current = null;
+    r.funding_history = [
+      { exchange: "binance", symbol: "BTCUSDT", funding_time: "2026-11-02T00:00:00Z", funding_rate_pct: 0.2 },
+      { exchange: "binance", symbol: "BTCUSDT", funding_time: "2026-11-02T08:00:00Z", funding_rate_pct: 0.2 },
+      { exchange: "bitget", symbol: "BTCUSDT", funding_time: "2026-11-02T07:00:00Z", funding_rate_pct: 0.1 },
+      { exchange: "bitget", symbol: "BTCUSDT", funding_time: "2026-11-02T08:00:00Z", funding_rate_pct: 0.1 }
+    ];
+    // Raw net_rate_pct = 0.1 - 0.2 = -0.1 (wrong red!), hourly = 0.1/1 - 0.2/8 = +0.075%/h (green!)
+    r.realtime_funding = [
+      { bucket_at: "2026-11-02T08:05:00Z", left_rate_pct: 0.2, right_rate_pct: 0.1, net_rate_pct: -0.1 }
+    ];
+    expect(inferFundingIntervalHours(r.leg1, null, r.funding_history)).toBe(8);
+    expect(inferFundingIntervalHours(r.leg2, null, r.funding_history)).toBe(1);
+    const data = chartData(r, r.points);
+    expect(data.mixedFundingIntervals).toBe(true);
+    expect(data.netFundingUnit).toBe("%/h");
+    const last = data.netFunding[data.netFunding.length - 1];
+    expect(last.value).toBeCloseTo(0.075, 6);
+    expect(last.source).toBe("realtime");
+  });
+
+  it("treats spot leg funding and premium as 0% and prioritizes minute-record samples over volatile cache", () => {
+    const r = chartFixture();
+    r.leg1.market_type = "spot";
+    r.funding_history = [
+      { exchange: "bitget", symbol: "BTCUSDT", funding_time: "2026-11-03T00:00:00Z", funding_rate_pct: 0.06 }
+    ];
+    r.realtime_funding = [
+      { bucket_at: "2026-11-03T00:05:00Z", left_rate_pct: null, right_rate_pct: 0.08, net_rate_pct: 0.08 }
+    ];
+    const recordSamples = [
+      { bucket_at: "2026-11-03T00:05:00Z", left_rate_pct: null, right_rate_pct: 0.09, net_rate_pct: 0.09 }
+    ];
+    const prem = { left: null, right: premiumCompareFixture().right };
+    const data = chartData(r, r.points, { premiumCompare: prem, fundingRecordSamples: recordSamples });
+    expect(data.leftIsSpot).toBe(true);
+    expect(data.mixedFundingIntervals).toBe(false);
+    expect(data.netFundingUnit).toBe("%");
+    expect(data.netFunding[data.netFunding.length - 1]).toMatchObject({
+      value: 0.09,
+      leftRate: 0,
+      rightRate: 0.09,
+      source: "minute_record"
+    });
+    expect(data.leftPremium).toEqual([]);
+    expect(data.rightPremium).toHaveLength(3);
+    expect(data.premiumDiff.map((p) => p.value)).toEqual([0.95, 1.05, 1.0]);
+  });
+
+  it("bucket-aligns premiumDiff strictly, computes exact index diff, guards malformed responses and blocks cross-asset overlay", () => {
+    const r = chartFixture();
+    const prem = {
+      left: premiumSideFixture("binance", "BTCUSDT", [
+        { offsetSec: 12, premium_pct: 0.1, index_price: 100 },
+        { offsetSec: 300, premium_pct: 0.2, index_price: 100 }
+      ]),
+      right: premiumSideFixture("bitget", "BTCUSDT", [
+        { offsetSec: 45, premium_pct: 1.1, index_price: 102 },
+        // Missing 300s bucket -> must NOT loosely pair with 600s!
+        { offsetSec: 600, premium_pct: 1.3, index_price: 102 }
+      ])
+    };
+    const data = chartData(r, r.points, { premiumCompare: prem });
+    expect(data.canOverlayPremiumDiff).toBe(true);
+    expect(data.premiumDiff).toHaveLength(1);
+    expect(data.premiumDiff[0].value).toBeCloseTo(1.0, 6);
+    expect(data.premiumDiff[0].exactIndexDiffPct).toBeCloseTo(200 * 2 / 202, 6);
+
+    // Malformed `{}` mock response should not throw
+    const emptyData = chartData(r, r.points, {
+      premiumCompare: { left: {} as never, right: {} as never }
+    });
+    expect(emptyData.leftPremium).toEqual([]);
+    expect(emptyData.premiumDiff).toEqual([]);
+
+    // Non-matching underlying or leg2_multiplier !== 1 blocks premiumDiff overlay
+    expect(sameUnderlyingSymbol(r.leg1, { ...r.leg2, symbol: "BTCUSDC" })).toBe(true);
+    expect(sameUnderlyingSymbol(r.leg1, { ...r.leg2, symbol: "STETHUSDT" })).toBe(false);
+    const diffUnderlying = chartData({ ...r, leg2: { ...r.leg2, symbol: "ETHUSDT" } }, r.points, { premiumCompare: prem });
+    expect(diffUnderlying.canOverlayPremiumDiff).toBe(false);
+    expect(diffUnderlying.premiumDiff).toEqual([]);
+    const scaled = chartData({ ...r, leg2_multiplier: 10 }, r.points, { premiumCompare: prem });
+    expect(scaled.canOverlayPremiumDiff).toBe(false);
+    expect(scaled.premiumDiff).toEqual([]);
+
+    // Non-60s-multiple custom interval (e.g. 90s) uses 60s premium bucket matching intervalMinutesParam
+    const prem90 = {
+      left: premiumSideFixture("binance", "BTCUSDT", [
+        { offsetSec: 60, premium_pct: 0.1, index_price: 100 },
+        { offsetSec: 120, premium_pct: 0.2, index_price: 100 }
+      ]),
+      right: premiumSideFixture("bitget", "BTCUSDT", [
+        { offsetSec: 60, premium_pct: 0.6, index_price: 100 },
+        { offsetSec: 120, premium_pct: 0.8, index_price: 100 }
+      ])
+    };
+    const data90 = chartData({ ...r, interval_seconds: 90, interval_minutes: 1 }, r.points, { premiumCompare: prem90 });
+    expect(data90.premiumBucketSec).toBe(60);
+    expect(data90.leftPremium).toHaveLength(2);
+    expect(data90.premiumDiff.map((p) => Number(p.value.toFixed(2)))).toEqual([0.5, 0.6]);
   });
 });
