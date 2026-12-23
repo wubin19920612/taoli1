@@ -85,6 +85,7 @@ OP_RETENTION_DAYS = 90
 OP_MAX_ROWS = 10_000
 MAX_RATE_SESSIONS = 128
 RECHECK_TIMEOUT_SECONDS = 2.0
+READ_CACHE_TTL_SECONDS = 5.0
 
 
 class WebAstroConflictError(Exception):
@@ -197,6 +198,26 @@ class WebAstroCardService:
         # 供 cache_census.py 显式路径 `web_astro_card_service._rate_windows` 盘点
         self._rate_windows = self._rate_limiter._windows
         self._ops_written_since_prune = 0
+        # 仅限只读列表热路径 list_cards() 使用的 5s 短缓存（写路径/预览/门禁严禁读缓存）；
+        # 配单调代次计数器防慢读覆盖急停写入的 Check-Then-Set 竞态。
+        self._switch_cache_seq: int = 0
+        self._switch_pref_cache: tuple[float, tuple[bool, float | None, str, bool, bool]] | None = None
+        self._ops_cache_seq: int = 0
+        self._unresolved_ops_cache: tuple[float, dict[str, str]] | None = None
+        self._risk_cache_seq: int = 0
+        self._risk_settings_cache: tuple[float, Any] | None = None
+
+    def _invalidate_switch_pref_cache(self) -> None:
+        self._switch_cache_seq += 1
+        self._switch_pref_cache = None
+
+    def _invalidate_unresolved_ops_cache(self) -> None:
+        self._ops_cache_seq += 1
+        self._unresolved_ops_cache = None
+
+    def invalidate_risk_settings_cache(self) -> None:
+        self._risk_cache_seq += 1
+        self._risk_settings_cache = None
 
     async def initialize(self) -> int:
         """启动恢复（Fail-Closed）：将遗留 submitting 标记为 unknown。"""
@@ -235,6 +256,8 @@ class WebAstroCardService:
             )
             recovered = int(cursor.rowcount or 0)
             await self.db.commit()
+            self._invalidate_switch_pref_cache()
+            self._invalidate_unresolved_ops_cache()
         if not check_single_worker_env():
             logger.warning("WEB_CONCURRENCY / UVICORN_WORKERS 非单 worker，Web Astro 写控制已强制锁定只读")
         if recovered:
@@ -277,7 +300,14 @@ class WebAstroCardService:
             return True, True
         return bool(row["confirm_delete"]), bool(row["confirm_toggle"])
 
-    async def _read_switch_and_preferences(self) -> tuple[bool, float | None, str, bool, bool]:
+    async def _read_switch_and_preferences(
+        self, *, use_cache: bool = False
+    ) -> tuple[bool, float | None, str, bool, bool]:
+        if use_cache:
+            cached = self._switch_pref_cache
+            if cached is not None and (time.monotonic() - cached[0]) < READ_CACHE_TTL_SECONDS:
+                return cached[1]
+        seq_before = self._switch_cache_seq
         async with self._db_lock:
             async with self.db.execute(
                 "SELECT enabled, changed_at, changed_by FROM web_astro_control_switch WHERE singleton=1"
@@ -287,18 +317,21 @@ class WebAstroCardService:
                 "SELECT confirm_delete, confirm_toggle FROM web_astro_control_preferences WHERE singleton=1"
             ) as cursor:
                 pref_row = await cursor.fetchone()
-        if sw_row is None:
-            runtime_enabled, changed_at, changed_by = False, None, ""
-        else:
-            changed_at = float(sw_row["changed_at"]) if sw_row["changed_at"] else None
-            runtime_enabled, changed_by = bool(sw_row["enabled"]), str(sw_row["changed_by"] or "")
-        if pref_row is None:
-            confirm_delete, confirm_toggle = True, True
-        else:
-            confirm_delete, confirm_toggle = bool(pref_row["confirm_delete"]), bool(pref_row["confirm_toggle"])
-        return runtime_enabled, changed_at, changed_by, confirm_delete, confirm_toggle
+            if sw_row is None:
+                runtime_enabled, changed_at, changed_by = False, None, ""
+            else:
+                changed_at = float(sw_row["changed_at"]) if sw_row["changed_at"] else None
+                runtime_enabled, changed_by = bool(sw_row["enabled"]), str(sw_row["changed_by"] or "")
+            if pref_row is None:
+                confirm_delete, confirm_toggle = True, True
+            else:
+                confirm_delete, confirm_toggle = bool(pref_row["confirm_delete"]), bool(pref_row["confirm_toggle"])
+            result = (runtime_enabled, changed_at, changed_by, confirm_delete, confirm_toggle)
+            if self._switch_cache_seq == seq_before:
+                self._switch_pref_cache = (time.monotonic(), result)
+        return result
 
-    async def switch_status(self) -> WebAstroSwitchStatus:
+    async def switch_status(self, *, use_cache: bool = False) -> WebAstroSwitchStatus:
         settings = self._settings()
         env_enabled = bool(getattr(settings, "web_astro_card_control_enabled", False))
         dry_run = bool(getattr(settings, "astro_dry_run_only", True))
@@ -306,7 +339,7 @@ class WebAstroCardService:
         allow_delete = bool(getattr(settings, "web_astro_allow_delete_card", False))
         single_worker = check_single_worker_env()
         runtime_enabled, changed_at, changed_by, confirm_delete, confirm_toggle = (
-            await self._read_switch_and_preferences()
+            await self._read_switch_and_preferences(use_cache=use_cache)
         )
         effective = env_enabled and (not dry_run) and runtime_enabled and single_worker
         delete_effective = effective and allow_delete
@@ -373,6 +406,7 @@ class WebAstroCardService:
                     (1 if next_del else 0, 1 if next_tog else 0, now_s, actor),
                 )
                 await self.db.commit()
+                self._invalidate_switch_pref_cache()
             status = await self.switch_status()
         audit_logger.info(
             "web_astro_preferences_updated session=%s ip=%s actor=%s confirm_delete=%s->%s confirm_toggle=%s->%s",
@@ -445,6 +479,7 @@ class WebAstroCardService:
                         ),
                     )
                 await self.db.commit()
+                self._invalidate_switch_pref_cache()
             if not enabled:
                 self._write_generation += 1
             status = await self.switch_status()
@@ -477,7 +512,12 @@ class WebAstroCardService:
         except Exception:
             logger.warning("手机紧急停用联动关闭 Web 改卡开关失败", exc_info=False)
 
-    async def _unresolved_ops_by_card(self) -> dict[str, str]:
+    async def _unresolved_ops_by_card(self, *, use_cache: bool = False) -> dict[str, str]:
+        if use_cache:
+            cached = self._unresolved_ops_cache
+            if cached is not None and (time.monotonic() - cached[0]) < READ_CACHE_TTL_SECONDS:
+                return dict(cached[1])
+        seq_before = self._ops_cache_seq
         async with self._db_lock:
             async with self.db.execute(
                 """
@@ -488,12 +528,25 @@ class WebAstroCardService:
                 """
             ) as cursor:
                 rows = await cursor.fetchall()
-        mapping: dict[str, str] = {}
-        for row in rows:
-            cid = str(row["card_id"])
-            if cid and cid not in mapping:
-                mapping[cid] = str(row["id"])
+            mapping: dict[str, str] = {}
+            for row in rows:
+                cid = str(row["card_id"])
+                if cid and cid not in mapping:
+                    mapping[cid] = str(row["id"])
+            if self._ops_cache_seq == seq_before:
+                self._unresolved_ops_cache = (time.monotonic(), dict(mapping))
         return mapping
+
+    async def _load_risk_settings_for_list(self) -> Any:
+        """只读列表热路径 5s 短缓存，规避每 1-2s 查 SQLite + model_copy(deep=True)。"""
+        cached = self._risk_settings_cache
+        if cached is not None and (time.monotonic() - cached[0]) < READ_CACHE_TTL_SECONDS:
+            return cached[1]
+        seq_before = self._risk_cache_seq
+        risk_settings = await load_risk_settings_from_state(self.state)
+        if self._risk_cache_seq == seq_before:
+            self._risk_settings_cache = (time.monotonic(), risk_settings)
+        return risk_settings
 
     async def _unresolved_op_for_card(self, card_id: str) -> str | None:
         async with self._db_lock:
@@ -637,12 +690,13 @@ class WebAstroCardService:
     ) -> WebAstroCardsListResponse:
         client = self._astro_client()
         try:
-            pairs = await client.list_pairs_cached()
+            readonly_fn = getattr(client, "list_pairs_cached_readonly", None)
+            pairs = await (readonly_fn() if callable(readonly_fn) else client.list_pairs_cached())
         except AstroClientError:
             raise HTTPException(502, "获取 Astro 卡片列表失败（上游不可用或超时）") from None
         cache_age_ms = compute_pairs_cache_age_ms(client)
         now = datetime.now(UTC)
-        risk_settings = await load_risk_settings_from_state(self.state)
+        risk_settings = await self._load_risk_settings_for_list()
         stale_after = float(getattr(risk_settings, "stale_after_seconds", 120.0) or 120.0)
         lookup = build_market_lookup_from_state(
             self.state,
@@ -651,7 +705,7 @@ class WebAstroCardService:
             stale_after=stale_after,
         )
         est_mmr = float(self._settings().web_astro_est_mmr_pct)
-        unresolved = await self._unresolved_ops_by_card()
+        unresolved = await self._unresolved_ops_by_card(use_cache=True)
         pf_mem, trading_schedule, fee_settings, liq_risk_monitor, iv_tracker, symbol_index = self._projection_deps()
 
         cards = [
@@ -744,7 +798,7 @@ class WebAstroCardService:
             filtered_count=len(filtered),
             fetched_at_ms=int(now.timestamp() * 1000),
             cache_age_ms=cache_age_ms,
-            switch=await self.switch_status(),
+            switch=await self.switch_status(use_cache=True),
             unknown_card_ids=sorted(unresolved.keys()),
         )
 
@@ -1368,6 +1422,8 @@ class WebAstroCardService:
             )
             inserted = int(cursor.rowcount or 0)
             await self.db.commit()
+            if inserted > 0:
+                self._invalidate_unresolved_ops_cache()
         if inserted == 0:
             raise WebAstroConflictError(
                 409,
@@ -1407,6 +1463,8 @@ class WebAstroCardService:
                 )
             updated = int(cursor.rowcount or 0)
             await self.db.commit()
+            if updated > 0:
+                self._invalidate_unresolved_ops_cache()
         if updated > 0:
             self._ops_written_since_prune += 1
             if self._ops_written_since_prune >= 50:

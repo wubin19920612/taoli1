@@ -2,6 +2,7 @@
 
 .astro-cards-grid {
   --ac-min-card-w: 265px;
+  --ac-intrinsic-h: 410px;
   --ac-grid-gap: 12px;
   --ac-card-pad: 11px 12px 9px;
   --ac-font-base: 12.5px;
@@ -59,6 +60,7 @@
 /* 三档纯 CSS 变量紧凑缩放（仅作用于网格子树，侧边栏/顶栏/弹窗零变化，浮层锚点零偏移） */
 .astro-cards-grid[data-density="compact"] {
   --ac-min-card-w: 232px;
+  --ac-intrinsic-h: 355px;
   --ac-grid-gap: 10px;
   --ac-card-pad: 9px 10px 8px;
   --ac-font-base: 11.5px;
@@ -74,6 +76,7 @@
 
 .astro-cards-grid[data-density="dense"] {
   --ac-min-card-w: 200px;
+  --ac-intrinsic-h: 310px;
   --ac-grid-gap: 8px;
   --ac-card-pad: 7px 8px 6px;
   --ac-font-base: 11px;
@@ -161,6 +164,13 @@
   line-height: 1.45;
   min-width: 0;
   overflow: hidden;
+  content-visibility: auto;
+  contain-intrinsic-size: auto var(--ac-intrinsic-h, 410px);
+}
+
+/* 浮层（Popconfirm / Dropdown）展开期间保持可见布局，防止滚出视口时锚点跳左上角 */
+.astro-native-card[data-popup-open="true"] {
+  content-visibility: visible;
 }
 
 .astro-native-card:hover {

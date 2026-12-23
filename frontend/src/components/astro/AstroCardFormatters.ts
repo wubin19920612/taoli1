@@ -230,6 +230,29 @@ export function remainingSecondsFromIso(
   return null;
 }
 
+const LOCAL_TIME_FORMATTER = new Intl.DateTimeFormat(undefined, {
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+});
+const LOCAL_TIME_CACHE = new Map<string, string>();
+const LOCAL_TIME_CACHE_MAX = 256;
+
+/** 单例 Intl.DateTimeFormat + 有界缓存，避免 65 卡每次 render 重复 new Date().toLocaleTimeString() */
+export function formatLocalTimeCached(iso: string | null | undefined): string {
+  if (!iso) return "—";
+  const cached = LOCAL_TIME_CACHE.get(iso);
+  if (cached !== undefined) return cached;
+  const parsedMs = Date.parse(iso);
+  if (!Number.isFinite(parsedMs)) return "—";
+  const formatted = LOCAL_TIME_FORMATTER.format(parsedMs);
+  if (LOCAL_TIME_CACHE.size >= LOCAL_TIME_CACHE_MAX) {
+    LOCAL_TIME_CACHE.clear();
+  }
+  LOCAL_TIME_CACHE.set(iso, formatted);
+  return formatted;
+}
+
 /** 价格自适应精度（空值/0 按 Astro 显示 0.0000，微小币种保留 5~6 位防截断） */
 export function formatAstroPrice(val: number | null | undefined): string {
   if (val === null || val === undefined || !Number.isFinite(val) || val === 0) return "0.0000";

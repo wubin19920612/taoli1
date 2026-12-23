@@ -19,7 +19,6 @@ import {
   formatAstroFundingCap,
   formatCardDisplayTitle,
   formatCompactNum,
-  formatCountdown,
   formatPct,
   formatUsdt,
   isNearFundingCap,
@@ -31,10 +30,12 @@ import {
   resolveDeleteActionState,
   stateTagMeta,
 } from "./AstroCardFormatters";
+import { SettlementCountdownSingle } from "./settlementClock";
 
 interface AstroCardDetailDrawerProps {
   open: boolean;
   card: WebAstroCard | null;
+  fallbackTargetMs?: number | null;
   switchStatus: WebAstroSwitchStatus | null;
   writeDisabledReason?: string | null;
   deleteBusy?: boolean;
@@ -49,6 +50,7 @@ interface AstroCardDetailDrawerProps {
 export function AstroCardDetailDrawer({
   open,
   card,
+  fallbackTargetMs = null,
   switchStatus,
   writeDisabledReason,
   deleteBusy = false,
@@ -329,7 +331,12 @@ export function AstroCardDetailDrawer({
           </Descriptions.Item>
           <Descriptions.Item label="费率差 / 最近结算">
             {formatPct(card.funding_diff_pct, 4, true)}（净时 {formatPct(card.net_funding_hourly_pct, 4, true)}）· 倒计时{" "}
-            {formatCountdown(card.next_settlement_in_s)}
+            <SettlementCountdownSingle
+              nextFundingAtA={card.next_funding_at_a}
+              nextFundingAtB={card.next_funding_at_b}
+              fallbackTargetMs={fallbackTargetMs}
+              fallbackSeconds={card.next_settlement_in_s}
+            />
           </Descriptions.Item>
           {activeTrA || activeTrB ? (
             <Descriptions.Item label="周期切换进度 (A / B)" span={2}>

@@ -287,6 +287,7 @@ SERVICE_PATHS = (
     "astro_card_live_bbo._invalid_targets",
     "astro_alert_service._pair_locks",
     "astro_client._pairs_cache",
+    "astro_client._pairs_readonly_cache",
     "hyperliquid_trade_status_service._cache",
     "pair_spread_shared_cache._metadata",
     "pair_spread_shared_cache._klines",
@@ -366,7 +367,7 @@ def _task_local(state: object, task_name: str, function: str, variable: str) -> 
 
 def build_census_targets(app_services: object) -> list[CensusTarget]:
     from app.core import config
-    from app.services import market_sessions, pair_spread_query
+    from app.services import astro_card_projection, market_sessions, pair_spread_query
 
     targets = [CensusTarget(path, lambda path=path: _path(app_services, path))
                for path in SERVICE_PATHS]
@@ -434,6 +435,10 @@ def build_census_targets(app_services: object) -> list[CensusTarget]:
     targets.extend((
         CensusTarget("config.get_settings", lambda: config.get_settings),
         CensusTarget("market_sessions.us_stock_session_close", lambda: market_sessions.us_stock_session_close),
+        CensusTarget(
+            "astro_card_projection._funding_arb_settings_for_leverage",
+            lambda: astro_card_projection._funding_arb_settings_for_leverage,
+        ),
     ))
     # Shared snapshots belong to their primary stores/collector, including
     # adapter caches, before secondary services or snapshot consumers see them.

@@ -45,6 +45,7 @@ import {
   isSpotSellLeg,
   resolveDeleteActionState,
 } from "../components/astro/AstroCardFormatters";
+import { resetSettlementClockForTest } from "../components/astro/settlementClock";
 import {
   ASTRO_CARDS_POLL_STORAGE_KEY,
   astroCardsStore,
@@ -277,6 +278,7 @@ describe("AstroCardsStore & AstroCardsPage", () => {
 
   afterEach(() => {
     astroCardsStore.resetForTest();
+    resetSettlementClockForTest();
     vi.useRealTimers();
   });
 

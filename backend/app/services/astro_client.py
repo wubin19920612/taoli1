@@ -1,12 +1,27 @@
 import asyncio
+from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass
 import json
 import ssl
 from time import monotonic
+from types import MappingProxyType
 from typing import Any
 
 import httpx
+
+
+def _freeze_pair_value(value: Any) -> Any:
+    """递归将 JSON 容器冻结为不可变只读视图（dict→MappingProxyType, list→tuple）。"""
+    if isinstance(value, dict):
+        return MappingProxyType({k: _freeze_pair_value(v) for k, v in value.items()})
+    if isinstance(value, list):
+        return tuple(_freeze_pair_value(item) for item in value)
+    if isinstance(value, tuple):
+        return tuple(_freeze_pair_value(item) for item in value)
+    if isinstance(value, set):
+        return frozenset(_freeze_pair_value(item) for item in value)
+    return value
 
 
 class AstroClientError(RuntimeError):
@@ -76,9 +91,12 @@ class AstroSdkClient:
         self._client = client
         self._owns_client = client is None
         self._pairs_cache: list[dict[str, Any]] | None = None
+        self._pairs_readonly_cache: tuple[Mapping[str, Any], ...] | None = None
         self._pairs_cached_at = 0.0
         self._pairs_lock = asyncio.Lock()
-        self._pairs_inflight: asyncio.Task[list[dict[str, Any]]] | None = None
+        self._pairs_inflight: asyncio.Task[
+            tuple[list[dict[str, Any]], tuple[Mapping[str, Any], ...]]
+        ] | None = None
 
     @property
     def client(self) -> httpx.AsyncClient:
@@ -141,12 +159,13 @@ class AstroSdkClient:
             return response
         finally:
             self._pairs_cache = None
+            self._pairs_readonly_cache = None
             # A read started before this write must not refill the cache or be
             # joined by subsequent readers, even if the write timed out.
             self._pairs_inflight = None
 
     async def list_pairs_cached(self, max_age_seconds: float = 10.0) -> list[dict[str, Any]]:
-        """仅用于展示，建卡/对账前必须用 list_pairs()。"""
+        """仅用于展示，建卡/对账前必须用 list_pairs()。返回深拷贝防调用方污染缓存。"""
         async with self._pairs_lock:
             if (
                 self._pairs_cache is not None
@@ -161,15 +180,40 @@ class AstroSdkClient:
                 )
             inflight = self._pairs_inflight
         # One route timing out must not cancel the shared upstream read.
-        return deepcopy(await asyncio.shield(inflight))
+        pairs, _ = await asyncio.shield(inflight)
+        return deepcopy(pairs)
 
-    async def _refresh_pairs_cache(self) -> list[dict[str, Any]]:
+    async def list_pairs_cached_readonly(
+        self, max_age_seconds: float = 10.0
+    ) -> tuple[Mapping[str, Any], ...]:
+        """高频只读热路径专用：返回深度不可变快照视图，缓存命中 O(1) 零 deepcopy。"""
+        async with self._pairs_lock:
+            if (
+                self._pairs_readonly_cache is not None
+                and monotonic() - self._pairs_cached_at < max_age_seconds
+            ):
+                return self._pairs_readonly_cache
+            if self._pairs_inflight is None:
+                self._pairs_inflight = asyncio.create_task(self._refresh_pairs_cache())
+                self._pairs_inflight.add_done_callback(
+                    lambda task: None if task.cancelled() else task.exception()
+                )
+            inflight = self._pairs_inflight
+        _, readonly = await asyncio.shield(inflight)
+        return readonly
+
+    async def _refresh_pairs_cache(
+        self,
+    ) -> tuple[list[dict[str, Any]], tuple[Mapping[str, Any], ...]]:
         try:
             pairs = await self.list_pairs()
+            pairs_copy = deepcopy(pairs)
+            readonly = tuple(_freeze_pair_value(item) for item in pairs_copy)
             if self._pairs_inflight is asyncio.current_task():
-                self._pairs_cache = deepcopy(pairs)
+                self._pairs_cache = pairs_copy
+                self._pairs_readonly_cache = readonly
                 self._pairs_cached_at = monotonic()
-            return pairs
+            return pairs_copy, readonly
         finally:
             if self._pairs_inflight is asyncio.current_task():
                 self._pairs_inflight = None

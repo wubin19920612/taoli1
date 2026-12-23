@@ -1,7 +1,7 @@
 import { EditOutlined, ExclamationCircleOutlined, EyeOutlined, SyncOutlined } from "@ant-design/icons";
 import { Button, Popconfirm, Progress, Space, Switch, Table, Tag, Tooltip, Typography, message, theme } from "antd";
 import type { ColumnsType } from "antd/es/table";
-import { useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import {
   AstroCardApiError,
@@ -27,7 +27,6 @@ import {
   formatAstroRationalityTooltip,
   formatCardDisplayTitle,
   formatCompactNum,
-  formatCountdown,
   formatPct,
   formatUsdt,
   isL0Toggle,
@@ -40,6 +39,7 @@ import {
   toUnknownAstroCard,
   toggleFieldLabel,
 } from "./AstroCardFormatters";
+import { SettlementCountdownSingle } from "./settlementClock";
 
 interface AstroCardsTableProps {
   cards: WebAstroCard[];
@@ -49,6 +49,7 @@ interface AstroCardsTableProps {
   highlightCardId?: string | null;
   writeDisabledReason?: string | null;
   fetchedAtMs?: number | null;
+  fallbackTargetMsByCardId?: Readonly<Record<string, number>>;
   externalBusy?: boolean;
   onEditCard: (card: WebAstroCard) => void;
   onInspectCard: (card: WebAstroCard) => void;
@@ -58,7 +59,19 @@ interface AstroCardsTableProps {
   onModalActiveChange?: (active: boolean) => void;
 }
 
-export function AstroCardsTable({
+const TABLE_PAGINATION_CONFIG = {
+  pageSize: 30,
+  showSizeChanger: true,
+  pageSizeOptions: [20, 30, 50, 100],
+};
+const TABLE_SCROLL_COMPACT = { x: 1050 };
+const TABLE_SCROLL_FULL = { x: 1450 };
+
+function astroCardRowKey(c: WebAstroCard): string {
+  return c.id || `${c.name}-${c.type}-${c.buy_ex}-${c.sell_ex}`;
+}
+
+export const AstroCardsTable = memo(function AstroCardsTable({
   cards,
   loading = false,
   compact = false,
@@ -66,6 +79,7 @@ export function AstroCardsTable({
   highlightCardId,
   writeDisabledReason,
   fetchedAtMs,
+  fallbackTargetMsByCardId,
   externalBusy = false,
   onEditCard,
   onInspectCard,
@@ -77,18 +91,11 @@ export function AstroCardsTable({
   const { token } = theme.useToken();
   const bgLower = token.colorBgContainer.toLowerCase();
   const isDark = bgLower.startsWith("#1") || bgLower.startsWith("#0");
-  const [tickNowMs, setTickNowMs] = useState<number>(() => Date.now());
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const busyRef = useRef<string | null>(null);
   const [togglePreview, setTogglePreview] = useState<WebAstroCardPreviewResponse | null>(null);
   const [togglePayload, setTogglePayload] = useState<WebAstroCardToggleInput | undefined>(undefined);
   const [toggleSourceCard, setToggleSourceCard] = useState<WebAstroCard | null>(null);
-
-  // 全局单定时器本地走表倒计时（1s 仅更新本表轻量文本，零网络请求）
-  useEffect(() => {
-    const id = window.setInterval(() => setTickNowMs(Date.now()), 1000);
-    return () => window.clearInterval(id);
-  }, []);
 
   useEffect(() => {
     onModalActiveChange?.(togglePreview !== null);
@@ -109,13 +116,26 @@ export function AstroCardsTable({
   const disabledReason = writeDisabledReason || switchStatus?.reason || "当前为只读模式";
   const needToggleConfirm = switchStatus?.confirm_toggle ?? true;
 
-  const elapsedSinceFetchS =
-    fetchedAtMs !== null && fetchedAtMs !== undefined
-      ? Math.max(0, Math.floor((tickNowMs - fetchedAtMs) / 1000))
-      : 0;
+  const latestRef = useRef({
+    togglePreview,
+    externalBusy,
+    needToggleConfirm,
+    previewOnlyDryRun,
+    onCardMutated,
+    onUnknownOp,
+  });
+  latestRef.current = {
+    togglePreview,
+    externalBusy,
+    needToggleConfirm,
+    previewOnlyDryRun,
+    onCardMutated,
+    onUnknownOp,
+  };
 
-  const handleL0Toggle = async (card: WebAstroCard, field: CardToggleField, nextValue: boolean) => {
-    if (!card.id || busyRef.current !== null || togglePreview !== null || externalBusy) return;
+  const handleL0Toggle = useCallback(async (card: WebAstroCard, field: CardToggleField, nextValue: boolean) => {
+    const cur = latestRef.current;
+    if (!card.id || busyRef.current !== null || cur.togglePreview !== null || cur.externalBusy) return;
     const key = `${card.id}:${field}`;
     busyRef.current = key;
     setBusyKey(key);
@@ -133,15 +153,15 @@ export function AstroCardsTable({
         message.success(`${card.name}：${toggleFieldLabel(field)} 已更新`);
       }
       if (res.card) {
-        onCardMutated(res.card, { previousCard: card, warning: res.warning });
+        latestRef.current.onCardMutated(res.card, { previousCard: card, warning: res.warning });
       }
     } catch (err: unknown) {
       if (err instanceof AstroCardApiError) {
         if (err.code === "WRITE_OUTCOME_UNKNOWN" && err.opId) {
-          onCardMutated(toUnknownAstroCard(err.conflictCard ?? card, err.opId), { previousCard: card });
-          onUnknownOp?.(card.id, err.opId);
+          latestRef.current.onCardMutated(toUnknownAstroCard(err.conflictCard ?? card, err.opId), { previousCard: card });
+          latestRef.current.onUnknownOp?.(card.id, err.opId);
         } else if (err.conflictCard) {
-          onCardMutated(err.conflictCard, { previousCard: card });
+          latestRef.current.onCardMutated(err.conflictCard, { previousCard: card });
         }
         message.error(err.message);
       } else {
@@ -153,10 +173,11 @@ export function AstroCardsTable({
         setBusyKey(null);
       }
     }
-  };
+  }, []);
 
-  const handleNonL0Toggle = async (card: WebAstroCard, field: CardToggleField, nextValue: boolean) => {
-    if (!card.id || busyRef.current !== null || togglePreview !== null || externalBusy) return;
+  const handleNonL0Toggle = useCallback(async (card: WebAstroCard, field: CardToggleField, nextValue: boolean) => {
+    const cur = latestRef.current;
+    if (!card.id || busyRef.current !== null || cur.togglePreview !== null || cur.externalBusy) return;
     const key = `${card.id}:${field}`;
     busyRef.current = key;
     setBusyKey(key);
@@ -165,12 +186,12 @@ export function AstroCardsTable({
       const prev = await previewWebAstroCard(card.id, { kind: "control", toggle });
       if (!prev.changed) {
         message.info("远端开关状态已与目标一致");
-        onCardMutated(prev.card, { previousCard: card });
+        latestRef.current.onCardMutated(prev.card, { previousCard: card });
         return;
       }
-      if (!needToggleConfirm && !previewOnlyDryRun) {
+      if (!latestRef.current.needToggleConfirm && !latestRef.current.previewOnlyDryRun) {
         if (prev.allow_enable_live_blocked || !prev.preview_token) {
-          onCardMutated(prev.card, { previousCard: card });
+          latestRef.current.onCardMutated(prev.card, { previousCard: card });
           message.error(
             prev.allow_enable_live_blocked
               ? "服务端未开启 WEB_ASTRO_ALLOW_ENABLE_LIVE，禁止将卡片切入可开仓实盘态"
@@ -190,7 +211,7 @@ export function AstroCardsTable({
           message.success(`${card.name}：${toggleFieldLabel(field)} 已更新`);
         }
         if (res.card) {
-          onCardMutated(res.card, { previousCard: card, warning: res.warning });
+          latestRef.current.onCardMutated(res.card, { previousCard: card, warning: res.warning });
         }
         return;
       }
@@ -200,10 +221,10 @@ export function AstroCardsTable({
     } catch (err: unknown) {
       if (err instanceof AstroCardApiError) {
         if (err.code === "WRITE_OUTCOME_UNKNOWN" && err.opId) {
-          onCardMutated(toUnknownAstroCard(err.conflictCard ?? card, err.opId), { previousCard: card });
-          onUnknownOp?.(card.id, err.opId);
+          latestRef.current.onCardMutated(toUnknownAstroCard(err.conflictCard ?? card, err.opId), { previousCard: card });
+          latestRef.current.onUnknownOp?.(card.id, err.opId);
         } else if (err.conflictCard) {
-          onCardMutated(err.conflictCard, { previousCard: card });
+          latestRef.current.onCardMutated(err.conflictCard, { previousCard: card });
         }
         message.error(err.message);
       } else {
@@ -215,10 +236,11 @@ export function AstroCardsTable({
         setBusyKey(null);
       }
     }
-  };
+  }, []);
 
-  const handleReconcile = async (card: WebAstroCard) => {
-    if (!card.unresolved_op_id || busyRef.current !== null || togglePreview !== null || externalBusy) return;
+  const handleReconcile = useCallback(async (card: WebAstroCard) => {
+    const cur = latestRef.current;
+    if (!card.unresolved_op_id || busyRef.current !== null || cur.togglePreview !== null || cur.externalBusy) return;
     const key = `rec:${card.id}`;
     busyRef.current = key;
     setBusyKey(key);
@@ -226,7 +248,7 @@ export function AstroCardsTable({
       const res = await reconcileWebAstroOp(card.unresolved_op_id);
       message.info(`对账结果（${res.status}）：${res.message}`);
       if (res.card) {
-        onCardMutated(res.card, { previousCard: card });
+        latestRef.current.onCardMutated(res.card, { previousCard: card });
       }
     } catch (err: unknown) {
       message.error(err instanceof Error ? err.message : "只读对账失败");
@@ -236,76 +258,84 @@ export function AstroCardsTable({
         setBusyKey(null);
       }
     }
-  };
+  }, []);
 
-  const renderSwitchControl = (
-    card: WebAstroCard,
-    field: CardToggleField,
-    checked: boolean,
-    shortLabel: string
-  ) => {
-    const nextValue = !checked;
-    const isL0 = isL0Toggle(card, field, nextValue);
-    // 存在 unknown 未决操作时，仅允许 L0 禁开穿透，其余开关禁用并引导对账
-    const blockedByUnknown = card.has_unresolved_op && !isL0;
-    const lockedByInflight = busyKey !== null || togglePreview !== null || externalBusy;
-    const canInteract =
-      (effectiveWritable || (previewOnlyDryRun && !isL0)) && !blockedByUnknown && !lockedByInflight && Boolean(card.id);
-    const tip = lockedByInflight
-      ? "另一笔开关预览或确认正在进行中，请先完成或取消当前操作"
-      : blockedByUnknown
-        ? "本卡存在未决操作，请先点击「同步对账」（仅 L0 禁开刹车可用）"
-        : !canInteract
-          ? disabledReason
-          : !needToggleConfirm && !previewOnlyDryRun
-            ? `免确认直切（无冷却）：${toggleFieldLabel(field)} → ${nextValue ? "开启" : "关闭"}`
-            : isL0
-              ? `L0 快捷刹车：${toggleFieldLabel(field)} → ${nextValue ? "开启" : "关闭"}`
-              : `点击弹窗确认（无冷却）：${toggleFieldLabel(field)} → ${nextValue ? "开启" : "关闭"}`;
+  const anyBusy = busyKey !== null || togglePreview !== null || externalBusy;
 
-    const sw = (
-      <Switch
-        size="small"
-        aria-label={`${card.name}-${shortLabel}`}
-        checked={checked}
-        loading={busyKey === `${card.id}:${field}`}
-        disabled={!canInteract}
-        onChange={() => {
-          if (isL0) {
-            if (!needToggleConfirm) {
-              void handleL0Toggle(card, field, nextValue);
+  const renderSwitchControl = useCallback(
+    (card: WebAstroCard, field: CardToggleField, checked: boolean, shortLabel: string) => {
+      const nextValue = !checked;
+      const isL0 = isL0Toggle(card, field, nextValue);
+      // 存在 unknown 未决操作时，仅允许 L0 禁开穿透，其余开关禁用并引导对账
+      const blockedByUnknown = card.has_unresolved_op && !isL0;
+      const canInteract =
+        (effectiveWritable || (previewOnlyDryRun && !isL0)) && !blockedByUnknown && !anyBusy && Boolean(card.id);
+      const tip = anyBusy
+        ? "另一笔开关预览或确认正在进行中，请先完成或取消当前操作"
+        : blockedByUnknown
+          ? "本卡存在未决操作，请先点击「同步对账」（仅 L0 禁开刹车可用）"
+          : !canInteract
+            ? disabledReason
+            : !needToggleConfirm && !previewOnlyDryRun
+              ? `免确认直切（无冷却）：${toggleFieldLabel(field)} → ${nextValue ? "开启" : "关闭"}`
+              : isL0
+                ? `L0 快捷刹车：${toggleFieldLabel(field)} → ${nextValue ? "开启" : "关闭"}`
+                : `点击弹窗确认（无冷却）：${toggleFieldLabel(field)} → ${nextValue ? "开启" : "关闭"}`;
+
+      const sw = (
+        <Switch
+          size="small"
+          aria-label={`${card.name}-${shortLabel}`}
+          checked={checked}
+          loading={busyKey === `${card.id}:${field}`}
+          disabled={!canInteract}
+          onChange={() => {
+            if (isL0) {
+              if (!needToggleConfirm) {
+                void handleL0Toggle(card, field, nextValue);
+              }
+            } else {
+              void handleNonL0Toggle(card, field, nextValue);
             }
-          } else {
-            void handleNonL0Toggle(card, field, nextValue);
-          }
-        }}
-      />
-    );
+          }}
+        />
+      );
 
-    return (
-      <Tooltip title={tip}>
-        <Space size={4} style={{ display: "inline-flex", alignItems: "center" }}>
-          <Typography.Text type="secondary" style={{ fontSize: 11, minWidth: 24 }}>
-            {shortLabel}
-          </Typography.Text>
-          {isL0 && canInteract && needToggleConfirm ? (
-            <Popconfirm
-              title={`确认立即执行 L0 刹车：${card.name} ${toggleFieldLabel(field)} → ${nextValue ? "开启" : "关闭"}？`}
-              okText="立即刹车"
-              cancelText="取消"
-              onConfirm={() => void handleL0Toggle(card, field, nextValue)}
-            >
-              <span>{sw}</span>
-            </Popconfirm>
-          ) : (
-            sw
-          )}
-        </Space>
-      </Tooltip>
-    );
-  };
+      return (
+        <Tooltip title={tip}>
+          <Space size={4} style={{ display: "inline-flex", alignItems: "center" }}>
+            <Typography.Text type="secondary" style={{ fontSize: 11, minWidth: 24 }}>
+              {shortLabel}
+            </Typography.Text>
+            {isL0 && canInteract && needToggleConfirm ? (
+              <Popconfirm
+                title={`确认立即执行 L0 刹车：${card.name} ${toggleFieldLabel(field)} → ${nextValue ? "开启" : "关闭"}？`}
+                okText="立即刹车"
+                cancelText="取消"
+                onConfirm={() => void handleL0Toggle(card, field, nextValue)}
+              >
+                <span>{sw}</span>
+              </Popconfirm>
+            ) : (
+              sw
+            )}
+          </Space>
+        </Tooltip>
+      );
+    },
+    [
+      effectiveWritable,
+      previewOnlyDryRun,
+      anyBusy,
+      disabledReason,
+      needToggleConfirm,
+      busyKey,
+      handleL0Toggle,
+      handleNonL0Toggle,
+    ]
+  );
 
-  const fullColumns: ColumnsType<WebAstroCard> = [
+  const fullColumns = useMemo<ColumnsType<WebAstroCard>>(() => [
     {
       title: "卡片 / 路由",
       key: "identity",
@@ -553,10 +583,14 @@ export function AstroCardsTable({
       key: "funding",
       width: compact ? 135 : 150,
       render: (_, card) => {
-        const liveCountdown =
-          card.next_settlement_in_s !== null
-            ? Math.max(0, card.next_settlement_in_s - elapsedSinceFetchS)
-            : null;
+        const cardFallbackTargetMs =
+          card.id && fallbackTargetMsByCardId && card.id in fallbackTargetMsByCardId
+            ? fallbackTargetMsByCardId[card.id]
+            : fetchedAtMs !== null &&
+                fetchedAtMs !== undefined &&
+                card.next_settlement_in_s !== null
+              ? fetchedAtMs + card.next_settlement_in_s * 1000
+              : null;
         const isSpotA = isSpotBuyLeg(card.type);
         const isSpotB = isSpotSellLeg(card.type);
         const capA = formatAstroFundingCap(card.funding_cap_pct_a, card.funding_floor_pct_a, isSpotA);
@@ -636,7 +670,13 @@ export function AstroCardsTable({
               <span style={nearCapB ? { color: token.colorError, fontWeight: 600 } : undefined}>{capB}</span>
             </Typography.Text>
             <Typography.Text type="secondary" style={{ fontSize: 11 }}>
-              结算：{formatCountdown(liveCountdown)}
+              结算：
+              <SettlementCountdownSingle
+                nextFundingAtA={card.next_funding_at_a}
+                nextFundingAtB={card.next_funding_at_b}
+                fallbackTargetMs={cardFallbackTargetMs}
+                fallbackSeconds={card.next_settlement_in_s}
+              />
             </Typography.Text>
           </Space>
         );
@@ -779,55 +819,74 @@ export function AstroCardsTable({
         </Space>
       ),
     },
-  ];
+  ], [
+    compact,
+    token,
+    isDark,
+    renderSwitchControl,
+    fallbackTargetMsByCardId,
+    fetchedAtMs,
+    busyKey,
+    effectiveWritable,
+    previewOnlyDryRun,
+    disabledReason,
+    onEditCard,
+    onInspectCard,
+    handleReconcile,
+  ]);
+
+  const rowClassName = useCallback(
+    (c: WebAstroCard) => (highlightCardId && c.id === highlightCardId ? "astro-card-row-highlight" : ""),
+    [highlightCardId]
+  );
 
   return (
     <>
       <Table
         size="small"
         loading={loading}
-        pagination={compact ? false : { pageSize: 30, showSizeChanger: true, pageSizeOptions: [20, 30, 50, 100] }}
-        scroll={{ x: compact ? 1050 : 1450 }}
-        rowKey={(c) => c.id || `${c.name}-${c.type}-${c.buy_ex}-${c.sell_ex}`}
-        rowClassName={(c) =>
-          highlightCardId && c.id === highlightCardId ? "astro-card-row-highlight" : ""
-        }
+        pagination={compact ? false : TABLE_PAGINATION_CONFIG}
+        scroll={compact ? TABLE_SCROLL_COMPACT : TABLE_SCROLL_FULL}
+        rowKey={astroCardRowKey}
+        rowClassName={rowClassName}
         columns={fullColumns}
         dataSource={cards}
       />
 
-      <AstroCardConfirmModal
-        open={togglePreview !== null}
-        preview={togglePreview}
-        toggle={togglePayload}
-        onCancel={() => {
-          setTogglePreview(null);
-          setTogglePayload(undefined);
-          setToggleSourceCard(null);
-        }}
-        onPreviewReplaced={(next) => setTogglePreview(next)}
-        onCardSynced={(synced) => onCardMutated(synced, { previousCard: toggleSourceCard ?? undefined })}
-        onUnknownOp={(cid, opId) => {
-          const base = togglePreview?.card ?? toggleSourceCard;
-          if (base) {
-            onCardMutated(toUnknownAstroCard(base, opId), { previousCard: toggleSourceCard ?? undefined });
-          }
-          onUnknownOp?.(cid, opId);
-        }}
-        onSuccess={(res: WebAstroCardCommitResponse) => {
-          if (res.warning) {
-            message.warning(res.warning, 6);
-          } else {
-            message.success(`${togglePreview?.card_name ?? "卡片"} 开关已更新`);
-          }
-          if (res.card) {
-            onCardMutated(res.card, { previousCard: toggleSourceCard ?? undefined, warning: res.warning });
-          }
-          setTogglePreview(null);
-          setTogglePayload(undefined);
-          setToggleSourceCard(null);
-        }}
-      />
+      {togglePreview !== null ? (
+        <AstroCardConfirmModal
+          open
+          preview={togglePreview}
+          toggle={togglePayload}
+          onCancel={() => {
+            setTogglePreview(null);
+            setTogglePayload(undefined);
+            setToggleSourceCard(null);
+          }}
+          onPreviewReplaced={(next) => setTogglePreview(next)}
+          onCardSynced={(synced) => onCardMutated(synced, { previousCard: toggleSourceCard ?? undefined })}
+          onUnknownOp={(cid, opId) => {
+            const base = togglePreview?.card ?? toggleSourceCard;
+            if (base) {
+              onCardMutated(toUnknownAstroCard(base, opId), { previousCard: toggleSourceCard ?? undefined });
+            }
+            onUnknownOp?.(cid, opId);
+          }}
+          onSuccess={(res: WebAstroCardCommitResponse) => {
+            if (res.warning) {
+              message.warning(res.warning, 6);
+            } else {
+              message.success(`${togglePreview?.card_name ?? "卡片"} 开关已更新`);
+            }
+            if (res.card) {
+              onCardMutated(res.card, { previousCard: toggleSourceCard ?? undefined, warning: res.warning });
+            }
+            setTogglePreview(null);
+            setTogglePayload(undefined);
+            setToggleSourceCard(null);
+          }}
+        />
+      ) : null}
     </>
   );
-}
+});

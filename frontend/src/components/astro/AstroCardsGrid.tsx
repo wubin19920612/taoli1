@@ -10,10 +10,10 @@ import {
   SwapOutlined,
   SyncOutlined,
 } from "@ant-design/icons";
-import { Button, Dropdown, Empty, Popconfirm, Spin, Switch, Tag, Tooltip, Typography, message, theme } from "antd";
+import { Button, Dropdown, Empty, Popconfirm, Spin, Switch, Tag, message, theme } from "antd";
 import type { MenuProps } from "antd";
 import type { CSSProperties } from "react";
-import { useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import {
   AstroCardApiError,
@@ -48,7 +48,7 @@ import {
   formatAstroRationalityCompact,
   formatAstroRationalityTooltip,
   formatCardDisplayTitle,
-  formatHmsCountdown,
+  formatLocalTimeCached,
   formatPct,
   formatUsdt,
   isL0Toggle,
@@ -56,11 +56,11 @@ import {
   isSpotBuyLeg,
   isSpotSellLeg,
   premiumSourceLabel,
-  remainingSecondsFromIso,
   resolveDeleteActionState,
   toUnknownAstroCard,
   toggleFieldLabel,
 } from "./AstroCardFormatters";
+import { SettlementCountdownPair } from "./settlementClock";
 import "./AstroCardsGrid.css";
 
 export type GridColsMode = "auto" | "3" | "4" | "5" | "6";
@@ -72,7 +72,7 @@ interface AstroCardsGridProps {
   switchStatus: WebAstroSwitchStatus | null;
   highlightCardId?: string | null;
   pinnedIds: Set<string>;
-  fetchedAtMs?: number | null;
+  fallbackTargetMsByCardId?: Readonly<Record<string, number>>;
   gridCols?: GridColsMode;
   gridDensity?: GridDensityMode;
   externalBusy?: boolean;
@@ -86,6 +86,20 @@ interface AstroCardsGridProps {
   onBusyChange?: (busy: boolean) => void;
   onOpenOps?: () => void;
 }
+
+interface CardColorTokens {
+  colorSuccess: string;
+  colorError: string;
+  colorWarning: string;
+  colorPrimary: string;
+  colorText: string;
+  colorTextSecondary: string;
+  colorTextQuaternary: string;
+}
+
+type CardBusyKind = CardToggleField | "delete" | "reconcile" | null;
+
+const getBodyContainer = (): HTMLElement => document.body;
 
 function astroStateLabel(state: CardState): string {
   switch (state) {
@@ -133,438 +147,55 @@ function stepMaxNotional(current: number | null, minNotional: number | null, dir
   return Math.max(floor, Math.round(base + dir * step));
 }
 
-export function AstroCardsGrid({
-  cards,
-  loading = false,
-  switchStatus,
-  highlightCardId,
-  pinnedIds,
-  fetchedAtMs,
-  gridCols = "auto",
-  gridDensity = "normal",
-  externalBusy = false,
-  onTogglePin,
-  onEditCard,
+function formatLegLiqCompact(
+  dist: number | null,
+  src: string | undefined,
+  acctMmr: number | null | undefined,
+  stale: boolean | undefined,
+  isSpot: boolean
+): string {
+  if (isSpot || src === "spot_exempt") return "现货";
+  if (src === "live_cross_shared") {
+    if (stale) return "全仓旧";
+    return acctMmr !== null && acctMmr !== undefined ? `全仓 ${acctMmr.toFixed(0)}%` : "全仓共享";
+  }
+  if (dist !== null) return `${dist.toFixed(1)}%${stale ? "旧" : ""}`;
+  return "--";
+}
+
+interface CardMoreMenuButtonProps {
+  card: WebAstroCard;
+  triageUrl: string | null;
+  anyBusy: boolean;
+  onInspectCard: (card: WebAstroCard) => void;
+  onReconcile: (card: WebAstroCard) => void;
+  onOpenOps?: () => void;
+  onPopupOpenChange: (open: boolean) => void;
+}
+
+const CardMoreMenuButton = memo(function CardMoreMenuButton({
+  card,
+  triageUrl,
+  anyBusy,
   onInspectCard,
-  onCardMutated,
-  onRequestDeleteCard,
-  onCardDeleted,
-  onUnknownOp,
-  onBusyChange,
+  onReconcile,
   onOpenOps,
-}: AstroCardsGridProps) {
-  const { token } = theme.useToken();
-  const [tickNowMs, setTickNowMs] = useState<number>(() => Date.now());
-  const [busyKey, setBusyKey] = useState<string | null>(null);
-  const busyRef = useRef<string | null>(null);
-  const [togglePreview, setTogglePreview] = useState<WebAstroCardPreviewResponse | null>(null);
-  const [togglePayload, setTogglePayload] = useState<WebAstroCardToggleInput | undefined>(undefined);
-  const [toggleSourceCard, setToggleSourceCard] = useState<WebAstroCard | null>(null);
+  onPopupOpenChange,
+}: CardMoreMenuButtonProps) {
+  const [mounted, setMounted] = useState(false);
+  const [open, setOpen] = useState(false);
 
-  // 全局单定时器每秒更新双腿结算倒计时（纯本地计算，零网络请求）
-  useEffect(() => {
-    const id = window.setInterval(() => setTickNowMs(Date.now()), 1000);
-    return () => window.clearInterval(id);
-  }, []);
+  const handleOpenChange = useCallback(
+    (next: boolean) => {
+      setOpen(next);
+      onPopupOpenChange(next);
+    },
+    [onPopupOpenChange]
+  );
 
-  useEffect(() => {
-    onBusyChange?.(busyKey !== null || togglePreview !== null);
-  }, [busyKey, togglePreview, onBusyChange]);
-
-  useEffect(() => {
-    return () => {
-      onBusyChange?.(false);
-    };
-  }, [onBusyChange]);
-
-  const effectiveWritable = Boolean(switchStatus?.effective);
-  const previewOnlyDryRun = Boolean(switchStatus?.dry_run_only) && !switchStatus?.effective;
-  const disabledReason = switchStatus?.reason || "当前为只读模式";
-  const needToggleConfirm = switchStatus?.confirm_toggle ?? true;
-
-  const elapsedSinceFetchS =
-    fetchedAtMs !== null && fetchedAtMs !== undefined
-      ? Math.max(0, Math.floor((tickNowMs - fetchedAtMs) / 1000))
-      : 0;
-
-  const handleL0Toggle = async (card: WebAstroCard, field: CardToggleField, nextValue: boolean) => {
-    if (!card.id || busyRef.current !== null || togglePreview !== null || externalBusy) return;
-    const key = `${card.id}:${field}`;
-    busyRef.current = key;
-    setBusyKey(key);
-    try {
-      const currentVal = field === "status" ? card.status : field === "disableOpen" ? card.disable_open : card.disable_close;
-      const res = await commitWebAstroCard(card.id, {
-        kind: "control",
-        idempotency_key: createIdempotencyKey("l0"),
-        toggle: { field, value: nextValue },
-        expected_value: currentVal,
-      });
-      if (res.warning) {
-        message.warning(res.warning, 6);
-      } else {
-        message.success(`${card.name}：${toggleFieldLabel(field)} 已更新`);
-      }
-      if (res.card) {
-        onCardMutated(res.card, { previousCard: card, warning: res.warning });
-      }
-    } catch (err: unknown) {
-      if (err instanceof AstroCardApiError) {
-        if (err.code === "WRITE_OUTCOME_UNKNOWN" && err.opId) {
-          onCardMutated(toUnknownAstroCard(err.conflictCard ?? card, err.opId), { previousCard: card });
-          onUnknownOp?.(card.id, err.opId);
-        } else if (err.conflictCard) {
-          onCardMutated(err.conflictCard, { previousCard: card });
-        }
-        message.error(err.message);
-      } else {
-        message.error(err instanceof Error ? err.message : "快捷刹车提交失败");
-      }
-    } finally {
-      if (busyRef.current === key) {
-        busyRef.current = null;
-        setBusyKey(null);
-      }
-    }
-  };
-
-  const handleNonL0Toggle = async (card: WebAstroCard, field: CardToggleField, nextValue: boolean) => {
-    if (!card.id || busyRef.current !== null || togglePreview !== null || externalBusy) return;
-    const key = `${card.id}:${field}`;
-    busyRef.current = key;
-    setBusyKey(key);
-    try {
-      const toggle: WebAstroCardToggleInput = { field, value: nextValue };
-      const prev = await previewWebAstroCard(card.id, { kind: "control", toggle });
-      if (!prev.changed) {
-        message.info("远端开关状态已与目标一致");
-        onCardMutated(prev.card, { previousCard: card });
-        return;
-      }
-      if (!needToggleConfirm && !previewOnlyDryRun) {
-        if (prev.allow_enable_live_blocked || !prev.preview_token) {
-          onCardMutated(prev.card, { previousCard: card });
-          message.error(
-            prev.allow_enable_live_blocked
-              ? "服务端未开启 WEB_ASTRO_ALLOW_ENABLE_LIVE，禁止将卡片切入可开仓实盘态"
-              : prev.risk_reasons[0] || "当前服务端策略阻断该开关变更"
-          );
-          return;
-        }
-        const res = await commitWebAstroCard(card.id, {
-          kind: "control",
-          idempotency_key: createIdempotencyKey("web"),
-          preview_token: prev.preview_token,
-          toggle,
-        });
-        if (res.warning) {
-          message.warning(res.warning, 6);
-        } else {
-          message.success(`${card.name}：${toggleFieldLabel(field)} 已更新`);
-        }
-        if (res.card) {
-          onCardMutated(res.card, { previousCard: card, warning: res.warning });
-        }
-        return;
-      }
-      setToggleSourceCard(card);
-      setTogglePayload(toggle);
-      setTogglePreview(prev);
-    } catch (err: unknown) {
-      if (err instanceof AstroCardApiError) {
-        if (err.code === "WRITE_OUTCOME_UNKNOWN" && err.opId) {
-          onCardMutated(toUnknownAstroCard(err.conflictCard ?? card, err.opId), { previousCard: card });
-          onUnknownOp?.(card.id, err.opId);
-        } else if (err.conflictCard) {
-          onCardMutated(err.conflictCard, { previousCard: card });
-        }
-        message.error(err.message);
-      } else {
-        message.error(err instanceof Error ? err.message : "切换卡片开关失败");
-      }
-    } finally {
-      if (busyRef.current === key) {
-        busyRef.current = null;
-        setBusyKey(null);
-      }
-    }
-  };
-
-  const handleDeleteClick = async (card: WebAstroCard) => {
-    if (!card.id || !onRequestDeleteCard || busyRef.current !== null || togglePreview !== null || externalBusy) return;
-    const key = `del:${card.id}`;
-    busyRef.current = key;
-    setBusyKey(key);
-    try {
-      await onRequestDeleteCard(card);
-    } finally {
-      if (busyRef.current === key) {
-        busyRef.current = null;
-        setBusyKey(null);
-      }
-    }
-  };
-
-  const handleReconcile = async (card: WebAstroCard) => {
-    if (!card.unresolved_op_id || busyRef.current !== null || togglePreview !== null || externalBusy) return;
-    const key = `rec:${card.id}`;
-    busyRef.current = key;
-    setBusyKey(key);
-    try {
-      const res = await reconcileWebAstroOp(card.unresolved_op_id);
-      message.info(`对账结果（${res.status}）：${res.message}`);
-      if (res.deleted) {
-        onCardDeleted?.(res.card_id);
-      } else if (res.card) {
-        onCardMutated(res.card, { previousCard: card });
-      }
-    } catch (err: unknown) {
-      if (err instanceof AstroCardApiError && err.code === "RECONCILE_INCONCLUSIVE") {
-        message.warning("远端返回异常空列表，暂无法确认删卡结果，请稍后重试对账");
-      } else {
-        message.error(err instanceof Error ? err.message : "只读对账失败");
-      }
-    } finally {
-      if (busyRef.current === key) {
-        busyRef.current = null;
-        setBusyKey(null);
-      }
-    }
-  };
-
-  const renderSwitch = (card: WebAstroCard, field: CardToggleField, checked: boolean, shortLabel: string) => {
-    const nextValue = !checked;
-    const isL0 = isL0Toggle(card, field, nextValue);
-    const blockedByUnknown = card.has_unresolved_op && !isL0;
-    const lockedByInflight = busyKey !== null || togglePreview !== null || externalBusy;
-    const canInteract =
-      (effectiveWritable || (previewOnlyDryRun && !isL0)) && !blockedByUnknown && !lockedByInflight && Boolean(card.id);
-    const tip = lockedByInflight
-      ? "另一笔开关预览或确认正在进行中，请先完成或取消当前操作"
-      : blockedByUnknown
-        ? "本卡存在未决操作，请先点击「同步对账」（仅 L0 禁开刹车可用）"
-        : !canInteract
-          ? disabledReason
-          : !needToggleConfirm && !previewOnlyDryRun
-            ? `免确认直切（无冷却）：${toggleFieldLabel(field)} → ${nextValue ? "开启" : "关闭"}`
-            : isL0
-              ? `L0 快捷刹车：${toggleFieldLabel(field)} → ${nextValue ? "开启" : "关闭"}`
-              : `点击弹窗确认（无冷却）：${toggleFieldLabel(field)} → ${nextValue ? "开启" : "关闭"}`;
-
-    const sw = (
-      <Switch
-        size="small"
-        className={`astro-card-switch astro-card-switch--${field}`}
-        aria-label={`${card.name}-${shortLabel}`}
-        checked={checked}
-        loading={busyKey === `${card.id}:${field}`}
-        disabled={!canInteract}
-        onChange={() => {
-          if (isL0) {
-            if (!needToggleConfirm) {
-              void handleL0Toggle(card, field, nextValue);
-            }
-          } else {
-            void handleNonL0Toggle(card, field, nextValue);
-          }
-        }}
-      />
-    );
-
-    return (
-      <Tooltip title={tip}>
-        <span className="astro-card-switch-item">
-          <span className="astro-card-switch-label">{shortLabel}</span>
-          {isL0 && canInteract && needToggleConfirm ? (
-            <Popconfirm
-              title={`确认立即执行 L0 刹车：${card.name} ${toggleFieldLabel(field)} → ${nextValue ? "开启" : "关闭"}？`}
-              okText="立即刹车"
-              cancelText="取消"
-              onConfirm={() => void handleL0Toggle(card, field, nextValue)}
-            >
-              <span style={{ display: "inline-flex", alignItems: "center" }}>{sw}</span>
-            </Popconfirm>
-          ) : (
-            sw
-          )}
-        </span>
-      </Tooltip>
-    );
-  };
-
-  // 晴空鲜亮（浅色）/ 提亮暗夜 / 柔和低调三主题变量（纯 AntD token 同步推导，严禁 render 期查 DOM）
-  const bgLower = token.colorBgContainer.toLowerCase();
-  const isDark = bgLower.startsWith("#1") || bgLower.startsWith("#0");
-  const isQuiet =
-    !isDark && (bgLower === "#f7f8f7" || token.colorPrimary.toLowerCase() === "#586b66");
-
-  const themeVars: CSSProperties = {
-    ["--ac-stage-bg" as string]: isDark ? "#0f172a" : isQuiet ? "#f3f5f4" : "#edf4ff",
-    ["--ac-bg" as string]: isDark ? "#17233b" : "#ffffff",
-    ["--ac-border" as string]: isDark ? "#2b3f63" : isQuiet ? "#dce3e0" : "#d5e3f7",
-    ["--ac-shadow" as string]: isDark
-      ? "0 3px 10px rgba(0, 0, 0, 0.32)"
-      : isQuiet
-        ? "0 1px 4px rgba(15, 23, 42, 0.04)"
-        : "0 2px 8px rgba(37, 99, 235, 0.06)",
-    ["--ac-hover-border" as string]: isDark ? "#60a5fa" : isQuiet ? "#7c948e" : "#60a5fa",
-    ["--ac-hover-shadow" as string]: isDark
-      ? "0 8px 24px rgba(56, 189, 248, 0.18)"
-      : isQuiet
-        ? "0 6px 16px rgba(15, 23, 42, 0.08)"
-        : "0 8px 22px rgba(37, 99, 235, 0.13)",
-    ["--ac-pin-bg" as string]: isDark
-      ? "linear-gradient(180deg, rgba(251, 191, 36, 0.22) 0%, #17233b 44%)"
-      : isQuiet
-        ? "linear-gradient(180deg, #fdf8e7 0%, #ffffff 42%)"
-        : "linear-gradient(180deg, #fef9c3 0%, #fffdf2 32%, #ffffff 76%)",
-    ["--ac-pin-border" as string]: isDark ? "#fbbf24" : isQuiet ? "#d99b26" : "#f59e0b",
-    ["--ac-pin-hover-border" as string]: isDark ? "#fde047" : isQuiet ? "#b47b14" : "#d97706",
-    ["--ac-pin-top" as string]: isDark
-      ? "linear-gradient(90deg, #f59e0b, #fde047)"
-      : isQuiet
-        ? "linear-gradient(90deg, #d99b26, #eab308)"
-        : "linear-gradient(90deg, #f59e0b, #fbbf24)",
-    ["--ac-pin-shadow" as string]: isDark
-      ? "0 5px 20px rgba(251, 191, 36, 0.22)"
-      : isQuiet
-        ? "0 3px 12px rgba(217, 155, 38, 0.14)"
-        : "0 5px 18px rgba(245, 158, 11, 0.22)",
-    ["--ac-pin-hover-shadow" as string]: isDark
-      ? "0 8px 24px rgba(251, 191, 36, 0.3)"
-      : isQuiet
-        ? "0 6px 16px rgba(217, 155, 38, 0.2)"
-        : "0 8px 22px rgba(245, 158, 11, 0.28)",
-    ["--ac-pin-badge-fg" as string]: isDark ? "#0f172a" : "#ffffff",
-    ["--ac-pin-badge-bd" as string]: isDark ? "#fde047" : "#d97706",
-    ["--ac-text" as string]: isDark ? "#f8fafc" : "#0f172a",
-    ["--ac-text-secondary" as string]: isDark ? "#a5b8d4" : "#475569",
-    ["--ac-muted" as string]: isDark ? "#64748b" : "#94a3b8",
-    ["--ac-icon" as string]: isDark ? "#a5b8d4" : "#64748b",
-    ["--ac-icon-hover-bg" as string]: isDark ? "rgba(96, 165, 250, 0.16)" : "#eff6ff",
-    ["--ac-divider" as string]: isDark ? "#263858" : isQuiet ? "#e3e8e6" : "#e2ecf8",
-    ["--ac-primary" as string]: isDark ? "#38bdf8" : "#2563eb",
-    ["--ac-ex-perp-bg" as string]: isDark ? "rgba(250, 204, 21, 0.2)" : "#fef3c7",
-    ["--ac-ex-perp-fg" as string]: isDark ? "#fde047" : "#b45309",
-    ["--ac-ex-perp-bd" as string]: isDark ? "rgba(250, 204, 21, 0.42)" : "#fde68a",
-    ["--ac-ex-spot-bg" as string]: isDark ? "rgba(52, 211, 153, 0.22)" : "#d1fae5",
-    ["--ac-ex-spot-fg" as string]: isDark ? "#6ee7b7" : "#047857",
-    ["--ac-ex-spot-bd" as string]: isDark ? "rgba(52, 211, 153, 0.45)" : "#6ee7b7",
-    ["--ac-lev-bg" as string]: isDark ? "rgba(168, 85, 247, 0.26)" : "#ede9fe",
-    ["--ac-lev-fg" as string]: isDark ? "#e9d5ff" : "#6d28d9",
-    ["--ac-lev-bd" as string]: isDark ? "rgba(192, 132, 252, 0.5)" : "#c4b5fd",
-    ["--ac-step-border" as string]: isDark ? "#475569" : "#94a3b8",
-    ["--ac-danger-icon" as string]: isDark ? "#fb7185" : "#ef4444",
-    ["--ac-danger-icon-hover" as string]: isDark ? "#fda4af" : "#dc2626",
-    ["--ac-danger-hover-bg" as string]: isDark ? "rgba(244, 63, 94, 0.2)" : "#fef2f2",
-  };
-
-  if (loading && cards.length === 0) {
-    return (
-      <div style={{ padding: "48px 0", textAlign: "center" }}>
-        <Spin />
-      </div>
-    );
-  }
-
-  if (!loading && cards.length === 0) {
-    return <Empty description="暂无符合条件的 Astro 卡片" style={{ padding: "36px 0" }} />;
-  }
-
-  const pinnedCards = cards.filter((c) => Boolean(c.id && pinnedIds.has(c.id)));
-  const unpinnedCards = cards.filter((c) => !(c.id && pinnedIds.has(c.id)));
-  const showPinnedGroups = pinnedCards.length > 0 && unpinnedCards.length > 0;
-
-  const renderCard = (card: WebAstroCard) => {
-    const cardKey = card.id || `${card.name}-${card.buy_ex}-${card.sell_ex}`;
-    const isPinned = Boolean(card.id && pinnedIds.has(card.id));
-    const isDanger =
-      card.has_unresolved_op
-      || card.leg_imbalance
-      || card.risk.liq_level === "danger"
-      || card.risk.liq_level === "breached"
-      || card.risk.spot_exit_limit_severity === "danger"
-      || card.risk.spot_exit_limit_severity === "critical";
-    const isHighlighted = Boolean(highlightCardId && card.id === highlightCardId);
-    const editAllowed = (effectiveWritable || previewOnlyDryRun) && !card.has_unresolved_op && Boolean(card.id);
-    const isSpotA = isSpotBuyLeg(card.type);
-    const isSpotB = isSpotSellLeg(card.type);
-    const typeMeta = cardTypeMeta(card.type);
-    const displayTitle = formatCardDisplayTitle(card);
-    const titleCollapsed = displayTitle !== (card.name || "").trim();
-    const anyBusy = busyKey !== null || togglePreview !== null || externalBusy;
-    const deleteAction = resolveDeleteActionState(card, switchStatus, anyBusy);
-
-    const legANotional = card.leg_a_mark_notional ?? card.leg_a_notional ?? 0;
-    const legBNotional = card.leg_b_mark_notional ?? card.leg_b_notional ?? 0;
-    const realOpenSpread = computeRealOpenSpreadPct(card);
-
-    const bothIsoMissing = !card.next_funding_at_a && !card.next_funding_at_b;
-    const sameFundingInterval =
-      card.funding_interval_h_a != null && card.funding_interval_h_a === card.funding_interval_h_b;
-    const secA = isSpotA
-      ? null
-      : remainingSecondsFromIso(
-          card.next_funding_at_a,
-          tickNowMs,
-          bothIsoMissing && (isSpotB || sameFundingInterval) ? card.next_settlement_in_s : null,
-          elapsedSinceFetchS
-        );
-    const secB = isSpotB
-      ? null
-      : remainingSecondsFromIso(
-          card.next_funding_at_b,
-          tickNowMs,
-          bothIsoMissing && (isSpotA || sameFundingInterval) ? card.next_settlement_in_s : null,
-          elapsedSinceFetchS
-        );
-    const settleSoonA = secA !== null && secA <= 900;
-    const settleSoonB = secB !== null && secB <= 900;
-    const fundingCapTextA = formatAstroFundingCap(card.funding_cap_pct_a, card.funding_floor_pct_a, isSpotA);
-    const fundingCapTextB = formatAstroFundingCap(card.funding_cap_pct_b, card.funding_floor_pct_b, isSpotB);
-    const nearCapA = isNearFundingCap(card.funding_rate_a, card.funding_cap_pct_a, card.funding_floor_pct_a, isSpotA);
-    const nearCapB = isNearFundingCap(card.funding_rate_b, card.funding_cap_pct_b, card.funding_floor_pct_b, isSpotB);
-
-    const adlMeta = adlLevelMeta(card.risk.adl_proxy_level);
-    const adlColor = adlDotColor(card.risk.adl_proxy_level);
-    const triageUrl = buildTriageUrlForCard(card);
-    const ratCompact = formatAstroRationalityCompact(card);
-    const ratColor =
-      ratCompact?.tone === "green"
-        ? token.colorSuccess
-        : ratCompact?.tone === "red"
-          ? token.colorError
-          : ratCompact?.tone === "orange"
-            ? token.colorWarning
-            : ratCompact?.tone === "blue"
-              ? token.colorPrimary
-              : token.colorText;
-    const ivCompact = formatAstroIntervalTransitionCompact(card);
-    const ivColor =
-      ivCompact?.tone === "green"
-        ? token.colorSuccess
-        : ivCompact?.tone === "red"
-          ? token.colorError
-          : ivCompact?.tone === "orange"
-            ? token.colorWarning
-            : ivCompact?.tone === "blue"
-              ? token.colorPrimary
-              : ivCompact?.tone === "purple"
-                ? (isDark ? "#c084fc" : "#7c3aed")
-                : token.colorText;
-    const denoisedA = card.premium_raw_pct_a !== null && card.premium_raw_pct_a !== undefined;
-    const denoisedB = card.premium_raw_pct_b !== null && card.premium_raw_pct_b !== undefined;
-    const premTipA = denoisedA
-      ? `腿A：2m去噪中位 ${formatPct(card.premium_pct_a, 2, true)}（瞬时 ${formatPct(card.premium_raw_pct_a, 2, true)}）`
-      : `腿A：${premiumSourceLabel(card.premium_source_a)}`;
-    const premTipB = denoisedB
-      ? `腿B：2m去噪中位 ${formatPct(card.premium_pct_b, 2, true)}（瞬时 ${formatPct(card.premium_raw_pct_b, 2, true)}）`
-      : `腿B：${premiumSourceLabel(card.premium_source_b)}`;
-    const fundingTip = card.rationality?.funding_drift_warning
-      ? `实时费率差 ${formatPct(card.funding_diff_pct, 4, true)} ｜ 净小时费率 ${formatPct(card.net_funding_hourly_pct, 4, true)}/h ｜ ⚠️ 稳态净资费 ${formatPct(card.rationality.steady_net_hourly_pct, 3, true)}/h 与实时费率存在显著偏差/变脸`
-      : `实时费率差 ${formatPct(card.funding_diff_pct, 4, true)} ｜ 净小时费率 ${formatPct(card.net_funding_hourly_pct, 4, true)}/h`;
-
-    const moreMenuItems: MenuProps["items"] = [
+  const items: MenuProps["items"] = useMemo(() => {
+    if (!mounted) return [];
+    return [
       {
         key: "detail",
         label: "查看卡片完整详情",
@@ -587,8 +218,8 @@ export function AstroCardsGrid({
             {
               key: "reconcile",
               label: "同步对账未决操作",
-              disabled: busyKey !== null || togglePreview !== null || externalBusy,
-              onClick: () => void handleReconcile(card),
+              disabled: anyBusy,
+              onClick: () => onReconcile(card),
             },
           ]
         : []),
@@ -602,769 +233,1360 @@ export function AstroCardsGrid({
           ]
         : []),
     ];
+  }, [mounted, card, triageUrl, anyBusy, onInspectCard, onReconcile, onOpenOps]);
 
-    const cardClasses = [
-      "astro-native-card",
-      isPinned ? "astro-native-card--pinned" : "",
-      card.holding ? "astro-native-card--holding" : "",
-      isDanger ? "astro-native-card--danger" : "",
-      isHighlighted ? "astro-native-card--highlighted" : "",
-    ]
-      .filter(Boolean)
-      .join(" ");
+  const handleMenuClick = useCallback(() => {
+    handleOpenChange(false);
+  }, [handleOpenChange]);
 
-    const isLiveRisk = card.risk.data_source === "live";
-    const formatLegLiqCompact = (
-      dist: number | null,
-      src: string | undefined,
-      acctMmr: number | null | undefined,
-      stale: boolean | undefined,
-      isSpot: boolean
-    ): string => {
-      if (isSpot || src === "spot_exempt") return "现货";
-      if (src === "live_cross_shared") {
-        if (stale) return "全仓旧";
-        return acctMmr !== null && acctMmr !== undefined ? `全仓 ${acctMmr.toFixed(0)}%` : "全仓共享";
+  const triggerBtn = (
+    <button
+      type="button"
+      aria-label={`更多操作 ${card.name}`}
+      className="astro-icon-btn"
+      onPointerEnter={!mounted ? () => setMounted(true) : undefined}
+      onFocus={!mounted ? () => setMounted(true) : undefined}
+      onClick={
+        !mounted
+          ? (e) => {
+              // 阻断首次离散点击冒泡到 document，避免刚挂载的 rc-trigger 外部关闭监听闪关菜单
+              e.stopPropagation();
+              e.nativeEvent.stopImmediatePropagation?.();
+              setMounted(true);
+              setOpen(true);
+              onPopupOpenChange(true);
+            }
+          : undefined
       }
-      if (dist !== null) return `${dist.toFixed(1)}%${stale ? "旧" : ""}`;
-      return "--";
-    };
-    const liqTextA = formatLegLiqCompact(
-      card.risk.liq_dist_pct_a,
-      card.risk.liq_source_a,
-      card.risk.account_mmr_pct_a,
-      card.risk.account_stale_a,
-      isSpotA
+    >
+      <EllipsisOutlined />
+    </button>
+  );
+
+  if (!mounted) {
+    return <span className="astro-icon-btn-wrap">{triggerBtn}</span>;
+  }
+
+  return (
+    <span className="astro-icon-btn-wrap">
+      <Dropdown
+        open={open}
+        onOpenChange={handleOpenChange}
+        menu={{ items, onClick: handleMenuClick }}
+        trigger={["click"]}
+        placement="bottomRight"
+        getPopupContainer={getBodyContainer}
+      >
+        {triggerBtn}
+      </Dropdown>
+    </span>
+  );
+});
+
+export interface AstroCardItemProps {
+  card: WebAstroCard;
+  fallbackTargetMs: number | null;
+  switchStatus: WebAstroSwitchStatus | null;
+  isPinned: boolean;
+  isHighlighted: boolean;
+  busyField: CardBusyKind;
+  anyBusy: boolean;
+  isDark: boolean;
+  colors: CardColorTokens;
+  hasDeleteHandler: boolean;
+  onTogglePin: (cardId: string) => void;
+  onEditCard: (card: WebAstroCard, initialPatch?: Partial<WebAstroCardParamChangesInput> | null) => void;
+  onInspectCard: (card: WebAstroCard) => void;
+  onL0Toggle: (card: WebAstroCard, field: CardToggleField, nextValue: boolean) => void;
+  onNonL0Toggle: (card: WebAstroCard, field: CardToggleField, nextValue: boolean) => void;
+  onDeleteClick: (card: WebAstroCard) => void;
+  onReconcile: (card: WebAstroCard) => void;
+  onOpenOps?: () => void;
+}
+
+export const AstroCardItem = memo(function AstroCardItem({
+  card,
+  fallbackTargetMs,
+  switchStatus,
+  isPinned,
+  isHighlighted,
+  busyField,
+  anyBusy,
+  isDark,
+  colors,
+  hasDeleteHandler,
+  onTogglePin,
+  onEditCard,
+  onInspectCard,
+  onL0Toggle,
+  onNonL0Toggle,
+  onDeleteClick,
+  onReconcile,
+  onOpenOps,
+}: AstroCardItemProps) {
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const [openPopconfirmField, setOpenPopconfirmField] = useState<CardToggleField | null>(null);
+
+  const effectiveWritable = Boolean(switchStatus?.effective);
+  const previewOnlyDryRun = Boolean(switchStatus?.dry_run_only) && !switchStatus?.effective;
+  const disabledReason = switchStatus?.reason || "当前为只读模式";
+  const needToggleConfirm = switchStatus?.confirm_toggle ?? true;
+
+  const isPopconfirmStillMounted = (() => {
+    if (!openPopconfirmField || !effectiveWritable || anyBusy || !card.id || !needToggleConfirm) {
+      return false;
+    }
+    const checked =
+      openPopconfirmField === "status"
+        ? card.status
+        : openPopconfirmField === "disableOpen"
+          ? card.disable_open
+          : card.disable_close;
+    return isL0Toggle(card, openPopconfirmField, !checked);
+  })();
+
+  useEffect(() => {
+    if (openPopconfirmField && !isPopconfirmStillMounted) {
+      setOpenPopconfirmField(null);
+    }
+  }, [openPopconfirmField, isPopconfirmStillMounted]);
+
+  const hasOpenPopup = moreMenuOpen || isPopconfirmStillMounted;
+
+  const isDanger =
+    card.has_unresolved_op ||
+    card.leg_imbalance ||
+    card.risk.liq_level === "danger" ||
+    card.risk.liq_level === "breached" ||
+    card.risk.spot_exit_limit_severity === "danger" ||
+    card.risk.spot_exit_limit_severity === "critical";
+  const editAllowed = (effectiveWritable || previewOnlyDryRun) && !card.has_unresolved_op && Boolean(card.id);
+  const isSpotA = isSpotBuyLeg(card.type);
+  const isSpotB = isSpotSellLeg(card.type);
+  const typeMeta = cardTypeMeta(card.type);
+  const displayTitle = formatCardDisplayTitle(card);
+  const titleCollapsed = displayTitle !== (card.name || "").trim();
+  const deleteAction = resolveDeleteActionState(card, switchStatus, anyBusy);
+
+  const legANotional = card.leg_a_mark_notional ?? card.leg_a_notional ?? 0;
+  const legBNotional = card.leg_b_mark_notional ?? card.leg_b_notional ?? 0;
+  const realOpenSpread = computeRealOpenSpreadPct(card);
+
+  // 严格保留单腿/异周期双 ISO 缺失门禁：仅双腿均无 ISO 且（另一腿现货 或 同周期）才回退 next_settlement_in_s
+  const bothIsoMissing = !card.next_funding_at_a && !card.next_funding_at_b;
+  const sameFundingInterval =
+    card.funding_interval_h_a != null && card.funding_interval_h_a === card.funding_interval_h_b;
+  const allowFallbackA = !isSpotA && bothIsoMissing && (isSpotB || sameFundingInterval);
+  const allowFallbackB = !isSpotB && bothIsoMissing && (isSpotA || sameFundingInterval);
+  const fallbackTargetMsA = allowFallbackA ? fallbackTargetMs : null;
+  const fallbackTargetMsB = allowFallbackB ? fallbackTargetMs : null;
+  const fallbackSecA = allowFallbackA && fallbackTargetMsA === null ? card.next_settlement_in_s : null;
+  const fallbackSecB = allowFallbackB && fallbackTargetMsB === null ? card.next_settlement_in_s : null;
+
+  const fundingCapTextA = formatAstroFundingCap(card.funding_cap_pct_a, card.funding_floor_pct_a, isSpotA);
+  const fundingCapTextB = formatAstroFundingCap(card.funding_cap_pct_b, card.funding_floor_pct_b, isSpotB);
+  const nearCapA = isNearFundingCap(card.funding_rate_a, card.funding_cap_pct_a, card.funding_floor_pct_a, isSpotA);
+  const nearCapB = isNearFundingCap(card.funding_rate_b, card.funding_cap_pct_b, card.funding_floor_pct_b, isSpotB);
+
+  const adlMeta = adlLevelMeta(card.risk.adl_proxy_level);
+  const adlColor = adlDotColor(card.risk.adl_proxy_level);
+  const triageUrl = buildTriageUrlForCard(card);
+  const ratCompact = formatAstroRationalityCompact(card);
+  const ratColor =
+    ratCompact?.tone === "green"
+      ? colors.colorSuccess
+      : ratCompact?.tone === "red"
+        ? colors.colorError
+        : ratCompact?.tone === "orange"
+          ? colors.colorWarning
+          : ratCompact?.tone === "blue"
+            ? colors.colorPrimary
+            : colors.colorText;
+  const ivCompact = formatAstroIntervalTransitionCompact(card);
+  const ivColor =
+    ivCompact?.tone === "green"
+      ? colors.colorSuccess
+      : ivCompact?.tone === "red"
+        ? colors.colorError
+        : ivCompact?.tone === "orange"
+          ? colors.colorWarning
+          : ivCompact?.tone === "blue"
+            ? colors.colorPrimary
+            : ivCompact?.tone === "purple"
+              ? isDark
+                ? "#c084fc"
+                : "#7c3aed"
+              : colors.colorText;
+  const denoisedA = card.premium_raw_pct_a !== null && card.premium_raw_pct_a !== undefined;
+  const denoisedB = card.premium_raw_pct_b !== null && card.premium_raw_pct_b !== undefined;
+  const premTipA = denoisedA
+    ? `腿A：2m去噪中位 ${formatPct(card.premium_pct_a, 2, true)}（瞬时 ${formatPct(card.premium_raw_pct_a, 2, true)}）`
+    : `腿A：${premiumSourceLabel(card.premium_source_a)}`;
+  const premTipB = denoisedB
+    ? `腿B：2m去噪中位 ${formatPct(card.premium_pct_b, 2, true)}（瞬时 ${formatPct(card.premium_raw_pct_b, 2, true)}）`
+    : `腿B：${premiumSourceLabel(card.premium_source_b)}`;
+  const fundingTip = card.rationality?.funding_drift_warning
+    ? `实时费率差 ${formatPct(card.funding_diff_pct, 4, true)} ｜ 净小时费率 ${formatPct(card.net_funding_hourly_pct, 4, true)}/h ｜ ⚠️ 稳态净资费 ${formatPct(card.rationality.steady_net_hourly_pct, 3, true)}/h 与实时费率存在显著偏差/变脸`
+    : `实时费率差 ${formatPct(card.funding_diff_pct, 4, true)} ｜ 净小时费率 ${formatPct(card.net_funding_hourly_pct, 4, true)}/h`;
+
+  const cardClasses = [
+    "astro-native-card",
+    isPinned ? "astro-native-card--pinned" : "",
+    card.holding ? "astro-native-card--holding" : "",
+    isDanger ? "astro-native-card--danger" : "",
+    isHighlighted ? "astro-native-card--highlighted" : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+
+  const isLiveRisk = card.risk.data_source === "live";
+  const liqTextA = formatLegLiqCompact(
+    card.risk.liq_dist_pct_a,
+    card.risk.liq_source_a,
+    card.risk.account_mmr_pct_a,
+    card.risk.account_stale_a,
+    isSpotA
+  );
+  const liqTextB = formatLegLiqCompact(
+    card.risk.liq_dist_pct_b,
+    card.risk.liq_source_b,
+    card.risk.account_mmr_pct_b,
+    card.risk.account_stale_b,
+    isSpotB
+  );
+  const hasPerLegLiq =
+    card.risk.liq_dist_pct_a !== null ||
+    card.risk.liq_dist_pct_b !== null ||
+    card.risk.liq_source_a === "live_cross_shared" ||
+    card.risk.liq_source_b === "live_cross_shared";
+  const hasWorstLiqFallback = !hasPerLegLiq && card.risk.worst_liq_dist_pct !== null;
+  const liqBadgeColor =
+    card.risk.liq_level === "danger" || card.risk.liq_level === "breached"
+      ? colors.colorError
+      : card.risk.liq_level === "warn" || card.risk.theoretical_price_inflation_warn
+        ? colors.colorWarning
+        : isLiveRisk
+          ? colors.colorPrimary
+          : colors.colorTextSecondary;
+
+  const renderSwitch = (field: CardToggleField, checked: boolean, shortLabel: string) => {
+    const nextValue = !checked;
+    const isL0 = isL0Toggle(card, field, nextValue);
+    const blockedByUnknown = card.has_unresolved_op && !isL0;
+    const canInteract =
+      (effectiveWritable || (previewOnlyDryRun && !isL0)) && !blockedByUnknown && !anyBusy && Boolean(card.id);
+    const tip = anyBusy
+      ? "另一笔开关预览或确认正在进行中，请先完成或取消当前操作"
+      : blockedByUnknown
+        ? "本卡存在未决操作，请先点击「同步对账」（仅 L0 禁开刹车可用）"
+        : !canInteract
+          ? disabledReason
+          : !needToggleConfirm && !previewOnlyDryRun
+            ? `免确认直切（无冷却）：${toggleFieldLabel(field)} → ${nextValue ? "开启" : "关闭"}`
+            : isL0
+              ? `L0 快捷刹车：${toggleFieldLabel(field)} → ${nextValue ? "开启" : "关闭"}`
+              : `点击弹窗确认（无冷却）：${toggleFieldLabel(field)} → ${nextValue ? "开启" : "关闭"}`;
+
+    const sw = (
+      <Switch
+        size="small"
+        className={`astro-card-switch astro-card-switch--${field}`}
+        aria-label={`${card.name}-${shortLabel}`}
+        checked={checked}
+        loading={busyField === field}
+        disabled={!canInteract}
+        onChange={() => {
+          if (isL0) {
+            if (!needToggleConfirm) {
+              onL0Toggle(card, field, nextValue);
+            }
+          } else {
+            onNonL0Toggle(card, field, nextValue);
+          }
+        }}
+      />
     );
-    const liqTextB = formatLegLiqCompact(
-      card.risk.liq_dist_pct_b,
-      card.risk.liq_source_b,
-      card.risk.account_mmr_pct_b,
-      card.risk.account_stale_b,
-      isSpotB
-    );
-    const hasPerLegLiq =
-      card.risk.liq_dist_pct_a !== null ||
-      card.risk.liq_dist_pct_b !== null ||
-      card.risk.liq_source_a === "live_cross_shared" ||
-      card.risk.liq_source_b === "live_cross_shared";
-    const hasWorstLiqFallback = !hasPerLegLiq && card.risk.worst_liq_dist_pct !== null;
-    const liqBadgeColor =
-      card.risk.liq_level === "danger" || card.risk.liq_level === "breached"
-        ? token.colorError
-        : card.risk.liq_level === "warn" || card.risk.theoretical_price_inflation_warn
-          ? token.colorWarning
-          : isLiveRisk
-            ? token.colorPrimary
-            : token.colorTextSecondary;
 
     return (
-      <div
-        key={cardKey}
-        className={cardClasses}
-        data-pinned={isPinned ? "true" : "false"}
-        data-testid={`astro-card-${card.id ?? card.name}`}
-      >
-        {/* 顶栏第 1 行：状态胶囊 + 右侧操作按钮组（不与标的名抢宽） */}
-        <div className="astro-card-header">
-          <div className="astro-card-header-left">
-            <Tooltip
-              title={`状态：${astroStateLabel(card.state)} ｜ 启用=${card.status ? "开" : "关"} / 禁开=${card.disable_open ? "是" : "否"} / 禁平=${card.disable_close ? "是" : "否"}`}
-            >
-              <span className={`astro-status-pill astro-status-pill--${card.state}`}>
-                <SwapOutlined style={{ fontSize: 11 }} />
-                <span>{astroStateLabel(card.state)}</span>
-              </span>
-            </Tooltip>
-          </div>
+      <span className="astro-card-switch-item" title={tip}>
+        <span className="astro-card-switch-label">{shortLabel}</span>
+        {isL0 && canInteract && needToggleConfirm ? (
+          <Popconfirm
+            title={`确认立即执行 L0 刹车：${card.name} ${toggleFieldLabel(field)} → ${nextValue ? "开启" : "关闭"}？`}
+            okText="立即刹车"
+            cancelText="取消"
+            getPopupContainer={getBodyContainer}
+            onOpenChange={(nextOpen) =>
+              setOpenPopconfirmField((prev) => (nextOpen ? field : prev === field ? null : prev))
+            }
+            onConfirm={() => {
+              setOpenPopconfirmField(null);
+              onL0Toggle(card, field, nextValue);
+            }}
+          >
+            <span style={{ display: "inline-flex", alignItems: "center" }}>{sw}</span>
+          </Popconfirm>
+        ) : (
+          sw
+        )}
+      </span>
+    );
+  };
 
-          <div className="astro-card-header-actions">
-            <Tooltip title={isPinned ? "取消置顶" : "置顶卡片"}>
-              <button
-                type="button"
-                aria-label={`置顶 ${card.name}`}
-                className={`astro-icon-btn ${isPinned ? "astro-icon-btn--pinned" : ""}`}
-                disabled={!card.id}
-                onClick={() => card.id && onTogglePin(card.id)}
-              >
-                {isPinned ? (
-                  <>
-                    <PushpinFilled />
-                    <span className="astro-pin-text">置顶</span>
-                  </>
-                ) : (
-                  <PushpinOutlined />
-                )}
-              </button>
-            </Tooltip>
-            <Tooltip
-              title={
-                card.has_unresolved_op
-                  ? "存在未决操作，请先同步对账"
-                  : !editAllowed
-                    ? disabledReason
-                    : previewOnlyDryRun
-                      ? "演练改参数 (Dry-Run)"
-                      : "改参数"
-              }
-            >
-              <button
-                type="button"
-                aria-label={`改参数 ${card.name}`}
-                className="astro-icon-btn"
-                disabled={!editAllowed}
-                onClick={() => onEditCard(card, null)}
-              >
-                <EditOutlined />
-              </button>
-            </Tooltip>
-            <Tooltip title="查看详情">
-              <button
-                type="button"
-                aria-label={`查看详情 ${card.name}`}
-                className="astro-icon-btn"
-                onClick={() => onInspectCard(card)}
-              >
-                <EyeOutlined />
-              </button>
-            </Tooltip>
-            {onRequestDeleteCard ? (
-              <Tooltip title={deleteAction.tooltip}>
-                <span className="astro-icon-btn-wrap">
-                  <button
-                    type="button"
-                    aria-label={`删除卡片 ${card.name}`}
-                    className="astro-icon-btn astro-icon-btn--danger"
-                    disabled={!deleteAction.enabled}
-                    onClick={() => void handleDeleteClick(card)}
-                  >
-                    <DeleteOutlined />
-                  </button>
-                </span>
-              </Tooltip>
-            ) : null}
-            <Dropdown menu={{ items: moreMenuItems }} trigger={["click"]} placement="bottomRight">
-              <button type="button" aria-label={`更多操作 ${card.name}`} className="astro-icon-btn">
-                <EllipsisOutlined />
-              </button>
-            </Dropdown>
-          </div>
+  return (
+    <div
+      className={cardClasses}
+      data-pinned={isPinned ? "true" : "false"}
+      data-popup-open={hasOpenPopup ? "true" : undefined}
+      data-testid={`astro-card-${card.id ?? card.name}`}
+    >
+      {/* 顶栏第 1 行：状态胶囊 + 右侧操作按钮组（不与标的名抢宽） */}
+      <div className="astro-card-header">
+        <div className="astro-card-header-left">
+          <span
+            className={`astro-status-pill astro-status-pill--${card.state}`}
+            title={`状态：${astroStateLabel(card.state)} ｜ 启用=${card.status ? "开" : "关"} / 禁开=${card.disable_open ? "是" : "否"} / 禁平=${card.disable_close ? "是" : "否"}`}
+          >
+            <SwapOutlined style={{ fontSize: 11 }} />
+            <span>{astroStateLabel(card.state)}</span>
+          </span>
         </div>
 
-        {/* 顶栏第 2 行：四类鲜彩徽章 + 标的名独占全宽，长币名与异名双列完整展示不截断 */}
-        <div className="astro-card-title-row" data-testid={`astro-title-row-${card.id ?? card.name}`}>
-          <Tooltip
-            title={`${typeMeta.code}（${typeMeta.shortTitle}）${card.route_variant === "gc" ? " · GC 跨所共享" : ""}`}
-          >
-            <span
-              className={`astro-type-badge astro-type-badge--${typeMeta.cssMod}`}
-              data-testid={`astro-type-badge-${card.id ?? card.name}`}
+        <div className="astro-card-header-actions">
+          <span className="astro-icon-btn-wrap" title={isPinned ? "取消置顶" : "置顶卡片"}>
+            <button
+              type="button"
+              aria-label={`置顶 ${card.name}`}
+              className={`astro-icon-btn ${isPinned ? "astro-icon-btn--pinned" : ""}`}
+              disabled={!card.id}
+              onClick={() => card.id && onTogglePin(card.id)}
             >
-              {typeMeta.code}
-            </span>
-          </Tooltip>
-          <Tooltip
+              {isPinned ? (
+                <>
+                  <PushpinFilled />
+                  <span className="astro-pin-text">置顶</span>
+                </>
+              ) : (
+                <PushpinOutlined />
+              )}
+            </button>
+          </span>
+          <span
+            className="astro-icon-btn-wrap"
             title={
-              titleCollapsed
-                ? `${displayTitle}（原始名：${card.name}，点击查看完整详情）`
-                : `${card.name || "(未命名)"}（点击查看完整详情）`
+              card.has_unresolved_op
+                ? "存在未决操作，请先同步对账"
+                : !editAllowed
+                  ? disabledReason
+                  : previewOnlyDryRun
+                    ? "演练改参数 (Dry-Run)"
+                    : "改参数"
             }
           >
             <button
               type="button"
-              className="astro-card-title-btn"
-              onClick={() => onInspectCard(card)}
+              aria-label={`改参数 ${card.name}`}
+              className="astro-icon-btn"
+              disabled={!editAllowed}
+              onClick={() => onEditCard(card, null)}
             >
-              {displayTitle}
+              <EditOutlined />
             </button>
-          </Tooltip>
+          </span>
+          <button
+            type="button"
+            aria-label={`查看详情 ${card.name}`}
+            title="查看详情"
+            className="astro-icon-btn"
+            onClick={() => onInspectCard(card)}
+          >
+            <EyeOutlined />
+          </button>
+          {hasDeleteHandler ? (
+            <span className="astro-icon-btn-wrap" title={deleteAction.tooltip}>
+              <button
+                type="button"
+                aria-label={`删除卡片 ${card.name}`}
+                className="astro-icon-btn astro-icon-btn--danger"
+                disabled={!deleteAction.enabled}
+                onClick={() => onDeleteClick(card)}
+              >
+                <DeleteOutlined />
+              </button>
+            </span>
+          ) : null}
+          <CardMoreMenuButton
+            card={card}
+            triageUrl={triageUrl}
+            anyBusy={anyBusy}
+            onInspectCard={onInspectCard}
+            onReconcile={onReconcile}
+            onOpenOps={onOpenOps}
+            onPopupOpenChange={setMoreMenuOpen}
+          />
+        </div>
+      </div>
+
+      {/* 顶栏第 2 行：四类鲜彩徽章 + 标的名独占全宽，长币名与异名双列完整展示不截断 */}
+      <div className="astro-card-title-row" data-testid={`astro-title-row-${card.id ?? card.name}`}>
+        <span
+          className={`astro-type-badge astro-type-badge--${typeMeta.cssMod}`}
+          data-testid={`astro-type-badge-${card.id ?? card.name}`}
+          title={`${typeMeta.code}（${typeMeta.shortTitle}）${card.route_variant === "gc" ? " · GC 跨所共享" : ""}`}
+        >
+          {typeMeta.code}
+        </span>
+        <button
+          type="button"
+          className="astro-card-title-btn"
+          title={
+            titleCollapsed
+              ? `${displayTitle}（原始名：${card.name}，点击查看完整详情）`
+              : `${card.name || "(未命名)"}（点击查看完整详情）`
+          }
+          onClick={() => onInspectCard(card)}
+        >
+          {displayTitle}
+        </button>
+      </div>
+
+      {/* 仅异常时出现的微警徽条 */}
+      {card.has_unresolved_op || card.leg_imbalance || card.stale || card.risk.spot_exit_limit_severity ? (
+        <div className="astro-card-alert-strip">
+          {card.risk.spot_exit_limit_severity ? (
+            <Tag
+              color={card.risk.spot_exit_limit_severity === "warn" ? "orange" : "red"}
+              data-testid={`astro-card-spot-exit-tag-${card.id ?? card.name}`}
+              title={card.risk.spot_exit_limit_brief || "现货卖出临近或跌穿交易所限价下限"}
+              style={{ margin: 0, fontSize: 11, fontWeight: 600 }}
+            >
+              现货卖出受限
+            </Tag>
+          ) : null}
+          {card.has_unresolved_op ? (
+            <Tag icon={<ExclamationCircleOutlined />} color="error" style={{ margin: 0, fontSize: 11 }}>
+              未决待对账
+            </Tag>
+          ) : null}
+          {card.leg_imbalance ? (
+            <Tag color="red" style={{ margin: 0, fontSize: 11 }}>
+              单腿失衡
+            </Tag>
+          ) : null}
+          {card.stale ? (
+            <Tag color="warning" title={card.metric_error || "行情快照已过期"} style={{ margin: 0, fontSize: 11 }}>
+              行情旧
+            </Tag>
+          ) : null}
+        </div>
+      ) : null}
+
+      {/* 13 行严格对齐 Astro 原生顺序 */}
+      <div className="astro-card-rows">
+        {/* 1. 交易所 + 右侧实盘开/清价差 */}
+        <div className="astro-card-row">
+          <div className="astro-card-row-main">
+            <span className="astro-row-label">交易所:</span>
+            <span className={`astro-ex-pill ${isSpotA ? "astro-ex-pill--spot" : "astro-ex-pill--perp"}`}>
+              {card.buy_ex || card.venue_a}
+            </span>
+            <span className={`astro-ex-pill ${isSpotB ? "astro-ex-pill--spot" : "astro-ex-pill--perp"}`}>
+              {card.sell_ex || card.venue_b}
+            </span>
+          </div>
+          <span
+            className="astro-row-right"
+            title={`当前开仓价差 ${formatPct(card.open_spread_now, 2)}（距开 ${formatPct(card.gap_to_open, 2, true)}） ｜ 当前清仓价差 ${formatPct(card.close_spread_now, 2)}（距清 ${formatPct(card.gap_to_close, 2, true)}）`}
+          >
+            {card.open_spread_now !== null ? `${card.open_spread_now.toFixed(2)}%` : "--"} /{" "}
+            {card.close_spread_now !== null ? `${card.close_spread_now.toFixed(2)}%` : "--"}
+          </span>
         </div>
 
-        {/* 仅异常时出现的微警徽条 */}
-        {card.has_unresolved_op || card.leg_imbalance || card.stale || card.risk.spot_exit_limit_severity ? (
-          <div className="astro-card-alert-strip">
-            {card.risk.spot_exit_limit_severity ? (
-              <Tooltip title={card.risk.spot_exit_limit_brief || "现货卖出临近或跌穿交易所限价下限"}>
-                <Tag
-                  color={card.risk.spot_exit_limit_severity === "warn" ? "orange" : "red"}
-                  data-testid={`astro-card-spot-exit-tag-${card.id ?? card.name}`}
-                  style={{ margin: 0, fontSize: 11, fontWeight: 600 }}
+        {/* 2. 仓位价值(U) + 有持仓时右侧附浮盈 */}
+        <div className="astro-card-row">
+          <div className="astro-card-row-main">
+            <span className="astro-row-label">仓位价值(U):</span>
+            <span
+              className="astro-row-value"
+              style={{ fontWeight: card.holding ? 600 : 400 }}
+              title={
+                card.holding
+                  ? `买腿现价名义 ${formatUsdt(legANotional, 1)}（成本 ${formatUsdt(card.leg_a_notional, 1)}） / 卖腿现价名义 ${formatUsdt(legBNotional, 1)}（成本 ${formatUsdt(card.leg_b_notional, 1)}）`
+                  : "当前空仓"
+              }
+            >
+              {formatAstroAmount(legANotional)} / {formatAstroAmount(legBNotional)}
+            </span>
+          </div>
+          {card.holding && card.unrealized_usdt !== null ? (
+            <span
+              className="astro-row-right"
+              style={{ color: card.unrealized_usdt >= 0 ? colors.colorSuccess : colors.colorError }}
+            >
+              {card.unrealized_usdt >= 0 ? "+" : ""}
+              {card.unrealized_usdt.toFixed(2)} U
+            </span>
+          ) : null}
+        </div>
+
+        {/* 3. 开清条件 + 清亮杠杆徽章 + 悬停安全微调 */}
+        <div className="astro-card-row">
+          <div className="astro-card-row-main">
+            <span className="astro-row-label">开清条件:</span>
+            <span
+              className="astro-row-value"
+              title={
+                card.ratio_mode
+                  ? `比值卡换算链：基准 ${card.regression_value ?? "—"} / 倍率 ${card.rate_multiply ?? "1"} / 原始开=${card.raw_open_position ?? "—"} 清=${card.raw_close_position ?? "—"}`
+                  : `原始值：开=${card.raw_open_position ?? "—"} / 清=${card.raw_close_position ?? "—"}`
+              }
+            >
+              {card.open_auto && card.open_condition_pct !== null ? `${card.open_condition_pct.toFixed(2)}%` : "--"} /{" "}
+              {card.close_auto && card.close_condition_pct !== null ? `${card.close_condition_pct.toFixed(2)}%` : "--"}
+            </span>
+            <span className="astro-lev-badge" title={`杠杆倍数 ${card.leverage ?? 1}x`}>
+              {card.leverage ?? 1}x
+            </span>
+            {editAllowed ? (
+              <span className="astro-inline-steppers">
+                <button
+                  type="button"
+                  className="astro-step-btn"
+                  aria-label={`下调开清条件 ${card.name}`}
+                  title="下调开仓条件 0.05%（进入预览确认，不直写）"
+                  onClick={() =>
+                    onEditCard(
+                      card,
+                      card.open_auto && card.open_condition_pct !== null
+                        ? { open_condition_pct: stepOpenCondition(card.open_condition_pct, -0.05) }
+                        : null
+                    )
+                  }
                 >
-                  现货卖出受限
-                </Tag>
-              </Tooltip>
+                  -
+                </button>
+                <button
+                  type="button"
+                  className="astro-step-btn"
+                  aria-label={`上调开清条件 ${card.name}`}
+                  title="上调开仓条件 0.05%（进入预览确认，不直写）"
+                  onClick={() =>
+                    onEditCard(
+                      card,
+                      card.open_auto && card.open_condition_pct !== null
+                        ? { open_condition_pct: stepOpenCondition(card.open_condition_pct, 0.05) }
+                        : null
+                    )
+                  }
+                >
+                  +
+                </button>
+              </span>
             ) : null}
-            {card.has_unresolved_op ? (
-              <Tag icon={<ExclamationCircleOutlined />} color="error" style={{ margin: 0, fontSize: 11 }}>
-                未决待对账
-              </Tag>
+          </div>
+        </div>
+
+        {/* 4. 实开实清 */}
+        <div className="astro-card-row">
+          <div className="astro-card-row-main">
+            <span className="astro-row-label">实开实清:</span>
+            <span
+              className="astro-row-value"
+              title={
+                realOpenSpread !== null
+                  ? "实开按当前双腿开仓均价推算；清仓成交均价待完全平仓后由 Astro 结算记录"
+                  : "当前空仓无实盘开清均价"
+              }
+            >
+              {realOpenSpread !== null ? `${realOpenSpread.toFixed(2)}%` : "--"} / --
+            </span>
+          </div>
+        </div>
+
+        {/* 5. 开仓均价 */}
+        <div className="astro-card-row">
+          <div className="astro-card-row-main">
+            <span className="astro-row-label">开仓均价:</span>
+            <span className="astro-row-value">
+              {formatAstroPrice(card.avg_open_a)} / {formatAstroPrice(card.avg_open_b)}
+            </span>
+          </div>
+        </div>
+
+        {/* 6. 仓位数量 */}
+        <div className="astro-card-row">
+          <div className="astro-card-row-main">
+            <span className="astro-row-label">仓位数量:</span>
+            <span className="astro-row-value" style={{ fontWeight: card.holding ? 600 : 400 }}>
+              {formatAstroQty(card.qty_a)} / {formatAstroQty(card.qty_b)}
+            </span>
+          </div>
+        </div>
+
+        {/* 7. 仓位限额(U) + 悬停微调 + 有仓时右侧占比 */}
+        <div className="astro-card-row">
+          <div className="astro-card-row-main">
+            <span className="astro-row-label">仓位限额(U):</span>
+            <span className="astro-row-value">{formatAstroAmount(card.max_trade_usdt)}</span>
+            {editAllowed ? (
+              <span className="astro-inline-steppers">
+                <button
+                  type="button"
+                  className="astro-step-btn"
+                  aria-label={`调小仓位限额 ${card.name}`}
+                  title="快捷调小总仓位上限（进入预览确认，不直写）"
+                  onClick={() =>
+                    onEditCard(card, { max_trade_usdt: stepLimit(card.max_trade_usdt, card.min_notional, -1) })
+                  }
+                >
+                  -
+                </button>
+                <button
+                  type="button"
+                  className="astro-step-btn"
+                  aria-label={`调大仓位限额 ${card.name}`}
+                  title="快捷调大总仓位上限（进入预览确认，不直写）"
+                  onClick={() =>
+                    onEditCard(card, { max_trade_usdt: stepLimit(card.max_trade_usdt, card.min_notional, 1) })
+                  }
+                >
+                  +
+                </button>
+              </span>
             ) : null}
-            {card.leg_imbalance ? (
-              <Tag color="red" style={{ margin: 0, fontSize: 11 }}>
-                单腿失衡
-              </Tag>
+          </div>
+          {card.holding && card.utilization_pct !== null ? (
+            <span
+              className="astro-row-right"
+              title="单腿口径占用率 = max(买腿成本, 卖腿成本) / 仓位限额"
+              style={{
+                fontSize: 11.5,
+                color: card.utilization_pct >= 90 ? colors.colorError : colors.colorTextSecondary,
+              }}
+            >
+              占 {Math.round(card.utilization_pct)}%
+            </span>
+          ) : null}
+        </div>
+
+        {/* 8. 下单范围(U) + 悬停微调 */}
+        <div className="astro-card-row">
+          <div className="astro-card-row-main">
+            <span className="astro-row-label">下单范围(U):</span>
+            <span className="astro-row-value">
+              {formatAstroAmount(card.min_notional)} / {formatAstroAmount(card.max_notional)}
+            </span>
+            {editAllowed ? (
+              <span className="astro-inline-steppers">
+                <button
+                  type="button"
+                  className="astro-step-btn"
+                  aria-label={`调小下单范围 ${card.name}`}
+                  title="快捷调小单笔上限（进入预览确认，不直写）"
+                  onClick={() =>
+                    onEditCard(card, {
+                      max_notional: stepMaxNotional(card.max_notional, card.min_notional, -1),
+                    })
+                  }
+                >
+                  -
+                </button>
+                <button
+                  type="button"
+                  className="astro-step-btn"
+                  aria-label={`调大下单范围 ${card.name}`}
+                  title="快捷调大单笔上限（进入预览确认，不直写）"
+                  onClick={() =>
+                    onEditCard(card, {
+                      max_notional: stepMaxNotional(card.max_notional, card.min_notional, 1),
+                    })
+                  }
+                >
+                  +
+                </button>
+              </span>
             ) : null}
-            {card.stale ? (
-              <Tooltip title={card.metric_error || "行情快照已过期"}>
-                <Tag color="warning" style={{ margin: 0, fontSize: 11 }}>
-                  行情旧
-                </Tag>
-              </Tooltip>
-            ) : null}
+          </div>
+        </div>
+
+        {/* 9. 溢价指数 */}
+        <div className="astro-card-row">
+          <div className="astro-card-row-main">
+            <span className="astro-row-label">溢价指数:</span>
+            <span className="astro-row-value" title={`${premTipA} ｜ ${premTipB}`}>
+              <span>
+                {formatAstroPremium(card.premium_pct_a)}
+                {denoisedA ? (
+                  <sup className="astro-prem-denoised-sup" data-testid="astro-prem-denoised-a">
+                    稳
+                  </sup>
+                ) : null}
+              </span>
+              {" | "}
+              <span>
+                {formatAstroPremium(card.premium_pct_b)}
+                {denoisedB ? (
+                  <sup className="astro-prem-denoised-sup" data-testid="astro-prem-denoised-b">
+                    稳
+                  </sup>
+                ) : null}
+              </span>
+            </span>
+          </div>
+        </div>
+
+        {/* 10. 实时费率：左净费率差(绿+/红-) + 腿A/周期 | 腿B/周期（1h 标红高亮） */}
+        <div className="astro-card-row">
+          <div className="astro-card-row-main">
+            <span className="astro-row-label">实时费率:</span>
+            <span className="astro-row-value" title={fundingTip}>
+              {card.funding_diff_pct !== null ? (
+                <span
+                  style={{
+                    fontWeight: 600,
+                    marginRight: 5,
+                    color:
+                      card.funding_diff_pct > 0
+                        ? colors.colorSuccess
+                        : card.funding_diff_pct < 0
+                          ? colors.colorError
+                          : colors.colorText,
+                  }}
+                >
+                  {formatAstroFunding(card.funding_diff_pct, true)}
+                </span>
+              ) : null}
+              <span>{formatAstroFunding(card.funding_rate_a)}</span>
+              {card.funding_interval_h_a ? (
+                <>
+                  /
+                  <span
+                    style={
+                      card.funding_interval_h_a === 1 ? { color: colors.colorError, fontWeight: 600 } : undefined
+                    }
+                  >
+                    {card.funding_interval_h_a}h
+                  </span>
+                </>
+              ) : null}
+              <span style={{ margin: "0 4px", color: colors.colorTextQuaternary }}>|</span>
+              <span>{formatAstroFunding(card.funding_rate_b)}</span>
+              {card.funding_interval_h_b ? (
+                <>
+                  /
+                  <span
+                    style={
+                      card.funding_interval_h_b === 1 ? { color: colors.colorError, fontWeight: 600 } : undefined
+                    }
+                  >
+                    {card.funding_interval_h_b}h
+                  </span>
+                </>
+              ) : null}
+            </span>
+          </div>
+        </div>
+
+        {/* 10.1 周期进度：仅在任一腿处于非 STABLE 切频/恢复状态时按需渲染（常规 4h/8h 稳定卡零额外 DOM） */}
+        {ivCompact ? (
+          <div className="astro-card-row" data-testid="astro-interval-progress-row">
+            <div className="astro-card-row-main">
+              <span className="astro-row-label">周期进度:</span>
+              <span
+                className="astro-row-value astro-rationality-val"
+                data-testid="astro-interval-progress-val"
+                title={formatAstroIntervalTransitionTooltip(card)}
+                style={{ color: ivColor, fontWeight: 600 }}
+              >
+                {ivCompact.text}
+              </span>
+            </div>
           </div>
         ) : null}
 
-        {/* 13 行严格对齐 Astro 原生顺序 */}
-        <div className="astro-card-rows">
-          {/* 1. 交易所 + 右侧实盘开/清价差 */}
-          <div className="astro-card-row">
-            <div className="astro-card-row-main">
-              <span className="astro-row-label">交易所:</span>
-              <span className={`astro-ex-pill ${isSpotA ? "astro-ex-pill--spot" : "astro-ex-pill--perp"}`}>
-                {card.buy_ex || card.venue_a}
-              </span>
-              <span className={`astro-ex-pill ${isSpotB ? "astro-ex-pill--spot" : "astro-ex-pill--perp"}`}>
-                {card.sell_ex || card.venue_b}
-              </span>
-            </div>
-            <Tooltip
-              title={`当前开仓价差 ${formatPct(card.open_spread_now, 2)}（距开 ${formatPct(card.gap_to_open, 2, true)}） ｜ 当前清仓价差 ${formatPct(card.close_spread_now, 2)}（距清 ${formatPct(card.gap_to_close, 2, true)}）`}
+        {/* 10.2 稳态/缓冲：系统化费率推算与 72h 无衰减价差合理性单行摘要（严守 <=16 字符不折行） */}
+        <div className="astro-card-row" data-testid="astro-rationality-row">
+          <div className="astro-card-row-main">
+            <span className="astro-row-label">稳态/缓冲:</span>
+            <span
+              className="astro-row-value astro-rationality-val"
+              data-testid="astro-rationality-val"
+              title={formatAstroRationalityTooltip(card)}
+              style={ratCompact ? { color: ratColor, fontWeight: 600 } : undefined}
             >
-              <span className="astro-row-right">
-                {card.open_spread_now !== null ? `${card.open_spread_now.toFixed(2)}%` : "--"} /{" "}
-                {card.close_spread_now !== null ? `${card.close_spread_now.toFixed(2)}%` : "--"}
-              </span>
-            </Tooltip>
+              {ratCompact ? ratCompact.text : "--"}
+            </span>
           </div>
+        </div>
 
-          {/* 2. 仓位价值(U) + 有持仓时右侧附浮盈 */}
-          <div className="astro-card-row">
-            <div className="astro-card-row-main">
-              <span className="astro-row-label">仓位价值(U):</span>
-              <Tooltip
-                title={
-                  card.holding
-                    ? `买腿现价名义 ${formatUsdt(legANotional, 1)}（成本 ${formatUsdt(card.leg_a_notional, 1)}） / 卖腿现价名义 ${formatUsdt(legBNotional, 1)}（成本 ${formatUsdt(card.leg_b_notional, 1)}）`
-                    : "当前空仓"
-                }
-              >
-                <span className="astro-row-value" style={{ fontWeight: card.holding ? 600 : 400 }}>
-                  {formatAstroAmount(legANotional)} / {formatAstroAmount(legBNotional)}
-                </span>
-              </Tooltip>
-            </div>
-            {card.holding && card.unrealized_usdt !== null ? (
+        {/* 10.5 费率上限：双腿 ±上限% | ±上限%（现货/缺失显 --，实时费率逼近 ≥92% 标红警示） */}
+        <div className="astro-card-row">
+          <div className="astro-card-row-main">
+            <span className="astro-row-label">费率上限:</span>
+            <span
+              className="astro-row-value"
+              title={`买腿（${card.venue_a || card.buy_ex}）：${formatAstroFundingCapDetail(card.funding_cap_pct_a, card.funding_floor_pct_a, isSpotA)}${nearCapA ? " [逼近上限]" : ""} ｜ 卖腿（${card.venue_b || card.sell_ex}）：${formatAstroFundingCapDetail(card.funding_cap_pct_b, card.funding_floor_pct_b, isSpotB)}${nearCapB ? " [逼近上限]" : ""}`}
+            >
               <span
-                className="astro-row-right"
-                style={{ color: card.unrealized_usdt >= 0 ? token.colorSuccess : token.colorError }}
+                data-testid="funding-cap-a"
+                style={nearCapA ? { color: colors.colorError, fontWeight: 600 } : undefined}
               >
-                {card.unrealized_usdt >= 0 ? "+" : ""}
-                {card.unrealized_usdt.toFixed(2)} U
+                {fundingCapTextA}
               </span>
-            ) : null}
+              <span style={{ margin: "0 4px", color: colors.colorTextQuaternary }}>|</span>
+              <span
+                data-testid="funding-cap-b"
+                style={nearCapB ? { color: colors.colorError, fontWeight: 600 } : undefined}
+              >
+                {fundingCapTextB}
+              </span>
+            </span>
           </div>
+        </div>
 
-          {/* 3. 开清条件 + 清亮杠杆徽章 + 悬停安全微调 */}
-          <div className="astro-card-row">
-            <div className="astro-card-row-main">
-              <span className="astro-row-label">开清条件:</span>
-              <Tooltip
-                title={
-                  card.ratio_mode
-                    ? `比值卡换算链：基准 ${card.regression_value ?? "—"} / 倍率 ${card.rate_multiply ?? "1"} / 原始开=${card.raw_open_position ?? "—"} 清=${card.raw_close_position ?? "—"}`
-                    : `原始值：开=${card.raw_open_position ?? "—"} / 清=${card.raw_close_position ?? "—"}`
+        {/* 11. 费率结算：独立叶子组件本地 1s 走表（绝不触发卡片与网格重渲染） */}
+        <div className="astro-card-row">
+          <div className="astro-card-row-main">
+            <span className="astro-row-label">费率结算:</span>
+            <SettlementCountdownPair
+              nextFundingAtA={card.next_funding_at_a}
+              nextFundingAtB={card.next_funding_at_b}
+              fallbackTargetMsA={fallbackTargetMsA}
+              fallbackTargetMsB={fallbackTargetMsB}
+              fallbackSecondsA={fallbackSecA}
+              fallbackSecondsB={fallbackSecB}
+              isSpotA={isSpotA}
+              isSpotB={isSpotB}
+              warningColor={colors.colorWarning}
+              textColor={colors.colorText}
+            />
+            <QuestionCircleOutlined
+              className="astro-help-icon"
+              title={`买腿下次结算：${formatLocalTimeCached(card.next_funding_at_a)} ｜ 卖腿下次结算：${formatLocalTimeCached(card.next_funding_at_b)}`}
+            />
+          </div>
+        </div>
+
+        {/* 12. 实时MMR（实盘命中展示账户/单仓实盘 MMR，未配 Key 诚实展示理论估） */}
+        <div className="astro-card-row">
+          <div className="astro-card-row-main">
+            <span className="astro-row-label">实时MMR:</span>
+            <span className="astro-row-value">
+              <span
+                style={
+                  card.risk.live_mmr_pct_a !== null &&
+                  card.risk.live_mmr_pct_a !== undefined &&
+                  card.risk.live_mmr_pct_a >= 20
+                    ? { color: colors.colorWarning, fontWeight: 600 }
+                    : undefined
                 }
               >
-                <span className="astro-row-value">
-                  {card.open_auto && card.open_condition_pct !== null ? `${card.open_condition_pct.toFixed(2)}%` : "--"} /{" "}
-                  {card.close_auto && card.close_condition_pct !== null ? `${card.close_condition_pct.toFixed(2)}%` : "--"}
-                </span>
-              </Tooltip>
-              <Tooltip title={`杠杆倍数 ${card.leverage ?? 1}x`}>
-                <span className="astro-lev-badge">{card.leverage ?? 1}x</span>
-              </Tooltip>
-              {editAllowed ? (
-                <span className="astro-inline-steppers">
-                  <Tooltip title="下调开仓条件 0.05%（进入预览确认，不直写）">
-                    <button
-                      type="button"
-                      className="astro-step-btn"
-                      aria-label={`下调开清条件 ${card.name}`}
-                      onClick={() =>
-                        onEditCard(
-                          card,
-                          card.open_auto && card.open_condition_pct !== null
-                            ? { open_condition_pct: stepOpenCondition(card.open_condition_pct, -0.05) }
-                            : null
-                        )
-                      }
-                    >
-                      -
-                    </button>
-                  </Tooltip>
-                  <Tooltip title="上调开仓条件 0.05%（进入预览确认，不直写）">
-                    <button
-                      type="button"
-                      className="astro-step-btn"
-                      aria-label={`上调开清条件 ${card.name}`}
-                      onClick={() =>
-                        onEditCard(
-                          card,
-                          card.open_auto && card.open_condition_pct !== null
-                            ? { open_condition_pct: stepOpenCondition(card.open_condition_pct, 0.05) }
-                            : null
-                        )
-                      }
-                    >
-                      +
-                    </button>
-                  </Tooltip>
-                </span>
-              ) : null}
-            </div>
-          </div>
-
-          {/* 4. 实开实清 */}
-          <div className="astro-card-row">
-            <div className="astro-card-row-main">
-              <span className="astro-row-label">实开实清:</span>
-              <Tooltip
-                title={
-                  realOpenSpread !== null
-                    ? "实开按当前双腿开仓均价推算；清仓成交均价待完全平仓后由 Astro 结算记录"
-                    : "当前空仓无实盘开清均价"
+                {card.risk.est_margin_usage_pct_a !== null
+                  ? `${card.risk.est_margin_usage_pct_a.toFixed(1)}%`
+                  : !card.holding && !isSpotA && !card.stale
+                    ? "0.00%"
+                    : "--"}
+              </span>{" "}
+              /{" "}
+              <span
+                style={
+                  card.risk.live_mmr_pct_b !== null &&
+                  card.risk.live_mmr_pct_b !== undefined &&
+                  card.risk.live_mmr_pct_b >= 20
+                    ? { color: colors.colorWarning, fontWeight: 600 }
+                    : undefined
                 }
               >
-                <span className="astro-row-value">
-                  {realOpenSpread !== null ? `${realOpenSpread.toFixed(2)}%` : "--"} / --
-                </span>
-              </Tooltip>
-            </div>
-          </div>
-
-          {/* 5. 开仓均价 */}
-          <div className="astro-card-row">
-            <div className="astro-card-row-main">
-              <span className="astro-row-label">开仓均价:</span>
-              <span className="astro-row-value">
-                {formatAstroPrice(card.avg_open_a)} / {formatAstroPrice(card.avg_open_b)}
+                {card.risk.est_margin_usage_pct_b !== null
+                  ? `${card.risk.est_margin_usage_pct_b.toFixed(1)}%`
+                  : !card.holding && !isSpotB && !card.stale
+                    ? "0.00%"
+                    : "--"}
               </span>
-            </div>
+            </span>
+            <span
+              style={{
+                fontSize: 11,
+                color: isLiveRisk ? colors.colorPrimary : colors.colorTextSecondary,
+                fontWeight: isLiveRisk ? 600 : 400,
+                whiteSpace: "nowrap",
+              }}
+            >
+              {isLiveRisk ? "实盘" : "(估)"}
+            </span>
+            <QuestionCircleOutlined
+              className="astro-help-icon"
+              title={
+                isLiveRisk
+                  ? `实盘整户 MMR（A: ${card.risk.account_label_a ?? "—"} ${card.risk.account_mmr_pct_a?.toFixed(1) ?? "--"}% / 单仓 ${card.risk.live_mmr_pct_a?.toFixed(1) ?? "--"}% ｜ B: ${card.risk.account_label_b ?? "—"} ${card.risk.account_mmr_pct_b?.toFixed(1) ?? "--"}% / 单仓 ${card.risk.live_mmr_pct_b?.toFixed(1) ?? "--"}%）`
+                  : `理论估算占用（基准假设 MMR≈${card.risk.mmr_assumption_pct.toFixed(2)}%，行情缺失或现货腿显示 --，非交易所账户实时全仓 MMR，请以实盘为准）`
+              }
+            />
           </div>
+        </div>
 
-          {/* 6. 仓位数量 */}
-          <div className="astro-card-row">
-            <div className="astro-card-row-main">
-              <span className="astro-row-label">仓位数量:</span>
-              <span className="astro-row-value" style={{ fontWeight: card.holding ? 600 : 400 }}>
-                {formatAstroQty(card.qty_a)} / {formatAstroQty(card.qty_b)}
-              </span>
-            </div>
-          </div>
-
-          {/* 7. 仓位限额(U) + 悬停微调 + 有仓时右侧占比 */}
-          <div className="astro-card-row">
-            <div className="astro-card-row-main">
-              <span className="astro-row-label">仓位限额(U):</span>
-              <span className="astro-row-value">{formatAstroAmount(card.max_trade_usdt)}</span>
-              {editAllowed ? (
-                <span className="astro-inline-steppers">
-                  <Tooltip title="快捷调小总仓位上限（进入预览确认，不直写）">
-                    <button
-                      type="button"
-                      className="astro-step-btn"
-                      aria-label={`调小仓位限额 ${card.name}`}
-                      onClick={() =>
-                        onEditCard(card, { max_trade_usdt: stepLimit(card.max_trade_usdt, card.min_notional, -1) })
-                      }
-                    >
-                      -
-                    </button>
-                  </Tooltip>
-                  <Tooltip title="快捷调大总仓位上限（进入预览确认，不直写）">
-                    <button
-                      type="button"
-                      className="astro-step-btn"
-                      aria-label={`调大仓位限额 ${card.name}`}
-                      onClick={() =>
-                        onEditCard(card, { max_trade_usdt: stepLimit(card.max_trade_usdt, card.min_notional, 1) })
-                      }
-                    >
-                      +
-                    </button>
-                  </Tooltip>
-                </span>
-              ) : null}
-            </div>
-            {card.holding && card.utilization_pct !== null ? (
-              <Tooltip title="单腿口径占用率 = max(买腿成本, 卖腿成本) / 仓位限额">
+        {/* 13. 爆率/ADL：清晰区分「实盘 / 全仓共享 / 理论估」 + ADL 代理彩点 */}
+        <div className="astro-card-row">
+          <div className="astro-card-row-main">
+            <span className="astro-row-label">爆率/ADL:</span>
+            <span className="astro-row-value">
+              {hasWorstLiqFallback ? (
                 <span
-                  className="astro-row-right"
                   style={{
-                    fontSize: 11.5,
-                    color: card.utilization_pct >= 90 ? token.colorError : token.colorTextSecondary,
+                    color: liqBadgeColor,
+                    fontWeight: 600,
                   }}
                 >
-                  占 {Math.round(card.utilization_pct)}%
+                  {card.risk.worst_liq_dist_pct!.toFixed(1)}% ({isLiveRisk ? "实盘" : "理论估"})
                 </span>
-              </Tooltip>
-            ) : null}
-          </div>
-
-          {/* 8. 下单范围(U) + 悬停微调 */}
-          <div className="astro-card-row">
-            <div className="astro-card-row-main">
-              <span className="astro-row-label">下单范围(U):</span>
-              <span className="astro-row-value">
-                {formatAstroAmount(card.min_notional)} / {formatAstroAmount(card.max_notional)}
-              </span>
-              {editAllowed ? (
-                <span className="astro-inline-steppers">
-                  <Tooltip title="快捷调小单笔上限（进入预览确认，不直写）">
-                    <button
-                      type="button"
-                      className="astro-step-btn"
-                      aria-label={`调小下单范围 ${card.name}`}
-                      onClick={() =>
-                        onEditCard(card, {
-                          max_notional: stepMaxNotional(card.max_notional, card.min_notional, -1),
-                        })
-                      }
-                    >
-                      -
-                    </button>
-                  </Tooltip>
-                  <Tooltip title="快捷调大单笔上限（进入预览确认，不直写）">
-                    <button
-                      type="button"
-                      className="astro-step-btn"
-                      aria-label={`调大下单范围 ${card.name}`}
-                      onClick={() =>
-                        onEditCard(card, {
-                          max_notional: stepMaxNotional(card.max_notional, card.min_notional, 1),
-                        })
-                      }
-                    >
-                      +
-                    </button>
-                  </Tooltip>
-                </span>
-              ) : null}
-            </div>
-          </div>
-
-          {/* 9. 溢价指数 */}
-          <div className="astro-card-row">
-            <div className="astro-card-row-main">
-              <span className="astro-row-label">溢价指数:</span>
-              <Tooltip title={`${premTipA} ｜ ${premTipB}`}>
-                <span className="astro-row-value">
-                  <span>
-                    {formatAstroPremium(card.premium_pct_a)}
-                    {denoisedA ? (
-                      <sup className="astro-prem-denoised-sup" data-testid="astro-prem-denoised-a">
-                        稳
-                      </sup>
-                    ) : null}
+              ) : (
+                <>
+                  <span
+                    style={
+                      card.risk.liq_level === "danger" || card.risk.liq_level === "breached"
+                        ? { color: colors.colorError, fontWeight: 600 }
+                        : undefined
+                    }
+                  >
+                    {liqTextA}
                   </span>
-                  {" | "}
-                  <span>
-                    {formatAstroPremium(card.premium_pct_b)}
-                    {denoisedB ? (
-                      <sup className="astro-prem-denoised-sup" data-testid="astro-prem-denoised-b">
-                        稳
-                      </sup>
-                    ) : null}
+                  <span className="astro-adl-dot" style={{ background: adlColor }} />
+                  <span style={{ margin: "0 4px", color: colors.colorTextQuaternary }}>|</span>
+                  <span
+                    style={
+                      card.risk.liq_level === "danger" || card.risk.liq_level === "breached"
+                        ? { color: colors.colorError, fontWeight: 600 }
+                        : undefined
+                    }
+                  >
+                    {liqTextB}
                   </span>
-                </span>
-              </Tooltip>
-            </div>
-          </div>
-
-          {/* 10. 实时费率：左净费率差(绿+/红-) + 腿A/周期 | 腿B/周期（1h 标红高亮） */}
-          <div className="astro-card-row">
-            <div className="astro-card-row-main">
-              <span className="astro-row-label">实时费率:</span>
-              <Tooltip title={fundingTip}>
-                <span className="astro-row-value">
-                  {card.funding_diff_pct !== null ? (
+                  <span className="astro-adl-dot" style={{ background: adlColor }} />
+                  {hasPerLegLiq ? (
                     <span
+                      data-testid="astro-card-liq-source-badge"
                       style={{
+                        marginLeft: 4,
+                        fontSize: 10.5,
                         fontWeight: 600,
-                        marginRight: 5,
-                        color:
-                          card.funding_diff_pct > 0
-                            ? token.colorSuccess
-                            : card.funding_diff_pct < 0
-                              ? token.colorError
-                              : token.colorText,
+                        color: liqBadgeColor,
                       }}
                     >
-                      {formatAstroFunding(card.funding_diff_pct, true)}
+                      {isLiveRisk ? "实盘" : card.risk.theoretical_price_inflation_warn ? "理论估⚠" : "理论估"}
                     </span>
                   ) : null}
-                  <span>{formatAstroFunding(card.funding_rate_a)}</span>
-                  {card.funding_interval_h_a ? (
-                    <>
-                      /
-                      <span
-                        style={
-                          card.funding_interval_h_a === 1
-                            ? { color: token.colorError, fontWeight: 600 }
-                            : undefined
-                        }
-                      >
-                        {card.funding_interval_h_a}h
-                      </span>
-                    </>
-                  ) : null}
-                  <span style={{ margin: "0 4px", color: token.colorTextQuaternary }}>|</span>
-                  <span>{formatAstroFunding(card.funding_rate_b)}</span>
-                  {card.funding_interval_h_b ? (
-                    <>
-                      /
-                      <span
-                        style={
-                          card.funding_interval_h_b === 1
-                            ? { color: token.colorError, fontWeight: 600 }
-                            : undefined
-                        }
-                      >
-                        {card.funding_interval_h_b}h
-                      </span>
-                    </>
-                  ) : null}
-                </span>
-              </Tooltip>
-            </div>
-          </div>
-
-          {/* 10.1 周期进度：仅在任一腿处于非 STABLE 切频/恢复状态时按需渲染（常规 4h/8h 稳定卡零额外 DOM） */}
-          {ivCompact ? (
-            <div className="astro-card-row" data-testid="astro-interval-progress-row">
-              <div className="astro-card-row-main">
-                <span className="astro-row-label">周期进度:</span>
-                <Tooltip title={formatAstroIntervalTransitionTooltip(card)}>
-                  <span
-                    className="astro-row-value astro-rationality-val"
-                    data-testid="astro-interval-progress-val"
-                    style={{ color: ivColor, fontWeight: 600 }}
-                  >
-                    {ivCompact.text}
-                  </span>
-                </Tooltip>
-              </div>
-            </div>
-          ) : null}
-
-          {/* 10.2 稳态/缓冲：系统化费率推算与 72h 无衰减价差合理性单行摘要（严守 <=16 字符不折行） */}
-          <div className="astro-card-row" data-testid="astro-rationality-row">
-            <div className="astro-card-row-main">
-              <span className="astro-row-label">稳态/缓冲:</span>
-              <Tooltip title={formatAstroRationalityTooltip(card)}>
-                <span
-                  className="astro-row-value astro-rationality-val"
-                  data-testid="astro-rationality-val"
-                  style={ratCompact ? { color: ratColor, fontWeight: 600 } : undefined}
-                >
-                  {ratCompact ? ratCompact.text : "--"}
-                </span>
-              </Tooltip>
-            </div>
-          </div>
-
-          {/* 10.5 费率上限：双腿 ±上限% | ±上限%（现货/缺失显 --，实时费率逼近 ≥92% 标红警示） */}
-          <div className="astro-card-row">
-            <div className="astro-card-row-main">
-              <span className="astro-row-label">费率上限:</span>
-              <Tooltip
-                title={`买腿（${card.venue_a || card.buy_ex}）：${formatAstroFundingCapDetail(card.funding_cap_pct_a, card.funding_floor_pct_a, isSpotA)}${nearCapA ? " [逼近上限]" : ""} ｜ 卖腿（${card.venue_b || card.sell_ex}）：${formatAstroFundingCapDetail(card.funding_cap_pct_b, card.funding_floor_pct_b, isSpotB)}${nearCapB ? " [逼近上限]" : ""}`}
-              >
-                <span className="astro-row-value">
-                  <span
-                    data-testid="funding-cap-a"
-                    style={nearCapA ? { color: token.colorError, fontWeight: 600 } : undefined}
-                  >
-                    {fundingCapTextA}
-                  </span>
-                  <span style={{ margin: "0 4px", color: token.colorTextQuaternary }}>|</span>
-                  <span
-                    data-testid="funding-cap-b"
-                    style={nearCapB ? { color: token.colorError, fontWeight: 600 } : undefined}
-                  >
-                    {fundingCapTextB}
-                  </span>
-                </span>
-              </Tooltip>
-            </div>
-          </div>
-
-          {/* 11. 费率结算：双腿 HH:MM:SS / HH:MM:SS 本地走表（<15m 单腿独立标橙，分隔符保持常规色） */}
-          <div className="astro-card-row">
-            <div className="astro-card-row-main">
-              <span className="astro-row-label">费率结算:</span>
-              <span className="astro-row-value">
-                <span
-                  data-testid="funding-countdown-a"
-                  style={settleSoonA ? { color: token.colorWarning, fontWeight: 600 } : undefined}
-                >
-                  {formatHmsCountdown(secA)}
-                </span>
-                <span style={{ color: token.colorText }}> / </span>
-                <span
-                  data-testid="funding-countdown-b"
-                  style={settleSoonB ? { color: token.colorWarning, fontWeight: 600 } : undefined}
-                >
-                  {formatHmsCountdown(secB)}
-                </span>
-              </span>
-              <Tooltip
-                title={`买腿下次结算：${card.next_funding_at_a ? new Date(card.next_funding_at_a).toLocaleTimeString() : "—"} ｜ 卖腿下次结算：${card.next_funding_at_b ? new Date(card.next_funding_at_b).toLocaleTimeString() : "—"}`}
-              >
-                <QuestionCircleOutlined className="astro-help-icon" />
-              </Tooltip>
-            </div>
-          </div>
-
-          {/* 12. 实时MMR（实盘命中展示账户/单仓实盘 MMR，未配 Key 诚实展示理论估） */}
-          <div className="astro-card-row">
-            <div className="astro-card-row-main">
-              <span className="astro-row-label">实时MMR:</span>
-              <span className="astro-row-value">
-                <span
-                  style={
-                    card.risk.live_mmr_pct_a !== null &&
-                    card.risk.live_mmr_pct_a !== undefined &&
-                    card.risk.live_mmr_pct_a >= 20
-                      ? { color: token.colorWarning, fontWeight: 600 }
-                      : undefined
-                  }
-                >
-                  {card.risk.est_margin_usage_pct_a !== null
-                    ? `${card.risk.est_margin_usage_pct_a.toFixed(1)}%`
-                    : !card.holding && !isSpotA && !card.stale
-                      ? "0.00%"
-                      : "--"}
-                </span>{" "}
-                /{" "}
-                <span
-                  style={
-                    card.risk.live_mmr_pct_b !== null &&
-                    card.risk.live_mmr_pct_b !== undefined &&
-                    card.risk.live_mmr_pct_b >= 20
-                      ? { color: token.colorWarning, fontWeight: 600 }
-                      : undefined
-                  }
-                >
-                  {card.risk.est_margin_usage_pct_b !== null
-                    ? `${card.risk.est_margin_usage_pct_b.toFixed(1)}%`
-                    : !card.holding && !isSpotB && !card.stale
-                      ? "0.00%"
-                      : "--"}
-                </span>
-              </span>
-              <Typography.Text
-                style={{
-                  fontSize: 11,
-                  color: isLiveRisk ? token.colorPrimary : token.colorTextSecondary,
-                  fontWeight: isLiveRisk ? 600 : 400,
-                }}
-              >
-                {isLiveRisk ? "实盘" : "(估)"}
-              </Typography.Text>
-              <Tooltip
-                title={
-                  isLiveRisk
-                    ? `实盘整户 MMR（A: ${card.risk.account_label_a ?? "—"} ${card.risk.account_mmr_pct_a?.toFixed(1) ?? "--"}% / 单仓 ${card.risk.live_mmr_pct_a?.toFixed(1) ?? "--"}% ｜ B: ${card.risk.account_label_b ?? "—"} ${card.risk.account_mmr_pct_b?.toFixed(1) ?? "--"}% / 单仓 ${card.risk.live_mmr_pct_b?.toFixed(1) ?? "--"}%）`
-                    : `理论估算占用（基准假设 MMR≈${card.risk.mmr_assumption_pct.toFixed(2)}%，行情缺失或现货腿显示 --，非交易所账户实时全仓 MMR，请以实盘为准）`
-                }
-              >
-                <QuestionCircleOutlined className="astro-help-icon" />
-              </Tooltip>
-            </div>
-          </div>
-
-          {/* 13. 爆率/ADL：清晰区分「实盘 / 全仓共享 / 理论估」 + ADL 代理彩点 */}
-          <div className="astro-card-row">
-            <div className="astro-card-row-main">
-              <span className="astro-row-label">爆率/ADL:</span>
-              <span className="astro-row-value">
-                {hasWorstLiqFallback ? (
-                  <span
-                    style={{
-                      color: liqBadgeColor,
-                      fontWeight: 600,
-                    }}
-                  >
-                    {card.risk.worst_liq_dist_pct!.toFixed(1)}% ({isLiveRisk ? "实盘" : "理论估"})
-                  </span>
-                ) : (
-                  <>
-                    <span style={card.risk.liq_level === "danger" || card.risk.liq_level === "breached" ? { color: token.colorError, fontWeight: 600 } : undefined}>
-                      {liqTextA}
-                    </span>
-                    <span className="astro-adl-dot" style={{ background: adlColor }} />
-                    <span style={{ margin: "0 4px", color: token.colorTextQuaternary }}>|</span>
-                    <span style={card.risk.liq_level === "danger" || card.risk.liq_level === "breached" ? { color: token.colorError, fontWeight: 600 } : undefined}>
-                      {liqTextB}
-                    </span>
-                    <span className="astro-adl-dot" style={{ background: adlColor }} />
-                    {hasPerLegLiq ? (
-                      <span
-                        data-testid="astro-card-liq-source-badge"
-                        style={{
-                          marginLeft: 4,
-                          fontSize: 10.5,
-                          fontWeight: 600,
-                          color: liqBadgeColor,
-                        }}
-                      >
-                        {isLiveRisk ? "实盘" : card.risk.theoretical_price_inflation_warn ? "理论估⚠" : "理论估"}
-                      </span>
-                    ) : null}
-                  </>
-                )}
-              </span>
-              <Tooltip
-                title={`${card.risk.liq_note}${card.risk.theoretical_guide_note ? ` ｜ ${card.risk.theoretical_guide_note}` : ""} ｜ ADL代理（市场级）：${adlMeta.label}${card.risk.adl_proxy_score !== null ? ` (${card.risk.adl_proxy_score})` : ""}${card.risk.adl_proxy_drivers.length ? ` · ${card.risk.adl_proxy_drivers.join(" / ")}` : ""}`}
-              >
-                <span style={{ display: "inline-flex", alignItems: "center", gap: 3, whiteSpace: "nowrap", flexShrink: 0 }}>
-                  {hasWorstLiqFallback ? (
-                    <span className="astro-adl-dot" style={{ background: adlColor }} />
-                  ) : null}
-                  <Typography.Text type="secondary" style={{ fontSize: 11, whiteSpace: "nowrap" }}>
-                    ADL代理
-                  </Typography.Text>
-                  <QuestionCircleOutlined className="astro-help-icon" />
-                </span>
-              </Tooltip>
-            </div>
-          </div>
-        </div>
-
-        {/* 底部极简三开关安全控制条（严格复用 L0 Popconfirm / L1-L3 preview+confirm 管道） */}
-        <div className="astro-card-footer">
-          <div className="astro-card-switches">
-            {renderSwitch(card, "status", card.status, "启用")}
-            {renderSwitch(card, "disableOpen", card.disable_open, "禁开")}
-            {renderSwitch(card, "disableClose", card.disable_close, "禁平")}
-          </div>
-          {card.has_unresolved_op && card.unresolved_op_id ? (
-            <Button
-              size="small"
-              danger
-              type="link"
-              style={{ padding: 0, height: "auto", fontSize: 11.5 }}
-              icon={<SyncOutlined />}
-              loading={busyKey === `rec:${card.id}`}
-              disabled={(busyKey !== null && busyKey !== `rec:${card.id}`) || togglePreview !== null || externalBusy}
-              onClick={() => void handleReconcile(card)}
+                </>
+              )}
+            </span>
+            <span
+              title={`${card.risk.liq_note}${card.risk.theoretical_guide_note ? ` ｜ ${card.risk.theoretical_guide_note}` : ""} ｜ ADL代理（市场级）：${adlMeta.label}${card.risk.adl_proxy_score !== null ? ` (${card.risk.adl_proxy_score})` : ""}${card.risk.adl_proxy_drivers.length ? ` · ${card.risk.adl_proxy_drivers.join(" / ")}` : ""}`}
+              style={{ display: "inline-flex", alignItems: "center", gap: 3, whiteSpace: "nowrap", flexShrink: 0 }}
             >
-              同步对账
-            </Button>
-          ) : null}
+              {hasWorstLiqFallback ? <span className="astro-adl-dot" style={{ background: adlColor }} /> : null}
+              <span style={{ fontSize: 11, color: colors.colorTextSecondary, whiteSpace: "nowrap" }}>ADL代理</span>
+              <QuestionCircleOutlined className="astro-help-icon" />
+            </span>
+          </div>
         </div>
       </div>
+
+      {/* 底部极简三开关安全控制条（严格复用 L0 Popconfirm / L1-L3 preview+confirm 管道） */}
+      <div className="astro-card-footer">
+        <div className="astro-card-switches">
+          {renderSwitch("status", card.status, "启用")}
+          {renderSwitch("disableOpen", card.disable_open, "禁开")}
+          {renderSwitch("disableClose", card.disable_close, "禁平")}
+        </div>
+        {card.has_unresolved_op && card.unresolved_op_id ? (
+          <Button
+            size="small"
+            danger
+            type="link"
+            style={{ padding: 0, height: "auto", fontSize: 11.5 }}
+            icon={<SyncOutlined />}
+            loading={busyField === "reconcile"}
+            disabled={anyBusy && busyField !== "reconcile"}
+            onClick={() => onReconcile(card)}
+          >
+            同步对账
+          </Button>
+        ) : null}
+      </div>
+    </div>
+  );
+});
+
+export const AstroCardsGrid = memo(function AstroCardsGrid({
+  cards,
+  loading = false,
+  switchStatus,
+  highlightCardId,
+  pinnedIds,
+  fallbackTargetMsByCardId,
+  gridCols = "auto",
+  gridDensity = "normal",
+  externalBusy = false,
+  onTogglePin,
+  onEditCard,
+  onInspectCard,
+  onCardMutated,
+  onRequestDeleteCard,
+  onCardDeleted,
+  onUnknownOp,
+  onBusyChange,
+  onOpenOps,
+}: AstroCardsGridProps) {
+  const { token } = theme.useToken();
+  const [busyKey, setBusyKey] = useState<string | null>(null);
+  const busyRef = useRef<string | null>(null);
+  const [togglePreview, setTogglePreview] = useState<WebAstroCardPreviewResponse | null>(null);
+  const [togglePayload, setTogglePayload] = useState<WebAstroCardToggleInput | undefined>(undefined);
+  const [toggleSourceCard, setToggleSourceCard] = useState<WebAstroCard | null>(null);
+
+  // 通过 latestRef 保持 4 个写操作回调永久引用恒定（useCallback(..., [])），彻底避免无谓 memo 击穿
+  const latestRef = useRef({
+    togglePreview,
+    externalBusy,
+    switchStatus,
+    onCardMutated,
+    onRequestDeleteCard,
+    onCardDeleted,
+    onUnknownOp,
+  });
+  latestRef.current = {
+    togglePreview,
+    externalBusy,
+    switchStatus,
+    onCardMutated,
+    onRequestDeleteCard,
+    onCardDeleted,
+    onUnknownOp,
+  };
+
+  useEffect(() => {
+    onBusyChange?.(busyKey !== null || togglePreview !== null);
+  }, [busyKey, togglePreview, onBusyChange]);
+
+  useEffect(() => {
+    return () => {
+      onBusyChange?.(false);
+    };
+  }, [onBusyChange]);
+
+  const handleL0Toggle = useCallback(async (card: WebAstroCard, field: CardToggleField, nextValue: boolean) => {
+    const cur = latestRef.current;
+    if (!card.id || busyRef.current !== null || cur.togglePreview !== null || cur.externalBusy) return;
+    const key = `${card.id}:${field}`;
+    busyRef.current = key;
+    setBusyKey(key);
+    try {
+      const currentVal = field === "status" ? card.status : field === "disableOpen" ? card.disable_open : card.disable_close;
+      const res = await commitWebAstroCard(card.id, {
+        kind: "control",
+        idempotency_key: createIdempotencyKey("l0"),
+        toggle: { field, value: nextValue },
+        expected_value: currentVal,
+      });
+      if (res.warning) {
+        message.warning(res.warning, 6);
+      } else {
+        message.success(`${card.name}：${toggleFieldLabel(field)} 已更新`);
+      }
+      if (res.card) {
+        latestRef.current.onCardMutated(res.card, { previousCard: card, warning: res.warning });
+      }
+    } catch (err: unknown) {
+      if (err instanceof AstroCardApiError) {
+        if (err.code === "WRITE_OUTCOME_UNKNOWN" && err.opId) {
+          latestRef.current.onCardMutated(toUnknownAstroCard(err.conflictCard ?? card, err.opId), { previousCard: card });
+          latestRef.current.onUnknownOp?.(card.id, err.opId);
+        } else if (err.conflictCard) {
+          latestRef.current.onCardMutated(err.conflictCard, { previousCard: card });
+        }
+        message.error(err.message);
+      } else {
+        message.error(err instanceof Error ? err.message : "快捷刹车提交失败");
+      }
+    } finally {
+      if (busyRef.current === key) {
+        busyRef.current = null;
+        setBusyKey(null);
+      }
+    }
+  }, []);
+
+  const handleNonL0Toggle = useCallback(async (card: WebAstroCard, field: CardToggleField, nextValue: boolean) => {
+    const cur = latestRef.current;
+    if (!card.id || busyRef.current !== null || cur.togglePreview !== null || cur.externalBusy) return;
+    const key = `${card.id}:${field}`;
+    busyRef.current = key;
+    setBusyKey(key);
+    try {
+      const toggle: WebAstroCardToggleInput = { field, value: nextValue };
+      const prev = await previewWebAstroCard(card.id, { kind: "control", toggle });
+      if (!prev.changed) {
+        message.info("远端开关状态已与目标一致");
+        latestRef.current.onCardMutated(prev.card, { previousCard: card });
+        return;
+      }
+      const swNow = latestRef.current.switchStatus;
+      const needConfirm = swNow?.confirm_toggle ?? true;
+      const isDryRunOnly = Boolean(swNow?.dry_run_only) && !swNow?.effective;
+      if (!needConfirm && !isDryRunOnly) {
+        if (prev.allow_enable_live_blocked || !prev.preview_token) {
+          latestRef.current.onCardMutated(prev.card, { previousCard: card });
+          message.error(
+            prev.allow_enable_live_blocked
+              ? "服务端未开启 WEB_ASTRO_ALLOW_ENABLE_LIVE，禁止将卡片切入可开仓实盘态"
+              : prev.risk_reasons[0] || "当前服务端策略阻断该开关变更"
+          );
+          return;
+        }
+        const res = await commitWebAstroCard(card.id, {
+          kind: "control",
+          idempotency_key: createIdempotencyKey("web"),
+          preview_token: prev.preview_token,
+          toggle,
+        });
+        if (res.warning) {
+          message.warning(res.warning, 6);
+        } else {
+          message.success(`${card.name}：${toggleFieldLabel(field)} 已更新`);
+        }
+        if (res.card) {
+          latestRef.current.onCardMutated(res.card, { previousCard: card, warning: res.warning });
+        }
+        return;
+      }
+      setToggleSourceCard(card);
+      setTogglePayload(toggle);
+      setTogglePreview(prev);
+    } catch (err: unknown) {
+      if (err instanceof AstroCardApiError) {
+        if (err.code === "WRITE_OUTCOME_UNKNOWN" && err.opId) {
+          latestRef.current.onCardMutated(toUnknownAstroCard(err.conflictCard ?? card, err.opId), { previousCard: card });
+          latestRef.current.onUnknownOp?.(card.id, err.opId);
+        } else if (err.conflictCard) {
+          latestRef.current.onCardMutated(err.conflictCard, { previousCard: card });
+        }
+        message.error(err.message);
+      } else {
+        message.error(err instanceof Error ? err.message : "切换卡片开关失败");
+      }
+    } finally {
+      if (busyRef.current === key) {
+        busyRef.current = null;
+        setBusyKey(null);
+      }
+    }
+  }, []);
+
+  const handleDeleteClick = useCallback(async (card: WebAstroCard) => {
+    const cur = latestRef.current;
+    if (!card.id || !cur.onRequestDeleteCard || busyRef.current !== null || cur.togglePreview !== null || cur.externalBusy) return;
+    const key = `del:${card.id}`;
+    busyRef.current = key;
+    setBusyKey(key);
+    try {
+      await cur.onRequestDeleteCard(card);
+    } finally {
+      if (busyRef.current === key) {
+        busyRef.current = null;
+        setBusyKey(null);
+      }
+    }
+  }, []);
+
+  const handleReconcile = useCallback(async (card: WebAstroCard) => {
+    const cur = latestRef.current;
+    if (!card.unresolved_op_id || busyRef.current !== null || cur.togglePreview !== null || cur.externalBusy) return;
+    const key = `rec:${card.id}`;
+    busyRef.current = key;
+    setBusyKey(key);
+    try {
+      const res = await reconcileWebAstroOp(card.unresolved_op_id);
+      message.info(`对账结果（${res.status}）：${res.message}`);
+      if (res.deleted) {
+        latestRef.current.onCardDeleted?.(res.card_id);
+      } else if (res.card) {
+        latestRef.current.onCardMutated(res.card, { previousCard: card });
+      }
+    } catch (err: unknown) {
+      if (err instanceof AstroCardApiError && err.code === "RECONCILE_INCONCLUSIVE") {
+        message.warning("远端返回异常空列表，暂无法确认删卡结果，请稍后重试对账");
+      } else {
+        message.error(err instanceof Error ? err.message : "只读对账失败");
+      }
+    } finally {
+      if (busyRef.current === key) {
+        busyRef.current = null;
+        setBusyKey(null);
+      }
+    }
+  }, []);
+
+  // 晴空鲜亮（浅色）/ 提亮暗夜 / 柔和低调三主题变量（纯 AntD token 同步推导，严禁 render 期查 DOM）
+  const bgLower = token.colorBgContainer.toLowerCase();
+  const isDark = bgLower.startsWith("#1") || bgLower.startsWith("#0");
+  const isQuiet =
+    !isDark && (bgLower === "#f7f8f7" || token.colorPrimary.toLowerCase() === "#586b66");
+
+  const cardColors = useMemo<CardColorTokens>(
+    () => ({
+      colorSuccess: token.colorSuccess,
+      colorError: token.colorError,
+      colorWarning: token.colorWarning,
+      colorPrimary: token.colorPrimary,
+      colorText: token.colorText,
+      colorTextSecondary: token.colorTextSecondary,
+      colorTextQuaternary: token.colorTextQuaternary,
+    }),
+    [
+      token.colorSuccess,
+      token.colorError,
+      token.colorWarning,
+      token.colorPrimary,
+      token.colorText,
+      token.colorTextSecondary,
+      token.colorTextQuaternary,
+    ]
+  );
+
+  const themeVars = useMemo<CSSProperties>(
+    () => ({
+      ["--ac-stage-bg" as string]: isDark ? "#0f172a" : isQuiet ? "#f3f5f4" : "#edf4ff",
+      ["--ac-bg" as string]: isDark ? "#17233b" : "#ffffff",
+      ["--ac-border" as string]: isDark ? "#2b3f63" : isQuiet ? "#dce3e0" : "#d5e3f7",
+      ["--ac-shadow" as string]: isDark
+        ? "0 3px 10px rgba(0, 0, 0, 0.32)"
+        : isQuiet
+          ? "0 1px 4px rgba(15, 23, 42, 0.04)"
+          : "0 2px 8px rgba(37, 99, 235, 0.06)",
+      ["--ac-hover-border" as string]: isDark ? "#60a5fa" : isQuiet ? "#7c948e" : "#60a5fa",
+      ["--ac-hover-shadow" as string]: isDark
+        ? "0 8px 24px rgba(56, 189, 248, 0.18)"
+        : isQuiet
+          ? "0 6px 16px rgba(15, 23, 42, 0.08)"
+          : "0 8px 22px rgba(37, 99, 235, 0.13)",
+      ["--ac-pin-bg" as string]: isDark
+        ? "linear-gradient(180deg, rgba(251, 191, 36, 0.22) 0%, #17233b 44%)"
+        : isQuiet
+          ? "linear-gradient(180deg, #fdf8e7 0%, #ffffff 42%)"
+          : "linear-gradient(180deg, #fef9c3 0%, #fffdf2 32%, #ffffff 76%)",
+      ["--ac-pin-border" as string]: isDark ? "#fbbf24" : isQuiet ? "#d99b26" : "#f59e0b",
+      ["--ac-pin-hover-border" as string]: isDark ? "#fde047" : isQuiet ? "#b47b14" : "#d97706",
+      ["--ac-pin-top" as string]: isDark
+        ? "linear-gradient(90deg, #f59e0b, #fde047)"
+        : isQuiet
+          ? "linear-gradient(90deg, #d99b26, #eab308)"
+          : "linear-gradient(90deg, #f59e0b, #fbbf24)",
+      ["--ac-pin-shadow" as string]: isDark
+        ? "0 5px 20px rgba(251, 191, 36, 0.22)"
+        : isQuiet
+          ? "0 3px 12px rgba(217, 155, 38, 0.14)"
+          : "0 5px 18px rgba(245, 158, 11, 0.22)",
+      ["--ac-pin-hover-shadow" as string]: isDark
+        ? "0 8px 24px rgba(251, 191, 36, 0.3)"
+        : isQuiet
+          ? "0 6px 16px rgba(217, 155, 38, 0.2)"
+          : "0 8px 22px rgba(245, 158, 11, 0.28)",
+      ["--ac-pin-badge-fg" as string]: isDark ? "#0f172a" : "#ffffff",
+      ["--ac-pin-badge-bd" as string]: isDark ? "#fde047" : "#d97706",
+      ["--ac-text" as string]: isDark ? "#f8fafc" : "#0f172a",
+      ["--ac-text-secondary" as string]: isDark ? "#a5b8d4" : "#475569",
+      ["--ac-muted" as string]: isDark ? "#64748b" : "#94a3b8",
+      ["--ac-icon" as string]: isDark ? "#a5b8d4" : "#64748b",
+      ["--ac-icon-hover-bg" as string]: isDark ? "rgba(96, 165, 250, 0.16)" : "#eff6ff",
+      ["--ac-divider" as string]: isDark ? "#263858" : isQuiet ? "#e3e8e6" : "#e2ecf8",
+      ["--ac-primary" as string]: isDark ? "#38bdf8" : "#2563eb",
+      ["--ac-ex-perp-bg" as string]: isDark ? "rgba(250, 204, 21, 0.2)" : "#fef3c7",
+      ["--ac-ex-perp-fg" as string]: isDark ? "#fde047" : "#b45309",
+      ["--ac-ex-perp-bd" as string]: isDark ? "rgba(250, 204, 21, 0.42)" : "#fde68a",
+      ["--ac-ex-spot-bg" as string]: isDark ? "rgba(52, 211, 153, 0.22)" : "#d1fae5",
+      ["--ac-ex-spot-fg" as string]: isDark ? "#6ee7b7" : "#047857",
+      ["--ac-ex-spot-bd" as string]: isDark ? "rgba(52, 211, 153, 0.45)" : "#6ee7b7",
+      ["--ac-lev-bg" as string]: isDark ? "rgba(168, 85, 247, 0.26)" : "#ede9fe",
+      ["--ac-lev-fg" as string]: isDark ? "#e9d5ff" : "#6d28d9",
+      ["--ac-lev-bd" as string]: isDark ? "rgba(192, 132, 252, 0.5)" : "#c4b5fd",
+      ["--ac-step-border" as string]: isDark ? "#475569" : "#94a3b8",
+      ["--ac-danger-icon" as string]: isDark ? "#fb7185" : "#ef4444",
+      ["--ac-danger-icon-hover" as string]: isDark ? "#fda4af" : "#dc2626",
+      ["--ac-danger-hover-bg" as string]: isDark ? "rgba(244, 63, 94, 0.2)" : "#fef2f2",
+    }),
+    [isDark, isQuiet]
+  );
+
+  const { pinnedCards, unpinnedCards, showPinnedGroups } = useMemo(() => {
+    const pinned: WebAstroCard[] = [];
+    const unpinned: WebAstroCard[] = [];
+    for (const c of cards) {
+      if (c.id && pinnedIds.has(c.id)) {
+        pinned.push(c);
+      } else {
+        unpinned.push(c);
+      }
+    }
+    return {
+      pinnedCards: pinned,
+      unpinnedCards: unpinned,
+      showPinnedGroups: pinned.length > 0 && unpinned.length > 0,
+    };
+  }, [cards, pinnedIds]);
+
+  const anyBusy = busyKey !== null || togglePreview !== null || externalBusy;
+  const hasDeleteHandler = Boolean(onRequestDeleteCard);
+
+  const resolveCardBusyField = (cardId: string | null): CardBusyKind => {
+    if (!cardId || !busyKey) return null;
+    if (busyKey === `${cardId}:status`) return "status";
+    if (busyKey === `${cardId}:disableOpen`) return "disableOpen";
+    if (busyKey === `${cardId}:disableClose`) return "disableClose";
+    if (busyKey === `del:${cardId}`) return "delete";
+    if (busyKey === `rec:${cardId}`) return "reconcile";
+    return null;
+  };
+
+  if (loading && cards.length === 0) {
+    return (
+      <div style={{ padding: "48px 0", textAlign: "center" }}>
+        <Spin />
+      </div>
+    );
+  }
+
+  if (!loading && cards.length === 0) {
+    return <Empty description="暂无符合条件的 Astro 卡片" style={{ padding: "36px 0" }} />;
+  }
+
+  const renderCardElement = (card: WebAstroCard) => {
+    const cardKey = card.id || `${card.name}-${card.buy_ex}-${card.sell_ex}`;
+    const fallbackTargetMs =
+      card.id && fallbackTargetMsByCardId && card.id in fallbackTargetMsByCardId
+        ? fallbackTargetMsByCardId[card.id]
+        : null;
+    return (
+      <AstroCardItem
+        key={cardKey}
+        card={card}
+        fallbackTargetMs={fallbackTargetMs}
+        switchStatus={switchStatus}
+        isPinned={Boolean(card.id && pinnedIds.has(card.id))}
+        isHighlighted={Boolean(highlightCardId && card.id === highlightCardId)}
+        busyField={resolveCardBusyField(card.id)}
+        anyBusy={anyBusy}
+        isDark={isDark}
+        colors={cardColors}
+        hasDeleteHandler={hasDeleteHandler}
+        onTogglePin={onTogglePin}
+        onEditCard={onEditCard}
+        onInspectCard={onInspectCard}
+        onL0Toggle={handleL0Toggle}
+        onNonL0Toggle={handleNonL0Toggle}
+        onDeleteClick={handleDeleteClick}
+        onReconcile={handleReconcile}
+        onOpenOps={onOpenOps}
+      />
     );
   };
 
@@ -1385,50 +1607,52 @@ export function AstroCardsGrid({
                 <PushpinFilled className="astro-section-pin-icon" />
                 <span>已置顶 ({pinnedCards.length})</span>
               </div>
-              <div className="astro-cards-grid-section">{pinnedCards.map(renderCard)}</div>
+              <div className="astro-cards-grid-section">{pinnedCards.map(renderCardElement)}</div>
               <div className="astro-cards-section-header astro-cards-section-header--rest" data-testid="astro-section-rest">
                 <span>全部卡片 ({unpinnedCards.length})</span>
               </div>
-              <div className="astro-cards-grid-section">{unpinnedCards.map(renderCard)}</div>
+              <div className="astro-cards-grid-section">{unpinnedCards.map(renderCardElement)}</div>
             </>
           ) : (
-            <div className="astro-cards-grid-section">{cards.map(renderCard)}</div>
+            <div className="astro-cards-grid-section">{cards.map(renderCardElement)}</div>
           )}
         </div>
       </Spin>
 
-      <AstroCardConfirmModal
-        open={togglePreview !== null}
-        preview={togglePreview}
-        toggle={togglePayload}
-        onCancel={() => {
-          setTogglePreview(null);
-          setTogglePayload(undefined);
-          setToggleSourceCard(null);
-        }}
-        onPreviewReplaced={(nextPrev) => setTogglePreview(nextPrev)}
-        onCardSynced={(synced) => onCardMutated(synced, { previousCard: toggleSourceCard ?? undefined })}
-        onUnknownOp={(cid, opId) => {
-          const base = togglePreview?.card ?? toggleSourceCard;
-          if (base) {
-            onCardMutated(toUnknownAstroCard(base, opId), { previousCard: toggleSourceCard ?? undefined });
-          }
-          onUnknownOp?.(cid, opId);
-        }}
-        onSuccess={(res) => {
-          if (res.warning) {
-            message.warning(res.warning, 6);
-          } else {
-            message.success("卡片开关已原地更新");
-          }
-          if (res.card) {
-            onCardMutated(res.card, { previousCard: toggleSourceCard ?? undefined, warning: res.warning });
-          }
-          setTogglePreview(null);
-          setTogglePayload(undefined);
-          setToggleSourceCard(null);
-        }}
-      />
+      {togglePreview !== null ? (
+        <AstroCardConfirmModal
+          open
+          preview={togglePreview}
+          toggle={togglePayload}
+          onCancel={() => {
+            setTogglePreview(null);
+            setTogglePayload(undefined);
+            setToggleSourceCard(null);
+          }}
+          onPreviewReplaced={(nextPrev) => setTogglePreview(nextPrev)}
+          onCardSynced={(synced) => onCardMutated(synced, { previousCard: toggleSourceCard ?? undefined })}
+          onUnknownOp={(cid, opId) => {
+            const base = togglePreview?.card ?? toggleSourceCard;
+            if (base) {
+              onCardMutated(toUnknownAstroCard(base, opId), { previousCard: toggleSourceCard ?? undefined });
+            }
+            onUnknownOp?.(cid, opId);
+          }}
+          onSuccess={(res) => {
+            if (res.warning) {
+              message.warning(res.warning, 6);
+            } else {
+              message.success("卡片开关已原地更新");
+            }
+            if (res.card) {
+              onCardMutated(res.card, { previousCard: toggleSourceCard ?? undefined, warning: res.warning });
+            }
+            setTogglePreview(null);
+            setTogglePayload(undefined);
+            setToggleSourceCard(null);
+          }}
+        />
+      ) : null}
     </>
   );
-}
+});

@@ -29,7 +29,7 @@ import {
   message,
   theme,
 } from "antd";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import {
   AstroCardApiError,
@@ -61,7 +61,8 @@ import {
 import { AstroCardsTable } from "../components/astro/AstroCardsTable";
 import {
   astroCardsStore,
-  useAstroCardsStore,
+  useAstroCardsCacheAgeMs,
+  useAstroCardsViewStore,
   type AstroCardsPollMode,
 } from "../stores/astroCardsStore";
 
@@ -81,8 +82,17 @@ const VIEW_STORAGE_KEY = "taoli1:astro-cards-view.v1";
 const PINNED_STORAGE_KEY = "taoli1:astro-cards-pinned.v1";
 const COLS_STORAGE_KEY = "taoli1:astro-cards-cols.v1";
 const DENSITY_STORAGE_KEY = "taoli1:astro-cards-density.v1";
+export const HIDE_EMPTY_PAUSED_STORAGE_KEY = "taoli1:astro-cards-hide-empty-paused.v1";
 const VALID_GRID_COLS = new Set<GridColsMode>(["auto", "3", "4", "5", "6"]);
 const VALID_GRID_DENSITY = new Set<GridDensityMode>(["normal", "compact", "dense"]);
+
+function loadInitialHideEmptyPaused(): boolean {
+  try {
+    return window.localStorage.getItem(HIDE_EMPTY_PAUSED_STORAGE_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
 
 function loadInitialViewMode(): ViewMode {
   try {
@@ -156,9 +166,21 @@ const LIQ_LEVEL_RANK: Record<string, number> = {
   unknown: 4,
 };
 
+const AstroCacheAgeLabel = memo(function AstroCacheAgeLabel() {
+  const cacheAgeMs = useAstroCardsCacheAgeMs();
+  if (cacheAgeMs === null) return null;
+  return (
+    <Tooltip title="Astro 卡片列表缓存（上游 10s 缓存保护）；盘口价差按当前刷新档位实时重算">
+      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+        缓存 {Math.round(cacheAgeMs / 1000)}s
+      </Typography.Text>
+    </Tooltip>
+  );
+});
+
 export function AstroCardsPage() {
   const { token } = theme.useToken();
-  const snap = useAstroCardsStore({ autoPoll: true });
+  const snap = useAstroCardsViewStore({ autoPoll: true });
 
   const [searchText, setSearchText] = useState("");
   const [stateFilter, setStateFilter] = useState<StateFilter>("all");
@@ -174,12 +196,14 @@ export function AstroCardsPage() {
   );
   const [pinnedOrder, setPinnedOrder] = useState<string[]>(loadPinnedOrder);
   const pinnedIds = useMemo(() => new Set(pinnedOrder), [pinnedOrder]);
-  const [hideEmptyPaused, setHideEmptyPaused] = useState(false);
+  const [hideEmptyPaused, setHideEmptyPaused] = useState<boolean>(loadInitialHideEmptyPaused);
 
   const [detailCardId, setDetailCardId] = useState<string | null>(null);
   const [editCard, setEditCard] = useState<WebAstroCard | null>(null);
   const [editInitialPatch, setEditInitialPatch] = useState<Partial<WebAstroCardParamChangesInput> | null>(null);
   const [deletePreview, setDeletePreview] = useState<WebAstroCardPreviewResponse | null>(null);
+  const deletePreviewOpenRef = useRef(false);
+  deletePreviewOpenRef.current = deletePreview !== null;
   const [deleteBusy, setDeleteBusy] = useState(false);
   const deleteBusyRef = useRef(false);
   const [toggleBusy, setToggleBusy] = useState(false);
@@ -251,13 +275,52 @@ export function AstroCardsPage() {
     }
   };
 
+  const handleHideEmptyPausedChange = useCallback((next: boolean) => {
+    setHideEmptyPaused(next);
+    try {
+      window.localStorage.setItem(HIDE_EMPTY_PAUSED_STORAGE_KEY, next ? "1" : "0");
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
   const handleToggleBusyChange = useCallback((busy: boolean) => {
     toggleBusyRef.current = busy;
     setToggleBusy(busy);
   }, []);
 
-  const handleRequestDelete = async (card: WebAstroCard) => {
-    if (!card.id || deleteBusyRef.current || toggleBusyRef.current || deletePreview !== null) return;
+  const handleCardDeleted = useCallback((cardId: string) => {
+    if (!cardId) return;
+    astroCardsStore.removeCard(cardId);
+    setDetailCardId((prev) => (prev === cardId ? null : prev));
+    setEditCard((prev) => {
+      if (prev?.id === cardId) {
+        setEditInitialPatch(null);
+        return null;
+      }
+      return prev;
+    });
+    setDeletePreview((prev) => (prev?.card_id === cardId ? null : prev));
+    setPinnedOrder((prev) => {
+      if (!prev.includes(cardId)) return prev;
+      const next = prev.filter((id) => id !== cardId);
+      try {
+        window.localStorage.setItem(PINNED_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+    void astroCardsStore.refresh({ silent: true, force: true });
+  }, []);
+
+  const handleCardUnknown = useCallback((cardId: string, opId: string) => {
+    // 绝不乐观移除，原地标未决引导同步对账
+    astroCardsStore.markCardUnknown(cardId, opId);
+  }, []);
+
+  const handleRequestDelete = useCallback(async (card: WebAstroCard) => {
+    if (!card.id || deleteBusyRef.current || toggleBusyRef.current || deletePreviewOpenRef.current) return;
     deleteBusyRef.current = true;
     setDeleteBusy(true);
     try {
@@ -310,39 +373,9 @@ export function AstroCardsPage() {
       deleteBusyRef.current = false;
       setDeleteBusy(false);
     }
-  };
+  }, [handleCardDeleted, handleCardUnknown]);
 
-  const handleCardDeleted = (cardId: string) => {
-    if (!cardId) return;
-    astroCardsStore.removeCard(cardId);
-    setDetailCardId((prev) => (prev === cardId ? null : prev));
-    setEditCard((prev) => {
-      if (prev?.id === cardId) {
-        setEditInitialPatch(null);
-        return null;
-      }
-      return prev;
-    });
-    setDeletePreview((prev) => (prev?.card_id === cardId ? null : prev));
-    setPinnedOrder((prev) => {
-      if (!prev.includes(cardId)) return prev;
-      const next = prev.filter((id) => id !== cardId);
-      try {
-        window.localStorage.setItem(PINNED_STORAGE_KEY, JSON.stringify(next));
-      } catch {
-        // ignore storage errors
-      }
-      return next;
-    });
-    void astroCardsStore.refresh({ silent: true, force: true });
-  };
-
-  const handleCardUnknown = (cardId: string, opId: string) => {
-    // 绝不乐观移除，原地标未决引导同步对账
-    astroCardsStore.markCardUnknown(cardId, opId);
-  };
-
-  const handleTogglePin = (cardId: string) => {
+  const handleTogglePin = useCallback((cardId: string) => {
     setPinnedOrder((prev) => {
       const next = prev.includes(cardId)
         ? prev.filter((id) => id !== cardId)
@@ -354,12 +387,41 @@ export function AstroCardsPage() {
       }
       return next;
     });
-  };
+  }, []);
 
-  const openEditModal = (card: WebAstroCard, patch: Partial<WebAstroCardParamChangesInput> | null = null) => {
-    setEditInitialPatch(patch);
-    setEditCard(card);
-  };
+  const openEditModal = useCallback(
+    (card: WebAstroCard, patch: Partial<WebAstroCardParamChangesInput> | null = null) => {
+      setEditInitialPatch(patch);
+      setEditCard(card);
+    },
+    []
+  );
+
+  const handleGridEditCard = useCallback(
+    (card: WebAstroCard, patch?: Partial<WebAstroCardParamChangesInput> | null) => {
+      openEditModal(card, patch ?? null);
+    },
+    [openEditModal]
+  );
+
+  const handleTableEditCard = useCallback(
+    (card: WebAstroCard) => {
+      openEditModal(card, null);
+    },
+    [openEditModal]
+  );
+
+  const handleInspectCard = useCallback((card: WebAstroCard) => {
+    setDetailCardId(card.id);
+  }, []);
+
+  const handleCardMutated = useCallback((card: WebAstroCard) => {
+    astroCardsStore.replaceCard(card);
+  }, []);
+
+  const handleOpenOps = useCallback(() => {
+    setOpsOpen(true);
+  }, []);
 
   // 支持 ?page=astro-cards&card_id=... 深链自动打开详情抽屉
   useEffect(() => {
@@ -781,13 +843,7 @@ export function AstroCardsPage() {
                 未决待对账 {kpi.unknown}
               </Tag>
             ) : null}
-            {snap.cacheAgeMs !== null ? (
-              <Tooltip title="Astro 卡片列表缓存（上游 10s 缓存保护）；盘口价差按当前刷新档位实时重算">
-                <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                  缓存 {Math.round(snap.cacheAgeMs / 1000)}s
-                </Typography.Text>
-              </Tooltip>
-            ) : null}
+            <AstroCacheAgeLabel />
           </Space>
         }
         extra={
@@ -985,7 +1041,7 @@ export function AstroCardsPage() {
                 <Switch
                   size="small"
                   checked={hideEmptyPaused}
-                  onChange={setHideEmptyPaused}
+                  onChange={handleHideEmptyPausedChange}
                   aria-label="隐藏空仓暂停卡"
                 />
                 <Typography.Text type="secondary" style={{ fontSize: 12 }}>
@@ -1127,19 +1183,19 @@ export function AstroCardsPage() {
               switchStatus={sw}
               highlightCardId={detailCardId}
               pinnedIds={pinnedIds}
-              fetchedAtMs={snap.fetchedAtMs}
+              fallbackTargetMsByCardId={snap.fallbackTargetMsByCardId}
               gridCols={gridCols}
               gridDensity={gridDensity}
               externalBusy={deleteBusy || deletePreview !== null}
               onTogglePin={handleTogglePin}
-              onEditCard={(card, patch) => openEditModal(card, patch ?? null)}
-              onInspectCard={(card) => setDetailCardId(card.id)}
-              onCardMutated={(card) => astroCardsStore.replaceCard(card)}
+              onEditCard={handleGridEditCard}
+              onInspectCard={handleInspectCard}
+              onCardMutated={handleCardMutated}
               onRequestDeleteCard={handleRequestDelete}
               onCardDeleted={handleCardDeleted}
               onUnknownOp={handleCardUnknown}
               onBusyChange={handleToggleBusyChange}
-              onOpenOps={() => setOpsOpen(true)}
+              onOpenOps={handleOpenOps}
             />
           ) : (
             <AstroCardsTable
@@ -1147,11 +1203,11 @@ export function AstroCardsPage() {
               loading={snap.loading}
               switchStatus={sw}
               highlightCardId={detailCardId}
-              fetchedAtMs={snap.fetchedAtMs}
+              fallbackTargetMsByCardId={snap.fallbackTargetMsByCardId}
               externalBusy={deleteBusy || deletePreview !== null}
-              onEditCard={(card) => openEditModal(card, null)}
-              onInspectCard={(card) => setDetailCardId(card.id)}
-              onCardMutated={(card) => astroCardsStore.replaceCard(card)}
+              onEditCard={handleTableEditCard}
+              onInspectCard={handleInspectCard}
+              onCardMutated={handleCardMutated}
               onUnknownOp={handleCardUnknown}
               onBusyChange={handleToggleBusyChange}
             />
@@ -1159,99 +1215,116 @@ export function AstroCardsPage() {
         </Space>
       </Card>
 
-      <AstroCardDetailDrawer
-        open={detailCard !== null}
-        card={detailCard}
-        switchStatus={sw}
-        deleteBusy={deleteBusy}
-        externalBusy={toggleBusy || deletePreview !== null}
-        onClose={() => setDetailCardId(null)}
-        onEdit={(card) => openEditModal(card, null)}
-        onDelete={(card) => void handleRequestDelete(card)}
-        onCardSynced={(card) => astroCardsStore.replaceCard(card)}
-        onCardDeleted={handleCardDeleted}
-      />
-
-      <AstroCardConfirmModal
-        open={deletePreview !== null}
-        preview={deletePreview}
-        onCancel={() => setDeletePreview(null)}
-        onPreviewReplaced={(nextPrev) => setDeletePreview(nextPrev)}
-        onCardSynced={(card) => astroCardsStore.replaceCard(card)}
-        onDeleted={handleCardDeleted}
-        onUnknownOp={handleCardUnknown}
-        onAfterDeleteRejected={() => void astroCardsStore.refresh({ silent: true, force: true })}
-        onSuccess={(res) => {
-          const targetId = res.deleted_card_id || deletePreview?.card_id || "";
-          if (res.deleted && targetId) {
-            handleCardDeleted(targetId);
-          } else {
-            setDeletePreview(null);
+      {detailCard !== null ? (
+        <AstroCardDetailDrawer
+          open
+          card={detailCard}
+          fallbackTargetMs={
+            detailCard.id && detailCard.id in snap.fallbackTargetMsByCardId
+              ? snap.fallbackTargetMsByCardId[detailCard.id]
+              : null
           }
-          if (res.warning) {
-            message.warning(res.warning, 6);
-          } else {
-            message.success("卡片已从 Astro 永久删除");
-          }
-        }}
-      />
+          switchStatus={sw}
+          deleteBusy={deleteBusy}
+          externalBusy={toggleBusy || deletePreview !== null}
+          onClose={() => setDetailCardId(null)}
+          onEdit={(card) => openEditModal(card, null)}
+          onDelete={(card) => void handleRequestDelete(card)}
+          onCardSynced={(card) => astroCardsStore.replaceCard(card)}
+          onCardDeleted={handleCardDeleted}
+        />
+      ) : null}
 
-      <AstroCardEditModal
-        open={editCard !== null}
-        card={editCard}
-        liveCard={liveEditCard}
-        switchStatus={sw}
-        initialPatch={editInitialPatch}
-        onCancel={() => {
-          setEditCard(null);
-          setEditInitialPatch(null);
-        }}
-        onCardSynced={(card) => astroCardsStore.replaceCard(card)}
-        onCommitted={(res: WebAstroCardCommitResponse) => {
-          if (res.card) astroCardsStore.replaceCard(res.card);
-          if (res.warning) {
-            message.warning(res.warning, 6);
-          } else {
-            message.success("卡片参数已原地更新生效");
-          }
-          setEditCard(null);
-          setEditInitialPatch(null);
-        }}
-      />
+      {deletePreview !== null ? (
+        <AstroCardConfirmModal
+          open
+          preview={deletePreview}
+          onCancel={() => setDeletePreview(null)}
+          onPreviewReplaced={(nextPrev) => setDeletePreview(nextPrev)}
+          onCardSynced={(card) => astroCardsStore.replaceCard(card)}
+          onDeleted={handleCardDeleted}
+          onUnknownOp={handleCardUnknown}
+          onAfterDeleteRejected={() => void astroCardsStore.refresh({ silent: true, force: true })}
+          onSuccess={(res) => {
+            const targetId = res.deleted_card_id || deletePreview?.card_id || "";
+            if (res.deleted && targetId) {
+              handleCardDeleted(targetId);
+            } else {
+              setDeletePreview(null);
+            }
+            if (res.warning) {
+              message.warning(res.warning, 6);
+            } else {
+              message.success("卡片已从 Astro 永久删除");
+            }
+          }}
+        />
+      ) : null}
 
-      <AstroCardOpsDrawer
-        open={opsOpen}
-        onClose={() => setOpsOpen(false)}
-        onCardSynced={(card) => astroCardsStore.replaceCard(card)}
-        onCardDeleted={handleCardDeleted}
-      />
+      {editCard !== null ? (
+        <AstroCardEditModal
+          open
+          card={editCard}
+          liveCard={liveEditCard}
+          switchStatus={sw}
+          initialPatch={editInitialPatch}
+          onCancel={() => {
+            setEditCard(null);
+            setEditInitialPatch(null);
+          }}
+          onCardSynced={(card) => astroCardsStore.replaceCard(card)}
+          onCommitted={(res: WebAstroCardCommitResponse) => {
+            if (res.card) astroCardsStore.replaceCard(res.card);
+            if (res.warning) {
+              message.warning(res.warning, 6);
+            } else {
+              message.success("卡片参数已原地更新生效");
+            }
+            setEditCard(null);
+            setEditInitialPatch(null);
+          }}
+        />
+      ) : null}
 
-      <LiqRiskDrawer
-        open={liqDrawerOpen}
-        overview={liqOverview}
-        loading={liqLoading}
-        onClose={() => setLiqDrawerOpen(false)}
-        onRefresh={(force) => refreshLiqRisk(Boolean(force))}
-        onOverviewUpdated={(next) => setLiqOverview(next)}
-      />
+      {opsOpen ? (
+        <AstroCardOpsDrawer
+          open
+          onClose={() => setOpsOpen(false)}
+          onCardSynced={(card) => astroCardsStore.replaceCard(card)}
+          onCardDeleted={handleCardDeleted}
+        />
+      ) : null}
 
-      <Modal
-        open={enableSwitchModalOpen}
-        onCancel={() => setEnableSwitchModalOpen(false)}
-        title="确认开启网页改卡运行时开关"
-        okText="确认开启"
-        okButtonProps={{ danger: true, loading: switchBusy }}
-        onOk={() => void handleEnableWrite()}
-      >
-        <Space direction="vertical" size={8}>
-          <Alert
-            type="warning"
-            showIcon
-            message="开启后允许在网页端及桌面端执行实盘 Astro 卡片参数修改与开关控制"
-            description="本操作将写入审计账本并向手机端推送通知；您随时可点击顶部「一键降级只读」立即中断全部在途写入。"
-          />
-        </Space>
-      </Modal>
+      {liqDrawerOpen ? (
+        <LiqRiskDrawer
+          open
+          overview={liqOverview}
+          loading={liqLoading}
+          onClose={() => setLiqDrawerOpen(false)}
+          onRefresh={(force) => refreshLiqRisk(Boolean(force))}
+          onOverviewUpdated={(next) => setLiqOverview(next)}
+        />
+      ) : null}
+
+      {enableSwitchModalOpen ? (
+        <Modal
+          open
+          onCancel={() => setEnableSwitchModalOpen(false)}
+          title="确认开启网页改卡运行时开关"
+          okText="确认开启"
+          okButtonProps={{ danger: true, loading: switchBusy }}
+          onOk={() => void handleEnableWrite()}
+        >
+          <Space direction="vertical" size={8}>
+            <Alert
+              type="warning"
+              showIcon
+              message="开启后允许在网页端及桌面端执行实盘 Astro 卡片参数修改与开关控制"
+              description="本操作将写入审计账本并向手机端推送通知；您随时可点击顶部「一键降级只读」立即中断全部在途写入。"
+            />
+          </Space>
+        </Modal>
+      ) : null}
     </Space>
   );
 }

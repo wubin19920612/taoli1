@@ -50,6 +50,7 @@ DEFAULT_MAX_CONCURRENCY: int = 6
 DEFAULT_MAX_CONNECTIONS: int = 16
 DEFAULT_INVALID_SPOT_TTL_SECONDS: float = 300.0
 DEFAULT_MAX_INVALID_SPOT_SYMBOLS: int = 128
+JSON_OFFLOAD_MIN_BYTES: int = 16_384
 
 _RAW_SYMBOL_RE = re.compile(r"^[A-Za-z0-9._:-]{2,64}$")
 _BITGET_RATELIMIT_CODES = frozenset({"40015", "429", "42999"})
@@ -425,10 +426,17 @@ class AstroCardLiveBboService:
             raise _RateLimitError(_parse_retry_after(response.headers.get("retry-after")))
         if status >= 400:
             raise _ExchangeFetchError(f"HTTP {status}", status_code=status)
+        content = getattr(response, "content", None)
         try:
+            if isinstance(content, (bytes, bytearray)):
+                if len(content) >= JSON_OFFLOAD_MIN_BYTES:
+                    return await asyncio.to_thread(json.loads, content)
+                return json.loads(content)
             return response.json()
-        except ValueError as exc:
-            raise _ExchangeFetchError("invalid_json") from exc
+        except (ValueError, UnicodeDecodeError):
+            # 显式清空大体积响应引用并断链，防止 JSONDecodeError.doc 持有 1-2MB 原始文本
+            content = None
+            raise _ExchangeFetchError("invalid_json") from None
 
     async def _fetch_binance(self, market_type: str, symbols: list[str]) -> dict[BboKey, LiveBboQuote]:
         if market_type == "future":

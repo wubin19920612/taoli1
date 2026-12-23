@@ -1,5 +1,6 @@
 """Astro card names, scaling and on-wire position thresholds."""
 
+from collections.abc import Mapping
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation, Overflow, localcontext
 from math import isfinite
 from typing import Any
@@ -65,7 +66,7 @@ def parse_rate_multiply(value: Any) -> Decimal | None:
     return parse_positive_decimal(value)
 
 
-def astro_pair_bases(pair: dict[str, Any]) -> tuple[str, str] | None:
+def astro_pair_bases(pair: Mapping[str, Any]) -> tuple[str, str] | None:
     name = str(pair.get("name") or "").strip()
     if not name:
         return None
@@ -75,8 +76,8 @@ def astro_pair_bases(pair: dict[str, Any]) -> tuple[str, str] | None:
     return name, name
 
 
-def canonical_pair_lock_key(pair_or_name: dict[str, Any] | str) -> str:
-    name = pair_or_name.get("name") if isinstance(pair_or_name, dict) else pair_or_name
+def canonical_pair_lock_key(pair_or_name: Mapping[str, Any] | str) -> str:
+    name = pair_or_name.get("name") if isinstance(pair_or_name, Mapping) else pair_or_name
     name = str(name or "").strip().upper()
     left, separator, right = name.partition("-")
     if separator and left.strip() and left.strip() == right.strip():

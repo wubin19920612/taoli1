@@ -87,6 +87,10 @@ async def update_risk_settings(
             muted_exchanges=saved.triage_muted_exchanges,
             excluded_symbols=saved.excluded_symbols,
         )
+    web_astro_svc = getattr(request.app.state, "web_astro_card_service", None)
+    inv_risk = getattr(web_astro_svc, "invalidate_risk_settings_cache", None)
+    if callable(inv_risk):
+        inv_risk()
     return saved
 
 

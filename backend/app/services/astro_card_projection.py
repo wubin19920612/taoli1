@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
-from functools import cache
+from functools import cache, lru_cache
 from math import isfinite
 from time import monotonic
 from types import SimpleNamespace
@@ -67,6 +67,13 @@ from app.services.mobile_summary import (
     spread_pct,
     text_field,
 )
+
+
+@lru_cache(maxsize=32)
+def _funding_arb_settings_for_leverage(leverage: int) -> FundingArbitrageSettings:
+    """缓存按杠杆索引的只读 FundingArbitrageSettings，避免热路径每卡每次轮询重复 Pydantic 校验。"""
+    safe_lev = 1 if isinstance(leverage, bool) or leverage < 1 else int(leverage)
+    return FundingArbitrageSettings(leverage=safe_lev)
 
 
 def _ensure_utc(dt: datetime) -> datetime:
@@ -819,8 +826,8 @@ def _build_risk_metrics(
     adl_level: AdlLevel = "UNKNOWN"
     adl_drivers: list[str] = []
     if market_a is not None and market_b is not None:
-        eff_lev = leverage if (leverage is not None and leverage >= 1) else 1
-        fa_settings = FundingArbitrageSettings(leverage=eff_lev)
+        eff_lev = leverage if (leverage is not None and not isinstance(leverage, bool) and leverage >= 1) else 1
+        fa_settings = _funding_arb_settings_for_leverage(eff_lev)
         basis_width = (
             abs(close_now - open_now)
             if (open_now is not None and close_now is not None)
@@ -1042,7 +1049,7 @@ def _to_web_interval_transition(state: Any) -> WebAstroIntervalTransition | None
 
 
 def project_web_astro_card(
-    pair: dict[str, Any],
+    pair: Mapping[str, Any],
     lookup,
     *,
     now: datetime | None = None,
@@ -1493,6 +1500,11 @@ def project_web_astro_card(
 def compute_pairs_cache_age_ms(astro_client: Any) -> int | None:
     cached_at = getattr(astro_client, "_pairs_cached_at", None)
     cache_val = getattr(astro_client, "_pairs_cache", None)
-    if cache_val is None or not isinstance(cached_at, (int, float)) or cached_at <= 0:
+    readonly_val = getattr(astro_client, "_pairs_readonly_cache", None)
+    if (
+        (cache_val is None and readonly_val is None)
+        or not isinstance(cached_at, (int, float))
+        or cached_at <= 0
+    ):
         return None
     return max(0, int((monotonic() - float(cached_at)) * 1000))

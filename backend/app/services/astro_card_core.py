@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import Decimal
 import hashlib
@@ -222,7 +223,7 @@ def check_delete_eligibility(pair: dict[str, Any]) -> tuple[bool, str, str]:
             if raw is True:
                 return False, "ACTIVE_RUNTIME_RESIDUE", "检测到活跃挂单或在途订单残留，严禁删卡"
             continue
-        if isinstance(raw, (list, tuple, dict, set)):
+        if isinstance(raw, (Mapping, list, tuple, set, frozenset)):
             if len(raw) > 0:
                 return False, "ACTIVE_RUNTIME_RESIDUE", "检测到活跃挂单或在途订单残留，严禁删卡"
             continue
