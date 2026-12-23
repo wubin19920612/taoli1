@@ -6246,9 +6246,11 @@ class SemiSignalEngine:
                 now=current,
             )
 
-            # 拒绝溢价骤降尾班车、触顶/触底、双腿极端负费率逼空、原始近端结算为负
-            if regime.code == "PREMIUM_COLLAPSE_LAG" or regime.premium_trend == "collapsing":
-                continue
+            # 硬底线：拒绝触顶/触底、卖腿极端付息逼空、极端绝对小时费率与原始近端结算为负；
+            # 60m 溢价较峰值回落过半（collapsing / PREMIUM_COLLAPSE_LAG）不再硬跳过，改为附风控红标照常进待判供实盘收集样本
+            is_premium_collapsing = bool(
+                regime.code == "PREMIUM_COLLAPSE_LAG" or regime.premium_trend == "collapsing"
+            )
             if regime.buy_leg.is_capped or regime.sell_leg.is_capped:
                 continue
 
@@ -6374,7 +6376,18 @@ class SemiSignalEngine:
                 )
                 downgrade_to_watch = True
 
-            # [P0-Q2] 跨所指数锚定分裂与真实合约溢价差校验
+            # 60m 溢价较峰值回落过半：仅挂风控红标提醒，不拦截进待判与通知
+            if is_premium_collapsing:
+                flags.append(
+                    EventIntelRedFlag(
+                        code="CONFLUENCE_PREMIUM_COLLAPSING",
+                        severity="warning",
+                        title="60m 溢价较峰值回落过半",
+                        detail="近 60m 单腿溢价较峰值回落过半（collapsing），请结合盘口与资费持续性手工研判",
+                    ).to_dict()
+                )
+
+            # [P0-Q2] 跨所指数锚定分裂与真实合约溢价差：仅挂风控红标提醒，不拦截进待判与通知
             index_diverged = (
                 (idx_diff_pct is not None and abs(idx_diff_pct) >= th.confluence_max_index_diff_pct)
                 or premium_gap_pct is None
@@ -6388,12 +6401,11 @@ class SemiSignalEngine:
                         code="INDEX_ANCHOR_DIVERGENCE",
                         severity="warning",
                         title="跨所指数分裂/真实溢价差不足",
-                        detail=f"双所指数差 {idx_txt}（上限 <{th.confluence_max_index_diff_pct:.2f}%），真实合约溢价差 {prem_txt}（需 >={th.confluence_min_premium_gap_pct:.2f}%）",
+                        detail=f"双所指数差 {idx_txt}（参考上限 <{th.confluence_max_index_diff_pct:.2f}%），真实合约溢价差 {prem_txt}（参考 >={th.confluence_min_premium_gap_pct:.2f}%），请留意指数成分变动",
                     ).to_dict()
                 )
-                downgrade_to_watch = True
 
-            # [P1-Y2] 近 60m 实时结算周期跳变降 WATCH（若为 JUST_REVERTED 且切后同频 INTERVAL_REVERTED_ALIGNED 则利好豁免）
+            # [P1-Y2] 近 60m 实时结算周期跳变：仅挂风控红标提醒，不拦截进待判与通知（切后同频 INTERVAL_REVERTED_ALIGNED 豁免）
             if (
                 (regime.buy_leg.interval_changed_from is not None or regime.sell_leg.interval_changed_from is not None)
                 and regime.interval_transition_signal != "INTERVAL_REVERTED_ALIGNED"
@@ -6403,12 +6415,11 @@ class SemiSignalEngine:
                         code=FUNDING_RULE_CHANGE_FLAG_CODE,
                         severity="warning",
                         title="近 60m 结算周期实时跳变",
-                        detail="检测到合约结算周期实时切换，双正共振先降级观察待重定价稳定",
+                        detail="检测到合约结算周期实时切换，已附风险提醒，请结合重定价节奏手工研判",
                     ).to_dict()
                 )
-                downgrade_to_watch = True
 
-            # [P1-Q6] 60m 标的指数振幅 >= 12% 拦截单边暴拉/瀑布币
+            # [P1-Q6] 60m 标的指数振幅 >= 12%：仅挂风控红标提醒，不拦截进待判与通知
             b_pf_key = _market_pf_key(buy_mkt.exchange, buy_mkt.market_type, opp.symbol, buy_mkt.raw_symbol, buy_mkt.dex)
             s_pf_key = _market_pf_key(sell_mkt.exchange, sell_mkt.market_type, opp.symbol, sell_mkt.raw_symbol, sell_mkt.dex)
             b_amp, _ = self.premium_funding_memory.index_amplitude_60m(
@@ -6424,12 +6435,11 @@ class SemiSignalEngine:
                         code="UNDERLYING_VOLATILITY_SPIKE",
                         severity="warning",
                         title="标的 60m 剧烈单边波动",
-                        detail=f"近 60m 标的指数振幅 {idx_amp_60m:.1f}% >= {th.confluence_max_index_amplitude_60m_pct:.0f}%，防跨所独立保证金逼空强平已降级观察",
+                        detail=f"近 60m 标的指数振幅 {idx_amp_60m:.1f}% >= {th.confluence_max_index_amplitude_60m_pct:.0f}%，请留意跨所独立保证金逼空与强平风险",
                     ).to_dict()
                 )
-                downgrade_to_watch = True
 
-            # [P1-Y1] 无状态 20~30m 桶级持续占比 >= 80%（零新增易失状态字典）
+            # [P1-Y1] 无状态 20~30m 桶级持续占比：仅挂风控红标提醒，不拦截进待判与通知
             persist = self.premium_funding_memory.confluence_persistence_stats(
                 b_pf_key,
                 s_pf_key,
@@ -6459,9 +6469,8 @@ class SemiSignalEngine:
                         detail=persist.reason or "近 30m 有效桶数或持续达标占比不足",
                     ).to_dict()
                 )
-                downgrade_to_watch = True
 
-            # [P1-Q5] 结构性高覆盖下防低位接盘
+            # [P1-Q5] 结构性高覆盖下低于 24h P50：仅挂风控红标提醒，不拦截进待判与通知
             if (
                 is_structural_high
                 and fwd_stats.p50 is not None
@@ -6475,7 +6484,6 @@ class SemiSignalEngine:
                         detail=f"当前价差 {opp.open_spread_pct:+.2f}% 低于结构性 24h P50 ({fwd_stats.p50:+.2f}%) - 0.10%",
                     ).to_dict()
                 )
-                downgrade_to_watch = True
 
             # 开仓门禁预筛
             gate_pre = self._evaluate_route_open_gate(
@@ -6506,17 +6514,17 @@ class SemiSignalEngine:
                 if gate_pre.is_blocked:
                     downgrade_to_watch = True
 
-            # 同币显式优先级与防双推（[P2-Y3]）
+            # 同币并发提示：价差脉冲与双正共振分属独立策略组，允许并行待判+通知（仅挂提醒）；
+            # 同属 FUNDING_CARRY 组的高优先单期高息/周期切换仍保留优先级降级
             if sym_u in active_spread_syms:
                 flags.append(
                     EventIntelRedFlag(
                         code="ACTIVE_SPREAD_REVERSION_EXISTS",
                         severity="warning",
                         title="同币已有活跃价差脉冲",
-                        detail="同币已有活跃 SPREAD_REVERSION 主推信号，双正共振本拍降级观察防双推",
+                        detail="同币已有活跃 SPREAD_REVERSION 待判信号，双正共振已并行放行供对照研判",
                     ).to_dict()
                 )
-                downgrade_to_watch = True
             if sym_u in active_single_carry_syms:
                 flags.append(
                     EventIntelRedFlag(
@@ -6853,7 +6861,7 @@ class SemiSignalEngine:
                             ).to_dict()
                         )
 
-                    # [P1-Q4] <45m 临近结算除权跳水净基差垫校验
+                    # [P1-Q4] <45m 临近结算除权跳水净基差垫：仅挂风控红标提醒，不拦截进待判与通知
                     if passed_post_depth and mins_to_settle < th.confluence_near_settlement_minutes:
                         fev = item["first_ev"]
                         steady_single = (
@@ -6863,7 +6871,6 @@ class SemiSignalEngine:
                         eff_imm_ex = max(imm_net, float(item["raw_imm_net"])) if item["raw_imm_net"] is not None else imm_net
                         ex_div_cushion = exec_open_500 - max(0.0, eff_imm_ex - steady_single)
                         if ex_div_cushion < th.confluence_min_ex_dividend_open_pct:
-                            passed_post_depth = False
                             flags.append(
                                 EventIntelRedFlag(
                                     code="EX_SETTLEMENT_PARITY_DROP",
@@ -6873,11 +6880,10 @@ class SemiSignalEngine:
                                 ).to_dict()
                             )
 
-                    # [P1-Q5] 结构性高覆盖下扩口至 P90 吃息回本校验
+                    # [P1-Q5] 结构性高覆盖下扩口至 P90 吃息回本：仅挂风控红标提醒，不拦截进待判与通知
                     if item["is_structural_high"] and fwd_stats.p90 is not None:
                         widen_be_h = max(0.0, float(fwd_stats.p90) - exec_open_500) / steady_hr
                         if passed_post_depth and widen_be_h > th.confluence_structural_max_widen_breakeven_hours:
-                            passed_post_depth = False
                             flags.append(
                                 EventIntelRedFlag(
                                     code="CONFLUENCE_WIDEN_BREAKEVEN_LONG",

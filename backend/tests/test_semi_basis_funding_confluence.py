@@ -456,7 +456,7 @@ async def test_q2_forbids_sf_and_blocks_index_anchor_divergence() -> None:
     assert await engine.evaluate_confluence_opportunities([sf_opp], [spot, fut], RiskSettings(), now=now) == []
     assert engine.watch_queue == []
 
-    # 2) FF 跨所指数分裂 abs(buy_sell_index_diff_pct) >= 0.40% -> 降 WATCH 并标 INDEX_ANCHOR_DIVERGENCE
+    # 2) FF 跨所指数分裂 abs(buy_sell_index_diff_pct) >= 0.40% -> 放行待判并保留 INDEX_ANCHOR_DIVERGENCE 提醒
     buy_m, sell_m, ff_opp = _make_healthy_init_pair(now, buy_index=100.0, sell_index=100.80)
     mem = RollingPremiumFundingMemory()
     _seed_pf_memory(mem, buy_m, sell_m, now=now, buckets=22)
@@ -467,11 +467,11 @@ async def test_q2_forbids_sf_and_blocks_index_anchor_divergence() -> None:
         premium_funding_memory=mem,
         semi_confluence_mode="active",
     )
-    assert await engine_idx.evaluate_confluence_opportunities([ff_opp], [buy_m, sell_m], RiskSettings(), now=now) == []
-    assert len(engine_idx.watch_queue) == 1
-    assert any(f["code"] == "INDEX_ANCHOR_DIVERGENCE" for f in engine_idx.watch_queue[0]["red_flags"])
+    res_idx = await engine_idx.evaluate_confluence_opportunities([ff_opp], [buy_m, sell_m], RiskSettings(), now=now)
+    assert len(res_idx) == 1
+    assert any(f["code"] == "INDEX_ANCHOR_DIVERGENCE" for f in res_idx[0].red_flags)
 
-    # 3) 指数一致但真实溢价差 0.33% < 0.40% -> 降 WATCH 并标 INDEX_ANCHOR_DIVERGENCE
+    # 3) 指数一致但真实溢价差 0.33% < 0.40% -> 放行待判并保留 INDEX_ANCHOR_DIVERGENCE 提醒
     buy_m2, sell_m2, ff_opp2 = _make_healthy_init_pair(
         now,
         buy_prem=-0.28,
@@ -491,11 +491,9 @@ async def test_q2_forbids_sf_and_blocks_index_anchor_divergence() -> None:
         premium_funding_memory=mem2,
         semi_confluence_mode="active",
     )
-    assert await engine_prem.evaluate_confluence_opportunities([ff_opp2], [buy_m2, sell_m2], RiskSettings(), now=now) == []
-    assert any(
-        any(f["code"] == "INDEX_ANCHOR_DIVERGENCE" for f in w["red_flags"])
-        for w in engine_prem.watch_queue
-    )
+    res_prem = await engine_prem.evaluate_confluence_opportunities([ff_opp2], [buy_m2, sell_m2], RiskSettings(), now=now)
+    assert len(res_prem) == 1
+    assert any(f["code"] == "INDEX_ANCHOR_DIVERGENCE" for f in res_prem[0].red_flags)
 
 
 @pytest.mark.asyncio
@@ -522,7 +520,7 @@ async def test_q3_twap_tail_lag_and_q4_ex_settlement_parity_drop() -> None:
     )
     assert await engine_lag.evaluate_confluence_opportunities([lag_opp], [lag_b, lag_s], RiskSettings(), now=now) == []
 
-    # 2) [P1-Q4] 距结算 25m < 45m，一次性当期脉冲 +0.55% 远高于稳态 +0.16%，exec_open=0.90% -> 除权后净垫 0.51% < 0.60% -> 降 WATCH
+    # 2) [P1-Q4] 距结算 25m < 45m，一次性当期脉冲 +0.55% 远高于稳态 +0.16%，exec_open=0.90% -> 除权后净垫 0.51% < 0.60% -> 放行待判并附 EX_SETTLEMENT_PARITY_DROP 提醒
     ex_b, ex_s, ex_opp = _make_healthy_init_pair(
         now,
         open_spread_pct=0.90,
@@ -541,11 +539,9 @@ async def test_q3_twap_tail_lag_and_q4_ex_settlement_parity_drop() -> None:
         premium_funding_memory=mem_ex,
         semi_confluence_mode="active",
     )
-    assert await engine_ex.evaluate_confluence_opportunities([ex_opp], [ex_b, ex_s], RiskSettings(), now=now) == []
-    assert any(
-        any(f["code"] == "EX_SETTLEMENT_PARITY_DROP" for f in w["red_flags"])
-        for w in engine_ex.watch_queue
-    )
+    res_ex = await engine_ex.evaluate_confluence_opportunities([ex_opp], [ex_b, ex_s], RiskSettings(), now=now)
+    assert len(res_ex) == 1
+    assert any(f["code"] == "EX_SETTLEMENT_PARITY_DROP" for f in res_ex[0].red_flags)
 
 
 @pytest.mark.asyncio
@@ -604,7 +600,7 @@ async def test_y2_cross_interval_trough_extreme_negative_capped_and_interval_jum
     ou_opp = _mk_ff_opp(ou_b, ou_s)
     assert await engine.evaluate_confluence_opportunities([ou_opp], [ou_b, ou_s], RiskSettings(), now=now) == []
 
-    # 5) 近 60m 实时周期跳变（8h -> 4h）-> 降 WATCH
+    # 5) 近 60m 实时周期跳变（8h -> 4h）-> 放行待判并保留 FUNDING_RULE_CHANGE_NOTICE 提醒
     jump_b, jump_s, jump_opp = _make_healthy_init_pair(now, buy_iv=4, sell_iv=4)
     mem_jump = RollingPremiumFundingMemory()
     # 先在 25 分钟前记录 8h，再在近 20 分钟切为 4h
@@ -619,11 +615,9 @@ async def test_y2_cross_interval_trough_extreme_negative_capped_and_interval_jum
         premium_funding_memory=mem_jump,
         semi_confluence_mode="active",
     )
-    assert await engine_jump.evaluate_confluence_opportunities([jump_opp], [jump_b, jump_s], RiskSettings(), now=now) == []
-    assert any(
-        any(f["code"] == "FUNDING_RULE_CHANGE_NOTICE" for f in w["red_flags"])
-        for w in engine_jump.watch_queue
-    )
+    res_jump = await engine_jump.evaluate_confluence_opportunities([jump_opp], [jump_b, jump_s], RiskSettings(), now=now)
+    assert len(res_jump) == 1
+    assert any(f["code"] == "FUNDING_RULE_CHANGE_NOTICE" for f in res_jump[0].red_flags)
 
 
 @pytest.mark.asyncio
@@ -650,7 +644,7 @@ async def test_q5_left_truncation_aware_structural_baseline() -> None:
     assert len(res_sparse) == 1
     assert res_sparse[0].metrics["baseline_structural_high_coverage"] is False
 
-    # 2) 结构性高覆盖（72 桶 >= 64、覆盖率 >= 0.70、反向 0 桶）：open=1.00 < p50(1.50) - 0.10 -> 降 WATCH
+    # 2) 结构性高覆盖（72 桶 >= 64、覆盖率 >= 0.70、反向 0 桶）：open=1.00 < p50(1.50) - 0.10 -> 放行待判并附 CONFLUENCE_BELOW_STRUCTURAL_P50 提醒
     b_struct = RollingSpreadBaseline()
     for i in range(72):
         b_struct.observe(fwd_rk, 1.50, now_s - (72 - i) * 900)
@@ -661,13 +655,11 @@ async def test_q5_left_truncation_aware_structural_baseline() -> None:
         premium_funding_memory=mem,
         semi_confluence_mode="active",
     )
-    assert await engine_struct.evaluate_confluence_opportunities([opp], [buy_m, sell_m], RiskSettings(), now=now) == []
-    assert any(
-        any(f["code"] == "CONFLUENCE_BELOW_STRUCTURAL_P50" for f in w["red_flags"])
-        for w in engine_struct.watch_queue
-    )
+    res_struct = await engine_struct.evaluate_confluence_opportunities([opp], [buy_m, sell_m], RiskSettings(), now=now)
+    assert len(res_struct) == 1
+    assert any(f["code"] == "CONFLUENCE_BELOW_STRUCTURAL_P50" for f in res_struct[0].red_flags)
 
-    # 3) 结构性高覆盖且高于 P50，但 P90 极高导致扩口回本 > 24h -> 降 WATCH
+    # 3) 结构性高覆盖且高于 P50，但 P90 极高导致扩口回本 > 24h -> 放行待判并附 CONFLUENCE_WIDEN_BREAKEVEN_LONG 提醒
     b_widen = RollingSpreadBaseline()
     for i in range(72):
         val = 5.50 if i >= 60 else 0.95
@@ -679,11 +671,9 @@ async def test_q5_left_truncation_aware_structural_baseline() -> None:
         premium_funding_memory=mem,
         semi_confluence_mode="active",
     )
-    assert await engine_widen.evaluate_confluence_opportunities([opp], [buy_m, sell_m], RiskSettings(), now=now) == []
-    assert any(
-        any(f["code"] == "CONFLUENCE_WIDEN_BREAKEVEN_LONG" for f in w["red_flags"])
-        for w in engine_widen.watch_queue
-    )
+    res_widen = await engine_widen.evaluate_confluence_opportunities([opp], [buy_m, sell_m], RiskSettings(), now=now)
+    assert len(res_widen) == 1
+    assert any(f["code"] == "CONFLUENCE_WIDEN_BREAKEVEN_LONG" for f in res_widen[0].red_flags)
 
 
 @pytest.mark.asyncio
@@ -691,7 +681,7 @@ async def test_q6_q7_y1_volatility_tradfi_delisting_cross_stablecoin_and_persist
     now = datetime(2026, 12, 21, 10, 12, 0, tzinfo=UTC)
     buy_m, sell_m, opp = _make_healthy_init_pair(now)
 
-    # 1) 60m 标的指数振幅 >= 12% -> 降 WATCH
+    # 1) 60m 标的指数振幅 >= 12% -> 放行待判并附 UNDERLYING_VOLATILITY_SPIKE 提醒
     mem_vol = RollingPremiumFundingMemory()
     idx_curve = [100.0 + i * 0.7 for i in range(22)]  # 100 -> 114.7 (+14.7% >= 12%)
     _seed_pf_memory(mem_vol, buy_m, sell_m, now=now, buckets=22, index_prices=idx_curve)
@@ -702,11 +692,9 @@ async def test_q6_q7_y1_volatility_tradfi_delisting_cross_stablecoin_and_persist
         premium_funding_memory=mem_vol,
         semi_confluence_mode="active",
     )
-    assert await engine_vol.evaluate_confluence_opportunities([opp], [buy_m, sell_m], RiskSettings(), now=now) == []
-    assert any(
-        any(f["code"] == "UNDERLYING_VOLATILITY_SPIKE" for f in w["red_flags"])
-        for w in engine_vol.watch_queue
-    )
+    res_vol = await engine_vol.evaluate_confluence_opportunities([opp], [buy_m, sell_m], RiskSettings(), now=now)
+    assert len(res_vol) == 1
+    assert any(f["code"] == "UNDERLYING_VOLATILITY_SPIKE" for f in res_vol[0].red_flags)
 
     # 2) 下架币拦截 -> 降 WATCH
     mem_ok = RollingPremiumFundingMemory()
@@ -826,7 +814,7 @@ async def test_q6_q7_y1_volatility_tradfi_delisting_cross_stablecoin_and_persist
     assert len(res_hl2) == 1
     assert res_hl2[0].metrics["cross_stablecoin"] is True
 
-    # 5) [P1-Y1] 无状态持久度：仅 8 桶 (<15) -> 降 WATCH
+    # 5) [P1-Y1] 无状态持久度：仅 8 桶 (<15) -> 放行待判并附 CONFLUENCE_PERSISTENCE_INSUFFICIENT 提醒
     mem_short = RollingPremiumFundingMemory()
     _seed_pf_memory(mem_short, buy_m, sell_m, now=now, buckets=8)
     engine_short = SemiSignalEngine(
@@ -836,11 +824,9 @@ async def test_q6_q7_y1_volatility_tradfi_delisting_cross_stablecoin_and_persist
         premium_funding_memory=mem_short,
         semi_confluence_mode="active",
     )
-    assert await engine_short.evaluate_confluence_opportunities([opp], [buy_m, sell_m], RiskSettings(), now=now) == []
-    assert any(
-        any(f["code"] == "CONFLUENCE_PERSISTENCE_INSUFFICIENT" for f in w["red_flags"])
-        for w in engine_short.watch_queue
-    )
+    res_short = await engine_short.evaluate_confluence_opportunities([opp], [buy_m, sell_m], RiskSettings(), now=now)
+    assert len(res_short) == 1
+    assert any(f["code"] == "CONFLUENCE_PERSISTENCE_INSUFFICIENT" for f in res_short[0].red_flags)
 
 
 @pytest.mark.asyncio
@@ -1614,4 +1600,127 @@ async def test_redteam_p2_reconcile_confluence_1_tick_hard_dismiss_on_delisting_
         assert "TradFi 休市半价溢价" in rec_t["dismiss_reason"]
     finally:
         await db.close()
+
+
+@pytest.mark.asyncio
+async def test_initusdt_live_replay_soft_gates_actionable_with_warnings_and_parallel_spread() -> None:
+    """复现 2026-12-23 INITUSDT (gate->bybit) 实盘场景：
+    同时命中 60m collapsing + 跨所指数劈叉 + 30m 持续性不足 + 低于 24h P50 + 扩口 P90 超 24h + 同币活跃价差脉冲，
+    仍应正常进入待判（ACTIONABLE）并落库触发 PingDeck 通知，同时完整保留风控红标且不影响同币价差脉冲信号。
+    """
+    now = datetime(2026, 12, 23, 14, 40, 0, tzinfo=UTC)
+    now_s = int(now.timestamp())
+    now_ms = now_s * 1000
+
+    buy_m = _mk_future(
+        "gate",
+        "INITUSDT",
+        bid=0.19115,
+        ask=0.19125,
+        funding_rate_pct=-0.276,
+        funding_interval_hours=4,
+        next_time=now + timedelta(minutes=80),
+        now=now,
+        premium_index_pct=-0.23,
+        index_price=0.19333,
+        volume_24h_usdt=25_000_000.0,
+    )
+    sell_m = _mk_future(
+        "bybit",
+        "INITUSDT",
+        bid=0.19688,
+        ask=0.19700,
+        funding_rate_pct=0.120,
+        funding_interval_hours=1,
+        next_time=now + timedelta(minutes=20),
+        now=now,
+        premium_index_pct=0.64,  # 从 35m 前 2.18% 峰值回落至 <=1.2% 且 <=半峰 -> collapsing=True
+        index_price=0.19648,  # 跨所指数差 +1.62% >= 0.40%
+        volume_24h_usdt=142_000_000.0,
+    )
+    opp = _mk_ff_opp(buy_m, sell_m)
+
+    # 1) 构造 60m 溢价尖峰 +2.18%（触发 collapsing）且近 30m 仅 8 个有效桶（触发持续性不足）
+    mem = RollingPremiumFundingMemory()
+    peak_t = now - timedelta(minutes=34)
+    mem.observe_markets(
+        [
+            buy_m.model_copy(update={"timestamp": peak_t, "premium_index_pct": -0.40}),
+            sell_m.model_copy(update={"timestamp": peak_t, "premium_index_pct": 2.18}),
+        ],
+        now=peak_t,
+    )
+    _seed_pf_memory(mem, buy_m, sell_m, now=now, buckets=8, buy_prem=-0.23, sell_prem=0.64)
+
+    # 2) 构造 24h 结构性高覆盖基线（P50=5.53%, P90=8.03%），现价差 ~2.90% 远低于 P50 且扩口回本 > 24h
+    baseline = RollingSpreadBaseline()
+    fwd_rk = baseline_route_key("FF", "INITUSDT", "gate", "future", "bybit", "future")
+    for i in range(72):
+        val = 8.03 if i >= 62 else 5.53
+        baseline.observe(fwd_rk, val, now_s - (72 - i) * 900)
+
+    db = await connect_database(":memory:")
+    await initialize_schema(db)
+    try:
+        repo = SemiSignalRepository(db)
+        # 3) 同币已有活跃 SPREAD_REVERSION（bitget->gate）
+        spread_sig = SemiAutoSignalCandidate(
+            signal_id="init-spread-active",
+            signal_key=signal_key_for_route("SPREAD_REVERSION", "FF", "INITUSDT", "bitget", "future", "gate", "future"),
+            strategy_type="SPREAD_REVERSION",
+            tier="ACTIONABLE",
+            symbol="INITUSDT",
+            pair_type="FF",
+            route={
+                "symbol": "INITUSDT",
+                "pair_type": "FF",
+                "buy_exchange": "bitget",
+                "buy_market_type": "future",
+                "sell_exchange": "gate",
+                "sell_market_type": "future",
+            },
+            metrics={"open_spread_pct": 4.5, "conservative_net_edge_pct": 3.8, "net_edge_pct": 3.8},
+            red_flags=(),
+            score=48.0,
+            expires_at_ms=now_ms + 180_000,
+            created_at_ms=now_ms - 10_000,
+        )
+        await repo.upsert_actionable(spread_sig, now_ms=now_ms - 10_000)
+
+        engine = SemiSignalEngine(
+            baseline=baseline,
+            event_intel=EventIntelContextReader(""),
+            orderbook_validator=_ConfluenceStubDepthValidator(book_width_pct=0.14),  # type: ignore[arg-type]
+            repo=repo,
+            premium_funding_memory=mem,
+            semi_confluence_mode="active",
+        )
+        res = await engine.evaluate_confluence_opportunities([opp], [buy_m, sell_m], RiskSettings(), now=now)
+        assert len(res) == 1
+        cand = res[0]
+        assert cand.tier == "ACTIONABLE"
+        assert cand.metrics["trigger_mode"] == CONFLUENCE_TRIGGER_MODE
+
+        flag_codes = {f["code"] for f in cand.red_flags}
+        assert {
+            "CONFLUENCE_PREMIUM_COLLAPSING",
+            "INDEX_ANCHOR_DIVERGENCE",
+            "CONFLUENCE_PERSISTENCE_INSUFFICIENT",
+            "CONFLUENCE_BELOW_STRUCTURAL_P50",
+            "CONFLUENCE_WIDEN_BREAKEVEN_LONG",
+            "ACTIVE_SPREAD_REVERSION_EXISTS",
+        } <= flag_codes
+
+        # 已落库可推 PingDeck，且原有 SPREAD_REVERSION 仍保持 ACTIVE 并存
+        saved_conf = await repo.get(cand.signal_id)
+        saved_spread = await repo.get("init-spread-active")
+        assert saved_conf is not None and saved_conf["status"] == "ACTIVE" and saved_conf["delivery_state"] == "pending_push"
+        assert saved_spread is not None and saved_spread["status"] == "ACTIVE"
+
+        pd_payload = render_semi_signal_pingdeck_payload(saved_conf, is_dismiss=False, now_ms=now_ms + 1000)
+        assert pd_payload["title"].startswith("[双正共振] INITUSDT")
+        assert any(f["label"] == "风险提醒" for f in pd_payload["card"]["fields"])
+    finally:
+        await db.close()
+
 
