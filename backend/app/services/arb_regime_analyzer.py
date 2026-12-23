@@ -15,7 +15,7 @@ from __future__ import annotations
 from array import array
 import asyncio
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 import logging
 from math import copysign, isfinite, isnan
@@ -1257,6 +1257,8 @@ class LegFundingPremiumState:
     index_price: float | None = None
     interval_transition: dict[str, Any] | None = None
     raw_premium_pct: float | None = None
+    twap_ramping_suspected: bool = False
+    projected_4h_cf_pct: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1278,6 +1280,8 @@ class LegFundingPremiumState:
             "is_capped": self.is_capped,
             "cap_source": self.cap_source,
             "reset_suspected": self.reset_suspected,
+            "twap_ramping_suspected": self.twap_ramping_suspected,
+            "projected_4h_cf_pct": round(self.projected_4h_cf_pct, 4) if _is_finite_num(self.projected_4h_cf_pct) else None,
             "interval_changed_from": self.interval_changed_from,
             "interval_transition": self.interval_transition,
         }
@@ -1304,6 +1308,146 @@ def _fold_next_settlement_time(
     return t
 
 
+def _make_spot_projection(exchange: str, side: str, *, notional_weight: float = 1.0) -> Any:
+    """为现货腿（含 SF/FS 缺现货 MarketSnapshot 场景）静态构造全 0.0 LegFundingProjection。"""
+    from app.services.triage_equilibrium import LegFundingProjection
+
+    return LegFundingProjection(
+        exchange=exchange.strip().lower(),
+        market_type=MarketType.SPOT.value,
+        side=side,
+        interval_hours=None,
+        next_settlement_at=None,
+        minutes_to_settlement=None,
+        progress_ratio=0.0,
+        reported_rate_pct=0.0,
+        projected_current_rate_pct=0.0,
+        steady_rate_pct=0.0,
+        premium_index_pct=0.0,
+        premium_source="spot",
+        cap_pct=0.0,
+        floor_pct=0.0,
+        cap_source="spot",
+        formula_family="spot",
+        current_locked=True,
+        twap_ramping_warning=False,
+        offhours_half_premium=False,
+        near_cap_squeeze=False,
+        interval_rebound_warning=False,
+        notional_weight=notional_weight,
+    )
+
+
+def _simulate_unattenuated_4h_net_cf(
+    buy_proj: Any,
+    sell_proj: Any,
+    buy_leg: MarketSnapshot | None,
+    sell_leg: MarketSnapshot | None,
+    *,
+    now: datetime,
+    buy_transition: Any = None,
+    sell_transition: Any = None,
+    horizon_hours: int = 4,
+) -> float:
+    """计算 [now, now + horizon_hours] 无单边 gamma 衰减的真实离散净现金流（专供硬 PRICED_IN_FUNDING_TRAP 防对称贴水冤杀）。"""
+    from app.services.triage_equilibrium import (
+        EVENT_MERGE_TOLERANCE_SECONDS,
+        _cashflow_for_side,
+        _extract_transition_switch_spec,
+        _post_switch_steady_rate_pct,
+    )
+
+    now_u = _as_utc(now) or datetime.now(UTC)
+    end_u = now_u + timedelta(hours=horizon_hours)
+    b_spec = (
+        _extract_transition_switch_spec(
+            buy_transition, now_u=now_u, end_u=end_u, current_interval_hours=buy_proj.interval_hours or 8
+        )
+        if buy_proj.market_type != MarketType.SPOT.value
+        else None
+    )
+    s_spec = (
+        _extract_transition_switch_spec(
+            sell_transition, now_u=now_u, end_u=end_u, current_interval_hours=sell_proj.interval_hours or 8
+        )
+        if sell_proj.market_type != MarketType.SPOT.value
+        else None
+    )
+
+    def _unattenuated_pre_switch_rate(proj_item: Any, leg_snap: MarketSnapshot | None, idx_num: int) -> float:
+        if idx_num == 0:
+            return float(proj_item.projected_current_rate_pct)
+        base_steady = float(proj_item.steady_rate_pct)
+        if (
+            idx_num == 1
+            and proj_item.current_locked
+            and leg_snap is not None
+            and _is_finite_num(leg_snap.funding_next_rate_pct)
+        ):
+            next_rep = float(leg_snap.funding_next_rate_pct)
+            if _cashflow_for_side(next_rep, proj_item.side) < _cashflow_for_side(base_steady, proj_item.side):
+                base_steady = next_rep
+        return base_steady
+
+    raw_events: list[tuple[datetime, float]] = []
+    for proj, leg, spec in (
+        (buy_proj, buy_leg, b_spec),
+        (sell_proj, sell_leg, s_spec),
+    ):
+        if proj.market_type == MarketType.SPOT.value or proj.next_settlement_at is None or not proj.interval_hours:
+            continue
+        old_iv = int(proj.interval_hours)
+        if spec is None:
+            t = proj.next_settlement_at
+            idx = 0
+            while t <= end_u + timedelta(seconds=1):
+                rate = _unattenuated_pre_switch_rate(proj, leg, idx)
+                cf = _cashflow_for_side(rate, proj.side) * proj.notional_weight
+                raw_events.append((t, cf))
+                t = t + timedelta(hours=old_iv)
+                idx += 1
+        else:
+            switch_at, target_iv, _phase = spec
+            t = proj.next_settlement_at
+            idx = 0
+            last_t: datetime | None = None
+            while t <= switch_at + timedelta(seconds=1) and t <= end_u + timedelta(seconds=1):
+                rate = _unattenuated_pre_switch_rate(proj, leg, idx)
+                cf = _cashflow_for_side(rate, proj.side) * proj.notional_weight
+                raw_events.append((t, cf))
+                last_t = t
+                t = t + timedelta(hours=old_iv)
+                idx += 1
+            t_post = next_aligned_funding_time(switch_at, target_iv)
+            while last_t is not None and (t_post - last_t).total_seconds() <= EVENT_MERGE_TOLERANCE_SECONDS:
+                t_post = t_post + timedelta(hours=target_iv)
+            post_rate = _post_switch_steady_rate_pct(proj, leg, target_interval_hours=target_iv)
+            while t_post <= end_u + timedelta(seconds=1):
+                cf = _cashflow_for_side(post_rate, proj.side) * proj.notional_weight
+                raw_events.append((t_post, cf))
+                t_post = t_post + timedelta(hours=target_iv)
+
+    if not raw_events:
+        return 0.0
+
+    raw_events.sort(key=lambda item: item[0])
+    cum = 0.0
+    min_cum: float | None = None
+    i = 0
+    while i < len(raw_events):
+        anchor_t = raw_events[i][0]
+        step_cf = 0.0
+        j = i
+        while j < len(raw_events) and (raw_events[j][0] - anchor_t).total_seconds() <= EVENT_MERGE_TOLERANCE_SECONDS:
+            step_cf += raw_events[j][1]
+            j += 1
+        cum += step_cf
+        if min_cum is None or cum < min_cum:
+            min_cum = cum
+        i = j
+    return min(cum, min_cum) if min_cum is not None else cum
+
+
 def _evaluate_leg_state(
     *,
     exchange: str,
@@ -1320,10 +1464,11 @@ def _evaluate_leg_state(
     memory: RollingPremiumFundingMemory | None,
     now: datetime,
     denoise_instant_premium: bool = False,
-) -> LegFundingPremiumState:
+    trading_schedule: Any | None = None,
+) -> tuple[LegFundingPremiumState, Any | None, MarketSnapshot | None]:
     ex_low = exchange.strip().lower()
     if market_type == MarketType.SPOT:
-        return LegFundingPremiumState(
+        spot_state = LegFundingPremiumState(
             exchange=ex_low,
             market_type="spot",
             premium_pct=0.0,
@@ -1341,7 +1486,9 @@ def _evaluate_leg_state(
             cap_source="none",
             reset_suspected=False,
             reset_fallback_rate_pct=None,
+            twap_ramping_suspected=False,
         )
+        return spot_state, _make_spot_projection(ex_low, side), market
 
     now_s = int(now.timestamp())
     resolved_prem = resolve_effective_leg_premium(
@@ -1456,31 +1603,43 @@ def _evaluate_leg_state(
             )
             eff_fr = reset_fallback
 
-    # 与平衡点引擎同源对齐：未命中 60m 重置记忆恢复时，周期初 TWAP 爬升段（如过整点 6m~24m 表面费率仍偏低但溢价极深）
-    # 直接采用 project_leg_funding 同源终值推算（与平衡点卡 100% 一致，绝不重复手写不同幂次）
-    if (
-        not is_okx_next_period
-        and not reset_suspected
-        and market is not None
-        and prem is not None
-        and abs(prem) >= 0.50
-    ):
+    # 单次同源终值推算（供全周期 TWAP 爬升对齐与 4h 双轨时间轴复算共享，零重复调用 project_leg_funding）：
+    # - 命中整点重置窗时前置注入受保护快照 guarded_mkt，确保整点重置与另一腿爬升各自准确推演；
+    # - 移除 progress_ratio <= 0.40 限制（根治 #T001），且将 TWAP 爬升拆分至 twap_ramping_suspected，不再误报 reset_suspected。
+    guarded_mkt: MarketSnapshot | None = market
+    proj: Any | None = None
+    twap_ramping_suspected = False
+    if market is not None:
+        if reset_suspected and eff_fr is not None:
+            guarded_mkt = market.model_copy(
+                update={
+                    "funding_rate_pct": eff_fr,
+                    "funding_next_rate_pct": eff_fr,
+                }
+            )
         from app.services.triage_equilibrium import project_leg_funding
 
         proj = project_leg_funding(
-            market,
+            guarded_mkt,
             side=side,
             now=now,
-            peer_index_median=spot_median_price,
-            override_premium_pct=prem if resolved_prem.is_denoised else None,
+            peer_index_median=(spot_median_price if prem is not None else None),
+            override_premium_pct=prem,
+            trading_schedule=trading_schedule,
         )
-        if proj.twap_ramping_warning and proj.progress_ratio <= 0.40:
+        if (
+            not is_okx_next_period
+            and not reset_suspected
+            and prem is not None
+            and abs(prem) >= 0.50
+            and proj.twap_ramping_warning
+        ):
             blended = proj.projected_current_rate_pct
             cur_cf = (-eff_fr if side == "long" else eff_fr) if eff_fr is not None else 0.0
             blend_cf = -blended if side == "long" else blended
             if eff_fr is None or blend_cf < cur_cf:
                 eff_fr = blended
-                reset_suspected = True
+                twap_ramping_suspected = True
                 reset_fallback = blended
 
     is_capped = False
@@ -1496,7 +1655,7 @@ def _evaluate_leg_state(
             is_capped = True
             cap_source = "heuristic"
 
-    return LegFundingPremiumState(
+    state = LegFundingPremiumState(
         exchange=ex_low,
         market_type="future",
         premium_pct=prem,
@@ -1519,7 +1678,9 @@ def _evaluate_leg_state(
         premium_delta_span_min=delta_span_min,
         index_price=leg_index_price,
         raw_premium_pct=raw_prem_out,
+        twap_ramping_suspected=twap_ramping_suspected,
     )
+    return state, proj, guarded_mkt
 
 
 def _count_settlements_in_window(
@@ -1626,6 +1787,7 @@ class ArbitrageRegimeReport:
     below_baseline_p50: bool
     structural_high_p50: bool
     interval_transition_signal: str | None = None
+    projected_4h_net_funding_pct: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1648,8 +1810,10 @@ class ArbitrageRegimeReport:
             "expected_1h_net_funding_pct": round(self.expected_1h_net_funding_pct, 4) if _is_finite_num(self.expected_1h_net_funding_pct) else None,
             "expected_4h_net_funding_pct": round(self.expected_4h_net_funding_pct, 4) if _is_finite_num(self.expected_4h_net_funding_pct) else None,
             "expected_8h_net_funding_pct": round(self.expected_8h_net_funding_pct, 4) if _is_finite_num(self.expected_8h_net_funding_pct) else None,
+            "projected_4h_net_funding_pct": round(self.projected_4h_net_funding_pct, 4) if _is_finite_num(self.projected_4h_net_funding_pct) else None,
             "ladder_funding_override_pct": round(self.ladder_funding_override_pct, 4) if _is_finite_num(self.ladder_funding_override_pct) else None,
             "ladder_funding_label": self.ladder_funding_label,
+            "conservative_funding_drag_pct": round(self.conservative_funding_drag_pct, 4) if _is_finite_num(self.conservative_funding_drag_pct) else None,
             "below_baseline_p50": self.below_baseline_p50,
             "structural_high_p50": self.structural_high_p50,
             "interval_transition_signal": self.interval_transition_signal,
@@ -1677,6 +1841,8 @@ def analyze_arb_regime(
     buy_transition: Any = None,
     sell_transition: Any = None,
     denoise_instant_premium: bool = False,
+    p50_is_structural: bool = True,
+    trading_schedule: Any | None = None,
 ) -> ArbitrageRegimeReport:
     """对单条套利路线执行完整结构判别与全因子透明输出（严格互斥 DAG + 正交规则变更标）。"""
     current = _as_utc(now) or datetime.now(UTC)
@@ -1723,7 +1889,7 @@ def analyze_arb_regime(
         now=current,
     )
 
-    buy_state = _evaluate_leg_state(
+    buy_state, buy_proj, guarded_buy = _evaluate_leg_state(
         exchange=b_ex,
         market_type=buy_market_type,
         side="long",
@@ -1738,8 +1904,9 @@ def analyze_arb_regime(
         memory=memory,
         now=current,
         denoise_instant_premium=denoise_instant_premium,
+        trading_schedule=trading_schedule,
     )
-    sell_state = _evaluate_leg_state(
+    sell_state, sell_proj, guarded_sell = _evaluate_leg_state(
         exchange=s_ex,
         market_type=sell_market_type,
         side="short",
@@ -1754,6 +1921,7 @@ def analyze_arb_regime(
         memory=memory,
         now=current,
         denoise_instant_premium=denoise_instant_premium,
+        trading_schedule=trading_schedule,
     )
 
     if buy_transition is not None:
@@ -1785,7 +1953,60 @@ def analyze_arb_regime(
                 }
             )
 
-    hourly_net, exp_1h, exp_4h, exp_8h = simulate_funding_windows(buy_state, sell_state, current)
+    hourly_net, exp_1h, raw_exp_4h, exp_8h = simulate_funding_windows(buy_state, sell_state, current)
+
+    # 同源 4h 双轨时间轴推演（区分含 gamma 安全垫的保守 projected_4h 与无衰减真实净逆风 unattenuated_4h）：
+    # - 覆盖 FF、SF/FS（即使缺现货 MarketSnapshot 亦通过静态全 0.0 现货投影照常模拟永续腿）；
+    # - 返回空元组表示 4h 窗口内确实 0 结算点，明确记 0.0。
+    projected_4h: float | None = None
+    unattenuated_4h: float | None = None
+    has_future_leg = (buy_market_type == MarketType.FUTURE) or (sell_market_type == MarketType.FUTURE)
+    if has_future_leg and buy_proj is not None and sell_proj is not None:
+        from app.services.triage_equilibrium import (
+            _notional_weights,
+            simulate_transition_aware_timeline,
+        )
+
+        if guarded_buy is not None and guarded_sell is not None:
+            w_b, w_s = _notional_weights(guarded_buy, guarded_sell)
+        else:
+            w_b, w_s = 1.0, 1.0
+        buy_proj_w = replace(buy_proj, notional_weight=w_b)
+        sell_proj_w = replace(sell_proj, notional_weight=w_s)
+        events_4h = simulate_transition_aware_timeline(
+            buy_proj_w,
+            sell_proj_w,
+            guarded_buy,  # type: ignore[arg-type]
+            guarded_sell,  # type: ignore[arg-type]
+            now=current,
+            buy_transition=buy_transition,
+            sell_transition=sell_transition,
+            horizon_hours=4,
+        )
+        if not events_4h:
+            projected_4h = 0.0
+            buy_4h_cf = 0.0
+            sell_4h_cf = 0.0
+        else:
+            projected_4h = min(
+                events_4h[-1].cumulative_net_cf_pct,
+                min(e.cumulative_net_cf_pct for e in events_4h),
+            )
+            buy_4h_cf = sum(float(e.buy_leg_cf_pct) for e in events_4h)
+            sell_4h_cf = sum(float(e.sell_leg_cf_pct) for e in events_4h)
+        buy_state = replace(buy_state, projected_4h_cf_pct=buy_4h_cf)
+        sell_state = replace(sell_state, projected_4h_cf_pct=sell_4h_cf)
+        unattenuated_4h = _simulate_unattenuated_4h_net_cf(
+            buy_proj_w,
+            sell_proj_w,
+            guarded_buy,
+            guarded_sell,
+            now=current,
+            buy_transition=buy_transition,
+            sell_transition=sell_transition,
+            horizon_hours=4,
+        )
+
     premium_gap = (
         (sell_state.premium_pct - buy_state.premium_pct)
         if (_is_finite_num(buy_state.premium_pct) and _is_finite_num(sell_state.premium_pct))
@@ -1812,31 +2033,42 @@ def analyze_arb_regime(
         interval_mismatch = f"{buy_state.interval_hours}h vs {sell_state.interval_hours}h"
 
     any_reset = buy_state.reset_suspected or sell_state.reset_suspected
+    any_ramping = buy_state.twap_ramping_suspected or sell_state.twap_ramping_suspected
     has_sub4h_leg = any(
         leg.market_type == "future" and leg.interval_hours is not None and leg.interval_hours < 4
         for leg in (buy_state, sell_state)
     )
+    need_4h_guard = bool(interval_mismatch is not None or any_reset or any_ramping or has_sub4h_leg)
     eff_single_diff: float | None = None
     if buy_state.effective_funding_rate_pct is not None and sell_state.effective_funding_rate_pct is not None:
         eff_single_diff = sell_state.effective_funding_rate_pct - buy_state.effective_funding_rate_pct
 
-    # 计算注入 depth20 阶梯表的保守资费覆盖值与信号引擎统一逆风扣减（覆盖周期错配、整点重置及任意 <4h 高频单腿）
+    # 统一写回保守 4h 净资费（P0-4：消除全栈 8 处消费者账面算术打架并阻断脏脉冲白拿 PURE_SPREAD_IMPULSE）；
+    # 常规双 8h/4h 低溢价健康对（need_4h_guard=False）100% 维持 raw_exp_4h 原样不变。
+    effective_exp_4h = raw_exp_4h
+    if need_4h_guard and projected_4h is not None:
+        effective_exp_4h = min(raw_exp_4h, projected_4h) if raw_exp_4h is not None else projected_4h
+
+    # 计算注入 depth20 阶梯表的保守资费覆盖值与信号引擎统一逆风扣减（覆盖周期错配、整点重置、TWAP 爬升及任意 <4h 高频单腿）
     ladder_override: float | None = None
     ladder_label = "单次资费"
-    if interval_mismatch is not None or any_reset or has_sub4h_leg:
-        if exp_4h is not None and exp_4h < 0:
-            cands = [exp_4h]
+    if need_4h_guard:
+        if effective_exp_4h is not None and effective_exp_4h < 0:
+            cands = [effective_exp_4h]
             if eff_single_diff is not None:
                 cands.append(eff_single_diff)
             ladder_override = min(cands)
-            ladder_label = (
-                "4h错配保守"
-                if interval_mismatch
-                else ("防抖4h保守" if any_reset else "高频4h保守")
-            )
-        elif any_reset and eff_single_diff is not None:
+            if interval_mismatch:
+                ladder_label = "4h错配保守"
+            elif any_reset:
+                ladder_label = "防抖4h保守"
+            elif any_ramping:
+                ladder_label = "终值爬升保守"
+            else:
+                ladder_label = "高频4h保守"
+        elif (any_reset or any_ramping) and eff_single_diff is not None:
             ladder_override = eff_single_diff
-            ladder_label = "整点防抖折算"
+            ladder_label = "整点防抖折算" if any_reset else "终值爬升保守"
         elif interval_mismatch and hourly_net is not None:
             min_iv = min(buy_state.interval_hours or 1, sell_state.interval_hours or 1)
             cands = [hourly_net * min_iv]
@@ -1848,8 +2080,8 @@ def analyze_arb_regime(
     drag_cands = [0.0]
     if eff_single_diff is not None:
         drag_cands.append(eff_single_diff)
-    if (interval_mismatch is not None or any_reset or has_sub4h_leg) and exp_4h is not None:
-        drag_cands.append(exp_4h)
+    if need_4h_guard and effective_exp_4h is not None:
+        drag_cands.append(effective_exp_4h)
     conservative_drag = min(drag_cands)
 
     rule_changes = (
@@ -1925,7 +2157,12 @@ def analyze_arb_regime(
         else ((open_spread - p50) if (open_spread is not None and p50 is not None) else None)
     )
     below_p50 = bool(strategy_type == "SPREAD_REVERSION" and open_spread is not None and p50 is not None and open_spread < p50)
-    structural_high_p50 = bool(strategy_type == "SPREAD_REVERSION" and p50 is not None and p50 >= 1.0)
+    structural_high_p50 = bool(
+        strategy_type == "SPREAD_REVERSION"
+        and p50 is not None
+        and p50 >= 1.0
+        and p50_is_structural
+    )
 
     abs_prems = [abs(x) for x in (buy_state.premium_pct, sell_state.premium_pct) if _is_finite_num(x)]
     max_abs_prem = max(abs_prems) if abs_prems else None
@@ -1970,15 +2207,17 @@ def analyze_arb_regime(
         reasons.append(f"溢价指数：买腿 {bp} / 卖腿 {sp}")
     if interval_mismatch is not None:
         reasons.append(f"结算周期错配：{interval_mismatch}")
-    if hourly_net is not None or exp_4h is not None:
+    if hourly_net is not None or effective_exp_4h is not None:
         h_txt = f"{hourly_net:+.2f}%/h" if hourly_net is not None else "—"
-        f4_txt = f"{exp_4h:+.2f}%/4h" if exp_4h is not None else "—"
+        f4_txt = f"{effective_exp_4h:+.2f}%/4h" if effective_exp_4h is not None else "—"
         reasons.append(f"周期对齐净资费：{h_txt}（未来4h预计 {f4_txt}）")
     if buy_state.is_capped or sell_state.is_capped:
         capped_legs = [x for x in (f"买腿({buy_state.exchange})" if buy_state.is_capped else "", f"卖腿({sell_state.exchange})" if sell_state.is_capped else "") if x]
         reasons.append(f"费率逼近/触及上限：{'、'.join(capped_legs)}")
     if any_reset:
         reasons.append("检测到刚过整点结算重置窗，已按近期有效费率/溢价保守折算防假顺风")
+    if any_ramping:
+        reasons.append("检测到周期内溢价显著偏离导致表面费率滞后，已按终值爬升口径保守折算")
     if spot_spread is not None and futures_minus_spot is not None:
         reasons.append(f"同刻现货价差 {spot_spread:+.2f}%，纯合约贴水/基差 {futures_minus_spot:+.2f}%")
     if interval_transition_signal == "INTERVAL_REVERTED_ALIGNED":
@@ -1997,24 +2236,45 @@ def analyze_arb_regime(
         (max_abs_prem is not None and max_abs_prem >= 1.5)
         or (max_abs_fr is not None and max_abs_fr >= 0.50)
     )
+    # 硬 TRAP 严禁使用含单边 gamma 衰减的 projected_4h，只用无衰减真实净逆风（防双所对称贴水冤杀）
+    trap_4h_cands = [x for x in (raw_exp_4h, unattenuated_4h) if _is_finite_num(x)]
+    trap_4h = min(trap_4h_cands) if trap_4h_cands else None
     severe_headwind = (
         (hourly_net is not None and hourly_net <= -0.25)
-        or (exp_4h is not None and exp_4h <= -1.0)
+        or (trap_4h is not None and trap_4h <= -1.0)
     )
-    net_after_4h = (fee_adj_open + exp_4h) if (fee_adj_open is not None and exp_4h is not None) else None
+    est_fee_pct = (
+        max(0.0, float(open_spread - fee_adj_open))
+        if (open_spread is not None and fee_adj_open is not None)
+        else 0.15
+    )
+    net_after_4h = (fee_adj_open + trap_4h) if (fee_adj_open is not None and trap_4h is not None) else None
+    reversion_after_4h = (
+        (delta_p50 - est_fee_pct + trap_4h)
+        if (structural_high_p50 and delta_p50 is not None and trap_4h is not None)
+        else None
+    )
+    effective_after_4h = reversion_after_4h if reversion_after_4h is not None else net_after_4h
     not_beating_funding = (
-        (net_after_4h is not None and net_after_4h < 0.20)
+        (effective_after_4h is not None and effective_after_4h < 0.20)
         or (
             delta_p50 is not None
-            and exp_4h is not None
-            and delta_p50 < max(1.2, 0.6 * abs(exp_4h))
-            and (net_after_4h is None or net_after_4h < 1.5)
+            and trap_4h is not None
+            and delta_p50 < max(1.2, 0.6 * abs(trap_4h))
+            and (effective_after_4h is None or effective_after_4h < 1.5)
         )
     )
     trap_structural_or_cold = (
-        (p50 is not None and p50 >= 1.0)
+        structural_high_p50
         or premium_trend == "sustained_extreme"
-        or (max_abs_prem is not None and max_abs_prem >= 2.0 and net_after_4h is not None and net_after_4h <= 0.0)
+        or (max_abs_prem is not None and max_abs_prem >= 2.0 and effective_after_4h is not None and effective_after_4h <= 0.0)
+    )
+    trap_open_ok = (
+        open_spread is not None
+        and (
+            open_spread >= 1.5
+            or ((structural_high_p50 or (effective_after_4h is not None and effective_after_4h <= 0.0)) and open_spread >= 1.0)
+        )
     )
 
     pure_blockers: list[str] = []
@@ -2038,8 +2298,8 @@ def analyze_arb_regime(
         pure_blockers.append(
             f"净资费差偏大({hourly_net:+.2f}%/h超±{PURE_IMPULSE_MAX_ABS_HOURLY_NET_FUNDING_PCT:.2f}%/h)"
         )
-    if exp_4h is not None and exp_4h <= PURE_IMPULSE_MIN_EXPECTED_4H_FUNDING_PCT:
-        pure_blockers.append(f"未来4h净资费逆风({exp_4h:+.2f}%)")
+    if effective_exp_4h is not None and effective_exp_4h <= PURE_IMPULSE_MIN_EXPECTED_4H_FUNDING_PCT:
+        pure_blockers.append(f"未来4h净资费逆风({effective_exp_4h:+.2f}%)")
     if max_abs_prem_60m is not None and max_abs_prem_60m > PURE_IMPULSE_MAX_ABS_PREMIUM_PCT:
         pure_blockers.append(
             f"当前/近60m溢价偏高({max_abs_prem_60m:.2f}%>{PURE_IMPULSE_MAX_ABS_PREMIUM_PCT:.2f}%)"
@@ -2053,8 +2313,7 @@ def analyze_arb_regime(
     if (
         extreme_distortion
         and severe_headwind
-        and open_spread is not None
-        and open_spread >= 1.5
+        and trap_open_ok
         and premium_trend != "collapsing"
         and trap_structural_or_cold
         and not_beating_funding
@@ -2069,7 +2328,7 @@ def analyze_arb_regime(
         and open_spread is not None
         and open_spread >= 1.0
         and (hourly_net is None or hourly_net > -0.25)
-        and (exp_4h is None or exp_4h > -1.0)
+        and (effective_exp_4h is None or effective_exp_4h > -1.0)
     ):
         code = "PREMIUM_COLLAPSE_LAG"
         label = "溢价骤降·价差滞后"
@@ -2111,6 +2370,7 @@ def analyze_arb_regime(
         and not structural_high_p50
         and not below_p50
         and not any_reset
+        and not any_ramping
         and not pure_blockers
     ):
         code = "PURE_SPREAD_IMPULSE"
@@ -2145,7 +2405,7 @@ def analyze_arb_regime(
         interval_mismatch=interval_mismatch,
         hourly_net_funding_pct=hourly_net,
         expected_1h_net_funding_pct=exp_1h,
-        expected_4h_net_funding_pct=exp_4h,
+        expected_4h_net_funding_pct=effective_exp_4h,
         expected_8h_net_funding_pct=exp_8h,
         ladder_funding_override_pct=ladder_override,
         ladder_funding_label=ladder_label,
@@ -2153,4 +2413,5 @@ def analyze_arb_regime(
         below_baseline_p50=below_p50,
         structural_high_p50=structural_high_p50,
         interval_transition_signal=interval_transition_signal,
+        projected_4h_net_funding_pct=projected_4h,
     )

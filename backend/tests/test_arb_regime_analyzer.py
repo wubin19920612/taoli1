@@ -888,7 +888,8 @@ def test_audit_p1_2_twap_ramping_at_6m46s_aligns_regime_with_equilibrium_trap():
         baseline_p50_pct=2.0,
         now=now,
     )
-    assert res.sell_leg.reset_suspected is True
+    assert res.sell_leg.twap_ramping_suspected is True
+    assert res.sell_leg.reset_suspected is False
     # 按实盘校验的 Binance 1h (÷8 + alpha^1) 同源折算：0.1128*(-0.233%) + 0.8872*(-1.586%) ≈ -1.434%
     assert res.sell_leg.effective_funding_rate_pct is not None and -1.65 <= res.sell_leg.effective_funding_rate_pct <= -1.40
     assert res.expected_4h_net_funding_pct is not None and res.expected_4h_net_funding_pct <= -5.0

@@ -1900,11 +1900,14 @@ def create_app(
                             app.state.semi_signal_engine.observe_markets(markets, risk, now=now)
                             if app_settings.semi_auto_push_enabled:
                                 try:
+                                    spread_sched_cache = getattr(app.state, "binance_trading_schedule_cache", None)
+                                    spread_schedule = spread_sched_cache.get_cached() if spread_sched_cache is not None else None
                                     await app.state.semi_signal_engine.evaluate_spread_opportunities(
                                         opps,
                                         markets,
                                         risk,
                                         fake_scorer=app.state.fake_opportunity_scorer,
+                                        trading_schedule=spread_schedule,
                                         now=now,
                                     )
                                 except asyncio.CancelledError:

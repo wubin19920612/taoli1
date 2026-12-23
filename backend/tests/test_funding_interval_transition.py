@@ -1391,7 +1391,7 @@ async def test_redteam_p1_off_mode_disables_all_reconcile_and_confluence_transit
     sol_s = _mkt("binance", symbol="SOLUSDT", raw_symbol="SOLUSDT", bid=1.005, ask=1.0052, funding_interval_hours=4, funding_rate_pct=0.90, premium_index_pct=0.90, funding_next_time=next_grid, now=now)
     assert engine._get_symbol_transitions([sol_b, sol_s], now=now) == {}
 
-    # 1) off 模式下：活跃 SPREAD_REVERSION 遇逆风临切腿不触发双向防守撤旧
+    # 1) off 模式下：活跃 SPREAD_REVERSION 遇逆风临切腿不触发双向防守撤旧（未切 1h 时 4h 单次 -1.98% 未击穿 2.40% 价差）
     sp_cand = SemiAutoSignalCandidate(
         signal_id="sp-off-1",
         signal_key=signal_key_for_route("SPREAD_REVERSION", "FF", "BTWUSDT", "binance", "future", "bybit", "future"),
@@ -1400,7 +1400,7 @@ async def test_redteam_p1_off_mode_disables_all_reconcile_and_confluence_transit
         symbol="BTWUSDT",
         pair_type="FF",
         route={"symbol": "BTWUSDT", "pair_type": "FF", "buy_exchange": "binance", "buy_market_type": "future", "buy_raw_symbol": "BTWUSDT", "sell_exchange": "bybit", "sell_market_type": "future", "sell_raw_symbol": "BTWUSDT"},
-        metrics={"open_spread_pct": 1.20, "conservative_net_edge_pct": 0.80},
+        metrics={"open_spread_pct": 2.40, "conservative_net_edge_pct": 2.00},
         red_flags=(),
         score=80.0,
         expires_at_ms=now_ms + 600_000,
@@ -1408,8 +1408,8 @@ async def test_redteam_p1_off_mode_disables_all_reconcile_and_confluence_transit
     )
     await repo.upsert_actionable(sp_cand, now_ms=now_ms - 10_000)
     b_calm = _mkt("binance", funding_interval_hours=8, funding_rate_pct=0.01, now=now)
-    s_hw = _mkt("bybit", bid=1.012, ask=1.0125, funding_interval_hours=4, funding_rate_pct=-1.98, premium_index_pct=-4.5, funding_cap_pct=2.0, funding_floor_pct=-2.0, funding_next_time=now + timedelta(minutes=20), now=now)
-    opp_sp = _opp(b_calm, s_hw, open_spread_pct=1.20, close_spread_pct=1.30, now=now)
+    s_hw = _mkt("bybit", bid=1.024, ask=1.0245, funding_interval_hours=4, funding_rate_pct=-1.98, premium_index_pct=-4.5, funding_cap_pct=2.0, funding_floor_pct=-2.0, funding_next_time=now + timedelta(minutes=20), now=now)
+    opp_sp = _opp(b_calm, s_hw, open_spread_pct=2.40, close_spread_pct=2.50, now=now)
 
     # 2) off 模式下：活跃 SINGLE_SETTLEMENT_CARRY 达 14/16 不挂 INTERVAL_REVERT_WINDOW_CLOSING 橙标
     sc_cand = SemiAutoSignalCandidate(

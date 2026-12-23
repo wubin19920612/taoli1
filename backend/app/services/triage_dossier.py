@@ -739,6 +739,8 @@ class TriageDossierService:
         fr_idx: FundingRuleChangeIndex | None = (
             self.funding_rule_index or getattr(app_state, "funding_rule_index", None)
         )
+        schedule_cache = getattr(app_state, "binance_trading_schedule_cache", None)
+        trading_schedule = schedule_cache.get_cached() if schedule_cache is not None else None
         regime = analyze_arb_regime(
             symbol=spec.symbol,
             buy_exchange=spec.buy_exchange,
@@ -757,6 +759,7 @@ class TriageDossierService:
             excluded_exchanges=ignored | self.excluded_signal_exchanges,
             now=now,
             denoise_instant_premium=True,
+            trading_schedule=trading_schedule,
         )
 
         initial_ladder_funding_override = regime.ladder_funding_override_pct
@@ -1408,6 +1411,7 @@ class TriageDossierService:
                 sell_transition=sell_transition,
                 now=now,
                 denoise_instant_premium=True,
+                trading_schedule=trading_schedule,
             )
             if ladder is not None:
                 if regime.ladder_funding_override_pct is not None:
@@ -1459,14 +1463,14 @@ class TriageDossierService:
                 if is_valid_fc_pair and has_valid_prices:
                     guarded_buy = buy_leg
                     guarded_sell = sell_leg
-                    if regime.buy_leg.reset_suspected and regime.buy_leg.effective_funding_rate_pct is not None:
+                    if (regime.buy_leg.reset_suspected or regime.buy_leg.twap_ramping_suspected) and regime.buy_leg.effective_funding_rate_pct is not None:
                         guarded_buy = buy_leg.model_copy(
                             update={
                                 "funding_rate_pct": regime.buy_leg.effective_funding_rate_pct,
                                 "funding_next_rate_pct": regime.buy_leg.effective_funding_rate_pct,
                             }
                         )
-                    if regime.sell_leg.reset_suspected and regime.sell_leg.effective_funding_rate_pct is not None:
+                    if (regime.sell_leg.reset_suspected or regime.sell_leg.twap_ramping_suspected) and regime.sell_leg.effective_funding_rate_pct is not None:
                         guarded_sell = sell_leg.model_copy(
                             update={
                                 "funding_rate_pct": regime.sell_leg.effective_funding_rate_pct,
@@ -1487,12 +1491,14 @@ class TriageDossierService:
             else:
                 # 兜底路径：仅当双腿快照未能直接定位时退回整币预览匹配
                 guarded_peer_markets = list(peer_markets)
-                if regime.buy_leg.reset_suspected or regime.sell_leg.reset_suspected:
+                buy_needs_guard = regime.buy_leg.reset_suspected or regime.buy_leg.twap_ramping_suspected
+                sell_needs_guard = regime.sell_leg.reset_suspected or regime.sell_leg.twap_ramping_suspected
+                if buy_needs_guard or sell_needs_guard:
                     guarded_peer_markets = []
                     for m in peer_markets:
                         ex_l = m.exchange.lower()
                         if (
-                            regime.buy_leg.reset_suspected
+                            buy_needs_guard
                             and ex_l == spec.buy_exchange.lower()
                             and m.market_type == spec.buy_market_type
                             and regime.buy_leg.effective_funding_rate_pct is not None
@@ -1506,7 +1512,7 @@ class TriageDossierService:
                                 )
                             )
                         elif (
-                            regime.sell_leg.reset_suspected
+                            sell_needs_guard
                             and ex_l == spec.sell_exchange.lower()
                             and m.market_type == spec.sell_market_type
                             and regime.sell_leg.effective_funding_rate_pct is not None
