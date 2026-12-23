@@ -952,3 +952,128 @@ async def test_redteam_round2_cycle_delivered_cooldown_isolation_and_dismiss_ove
         assert list(engine._breakout_state.keys())[-1] == "R1"
     finally:
         await db.close()
+
+
+def test_pingdeck_wave_isolated_message_key_and_neutral_dismiss() -> None:
+    """#T004 回归：同一波活跃/升级/撤旧共用 :w{first_ms}，跨波新触发换新 message_key，且撤旧帧不带 status=failed。"""
+    t0_ms = int(datetime(2026, 12, 23, 12, 0, 0, tzinfo=UTC).timestamp() * 1000)
+    t1_ms = t0_ms + 3_600_000
+    base = {
+        "signal_id": "sig-w1",
+        "signal_key": "semi:spread_reversion:INITUSDT:FF:gate:future:main:bybit:future:main",
+        "strategy_type": "SPREAD_REVERSION",
+        "symbol": "INITUSDT",
+        "pair_type": "FF",
+        "route": {
+            "symbol": "INITUSDT",
+            "pair_type": "FF",
+            "buy_exchange": "gate",
+            "buy_market_type": "future",
+            "sell_exchange": "bybit",
+            "sell_market_type": "future",
+        },
+        "metrics": {
+            "executable_open_pct": 1.2,
+            "conservative_net_edge_pct": 0.8,
+            "first_triggered_at_ms": t0_ms,
+            "wave_trigger_count": 1,
+        },
+        "red_flags": [],
+        "score": 70.0,
+        "source_version": 1,
+        "expires_at_ms": t0_ms + 180_000,
+        "created_at_ms": t0_ms,
+    }
+    p_w1 = render_semi_signal_pingdeck_payload(base, is_dismiss=False, now_ms=t0_ms)
+    p_w1_esc = render_semi_signal_pingdeck_payload(
+        {**base, "source_version": 2, "metrics": {**base["metrics"], "wave_trigger_count": 2}},
+        is_dismiss=False,
+        now_ms=t0_ms + 60_000,
+    )
+    p_w1_dis = render_semi_signal_pingdeck_payload(
+        {**base, "source_version": 3, "dismiss_reason": "价差已回落"},
+        is_dismiss=True,
+        now_ms=t0_ms + 120_000,
+    )
+    p_w2 = render_semi_signal_pingdeck_payload(
+        {
+            **base,
+            "source_version": 4,
+            "created_at_ms": t1_ms,
+            "expires_at_ms": t1_ms + 180_000,
+            "metrics": {**base["metrics"], "first_triggered_at_ms": t1_ms, "wave_trigger_count": 1},
+        },
+        is_dismiss=False,
+        now_ms=t1_ms,
+    )
+    expected_w1 = f"{base['signal_key']}:w{t0_ms}"
+    expected_w2 = f"{base['signal_key']}:w{t1_ms}"
+    assert p_w1["message_key"] == expected_w1
+    assert p_w1_esc["message_key"] == expected_w1
+    assert p_w1_dis["message_key"] == expected_w1
+    assert "status" not in p_w1_dis["card"]
+    assert p_w2["message_key"] == expected_w2
+    assert p_w2["message_key"] != p_w1["message_key"]
+
+
+@pytest.mark.asyncio
+async def test_orphan_wave_dismiss_emitted_when_new_wave_overwrites_active_signal() -> None:
+    """#T004 红队回归：旧波次仍在 PingDeck 展出时被新波次覆写，必须先补发旧波次 :w{old} 的 dismiss 且新波次 _active_on_pingdeck=False。"""
+    from app.services.semi_signal_engine import SemiSignalDispatcher
+
+    db = await connect_database(":memory:")
+    await initialize_schema(db)
+    try:
+        repo = SemiSignalRepository(db)
+        t0_ms = int(datetime(2026, 12, 23, 10, 0, 0, tzinfo=UTC).timestamp() * 1000)
+        sig_key = "semi:spread_reversion:INITUSDT:FF:gate:future:main:bybit:future:main"
+        c1 = SemiAutoSignalCandidate(
+            signal_id="sig-1",
+            signal_key=sig_key,
+            strategy_type="SPREAD_REVERSION",
+            tier="ACTIONABLE",
+            symbol="INITUSDT",
+            pair_type="FF",
+            route={"symbol": "INITUSDT", "pair_type": "FF", "buy_exchange": "gate", "buy_market_type": "future", "sell_exchange": "bybit", "sell_market_type": "future"},
+            metrics={"executable_open_pct": 1.2, "conservative_net_edge_pct": 0.8},
+            red_flags=(),
+            score=75.0,
+            expires_at_ms=t0_ms + 180_000,
+            created_at_ms=t0_ms,
+        )
+        await repo.upsert_actionable(c1, now_ms=t0_ms)
+        await repo.record_delivery_outcome("sig-1", expected_state="pending_push", ok=True, retryable=False, now_ms=t0_ms + 1_000)
+        # 模拟超过 30m 连续窗口且未经 mark_pending_dismiss 的新波次触发
+        t1_ms = t0_ms + 3_600_000
+        c2 = SemiAutoSignalCandidate(
+            signal_id="sig-2",
+            signal_key=sig_key,
+            strategy_type="SPREAD_REVERSION",
+            tier="ACTIONABLE",
+            symbol="INITUSDT",
+            pair_type="FF",
+            route=c1.route,
+            metrics={"executable_open_pct": 1.5, "conservative_net_edge_pct": 1.0},
+            red_flags=(),
+            score=80.0,
+            expires_at_ms=t1_ms + 180_000,
+            created_at_ms=t1_ms,
+        )
+        await repo.upsert_actionable(c2, now_ms=t1_ms)
+        sent: list[dict] = []
+
+        dispatcher = SemiSignalDispatcher(repo, base_url="http://pd.local", hook_token="tok")
+
+        async def fake_post(payload: dict):
+            sent.append(payload)
+            return True, False, "HTTP 200"
+
+        dispatcher._post_hook = fake_post  # type: ignore[method-assign]
+        stats = await dispatcher.flush_pending(now_ms=t1_ms + 1_000)
+        assert stats["dismissed"] == 1 and stats["pushed"] == 1
+        assert sent[0]["dismiss"] is True and sent[0]["message_key"] == f"{sig_key}:w{t0_ms}"
+        assert "status" not in sent[0]["card"]
+        assert sent[1].get("dismiss") is not True and sent[1]["message_key"] == f"{sig_key}:w{t1_ms}"
+        assert await repo.list_pending_orphan_dismisses(now_ms=t1_ms + 2_000) == []
+    finally:
+        await db.close()

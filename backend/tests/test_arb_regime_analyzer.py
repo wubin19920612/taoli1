@@ -660,11 +660,14 @@ async def test_unified_trap_hard_blocks_equilibrium_and_disables_all_presets():
 
     class FakePairQuery:
         async def query(self, *_args, **_kwargs):
+            from app.models.pair_spread import PairSpreadPoint
             pts = [
-                SimpleNamespace(
-                    timestamp=now - timedelta(minutes=i * 15),
-                    open_spread_pct=0.50 + (i % 6) * 0.45,
-                    close_spread_pct=0.60 + (i % 6) * 0.45,
+                PairSpreadPoint(
+                    bucket_at=now - timedelta(minutes=i * 15),
+                    leg1_close=1.0,
+                    leg2_close=1.0 + (0.50 + (i % 6) * 0.45) / 100.0,
+                    spread_abs=(0.50 + (i % 6) * 0.45) / 100.0,
+                    spread_pct=0.50 + (i % 6) * 0.45,
                 )
                 for i in range(96)
             ]
@@ -945,11 +948,14 @@ async def test_audit_p1_4_unbiased_kline_p50_overrides_biased_cold_start_baselin
 
     class FakePairQuery:
         async def query(self, *_args, **_kwargs):
+            from app.models.pair_spread import PairSpreadPoint
             pts = [
-                SimpleNamespace(
-                    timestamp=now - timedelta(minutes=i * 15),
-                    open_spread_pct=0.05 + (i % 3) * 0.02,
-                    close_spread_pct=0.10 + (i % 3) * 0.02,
+                PairSpreadPoint(
+                    bucket_at=now - timedelta(minutes=i * 15),
+                    leg1_close=1.0,
+                    leg2_close=1.0 + (0.05 + (i % 3) * 0.02) / 100.0,
+                    spread_abs=(0.05 + (i % 3) * 0.02) / 100.0,
+                    spread_pct=0.05 + (i % 3) * 0.02,
                 )
                 for i in range(96)
             ]

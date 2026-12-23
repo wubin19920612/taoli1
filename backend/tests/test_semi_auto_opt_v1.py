@@ -1884,7 +1884,7 @@ def test_pingdeck_dismiss_payload_preserves_delisting_badge_and_fields() -> None
     assert p_delist["body"].startswith("⚠️ 下架币：Bybit(合约 12-17 17:00 剩5h47m)｜该半自动机会已失效")
     assert "首报 11:12:49" in p_delist["body"]
     assert p_delist["card"]["theme"] == "gray"
-    assert p_delist["card"]["status"] == "failed"
+    assert "status" not in p_delist["card"]
     assert p_delist["card"]["tags"] == [
         {"text": "下架币", "color": "red"},
         {"text": "已撤旧", "color": "gray"},

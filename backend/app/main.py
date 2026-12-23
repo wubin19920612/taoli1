@@ -3,6 +3,7 @@ from app.db.auth import AuthStore
 import asyncio
 import json
 import logging
+import math
 import os
 import sqlite3
 from contextlib import asynccontextmanager, contextmanager
@@ -275,6 +276,29 @@ def _find_latest_opportunity(app: FastAPI, opportunity_id: str):
     if store is None:
         return None
     return next((item for item in store.get_opportunities() if item.id == opportunity_id), None)
+
+
+def _opportunity_premiums(app: FastAPI, opportunity) -> tuple[float | None, float | None]:
+    """零请求从内存 snapshot_store 读取两腿原生溢价指数；缺失返回 None 由模板回退。"""
+    store = getattr(app.state, "snapshot_store", None)
+    find_market = getattr(store, "find_market", None) if store is not None else None
+    if find_market is None:
+        return None, None
+    values: list[float | None] = []
+    for side in ("buy", "sell"):
+        market_type = getattr(opportunity, f"{side}_market_type", None)
+        if market_type == MarketType.SPOT:
+            values.append(None)
+            continue
+        exchange = getattr(opportunity, f"{side}_exchange", "") or ""
+        raw_symbol = getattr(opportunity, f"{side}_raw_symbol", None) or getattr(opportunity, "symbol", "")
+        dex = getattr(opportunity, f"{side}_dex", None) or None
+        snap = find_market(exchange, market_type, raw_symbol, dex=dex) if (exchange and raw_symbol) else None
+        if snap is None and isinstance(dex, str) and dex.lower() == "main" and exchange and raw_symbol:
+            snap = find_market(exchange, market_type, raw_symbol, dex=None)
+        prem = getattr(snap, "premium_index_pct", None) if snap is not None else None
+        values.append(float(prem) if (prem is not None and math.isfinite(float(prem))) else None)
+    return values[0], values[1]
 
 
 def _latest_signal_validation_failure(
@@ -633,12 +657,16 @@ async def _process_alert_match(
         if is_big_spread:
             message = ""
         else:
+            opp_for_msg = latest_opportunity or match.opportunity
+            buy_prem, sell_prem = _opportunity_premiums(app, opp_for_msg)
             message = build_alert_message(
                 match.rule,
-                latest_opportunity or match.opportunity,
+                opp_for_msg,
                 observations=match.observations,
                 template=alert_template,
                 include_rating=False,
+                buy_premium_pct=buy_prem,
+                sell_premium_pct=sell_prem,
             )
         availability_report = None
         trade_availability_service = getattr(
@@ -672,12 +700,16 @@ async def _process_alert_match(
                 )
             latest_opportunity = _find_latest_opportunity(app, match.opportunity.id)
             if not is_big_spread:
+                opp_for_msg = latest_opportunity or match.opportunity
+                buy_prem, sell_prem = _opportunity_premiums(app, opp_for_msg)
                 message = build_alert_message(
                     match.rule,
-                    latest_opportunity or match.opportunity,
+                    opp_for_msg,
                     observations=match.observations,
                     template=alert_template,
                     include_rating=False,
+                    buy_premium_pct=buy_prem,
+                    sell_premium_pct=sell_prem,
                 )
             message = f"{message}\n\n{availability_report.text}"
         # Diagnostics may await network I/O. Honor newly saved mutes before card creation.
@@ -772,12 +804,16 @@ async def _process_alert_match(
                         if orderbook_ran:
                             latest_opportunity = refreshed_opportunity
                             if not is_big_spread:
+                                opp_for_msg = latest_opportunity or match.opportunity
+                                buy_prem, sell_prem = _opportunity_premiums(app, opp_for_msg)
                                 message = build_alert_message(
                                     match.rule,
-                                    latest_opportunity or match.opportunity,
+                                    opp_for_msg,
                                     observations=match.observations,
                                     template=alert_template,
                                     include_rating=False,
+                                    buy_premium_pct=buy_prem,
+                                    sell_premium_pct=sell_prem,
                                 )
                                 if availability_report is not None:
                                     message = f"{message}\n\n{availability_report.text}"
@@ -892,19 +928,26 @@ async def _process_alert_match(
             ),
         )
         if is_big_spread:
+            buy_prem, sell_prem = _opportunity_premiums(app, match.opportunity)
             message = build_big_spread_message(
                 match.rule, match.opportunity,
                 huge_spread_pct=settings.huge_spread_pct,
                 card_summary=card_summary,
                 availability_report=availability_report,
+                buy_premium_pct=buy_prem,
+                sell_premium_pct=sell_prem,
             )
         else:
             message = f"{rating_header}\n\n{message}"
         if alert_template.format == "compact" and not is_big_spread:
+            opp_for_msg = latest_opportunity or match.opportunity
+            buy_prem, sell_prem = _opportunity_premiums(app, opp_for_msg)
             message = build_alert_message(
                 match.rule,
-                latest_opportunity or match.opportunity,
+                opp_for_msg,
                 template=alert_template,
+                buy_premium_pct=buy_prem,
+                sell_premium_pct=sell_prem,
             )
             message += f"\n卡片：{card_summary}"
             if availability_report is not None and availability_report.opening_restricted:

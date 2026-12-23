@@ -31,6 +31,19 @@ RISK_LABEL_NAMES = {
 }
 
 
+def _format_premium_leg(
+    market_type: MarketType,
+    premium_pct: float | None,
+    fallback_mark_index_diff_pct: float | None,
+) -> str:
+    if market_type == MarketType.SPOT:
+        return "现货"
+    for candidate in (premium_pct, fallback_mark_index_diff_pct):
+        if candidate is not None and isfinite(candidate):
+            return f"{candidate:+.2f}%"
+    return "-"
+
+
 def build_big_spread_message(
     rule: AlertRule,
     opportunity: Opportunity,
@@ -38,6 +51,8 @@ def build_big_spread_message(
     huge_spread_pct: float = 10.0,
     card_summary: str = "未创建（自动建卡未启用）",
     availability_report: OpportunityTradeAvailabilityReport | None = None,
+    buy_premium_pct: float | None = None,
+    sell_premium_pct: float | None = None,
 ) -> str:
     title = (
         f"【大价差】{opportunity.symbol.removesuffix('USDT')}  "
@@ -59,6 +74,12 @@ def build_big_spread_message(
         if funding('buy') != "-" and funding('sell') != "-" else None
     )
     net = f"{hourly:+.3f}%/h" if hourly is not None and hourly.is_finite() else "-"
+    prem_buy = _format_premium_leg(
+        opportunity.buy_market_type, buy_premium_pct, getattr(opportunity, "mark_index_diff_buy_pct", None),
+    )
+    prem_sell = _format_premium_leg(
+        opportunity.sell_market_type, sell_premium_pct, getattr(opportunity, "mark_index_diff_sell_pct", None),
+    )
     lines = [
         title,
         f"{_big_spread_leg(opportunity, 'buy')} 买 {_big_spread_price(opportunity.buy_ask)} → "
@@ -66,6 +87,7 @@ def build_big_spread_message(
         f"资金费：买 {funding('buy')} · 卖 {funding('sell')}（持仓净 {net}）",
         f"24h 成交额：{_big_spread_volume(opportunity.buy_volume_24h_usdt)} / "
         f"{_big_spread_volume(opportunity.sell_volume_24h_usdt)} U",
+        f"溢价指数：买 {prem_buy} / 卖 {prem_sell}",
     ]
     notices = []
     if opportunity.risk_labels:
@@ -76,7 +98,7 @@ def build_big_spread_message(
         legs = availability_report.opening_restricted_legs or ("买入腿", "卖出腿")
         notices.append(f"交易状态：{'、'.join(legs)} 开仓受限")
     if notices:
-        # Share a line when both notices apply, keeping the full message within six lines.
+        # Share a line when both notices apply, keeping the full message within seven lines.
         lines.append("；".join(notices))
     summary = " ".join(card_summary.split())
     if summary.startswith("未创建（") and summary.endswith("）"):
@@ -188,10 +210,19 @@ def build_alert_message(
     observations: list[AlertObservation] | None = None,
     template: AlertMessageTemplateSettings | None = None,
     include_rating: bool = True,
+    *,
+    buy_premium_pct: float | None = None,
+    sell_premium_pct: float | None = None,
 ) -> str:
     settings = template or AlertMessageTemplateSettings(format="detailed")
     if settings.format == "compact":
-        return build_compact_alert_message(rule, opportunity, include_rating=include_rating)
+        return build_compact_alert_message(
+            rule,
+            opportunity,
+            include_rating=include_rating,
+            buy_premium_pct=buy_premium_pct,
+            sell_premium_pct=sell_premium_pct,
+        )
     lines: list[str] = []
     if include_rating:
         lines.append(
@@ -372,6 +403,8 @@ def build_compact_alert_message(
     opportunity: Opportunity,
     *,
     include_rating: bool = True,
+    buy_premium_pct: float | None = None,
+    sell_premium_pct: float | None = None,
 ) -> str:
     def leg(side: str) -> str:
         exchange = getattr(opportunity, f"{side}_exchange")
@@ -412,6 +445,10 @@ def build_compact_alert_message(
             f"卖 {funding('sell', next_cycle=False)}；"
             f"下期预估 买 {funding('buy', next_cycle=True)} / "
             f"卖 {funding('sell', next_cycle=True)}"
+        ),
+        (
+            f"溢价指数：买 {_format_premium_leg(opportunity.buy_market_type, buy_premium_pct, getattr(opportunity, 'mark_index_diff_buy_pct', None))} / "
+            f"卖 {_format_premium_leg(opportunity.sell_market_type, sell_premium_pct, getattr(opportunity, 'mark_index_diff_sell_pct', None))}"
         ),
         (
             "24h成交额："

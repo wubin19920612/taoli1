@@ -861,6 +861,26 @@ class TriageDossierService:
             looks_censored = local_min is not None and local_min >= 0.48
             needs_unbiased_kline = len(raw_samples) < 24 or local_span_min < 360.0 or looks_censored
 
+            def _build_summary_stats(series: list[list[float]]) -> dict[str, Any]:
+                vals = sorted(p[1] for p in series)
+                cur_val = opp.open_spread_pct if opp else None
+                return {
+                    "sample_count": len(vals),
+                    "p10": round(_percentile(vals, 0.10), 4) if vals else base_stats.p10,
+                    "p25": round(_percentile(vals, 0.25), 4) if vals else None,
+                    "p50": round(_percentile(vals, 0.50), 4) if vals else base_stats.p50,
+                    "p75": round(_percentile(vals, 0.75), 4) if vals else None,
+                    "p90": round(_percentile(vals, 0.90), 4) if vals else base_stats.p90,
+                    "p95": round(_percentile(vals, 0.95), 4) if vals else None,
+                    "min": round(vals[0], 4) if vals else base_stats.min_val,
+                    "max": round(vals[-1], 4) if vals else base_stats.max_val,
+                    "current_percentile": (
+                        round(sum(1 for v in vals if v <= cur_val) / len(vals) * 100.0, 1)
+                        if (vals and cur_val is not None)
+                        else base_stats.current_percentile
+                    ),
+                }
+
             factory = getattr(app_state, "pair_spread_query_service_factory", None)
             if (
                 needs_unbiased_kline
@@ -870,17 +890,50 @@ class TriageDossierService:
             ):
                 svc = factory()
                 try:
+                    buy_mult = float(
+                        opp.buy_price_multiplier
+                        if opp is not None
+                        else (buy_leg.symbol_alias_price_multiplier if buy_leg is not None else 1.0)
+                    )
+                    sell_mult = float(
+                        opp.sell_price_multiplier
+                        if opp is not None
+                        else (sell_leg.symbol_alias_price_multiplier if sell_leg is not None else 1.0)
+                    )
+                    # pair_spread_query 内部按 leg2_close = raw / leg2_multiplier 计算，
+                    # 与 canonical = raw * price_multiplier 对齐得 leg2_multiplier = buy_mult / sell_mult
+                    leg2_mult = (
+                        buy_mult / sell_mult
+                        if (isfinite(buy_mult) and isfinite(sell_mult) and buy_mult > 0 and sell_mult > 0)
+                        else 1.0
+                    )
+                    def _norm_leg_dex(val: str | None) -> str | None:
+                        cleaned = (val or "").strip()
+                        return cleaned if (cleaned and cleaned.lower() != "main") else None
+
+                    leg1_sym = (
+                        (opp.buy_raw_symbol if opp and opp.buy_raw_symbol else None)
+                        or (buy_leg.raw_symbol if buy_leg and buy_leg.raw_symbol else None)
+                        or spec.buy_raw_symbol
+                        or spec.symbol
+                    )
+                    leg2_sym = (
+                        (opp.sell_raw_symbol if opp and opp.sell_raw_symbol else None)
+                        or (sell_leg.raw_symbol if sell_leg and sell_leg.raw_symbol else None)
+                        or spec.sell_raw_symbol
+                        or spec.symbol
+                    )
                     leg1 = PairSpreadLegQuery(
                         exchange=spec.buy_exchange.lower(),
-                        symbol=(opp.buy_raw_symbol if opp and opp.buy_raw_symbol else spec.buy_raw_symbol or spec.symbol),
+                        symbol=leg1_sym,
                         market_type=spec.buy_market_type,
-                        dex=spec.buy_hl_dex,
+                        dex=_norm_leg_dex((opp.buy_dex if opp else None) or (buy_leg.dex if buy_leg else None) or spec.buy_hl_dex),
                     )
                     leg2 = PairSpreadLegQuery(
                         exchange=spec.sell_exchange.lower(),
-                        symbol=(opp.sell_raw_symbol if opp and opp.sell_raw_symbol else spec.sell_raw_symbol or spec.symbol),
+                        symbol=leg2_sym,
                         market_type=spec.sell_market_type,
-                        dex=spec.sell_hl_dex,
+                        dex=_norm_leg_dex((opp.sell_dex if opp else None) or (sell_leg.dex if sell_leg else None) or spec.sell_hl_dex),
                     )
                     qres = await asyncio.wait_for(
                         svc.query(
@@ -888,6 +941,7 @@ class TriageDossierService:
                             leg2,
                             hours=hours,
                             interval_seconds=_history_interval_seconds(hours),
+                            leg2_multiplier=leg2_mult,
                             include_current=False,
                             include_series=True,
                             include_open_interest=False,
@@ -904,9 +958,11 @@ class TriageDossierService:
                     )
                     med_width = _percentile(hist_widths, 0.60) if len(hist_widths) >= 8 else None
                     for p in (qres.points or ()):
-                        if p.open_spread_pct is not None and isfinite(p.open_spread_pct):
-                            ts_ms = int(p.timestamp.timestamp() * 1000)
-                            op_val = float(p.open_spread_pct)
+                        sp_raw = getattr(p, "spread_pct", None)
+                        ts_dt = getattr(p, "bucket_at", None)
+                        if sp_raw is not None and ts_dt is not None and isfinite(float(sp_raw)):
+                            ts_ms = int(ts_dt.timestamp() * 1000)
+                            op_val = float(sp_raw)
                             cl_raw = getattr(p, "close_spread_pct", None)
                             if cl_raw is not None and isfinite(float(cl_raw)):
                                 cl_val: float | None = float(cl_raw)
@@ -917,6 +973,8 @@ class TriageDossierService:
                             kline_pts.append([ts_ms, round(op_val, 4)])
                             kline_raw.append(RawSpreadSample(ts_ms=ts_ms, open_spread_pct=op_val, close_spread_pct=cl_val))
                     if kline_pts:
+                        kline_pts.sort(key=lambda item: item[0])
+                        kline_raw.sort(key=lambda s: s.ts_ms)
                         points = kline_pts
                         raw_samples = kline_raw
                         source_name = "exchange_light_kline"
@@ -928,6 +986,7 @@ class TriageDossierService:
                             "source": source_name,
                             "hours": hours,
                             "points": _downsample_points(points),
+                            "stats": _build_summary_stats(points),
                             "baseline": base_stats.to_dict(),
                             "error": "轻量历史 K 线查询超时(1.8s)",
                         },
@@ -942,6 +1001,7 @@ class TriageDossierService:
                             "source": source_name,
                             "hours": hours,
                             "points": _downsample_points(points),
+                            "stats": _build_summary_stats(points),
                             "baseline": base_stats.to_dict(),
                             "error": f"历史查询降级: {type(exc).__name__}",
                         },
@@ -954,24 +1014,7 @@ class TriageDossierService:
                     if close is not None:
                         await close()
 
-            vals = sorted(p[1] for p in points)
-            cur_val = opp.open_spread_pct if opp else None
-            summary_stats = {
-                "sample_count": len(vals),
-                "p10": round(_percentile(vals, 0.10), 4) if vals else base_stats.p10,
-                "p25": round(_percentile(vals, 0.25), 4) if vals else None,
-                "p50": round(_percentile(vals, 0.50), 4) if vals else base_stats.p50,
-                "p75": round(_percentile(vals, 0.75), 4) if vals else None,
-                "p90": round(_percentile(vals, 0.90), 4) if vals else base_stats.p90,
-                "p95": round(_percentile(vals, 0.95), 4) if vals else None,
-                "min": round(vals[0], 4) if vals else base_stats.min_val,
-                "max": round(vals[-1], 4) if vals else base_stats.max_val,
-                "current_percentile": (
-                    round(sum(1 for v in vals if v <= cur_val) / len(vals) * 100.0, 1)
-                    if (vals and cur_val is not None)
-                    else base_stats.current_percentile
-                ),
-            }
+            summary_stats = _build_summary_stats(points)
             return (
                 ("ok" if points else "degraded"),
                 {

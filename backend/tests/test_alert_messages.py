@@ -144,3 +144,68 @@ def test_alert_rating_uses_stricter_rule_volume_and_can_be_downgraded() -> None:
     assert build_alert_rating_header(rule, opportunity).startswith("【推荐】")
     assert build_alert_rating_header(rule, opportunity, validation_failed=True).startswith("【需评估】")
     assert "校验未通过" in build_alert_rating_header(rule, opportunity, validation_failed=True)
+
+
+def test_compact_and_big_spread_premium_index_native_fallback_and_spot() -> None:
+    from app.services.alert_messages import build_big_spread_message
+
+    opp_ff = _rating_opportunity().model_copy(update={
+        "mark_index_diff_buy_pct": -1.234,
+        "mark_index_diff_sell_pct": 0.456,
+    })
+    compact_native = build_alert_message(
+        AlertRule(name="价差"), opp_ff,
+        template=AlertMessageTemplateSettings(format="compact"),
+        buy_premium_pct=-2.5,
+        sell_premium_pct=None,
+    )
+    assert "溢价指数：买 -2.50% / 卖 +0.46%" in compact_native
+    lines = compact_native.splitlines()
+    assert lines.index("溢价指数：买 -2.50% / 卖 +0.46%") == next(
+        i for i, ln in enumerate(lines) if ln.startswith("资金费率：")
+    ) + 1
+
+    opp_sf = opp_ff.model_copy(update={
+        "type": OpportunityType.SF,
+        "buy_market_type": MarketType.SPOT,
+        "mark_index_diff_sell_pct": None,
+    })
+    compact_sf = build_alert_message(
+        AlertRule(name="价差"), opp_sf,
+        template=AlertMessageTemplateSettings(format="compact"),
+        buy_premium_pct=0.99,
+        sell_premium_pct=None,
+    )
+    assert "溢价指数：买 现货 / 卖 -" in compact_sf
+
+    big_msg = build_big_spread_message(
+        AlertRule(name="大价差"), opp_ff, buy_premium_pct=1.12, sell_premium_pct=float("nan"),
+    )
+    assert "溢价指数：买 +1.12% / 卖 +0.46%" in big_msg
+
+
+def test_opportunity_premiums_falls_back_from_main_to_none_dex() -> None:
+    from types import SimpleNamespace
+    from app import main
+
+    opp = _rating_opportunity().model_copy(update={
+        "buy_exchange": "hyperliquid",
+        "buy_raw_symbol": "BTC",
+        "buy_dex": "main",
+        "sell_exchange": "hyperliquid",
+        "sell_raw_symbol": "xyz:BTC",
+        "sell_dex": "xyz",
+    })
+    calls: list[str | None] = []
+
+    def fake_find_market(_ex, _mt, raw_symbol, *, dex=None):
+        calls.append(dex)
+        if raw_symbol == "BTC" and dex is None:
+            return SimpleNamespace(premium_index_pct=-0.88)
+        if raw_symbol == "xyz:BTC" and dex == "xyz":
+            return SimpleNamespace(premium_index_pct=0.44)
+        return None
+
+    fake_app = SimpleNamespace(state=SimpleNamespace(snapshot_store=SimpleNamespace(find_market=fake_find_market)))
+    assert main._opportunity_premiums(fake_app, opp) == (-0.88, 0.44)
+    assert calls == ["main", None, "xyz"]

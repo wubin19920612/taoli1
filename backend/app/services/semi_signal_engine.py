@@ -1155,6 +1155,13 @@ class SemiSignalRepository:
                         and float(new_net) >= float(old_pushed_net) + escalation_edge_delta_pct
                         and (ts - last_escalated_ms) >= escalation_cooldown_ms
                     )
+                old_orphans_raw = old_raw_metrics.get("_pending_orphan_dismisses")
+                old_orphans = (
+                    [x for x in old_orphans_raw if isinstance(x, dict)][-5:]
+                    if isinstance(old_orphans_raw, list)
+                    else []
+                )
+                old_active_on_pd_flag = old_active_on_pd
                 if is_live_active and not should_escalate:
                     # 活跃未过期且无显著边际扩张：仅静默刷新指标与备选路线，绝不重置 pending_push、不递增 source_version、不无限顺延 TTL
                     silent_metrics = dict(candidate.metrics)
@@ -1171,6 +1178,8 @@ class SemiSignalRepository:
                     silent_metrics["_wave_pushed_count"] = old_pushed_count
                     silent_metrics["_wave_first_pushed_at_ms"] = old_first_pushed_ms
                     silent_metrics["_active_on_pingdeck"] = old_active_on_pd
+                    if old_orphans:
+                        silent_metrics["_pending_orphan_dismisses"] = old_orphans
                     silent_metrics["_cycle_delivered"] = old_cycle_delivered
                     if old_delivered_net is not None:
                         silent_metrics["_last_delivered_net_edge_pct"] = old_delivered_net
@@ -1258,7 +1267,45 @@ class SemiSignalRepository:
                     pushed_metrics["wave_trigger_count"] = wave_count
                     pushed_metrics["_wave_pushed_count"] = next_pushed_count
                     pushed_metrics["_wave_first_pushed_at_ms"] = next_first_pushed_ms
-                    pushed_metrics["_active_on_pingdeck"] = old_active_on_pd
+                    if is_live_active:
+                        next_active_on_pd = old_active_on_pd_flag
+                        next_orphans = list(old_orphans)
+                    elif can_continue_wave:
+                        next_active_on_pd = old_active_on_pd_flag
+                        next_orphans = list(old_orphans)
+                    else:
+                        next_active_on_pd = False
+                        next_orphans = list(old_orphans)
+                        old_wave_ms = old_first_pushed_ms or old_first_ms
+                        if old_active_on_pd_flag and old_wave_ms != wave_first_ms:
+                            orphan_metrics: dict[str, Any] = {
+                                "first_triggered_at_ms": old_wave_ms,
+                                "wave_trigger_count": old_pushed_count or old_wave_count,
+                            }
+                            if old_raw_metrics.get("trigger_mode"):
+                                orphan_metrics["trigger_mode"] = old_raw_metrics.get("trigger_mode")
+                            orphan_sig = {
+                                "signal_id": sig_id,
+                                "signal_key": candidate.signal_key,
+                                "strategy_type": str(existing["strategy_type"]),
+                                "symbol": str(existing["symbol"]),
+                                "pair_type": str(existing["pair_type"]),
+                                "route": json.loads(existing["route_json"]) if existing["route_json"] else {},
+                                "metrics": orphan_metrics,
+                                "red_flags": old_red_flags if isinstance(old_red_flags, list) else [],
+                                "source_version": int(existing["source_version"]) + 1,
+                                "expires_at_ms": ts,
+                                "dismiss_reason": str(existing["dismiss_reason"] or "上一波机会已结束"),
+                                "retries": 0,
+                                "retry_after_ms": 0,
+                            }
+                            next_orphans = [
+                                x for x in next_orphans
+                                if (x.get("metrics") or {}).get("first_triggered_at_ms") != old_wave_ms
+                            ][-4:] + [orphan_sig]
+                    pushed_metrics["_active_on_pingdeck"] = next_active_on_pd
+                    if next_orphans:
+                        pushed_metrics["_pending_orphan_dismisses"] = next_orphans
                     # 仅在线升级延续当次激活送达位；非活跃重激活开启新周期，必须等待实际送达成功才置 True
                     pushed_metrics["_cycle_delivered"] = old_cycle_delivered if is_live_active else False
                     if old_delivered_net is not None:
@@ -1640,6 +1687,85 @@ class SemiSignalRepository:
         ) as cur:
             rows = await cur.fetchall()
         return [self._row_to_dict(r) for r in rows]
+
+    async def list_pending_orphan_dismisses(self, *, now_ms: int, limit: int = 20) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        async with self._lock, self.db.execute(
+            """
+            SELECT signal_id, metrics_json FROM semi_signals
+            WHERE metrics_json LIKE '%"_pending_orphan_dismisses"%'
+            LIMIT ?
+            """,
+            (limit,),
+        ) as cur:
+            rows = await cur.fetchall()
+        for row in rows:
+            try:
+                raw_metrics = json.loads(row["metrics_json"]) if row["metrics_json"] else {}
+            except Exception:  # noqa: BLE001
+                continue
+            items = raw_metrics.get("_pending_orphan_dismisses") if isinstance(raw_metrics, dict) else None
+            if not isinstance(items, list):
+                continue
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                if int(item.get("retry_after_ms") or 0) <= now_ms:
+                    out.append(item)
+                    if len(out) >= limit:
+                        return out
+        return out
+
+    async def resolve_orphan_dismiss(
+        self,
+        signal_id: str,
+        wave_ms: int | None,
+        *,
+        ok: bool,
+        retryable: bool,
+        now_ms: int,
+    ) -> None:
+        async with self._lock:
+            async with self.db.execute(
+                "SELECT metrics_json FROM semi_signals WHERE signal_id = ?",
+                (signal_id,),
+            ) as cur:
+                row = await cur.fetchone()
+            if row is None:
+                return
+            try:
+                raw_metrics = json.loads(row["metrics_json"]) if row["metrics_json"] else {}
+            except Exception:  # noqa: BLE001
+                return
+            if not isinstance(raw_metrics, dict):
+                return
+            items = raw_metrics.get("_pending_orphan_dismisses")
+            if not isinstance(items, list):
+                return
+            updated: list[dict[str, Any]] = []
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                item_wave = (item.get("metrics") or {}).get("first_triggered_at_ms")
+                if item_wave != wave_ms:
+                    updated.append(item)
+                    continue
+                if ok or (not retryable):
+                    continue
+                retries = int(item.get("retries") or 0) + 1
+                if retries >= 6:
+                    continue
+                backoff_ms = min(60_000, 5_000 * (2 ** min(retries - 1, 4)))
+                updated.append({**item, "retries": retries, "retry_after_ms": now_ms + backoff_ms})
+            if updated:
+                raw_metrics["_pending_orphan_dismisses"] = updated
+            else:
+                raw_metrics.pop("_pending_orphan_dismisses", None)
+            await self.db.execute(
+                "UPDATE semi_signals SET metrics_json=?, updated_at_ms=? WHERE signal_id=?",
+                (json.dumps(raw_metrics, ensure_ascii=False), now_ms, signal_id),
+            )
+            await self.db.commit()
 
     async def mark_pending_dismiss(
         self,
@@ -2669,6 +2795,16 @@ def _build_pingdeck_funding_summary(
     }
 
 
+def _pingdeck_message_key(sig: dict[str, Any], first_info: dict[str, Any] | None) -> str:
+    """按波次隔离 PingDeck message_key：同波活跃期内复用更新/撤旧，跨波新机会开新时间线。"""
+    base_key = str(sig["signal_key"])
+    if first_info is not None:
+        wave_ms = _valid_epoch_ms(first_info.get("first_triggered_at_ms"))
+        if wave_ms is not None:
+            return f"{base_key}:w{wave_ms}"
+    return base_key
+
+
 def render_semi_signal_pingdeck_payload(
     sig: dict[str, Any],
     *,
@@ -2704,6 +2840,7 @@ def render_semi_signal_pingdeck_payload(
             "EVENT_DRIVEN": "事件驱动",
         }.get(strategy, strategy)
     first_info = _build_first_triggered_info(sig, metrics, now_ms=ts)
+    pd_message_key = _pingdeck_message_key(sig, first_info)
     raw_flags = sig.get("red_flags") if isinstance(sig.get("red_flags"), (list, tuple)) else []
     delist_flag = next(
         (f for f in raw_flags if isinstance(f, dict) and f.get("code") == DELISTING_FLAG_CODE),
@@ -2749,14 +2886,13 @@ def render_semi_signal_pingdeck_payload(
             "requires_ack": False,
             "reopen": False,
             "dismiss": True,
-            "message_key": sig["signal_key"],
+            "message_key": pd_message_key,
             "source_version": ver,
             "group_key": sig["symbol"],
             "expires_at": exp_s,
             "metadata": dismiss_meta,
             "card": {
                 "theme": "gray",
-                "status": "failed",
                 "tags": dismiss_tags,
                 "metrics": [],
                 "fields": dismiss_fields,
@@ -3199,7 +3335,7 @@ def render_semi_signal_pingdeck_payload(
         "priority": "high",
         "requires_ack": False,
         "reopen": True,
-        "message_key": sig["signal_key"],
+        "message_key": pd_message_key,
         "source_version": ver,
         "group_key": sig["symbol"],
         "expires_at": exp_s,
@@ -3263,6 +3399,34 @@ class SemiSignalDispatcher:
         stats = {"pushed": 0, "dismissed": 0, "failed": 0}
         if not self.configured:
             return stats
+        list_orphans = getattr(self.repo, "list_pending_orphan_dismisses", None)
+        resolve_orphan = getattr(self.repo, "resolve_orphan_dismiss", None)
+        if list_orphans is not None and resolve_orphan is not None:
+            orphans = await list_orphans(now_ms=ts, limit=limit)
+            for orphan in orphans:
+                orphan_wave = (orphan.get("metrics") or {}).get("first_triggered_at_ms")
+                payload = render_semi_signal_pingdeck_payload(
+                    orphan, is_dismiss=True, web_base_url=self.web_base_url, now_ms=ts
+                )
+                ok, retryable, detail = await self._post_hook(payload)
+                await resolve_orphan(
+                    str(orphan.get("signal_id") or ""),
+                    orphan_wave,
+                    ok=ok,
+                    retryable=retryable,
+                    now_ms=ts,
+                )
+                if ok:
+                    stats["dismissed"] += 1
+                else:
+                    logger.warning(
+                        "PingDeck semi-opp orphan dismiss failed: signal_id=%s key=%s retryable=%s detail=%s",
+                        orphan.get("signal_id"),
+                        orphan.get("signal_key"),
+                        retryable,
+                        _redact_text(detail),
+                    )
+                    stats["failed"] += 1
         pending = await self.repo.list_pending_deliveries(now_ms=ts, limit=limit)
         for sig in pending:
             state = sig["delivery_state"]

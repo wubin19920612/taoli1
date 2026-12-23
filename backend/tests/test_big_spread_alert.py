@@ -438,7 +438,7 @@ def test_message_preserves_hyperliquid_market_and_units():
     message = build_big_spread_message(match.rule, match.opportunity)
     for text in ("HL xyz 合约", "xyz:IMX", "价格倍率 10", "1张=100"):
         assert text in message
-    assert len(message.splitlines()) == 5
+    assert len(message.splitlines()) == 6
 
 
 def test_imx_constructed_replay_second_round_alert_and_guize1_rejects(monkeypatch):
@@ -779,6 +779,7 @@ def test_compact_message_full_example():
         "OKX 合约 买 0.1282 → Bybit 合约 卖 0.1321\n"
         "资金费：买 -0.48%/1h · 卖 -2.00%/4h（持仓净 -0.017%/h）\n"
         "24h 成交额：1.36 亿 / 1.12 亿 U\n"
+        "溢价指数：买 +0.01% / 卖 +0.02%\n"
         "风险：资金费率逆风\n"
         "卡片：已有卡片 BARD，当前开仓：关"
     )
@@ -857,8 +858,9 @@ def test_compact_spot_market_label_and_card_reason_limit():
         AlertRule(name="fast"), candidate, card_summary=f"未创建（{reason}）",
     )
     assert "Binance 现货 买" in message
+    assert "溢价指数：买 现货 / 卖 +0.02%" in message
     assert message.splitlines()[-1] == f"卡片：未创建（{reason[:40]}）"
-    assert len(message.splitlines()) == 5
+    assert len(message.splitlines()) == 6
 
 
 @pytest.mark.asyncio
@@ -880,7 +882,7 @@ async def test_compact_delivery_reuses_diagnostics_and_stores_identical_text(mon
     message = app.state.feishu_notifier.sent_texts[0]
     assert app.state.alert_event_repo.events[0].message == message
     assert "⚠请人工核实" in message.splitlines()[0]
-    assert len(message.splitlines()) <= 6
+    assert len(message.splitlines()) <= 7
     assert ("风险：资金费率逆风、盘口深度薄" in message) is bool(labels)
     assert ("交易状态：" in message) is bool(restricted_legs)
     if restricted_legs:
@@ -899,7 +901,7 @@ async def test_compact_diagnostic_failure_warns_both_unknown_legs(monkeypatch):
     await asyncio.wait_for(main._run_alert_loop(app, .001, stop), 2)
     message = app.state.feishu_notifier.sent_texts[0]
     assert "交易状态：买入腿、卖出腿 开仓受限" in message
-    assert len(message.splitlines()) == 6
+    assert len(message.splitlines()) == 7
     assert app.state.alert_event_repo.events[0].message == message
 
 
@@ -918,7 +920,7 @@ async def test_compact_failed_delivery_keeps_unprefixed_event_and_warns_attempte
     assert event.status == "failed"
     assert attempted[0] == f"⚠️ {event.message}"
     assert not event.message.startswith("⚠️ ")
-    assert len(event.message.splitlines()) == 6
+    assert len(event.message.splitlines()) == 7
 
 
 @pytest.mark.asyncio
@@ -931,7 +933,7 @@ async def test_compact_live_send_disabled_keeps_short_event():
     assert event.status == "muted"
     assert not event.message.startswith("⚠️ ")
     assert event.message.endswith("；飞书实时发送未启用")
-    assert len(event.message.splitlines()) == 6
+    assert len(event.message.splitlines()) == 7
 
 
 @pytest.mark.asyncio

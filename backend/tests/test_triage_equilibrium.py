@@ -604,11 +604,14 @@ async def test_p0_6_and_p2_4_dossier_immutable_cache_concurrent_target_rr_and_in
 
     class FakePairQuery:
         async def query(self, *_args, **_kwargs):
+            from app.models.pair_spread import PairSpreadPoint
             pts = [
-                SimpleNamespace(
-                    timestamp=now - timedelta(minutes=i * 15),
-                    open_spread_pct=0.30 + (i % 7) * 0.25,
-                    close_spread_pct=0.36 + (i % 7) * 0.25,
+                PairSpreadPoint(
+                    bucket_at=now - timedelta(minutes=i * 15),
+                    leg1_close=1.0,
+                    leg2_close=1.0 + (0.30 + (i % 7) * 0.25) / 100.0,
+                    spread_abs=(0.30 + (i % 7) * 0.25) / 100.0,
+                    spread_pct=0.30 + (i % 7) * 0.25,
                 )
                 for i in range(96)
             ]
