@@ -657,6 +657,17 @@ export function AstroCardsTable({
         const anyStale = Boolean(card.risk.account_stale_a || card.risk.account_stale_b);
         return (
           <Space direction="vertical" size={2}>
+            {card.risk.spot_exit_limit_severity ? (
+              <Tooltip title={card.risk.spot_exit_limit_brief || "现货卖出临近或跌穿交易所限价下限"}>
+                <Tag
+                  color={card.risk.spot_exit_limit_severity === "warn" ? "orange" : "red"}
+                  data-testid={`astro-table-spot-exit-tag-${card.id ?? card.name}`}
+                  style={{ margin: 0, fontSize: 10, fontWeight: 600 }}
+                >
+                  现货卖出受限
+                </Tag>
+              </Tooltip>
+            ) : null}
             <Tooltip title={`${card.risk.liq_note}${card.risk.theoretical_guide_note ? ` ｜ ${card.risk.theoretical_guide_note}` : ""}`}>
               <Space size={4} wrap>
                 {isLive ? (

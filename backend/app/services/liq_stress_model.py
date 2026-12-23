@@ -63,6 +63,16 @@ _EXPLICIT_K_ALIAS_MAP: dict[str, tuple[str, float]] = {
 }
 
 
+@dataclass(frozen=True, slots=True)
+class AccountSpotHolding:
+    """只读余额快照中的非稳定币净现货持仓（上限 32 条，0 新增私有请求）。"""
+
+    coin: str
+    net_qty: float
+    usd_value: float
+    account_mode: str = ""
+
+
 @dataclass(slots=True)
 class AccountMarginSnapshot:
     connection_id: str
@@ -83,6 +93,7 @@ class AccountMarginSnapshot:
     error_message: str = ""
     fetched_at: float = 0.0
     fetched_mono: float = 0.0
+    spot_holdings: tuple[AccountSpotHolding, ...] = ()
 
 
 @dataclass(slots=True)

@@ -668,6 +668,13 @@ export interface TriageAstroContextBlock {
   web_control_switch?: WebAstroSwitchStatus | null;
 }
 
+export interface TriageOpenGateLevelPreview {
+  price: number;
+  size: number;
+  notional_usdt: number;
+  compliant: boolean;
+}
+
 export interface TriageOpenGateLeg {
   exchange: string;
   market_type: string;
@@ -684,6 +691,13 @@ export interface TriageOpenGateLeg {
   is_reduce_only_only: boolean;
   authoritative: boolean;
   source: string;
+  compliant_depth_usdt?: number | null;
+  compliant_base_qty?: number | null;
+  near_raw_depth_usdt?: number | null;
+  near_compliant_depth_usdt?: number | null;
+  blocked_levels_count?: number | null;
+  total_levels_count?: number | null;
+  levels_preview?: TriageOpenGateLevelPreview[];
 }
 
 export interface TriageOpenGateBlock {
@@ -691,8 +705,11 @@ export interface TriageOpenGateBlock {
   fetched_at_ms: number;
   error: string;
   blocked: boolean;
+  spot_exit_blocked?: boolean;
   buy_leg: TriageOpenGateLeg;
   sell_leg: TriageOpenGateLeg;
+  buy_exit_leg?: TriageOpenGateLeg | null;
+  sell_exit_leg?: TriageOpenGateLeg | null;
 }
 
 export type TriageSpotTransferState = "enabled" | "partial" | "disabled" | "unknown";
@@ -1129,6 +1146,8 @@ export interface AstroDraftRecord {
   confirmed_at_ms: number | null;
   in_reload_blackout?: boolean;
   conflict_reason?: string;
+  spot_exit_blocked?: boolean;
+  spot_exit_block_detail?: string | null;
 }
 
 export interface AstroDraftConfirmRequest {
@@ -1137,6 +1156,7 @@ export interface AstroDraftConfirmRequest {
   deadline_ms?: number | null;
   no_deadline_confirmed?: boolean;
   force_reload_ack?: boolean;
+  force_spot_exit_risk_ack?: boolean;
   dry_run?: boolean;
 }
 
@@ -1161,6 +1181,7 @@ export interface StructuredApiErrorDetail {
   message?: string;
   existing_card_id?: string | null;
   existing_card_name?: string | null;
+  spot_exit_blocked?: boolean;
   errors?: string[];
 }
 

@@ -85,6 +85,8 @@ class WebAstroCardRiskMetrics(BaseModel):
     adl_proxy_level: AdlLevel = "UNKNOWN"
     adl_proxy_drivers: list[str] = Field(default_factory=list)
     adl_proxy_note: str = "市场级被减仓风险启发式（代入卡面杠杆），非交易所账户实际 ADL 队列档位。"
+    spot_exit_limit_severity: Literal["warn", "danger", "critical"] | None = None
+    spot_exit_limit_brief: str | None = None
 
 
 class WebAstroSpreadRationality(BaseModel):

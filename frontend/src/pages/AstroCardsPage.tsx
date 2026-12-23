@@ -412,7 +412,13 @@ export function AstroCardsPage() {
     for (const c of snap.cards) {
       if (c.holding) holding += 1;
       if (c.leg_imbalance) imbalance += 1;
-      if (c.leg_imbalance || c.risk.liq_level === "danger" || c.risk.liq_level === "breached") {
+      if (
+        c.leg_imbalance
+        || c.risk.liq_level === "danger"
+        || c.risk.liq_level === "breached"
+        || c.risk.spot_exit_limit_severity === "danger"
+        || c.risk.spot_exit_limit_severity === "critical"
+      ) {
         riskImbalance += 1;
       }
       if (c.status && !c.disable_open) runningLive += 1;
@@ -472,7 +478,13 @@ export function AstroCardsPage() {
           case "paused":
             return !c.status;
           case "risk_imbalance":
-            return c.leg_imbalance || c.risk.liq_level === "danger" || c.risk.liq_level === "breached";
+            return (
+              c.leg_imbalance
+              || c.risk.liq_level === "danger"
+              || c.risk.liq_level === "breached"
+              || c.risk.spot_exit_limit_severity === "danger"
+              || c.risk.spot_exit_limit_severity === "critical"
+            );
           case "unresolved":
             return c.has_unresolved_op;
           default:
@@ -678,7 +690,8 @@ export function AstroCardsPage() {
   const renderLiqRiskPill = () => {
     const summary = liqOverview?.summary;
     const hasAccts = Boolean(summary && summary.account_count > 0);
-    const hasHoldingRisk = kpi.holding > 0;
+    const spotRiskCount = summary?.spot_exit_risk_count ?? 0;
+    const hasHoldingRisk = kpi.holding > 0 || spotRiskCount > 0;
     if (!hasAccts && !hasHoldingRisk) return null;
 
     const pillColor =
@@ -691,6 +704,9 @@ export function AstroCardsPage() {
             : "default";
 
     const parts: string[] = [];
+    if (spotRiskCount > 0) {
+      parts.push(`现货卖出受限 ${spotRiskCount}`);
+    }
     const gc = summary?.gc_account;
     if (gc) {
       if (gc.stale || gc.status !== "ok") {

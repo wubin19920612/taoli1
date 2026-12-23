@@ -2909,9 +2909,16 @@ export function TriagePage() {
                   extra={
                     dossier.depth_ladder.status !== "ok" ? (
                       <Tag color="orange">盘口数据降级</Tag>
+                    ) : dossier.open_gate?.spot_exit_blocked ? (
+                      <Tag color="red">现货平仓受限</Tag>
                     ) : dossier.open_gate?.blocked ? (
                       <Tag color="red">存在禁开阻断</Tag>
-                    ) : dossier.open_gate?.buy_leg.state === "tight" || dossier.open_gate?.sell_leg.state === "tight" ? (
+                    ) : (
+                      dossier.open_gate?.buy_leg.state === "tight"
+                      || dossier.open_gate?.sell_leg.state === "tight"
+                      || dossier.open_gate?.buy_exit_leg?.state === "tight"
+                      || dossier.open_gate?.sell_exit_leg?.state === "tight"
+                    ) ? (
                       <Tag color="orange">贴近限价墙 · 注意余量</Tag>
                     ) : (
                       <Tag color="green">盘口正常 · 双腿可开仓</Tag>
@@ -2977,7 +2984,11 @@ export function TriagePage() {
                             </Tooltip>
                           ) : null}
                           <Tag color={dossier.open_gate.blocked ? "red" : "green"}>
-                            {dossier.open_gate.blocked ? "存在禁开阻断" : "双腿可开仓"}
+                            {dossier.open_gate.spot_exit_blocked
+                              ? "现货平仓受限"
+                              : dossier.open_gate.blocked
+                                ? "存在禁开阻断"
+                                : "双腿可开仓"}
                           </Tag>
                         </Space>
                       </div>
@@ -3037,6 +3048,145 @@ export function TriagePage() {
                             </div>
                           );
                         })}
+
+                        {(
+                          [
+                            { key: "buy_exit", leg: dossier.open_gate.buy_exit_leg ?? null },
+                            { key: "sell_exit", leg: dossier.open_gate.sell_exit_leg ?? null }
+                          ] as const
+                        )
+                          .filter(
+                            (item): item is { key: "buy_exit" | "sell_exit"; leg: NonNullable<typeof item.leg> } =>
+                              item.leg !== null && (item.leg.market_type === "spot" || item.leg.state !== "available")
+                          )
+                          .map(({ key, leg }) => {
+                            const meta = OPEN_GATE_STATE_META[leg.state] ?? OPEN_GATE_STATE_META.unknown;
+                            const isSpot = leg.market_type === "spot";
+                            const isSellExit = leg.side === "sell";
+                            const rowLabel = isSpot
+                              ? isSellExit
+                                ? "平仓退路（现货卖出）"
+                                : "平仓退路（现货买回）"
+                              : isSellExit
+                                ? "平仓退路（合约平多）"
+                                : "平仓退路（合约平空）";
+                            const limitLabel = isSellExit ? "最低卖价 sellLmt" : "最高买价 buyLmt";
+                            const compliantUsdt = isFiniteNum(leg.compliant_depth_usdt) ? leg.compliant_depth_usdt : null;
+                            const compliantQty = isFiniteNum(leg.compliant_base_qty) ? leg.compliant_base_qty : null;
+                            const fmtBaseQty = (qty: number): string =>
+                              qty >= 1000
+                                ? Math.round(qty).toLocaleString("en-US")
+                                : qty >= 10
+                                  ? qty.toFixed(2)
+                                  : qty.toFixed(4);
+                            const blockedSpotBadgeText = isSpot && leg.state === "blocked"
+                              ? isSellExit
+                                ? `卖出受限 · 合规买量 ${compliantUsdt !== null && compliantUsdt <= 0 ? "0" : fmtUsd(compliantUsdt ?? 0)}`
+                                : `买回受限 · 合规卖量 ${compliantUsdt !== null && compliantUsdt <= 0 ? "0" : fmtUsd(compliantUsdt ?? 0)}`
+                              : meta.text;
+                            const previewRows = Array.isArray(leg.levels_preview) ? leg.levels_preview.slice(0, 5) : [];
+                            const showBookPreview =
+                              previewRows.length > 0
+                              && ((leg.blocked_levels_count ?? 0) > 0 || leg.state !== "available");
+                            const firstBlockedIdx = previewRows.findIndex((lv) => !lv.compliant);
+                            return (
+                              <div
+                                key={`${key}-${leg.exchange}-${leg.raw_symbol}`}
+                                className={`triage-open-gate-exit-wrap${leg.state === "blocked" ? " is-blocked" : ""}`}
+                                data-testid={`triage-exit-gate-${key}`}
+                              >
+                                <div className="triage-open-gate-leg">
+                                  <span>
+                                    <strong>{rowLabel}</strong> {leg.exchange}
+                                  </span>
+                                  <Tooltip title={leg.detail || leg.title}>
+                                    <Tag color={leg.state === "blocked" ? "red" : meta.color} style={{ marginInlineEnd: 0 }}>
+                                      {blockedSpotBadgeText}
+                                    </Tag>
+                                  </Tooltip>
+                                  {isFiniteNum(leg.limit_price) ? (
+                                    <span className="triage-open-gate-meta">
+                                      {limitLabel} <strong>{fmtGatePrice(leg.limit_price)}</strong>
+                                      {isFiniteNum(leg.headroom_pct) ? (
+                                        <>
+                                          {" · 余量 "}
+                                          <strong
+                                            style={{
+                                              color:
+                                                leg.headroom_pct <= 0
+                                                  ? "#ef4444"
+                                                  : leg.headroom_pct < 2.0
+                                                    ? "#f59e0b"
+                                                    : "#10b981"
+                                            }}
+                                          >
+                                            {fmtSignedPct(leg.headroom_pct, 2)}
+                                          </strong>
+                                        </>
+                                      ) : null}
+                                    </span>
+                                  ) : null}
+                                  {compliantUsdt !== null ? (
+                                    <span className="triage-open-gate-meta">
+                                      {isSellExit ? "合规买量" : "合规卖量"}{" "}
+                                      <strong style={{ color: compliantUsdt < 200 ? "#ef4444" : undefined }}>
+                                        {compliantUsdt <= 0 ? "$0" : fmtUsd(compliantUsdt)}
+                                      </strong>
+                                      {compliantQty !== null ? `（${fmtBaseQty(compliantQty)} 币）` : ""}
+                                    </span>
+                                  ) : null}
+                                  {leg.source ? (
+                                    <Tooltip title={leg.source}>
+                                      <Tag style={{ marginInlineEnd: 0 }}>{leg.authoritative ? "实时查询" : "规则估算"}</Tag>
+                                    </Tooltip>
+                                  ) : null}
+                                </div>
+
+                                {showBookPreview ? (
+                                  <div className="triage-exit-book-box" data-testid={`triage-exit-book-${key}`}>
+                                    <div className="triage-exit-book-head">
+                                      <span>
+                                        {isSellExit ? "现货买盘前 5 档（平仓卖出可吃深度）" : "现货卖盘前 5 档（平仓买回可吃深度）"}
+                                      </span>
+                                      {(leg.blocked_levels_count ?? 0) > 0 ? (
+                                        <span className="triage-exit-book-warn">
+                                          {leg.blocked_levels_count}/{leg.total_levels_count ?? previewRows.length} 档受限不可成交
+                                        </span>
+                                      ) : null}
+                                    </div>
+                                    <div className="triage-exit-book-rows">
+                                      {previewRows.map((lv, idx) => (
+                                        <div key={`${idx}-${lv.price}`}>
+                                          {firstBlockedIdx === idx && isFiniteNum(leg.limit_price) ? (
+                                            <div className="triage-exit-book-divider" data-testid="triage-exit-book-limit-line">
+                                              <span>
+                                                — {limitLabel} {fmtGatePrice(leg.limit_price)}（以下档位被交易所拒单）—
+                                              </span>
+                                            </div>
+                                          ) : null}
+                                          <div
+                                            className={`triage-exit-book-row${lv.compliant ? " is-compliant" : " is-blocked"}`}
+                                            data-compliant={lv.compliant ? "true" : "false"}
+                                          >
+                                            <span className="triage-exit-book-lvl">
+                                              {isSellExit ? `买${idx + 1}` : `卖${idx + 1}`}
+                                            </span>
+                                            <span className="triage-exit-book-px">
+                                              {lv.compliant ? fmtGatePrice(lv.price) : `× ${fmtGatePrice(lv.price)}`}
+                                            </span>
+                                            <span className="triage-exit-book-notional">{fmtUsd(lv.notional_usdt)}</span>
+                                            <span className="triage-exit-book-tag">
+                                              {lv.compliant ? "可成交" : "超限拒单"}
+                                            </span>
+                                          </div>
+                                        </div>
+                                      ))}
+                                    </div>
+                                  </div>
+                                ) : null}
+                              </div>
+                            );
+                          })}
                       </div>
                     </div>
                   ) : null}

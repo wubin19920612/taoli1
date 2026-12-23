@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 from collections import OrderedDict, deque
 from contextlib import AsyncExitStack
+from dataclasses import replace
 from datetime import UTC, datetime
 import hashlib
 import hmac
@@ -26,6 +27,7 @@ from uuid import uuid4
 import aiosqlite
 from fastapi import HTTPException
 
+from app.models.market import MarketSnapshot, MarketType
 from app.models.settings import FeeSettings
 from app.models.web_astro_cards import (
     WebAstroCard,
@@ -46,15 +48,24 @@ from app.services.astro_card_attempts import route_key
 from app.services.astro_card_core import (
     RISK_ORDER,
     WEB_TOGGLE_LABELS,
+    RiskEvaluation,
     check_delete_eligibility,
     collect_delete_warnings,
     compute_diff_hash,
     config_fingerprint,
     evaluate_web_risk,
     is_l0_brake,
+    is_live_openable,
+    is_live_switches_open,
     pair_holding_and_imbalance,
     prepare_web_mutation,
     verify_strict_zero_position,
+)
+from app.services.exchange_open_gate import (
+    _effective_live_probe_multiplier,
+    _normalize_leverage_exchange,
+    _normalize_okx_spot_inst_id,
+    _spot_mid_price_from_market,
 )
 from app.services.astro_card_live_bbo import extract_live_bbo_targets
 from app.services.astro_card_projection import (
@@ -818,6 +829,148 @@ class WebAstroCardService:
             raise HTTPException(400, "预览凭证结构异常，请重新预览")
         return data
 
+    @staticmethod
+    def _escalate_spot_exit_risk(eval_res: RiskEvaluation, reason: str) -> RiskEvaluation:
+        flags = tuple(sorted({*eval_res.risk_flag_codes, "SPOT_EXIT_PRICE_LIMIT_BLOCKED"}))
+        reasons = (reason, *(r for r in eval_res.risk_reasons if r != reason))
+        bullet = f"⛔ {reason}"
+        bullets = (bullet, *(b for b in eval_res.summary_bullets if b != bullet))
+        return replace(
+            eval_res,
+            risk_level="L3",
+            risk_flag_codes=flags,
+            risk_reasons=reasons,
+            summary_bullets=bullets,
+            requires_ack=True,
+            requires_card_name=True,
+        )
+
+    async def _check_spot_exit_gate_for_live_open(
+        self,
+        pair: dict[str, Any],
+        updated: dict[str, Any],
+        card: WebAstroCard,
+    ) -> tuple[bool, str]:
+        """事中最后防线：当 SF/FS/SS 卡片切向允许实盘开仓时，走 5s LRU open_gate 复核现货平仓退路。"""
+        pair_type = str(updated.get("type") or pair.get("type") or card.type or "").strip().upper()
+        if pair_type not in {"SF", "FS", "SS"}:
+            return False, ""
+        will_live_switches = bool(updated.get("status")) and not bool(updated.get("disableOpen"))
+        if not will_live_switches:
+            return False, ""
+        entering_live = (
+            ((not is_live_openable(pair)) and is_live_openable(updated))
+            or ((not is_live_switches_open(pair)) and is_live_switches_open(updated))
+        )
+        if not entering_live:
+            return False, ""
+
+        open_gate = getattr(self.state, "exchange_open_gate", None)
+        if open_gate is None:
+            return False, ""
+
+        snapshot_store = getattr(self.state, "snapshot_store", None)
+        if snapshot_store is not None:
+            get_all_fn = getattr(snapshot_store, "get_all_markets", None)
+            all_markets = get_all_fn() if callable(get_all_fn) else snapshot_store.get_markets()
+        else:
+            all_markets = []
+
+        def _match_spot_market(ex_norm: str, raw_sym: str | None, sym_hint: str | None) -> MarketSnapshot | None:
+            raw_u = (raw_sym or "").strip().upper()
+            if ex_norm == "okx" and raw_u:
+                raw_u = _normalize_okx_spot_inst_id(raw_u)
+            sym_u = (sym_hint or "").strip().upper()
+            if sym_u and not sym_u.endswith("USDT"):
+                sym_u = f"{sym_u}USDT"
+            fallback: MarketSnapshot | None = None
+            for m in all_markets:
+                if m.market_type != MarketType.SPOT or m.exchange.lower() != ex_norm:
+                    continue
+                m_raw_u = m.raw_symbol.upper()
+                if ex_norm == "okx":
+                    m_raw_u = _normalize_okx_spot_inst_id(m_raw_u)
+                if raw_u and m_raw_u == raw_u:
+                    return m
+                if sym_u and m.symbol.upper() == sym_u:
+                    fallback = m
+            return fallback
+
+        legs_to_check: list[tuple[str, str | None, str | None, str]] = []
+        if pair_type in {"SF", "SS"}:
+            legs_to_check.append(
+                (
+                    _normalize_leverage_exchange(card.venue_a or card.buy_ex or str(pair.get("buyEx") or "")),
+                    card.raw_symbol_a,
+                    card.symbol_a or card.name,
+                    "sell",
+                )
+            )
+        if pair_type in {"FS", "SS"}:
+            legs_to_check.append(
+                (
+                    _normalize_leverage_exchange(card.venue_b or card.sell_ex or str(pair.get("sellEx") or "")),
+                    card.raw_symbol_b,
+                    card.symbol_b or card.name,
+                    "buy",
+                )
+            )
+
+        blocked_reasons: list[str] = []
+        for ex_norm, raw_hint, sym_hint, close_side in legs_to_check:
+            if not ex_norm:
+                continue
+            mkt = _match_spot_market(ex_norm, raw_hint, sym_hint)
+            raw_sym = (mkt.raw_symbol if mkt is not None else None) or raw_hint
+            if not raw_sym and sym_hint:
+                base = sym_hint.strip().upper().split("-", 1)[0].removesuffix("USDT")
+                if base:
+                    raw_sym = f"{base}-USDT" if ex_norm == "okx" else f"{base}USDT"
+            if ex_norm == "okx" and raw_sym:
+                raw_sym = _normalize_okx_spot_inst_id(raw_sym)
+            if not raw_sym:
+                continue
+            probe = None
+            try:
+                probe = await open_gate.probe_leg_live(
+                    ex_norm,
+                    MarketType.SPOT,
+                    raw_sym,
+                    timeout_seconds=1.2,
+                )
+            except Exception:  # noqa: BLE001 - 探针失败降级至静态规则或 fail-open
+                probe = None
+            ref_px = (mkt.bid if close_side == "sell" else mkt.ask) if mkt is not None else None
+            mult = _effective_live_probe_multiplier(
+                mkt.symbol_alias_price_multiplier if mkt is not None else 1.0,
+                mkt,
+            )
+            verdict = open_gate.evaluate_close_leg(
+                exchange=ex_norm,
+                market_type=MarketType.SPOT,
+                raw_symbol=raw_sym,
+                close_side=close_side,  # type: ignore[arg-type]
+                reference_price=ref_px,
+                index_price=mkt.index_price if mkt is not None else None,
+                spot_mid_price=_spot_mid_price_from_market(mkt, ref_px),
+                live_probe=probe,
+                price_multiplier=mult,
+            )
+            if verdict.state == "blocked":
+                blocked_reasons.append(
+                    f"现货平仓退路受限（{verdict.exchange} {verdict.raw_symbol} {verdict.title}：{verdict.detail}）"
+                )
+            elif verdict.authoritative and verdict.limit_price is not None and ref_px is None:
+                # 实盘启卡最后防线禁止无参考报价假绿灯：拿到权威限价但缺失本地现货盘口时必须升级 L3 强确认
+                blocked_reasons.append(
+                    f"现货平仓限价核验缺失盘口参考价（{verdict.exchange} {verdict.raw_symbol} "
+                    f"限价 {verdict.limit_price:g}），无法确认未触发限价保护，请待行情就绪或人工核实后再开启"
+                )
+
+        if blocked_reasons:
+            return True, "；".join(blocked_reasons)
+        return False, ""
+
     async def preview(
         self,
         card_id: str,
@@ -856,6 +1009,12 @@ class WebAstroCardService:
             large_cap_usdt=float(settings.web_astro_large_cap_usdt),
             allow_enable_live=bool(settings.web_astro_allow_enable_live),
         )
+        if diff:
+            spot_blocked, spot_reason = await self._check_spot_exit_gate_for_live_open(pair, updated, card)
+            if spot_blocked:
+                eval_res = self._escalate_spot_exit_risk(eval_res, spot_reason)
+                if spot_reason not in warnings:
+                    warnings = [spot_reason, *warnings]
 
         token: str | None = None
         issued_ms: int | None = None
@@ -1434,6 +1593,11 @@ class WebAstroCardService:
                 remain = max(1, int(round(pre_cd - (pre_now - pre_issued))))
                 raise HTTPException(400, f"服务端冷却尚未结束，请等待 {remain} 秒后再提交")
             pre_level = str(pre_tok.get("risk_level") or "L0")
+            if "SPOT_EXIT_PRICE_LIMIT_BLOCKED" in pre_flags:
+                if not req.confirm_ack:
+                    raise HTTPException(400, "现货平仓退路受限，必须勾选确认风险提示后方可继续")
+                if (req.confirm_card_name or "").strip() != str(initial_pair["name"]).strip():
+                    raise HTTPException(400, f"现货平仓退路受限（L3 强确认），必须准确输入卡片名称「{initial_pair['name']}」")
             if req.kind == "params":
                 if pre_level == "L2" and not req.confirm_ack:
                     raise HTTPException(400, "L2 运行态修改必须勾选「已知晓运行态风险」")
@@ -1618,6 +1782,11 @@ class WebAstroCardService:
                     large_cap_usdt=float(settings.web_astro_large_cap_usdt),
                     allow_enable_live=bool(settings.web_astro_allow_enable_live),
                 )
+                spot_blocked_in_lock, spot_reason_in_lock = await self._check_spot_exit_gate_for_live_open(
+                    pair, updated_pair, fresh_card
+                )
+                if spot_blocked_in_lock:
+                    eval_res = self._escalate_spot_exit_risk(eval_res, spot_reason_in_lock)
                 if eval_res.allow_enable_live_blocked:
                     raise HTTPException(
                         403,

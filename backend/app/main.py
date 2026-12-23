@@ -92,6 +92,7 @@ from app.db.options_monitor_repo import OptionsMonitorRepository, connect_option
 from app.services.market_validation_review import AlertFilterChanged, MarketValidationService
 from app.services.market_identity_catalog import OfficialMarketIdentityCatalog
 from app.models.alert import AlertEvent
+from app.models.market import MarketType
 from app.models.orderbook import DepthValidationResult
 from app.models.phone_alert import PhonePriceAlertEvent
 from app.models.settings import AlertMessageTemplateSettings, AstroCardSettings, FeeSettings, RiskSettings, normalize_mute_symbol
@@ -2103,6 +2104,20 @@ def create_app(
             feishu_notifier=getattr(app.state, "feishu_notifier", None),
         )
         hl_adapter = next((a for a in exchange_adapters if a.name == "hyperliquid"), None)
+        adapters_by_name = {a.name.lower(): a for a in exchange_adapters}
+
+        async def _fetch_spot_exit_book(
+            exchange: str,
+            symbol: str,
+            market_type: MarketType,
+            raw_symbol: str,
+            limit: int = 5,
+        ):
+            adapter = adapters_by_name.get(exchange.lower())
+            if adapter is None:
+                return None
+            return await adapter.fetch_order_book(symbol, market_type, raw_symbol, limit=limit)
+
         app.state.position_liq_monitor = LiquidationRiskMonitorService(
             account_connection_service=app.state.account_connection_service,
             settings_repo=app.state.settings_repo,
@@ -2110,6 +2125,8 @@ def create_app(
             astro_client=app.state.astro_client,
             feishu_notifier=getattr(app.state, "feishu_notifier", None),
             hyperliquid_adapter=hl_adapter,
+            open_gate_index=app.state.exchange_open_gate,
+            order_book_fetcher=_fetch_spot_exit_book,
         )
         if start_background_workers:
             _start_background_task(

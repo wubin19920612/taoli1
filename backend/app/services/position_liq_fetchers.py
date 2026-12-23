@@ -34,6 +34,7 @@ from app.exchanges.base import parse_float
 from app.models.account_connection import AccountConnectionSecretPayload
 from app.services.liq_stress_model import (
     AccountMarginSnapshot,
+    AccountSpotHolding,
     VenuePositionRisk,
     compute_liq_dist_pct,
     extract_canonical_base_and_multiplier,
@@ -49,6 +50,8 @@ BITGET_API_BASE = "https://api.bitget.com"
 HYPERLIQUID_INFO_URL = "https://api.hyperliquid.xyz/info"
 
 STABLE_COINS = frozenset({"USDT", "USDC", "USD", "BUSD", "FDUSD", "TUSD", "DAI", "USDE"})
+SPOT_HOLDING_MIN_USD = 50.0
+SPOT_HOLDING_MAX_ENTRIES = 32
 DEFAULT_REQUEST_TIMEOUT = 6.0
 
 _CROSSEX_SUB_EXCHANGE_MAP = {
@@ -947,6 +950,38 @@ def parse_okx_payloads(
                 )
             )
 
+    # OKX 交易账户非稳定币现货净持仓提取（0 新增私有请求，覆盖统一/交易账户不含资金/理财子账户）
+    okx_spot_list: list[AccountSpotHolding] = []
+    details_all = acct.get("details")
+    if isinstance(details_all, list):
+        for d in details_all:
+            if not isinstance(d, dict):
+                continue
+            ccy = str(d.get("ccy") or "").strip().upper()
+            if not ccy or ccy in STABLE_COINS:
+                continue
+            d_eq = _f(d.get("eq"))
+            d_cash = _f(d.get("cashBal"))
+            d_eq_usd = _f(d.get("eqUsd"))
+            if (
+                d_eq is not None
+                and d_eq > 0.0
+                and d_cash is not None
+                and d_cash > 0.0
+                and d_eq_usd is not None
+                and d_eq_usd >= SPOT_HOLDING_MIN_USD
+            ):
+                okx_spot_list.append(
+                    AccountSpotHolding(
+                        coin=ccy,
+                        net_qty=round(min(d_eq, d_cash), 8),
+                        usd_value=round(d_eq_usd, 2),
+                        account_mode=acct_mode,
+                    )
+                )
+    okx_spot_list.sort(key=lambda item: item.usd_value, reverse=True)
+    okx_spot_holdings = tuple(okx_spot_list[:SPOT_HOLDING_MAX_ENTRIES])
+
     cross_eq = max(0.0, (equity_used or 0.0) - isolated_reserve) if equity_used is not None else None
     return (
         AccountMarginSnapshot(
@@ -964,6 +999,7 @@ def parse_okx_payloads(
             status="ok",
             fetched_at=ts,
             fetched_mono=mono,
+            spot_holdings=okx_spot_holdings,
         ),
         positions,
     )
@@ -1168,6 +1204,40 @@ def parse_bybit_payloads(
                 )
             )
 
+    # Bybit 统一账户现货净持仓提取（P0-5：严格仅当 account_type_used=="UNIFIED" 且扣减 borrowAmount，严禁误纳 Classic CONTRACT）
+    bybit_spot_list: list[AccountSpotHolding] = []
+    if account_type_used == "UNIFIED" and isinstance(acct.get("coin"), list):
+        for c in acct["coin"]:
+            if not isinstance(c, dict):
+                continue
+            coin = str(c.get("coin") or "").strip().upper()
+            if not coin or coin in STABLE_COINS:
+                continue
+            equity_qty = _f(c.get("equity"))
+            if equity_qty is None:
+                equity_qty = _f(c.get("walletBalance"))
+            borrow_qty = _nonneg_f(c.get("borrowAmount")) or 0.0
+            if equity_qty is None or equity_qty <= 0.0:
+                continue
+            net_qty = equity_qty - borrow_qty
+            if net_qty <= 0.0:
+                continue
+            raw_usd = _f(c.get("usdValue"))
+            if raw_usd is None or raw_usd <= 0.0:
+                continue
+            net_usd = raw_usd * (net_qty / equity_qty)
+            if net_usd >= SPOT_HOLDING_MIN_USD:
+                bybit_spot_list.append(
+                    AccountSpotHolding(
+                        coin=coin,
+                        net_qty=round(net_qty, 8),
+                        usd_value=round(net_usd, 2),
+                        account_mode="UNIFIED",
+                    )
+                )
+    bybit_spot_list.sort(key=lambda item: item.usd_value, reverse=True)
+    bybit_spot_holdings = tuple(bybit_spot_list[:SPOT_HOLDING_MAX_ENTRIES])
+
     cross_eq = max(0.0, (total_margin_balance or 0.0) - isolated_reserve) if total_margin_balance is not None else None
     return (
         AccountMarginSnapshot(
@@ -1185,6 +1255,7 @@ def parse_bybit_payloads(
             status="ok",
             fetched_at=ts,
             fetched_mono=mono,
+            spot_holdings=bybit_spot_holdings,
         ),
         positions,
     )

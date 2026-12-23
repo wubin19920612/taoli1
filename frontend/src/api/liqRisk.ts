@@ -107,11 +107,31 @@ export interface VenuePositionRiskView {
   stale: boolean;
 }
 
+export interface SpotExitLimitRiskView {
+  key: string;
+  exchange: string;
+  raw_symbol: string;
+  canonical_base: string;
+  close_side: "sell" | "buy";
+  source_kind: "astro_card" | "account_balance" | "both";
+  related_label: string;
+  holding_usd: number | null;
+  reference_price: number | null;
+  limit_price: number | null;
+  headroom_pct: number | null;
+  compliant_depth_usdt: number | null;
+  min_required_depth_usdt: number | null;
+  risk_level: LiqRiskSeverity;
+  reason: string;
+  updated_at: string | null;
+}
+
 export interface LiqRiskSummaryView {
   has_configured_accounts: boolean;
   account_count: number;
   total_positions: number;
   stale_count: number;
+  spot_exit_risk_count?: number;
   highest_level: LiqRiskSeverity;
   gc_account: AccountMarginView | null;
   worst_other_account: AccountMarginView | null;
@@ -126,6 +146,7 @@ export interface LiqRiskOverviewResponse {
   summary: LiqRiskSummaryView;
   accounts: AccountMarginView[];
   risky_positions: VenuePositionRiskView[];
+  spot_exit_risks?: SpotExitLimitRiskView[];
   updated_at: string;
 }
 

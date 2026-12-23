@@ -38,12 +38,27 @@ class BybitAdapter(ExchangeAdapter):
         self._open_rules: dict[tuple[str, str], ContractOpenRule] = {}
         self._open_rules_refreshed_at: float | None = None
         self._open_rules_retry_after: float = 0.0
+        self._spot_open_rules_refreshed_at: float | None = None
+        self._spot_open_rules_retry_after: float = 0.0
         self._open_rules_refresh_seconds = max(open_rules_refresh_seconds, 0.0)
         self._premium_cache: OrderedDict[str, tuple[float, float]] = OrderedDict()
         self._premium_inflight: dict[str, asyncio.Task[float | None]] = {}
 
+    def _merge_open_rules(
+        self,
+        market_type: MarketType,
+        fresh_rules: dict[tuple[str, str], ContractOpenRule],
+    ) -> None:
+        mt_val = market_type.value
+        merged = {k: v for k, v in self._open_rules.items() if k[0] != mt_val}
+        merged.update(fresh_rules)
+        self._open_rules = merged
+
     async def fetch_spot_tickers(self) -> list[MarketSnapshot]:
-        payload = await self.get_json("https://api.bybit.com/v5/market/tickers?category=spot")
+        payload, _ = await asyncio.gather(
+            self.get_json("https://api.bybit.com/v5/market/tickers?category=spot"),
+            self._refresh_spot_open_rules_if_stale(),
+        )
         return self._parse(payload.get("result", {}).get("list", []), MarketType.SPOT)
 
     async def fetch_future_tickers(self) -> list[MarketSnapshot]:
@@ -87,7 +102,7 @@ class BybitAdapter(ExchangeAdapter):
                     break
                 cursor = next_cursor
             if rules:
-                self._open_rules = rules
+                self._merge_open_rules(MarketType.FUTURE, rules)
                 self._open_rules_refreshed_at = monotonic()
                 self._open_rules_retry_after = 0.0
             else:
@@ -97,6 +112,45 @@ class BybitAdapter(ExchangeAdapter):
         except Exception as exc:  # noqa: BLE001 - 低频规则补拉失败设 20s 退避，严禁每拍拖慢主 ticker
             self._open_rules_retry_after = monotonic() + BYBIT_OPEN_RULES_FAILURE_BACKOFF_SECONDS
             logger.debug("Bybit open rules refresh skipped: %s", type(exc).__name__)
+
+    async def _refresh_spot_open_rules_if_stale(self) -> None:
+        now_mono = monotonic()
+        if now_mono < self._spot_open_rules_retry_after:
+            return
+        if (
+            self._spot_open_rules_refreshed_at is not None
+            and (now_mono - self._spot_open_rules_refreshed_at) < self._open_rules_refresh_seconds
+        ):
+            return
+        try:
+            payload = await asyncio.wait_for(
+                self.get_json("https://api.bybit.com/v5/market/instruments-info?category=spot"),
+                timeout=BYBIT_OPEN_RULES_TIMEOUT_SECONDS,
+            )
+            result = payload.get("result", {}) if isinstance(payload, dict) else {}
+            rows = result.get("list", []) if isinstance(result, dict) else []
+            now_ms = int(utc_now().timestamp() * 1000)
+            rules: dict[tuple[str, str], ContractOpenRule] = {}
+            for item in rows if isinstance(rows, list) else ():
+                if not isinstance(item, dict):
+                    continue
+                raw_sym = str(item.get("symbol", "")).strip().upper()
+                if not raw_sym.endswith("USDT"):
+                    continue
+                rule = parse_bybit_open_rule(item, market_type=MarketType.SPOT, now_ms=now_ms)
+                if rule is not None and rule.raw_symbol:
+                    rules[(MarketType.SPOT.value, rule.raw_symbol)] = rule
+            if rules:
+                self._merge_open_rules(MarketType.SPOT, rules)
+                self._spot_open_rules_refreshed_at = monotonic()
+                self._spot_open_rules_retry_after = 0.0
+            else:
+                self._spot_open_rules_retry_after = monotonic() + BYBIT_OPEN_RULES_FAILURE_BACKOFF_SECONDS
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - 现货低频规则补拉失败设 20s 退避，绝不写 market_errors
+            self._spot_open_rules_retry_after = monotonic() + BYBIT_OPEN_RULES_FAILURE_BACKOFF_SECONDS
+            logger.debug("Bybit spot open rules refresh skipped: %s", type(exc).__name__)
 
     async def fetch_live_premium_index_pct(
         self,
@@ -245,7 +299,11 @@ class BybitAdapter(ExchangeAdapter):
                     funding_cap_pct=cap_pct,
                     funding_floor_pct=floor_pct,
                     mark_price=parse_float(item.get("markPrice")),
-                    index_price=parse_float(item.get("indexPrice")),
+                    index_price=(
+                        parse_float(item.get("indexPrice")) or parse_float(item.get("usdIndexPrice"))
+                        if market_type == MarketType.SPOT
+                        else parse_float(item.get("indexPrice"))
+                    ),
                     timestamp=now,
                     raw_symbol=raw,
                 )

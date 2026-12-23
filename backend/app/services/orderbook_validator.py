@@ -1,10 +1,10 @@
 import asyncio
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 import math
 from time import monotonic
-from typing import Protocol, Sequence
+from typing import Any, Literal, Protocol, Sequence
 
 from app.models.market import MarketType
 from app.models.opportunity import Opportunity
@@ -110,6 +110,143 @@ class OrderBookAdapter(Protocol):
         ...
 
 
+@dataclass(frozen=True, slots=True)
+class CompliantLiquidityLevel:
+    price: float
+    size: float
+    notional_usdt: float
+    compliant: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "price": self.price,
+            "size": self.size,
+            "notional_usdt": round(self.notional_usdt, 2),
+            "compliant": self.compliant,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class CompliantLiquidityResult:
+    side: Literal["bid", "ask"]
+    limit_price: float
+    band_pct: float
+    raw_depth_usdt: float
+    compliant_depth_usdt: float
+    compliant_base_qty: float
+    near_raw_depth_usdt: float
+    near_compliant_depth_usdt: float
+    blocked_levels_count: int
+    total_levels_count: int
+    levels_preview: tuple[CompliantLiquidityLevel, ...] = ()
+
+    def preview_dicts(self) -> tuple[dict[str, Any], ...]:
+        return tuple(lvl.to_dict() for lvl in self.levels_preview)
+
+
+def evaluate_compliant_liquidity(
+    levels: Sequence[OrderBookLevel | tuple[float, float]],
+    *,
+    side: Literal["bid", "ask"],
+    limit_price: float | None,
+    band_pct: float = 2.0,
+    size_scale: float = 1.0,
+    preview_limit: int = 8,
+) -> CompliantLiquidityResult | None:
+    """过滤落在交易所限价红线之外的不可成交假流动性，同时计算全量与近端价格带合规深度。"""
+    if (
+        limit_price is None
+        or not math.isfinite(limit_price)
+        or limit_price <= 0
+        or not math.isfinite(size_scale)
+        or size_scale <= 0
+    ):
+        return None
+
+    parsed: list[tuple[float, float]] = []
+    for item in levels:
+        if isinstance(item, OrderBookLevel):
+            px, sz = item.price, item.size
+        else:
+            px, sz = item[0], item[1]
+        if math.isfinite(px) and px > 0 and math.isfinite(sz) and sz > 0:
+            parsed.append((float(px), float(sz)))
+
+    eff_band_pct = max(float(band_pct) if math.isfinite(band_pct) else 2.0, 2.0)
+    if not parsed:
+        return CompliantLiquidityResult(
+            side=side,
+            limit_price=float(limit_price),
+            band_pct=eff_band_pct,
+            raw_depth_usdt=0.0,
+            compliant_depth_usdt=0.0,
+            compliant_base_qty=0.0,
+            near_raw_depth_usdt=0.0,
+            near_compliant_depth_usdt=0.0,
+            blocked_levels_count=0,
+            total_levels_count=0,
+            levels_preview=(),
+        )
+
+    parsed.sort(key=lambda pair: pair[0], reverse=(side == "bid"))
+    top_px = parsed[0][0]
+    lim = float(limit_price)
+    scale = float(size_scale)
+    max_preview = max(0, int(preview_limit))
+
+    raw_depth = 0.0
+    compliant_depth = 0.0
+    compliant_qty = 0.0
+    near_raw_depth = 0.0
+    near_compliant_depth = 0.0
+    blocked_count = 0
+    preview: list[CompliantLiquidityLevel] = []
+
+    for px, sz in parsed:
+        eff_qty = sz * scale
+        notional = px * eff_qty
+        if side == "bid":
+            compliant = px >= lim - EPSILON
+            in_near = px >= top_px * (1.0 - eff_band_pct / 100.0) - EPSILON
+        else:
+            compliant = px <= lim + EPSILON
+            in_near = px <= top_px * (1.0 + eff_band_pct / 100.0) + EPSILON
+
+        raw_depth += notional
+        if compliant:
+            compliant_depth += notional
+            compliant_qty += eff_qty
+        else:
+            blocked_count += 1
+        if in_near:
+            near_raw_depth += notional
+            if compliant:
+                near_compliant_depth += notional
+        if len(preview) < max_preview:
+            preview.append(
+                CompliantLiquidityLevel(
+                    price=px,
+                    size=eff_qty,
+                    notional_usdt=notional,
+                    compliant=compliant,
+                )
+            )
+
+    return CompliantLiquidityResult(
+        side=side,
+        limit_price=lim,
+        band_pct=eff_band_pct,
+        raw_depth_usdt=raw_depth,
+        compliant_depth_usdt=compliant_depth,
+        compliant_base_qty=compliant_qty,
+        near_raw_depth_usdt=near_raw_depth,
+        near_compliant_depth_usdt=near_compliant_depth,
+        blocked_levels_count=blocked_count,
+        total_levels_count=len(parsed),
+        levels_preview=tuple(preview),
+    )
+
+
 @dataclass(frozen=True)
 class FillResult:
     depth_usdt: float
@@ -160,6 +297,9 @@ class NotionalLadderResult:
     top_sell_bid: float | None = None
     reverse_top_buy_ask: float | None = None
     reverse_top_sell_bid: float | None = None
+    # 退路盘口前 20 档（已归一报价与标的数量空间）：买腿买盘（买现货平仓卖盘）与卖腿卖盘（卖现货平仓买盘）
+    buy_bids_top: tuple[tuple[float, float], ...] = ()
+    sell_asks_top: tuple[tuple[float, float], ...] = ()
 
 
 def _apply_funding_override(
@@ -194,30 +334,7 @@ def _apply_funding_override(
                 spread_net_edge_pct=spread_net,
             )
         )
-    return NotionalLadderResult(
-        ok=result.ok,
-        fetched_at_ms=result.fetched_at_ms,
-        price_band_pct=result.price_band_pct,
-        buy_depth_usdt=result.buy_depth_usdt,
-        sell_depth_usdt=result.sell_depth_usdt,
-        min_depth_usdt=result.min_depth_usdt,
-        buy_book_age_ms=result.buy_book_age_ms,
-        sell_book_age_ms=result.sell_book_age_ms,
-        max_positive_edge_usdt=result.max_positive_edge_usdt,
-        tiers=tuple(updated_tiers),
-        blockers=result.blockers,
-        warnings=result.warnings,
-        reverse_ref_notional_usdt=result.reverse_ref_notional_usdt,
-        reverse_buy_vwap=result.reverse_buy_vwap,
-        reverse_sell_vwap=result.reverse_sell_vwap,
-        reverse_fully_filled=result.reverse_fully_filled,
-        reverse_min_depth_usdt=result.reverse_min_depth_usdt,
-        top_open_pct=result.top_open_pct,
-        top_buy_ask=result.top_buy_ask,
-        top_sell_bid=result.top_sell_bid,
-        reverse_top_buy_ask=result.reverse_top_buy_ask,
-        reverse_top_sell_bid=result.reverse_top_sell_bid,
-    )
+    return replace(result, tiers=tuple(updated_tiers))
 
 
 DEFAULT_LADDER_NOTIONALS: tuple[float, ...] = (200.0, 500.0, 1000.0, 3000.0)
@@ -588,6 +705,16 @@ class OrderBookDepthValidator:
             rev_min_depth = min(rev_buy_fill.depth_usdt, rev_sell_fill.depth_usdt)
             rev_top_buy_ask = sell_book.asks[0].price if (sell_book.asks and sell_book.asks[0].price > 0) else None
             rev_top_sell_bid = buy_book.bids[0].price if (buy_book.bids and buy_book.bids[0].price > 0) else None
+            buy_bids_top = tuple(
+                (lvl.price, lvl.size)
+                for lvl in sorted(buy_book.bids, key=lambda x: x.price, reverse=True)[:20]
+                if math.isfinite(lvl.price) and lvl.price > 0 and math.isfinite(lvl.size) and lvl.size > 0
+            )
+            sell_asks_top = tuple(
+                (lvl.price, lvl.size)
+                for lvl in sorted(sell_book.asks, key=lambda x: x.price)[:20]
+                if math.isfinite(lvl.price) and lvl.price > 0 and math.isfinite(lvl.size) and lvl.size > 0
+            )
             result = NotionalLadderResult(
                 ok=True,
                 fetched_at_ms=fetched_at_ms,
@@ -611,6 +738,8 @@ class OrderBookDepthValidator:
                 top_sell_bid=top_sell_bid if top_sell_bid > 0 else None,
                 reverse_top_buy_ask=rev_top_buy_ask,
                 reverse_top_sell_bid=rev_top_sell_bid,
+                buy_bids_top=buy_bids_top,
+                sell_asks_top=sell_asks_top,
             )
             if self.ladder_cache_ttl_seconds > 0:
                 self._ladder_cache[cache_key] = (monotonic(), result)

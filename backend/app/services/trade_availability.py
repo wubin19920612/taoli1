@@ -50,6 +50,7 @@ from app.services.exchange_open_gate import (
     OPEN_GATE_MONITOR_RECOVERY_HEADROOM_PCT,
     OPEN_GATE_MONITOR_RECOVERY_OI_RATIO_PCT,
     _is_truthy_enabled,
+    _normalize_okx_spot_inst_id,
     _safe_price_multiplier,
     evaluate_rule_open_gate,
     parse_aster_open_rule,
@@ -60,6 +61,7 @@ from app.services.exchange_open_gate import (
     parse_lighter_open_rule,
     parse_okx_open_rule,
 )
+from app.services.orderbook_validator import evaluate_compliant_liquidity
 from app.services.hyperliquid_trade_status import HyperliquidTradeStatusService
 from app.services.index_components import (
     BinanceIndexComponentProvider,
@@ -1005,6 +1007,17 @@ class TradeAvailabilityService:
 
         buy_gate = None
         sell_gate = None
+        spot_mid = (
+            (display_bid + display_ask) * 0.5
+            if (
+                market.market_type == MarketType.SPOT
+                and display_bid is not None
+                and display_ask is not None
+                and display_bid > 0
+                and display_ask > 0
+            )
+            else (display_bid or display_ask if market.market_type == MarketType.SPOT else None)
+        )
         if info.open_rule is not None or info.live_probe is not None:
             buy_gate = evaluate_rule_open_gate(
                 exchange=market.exchange.lower(),
@@ -1015,6 +1028,7 @@ class TradeAvailabilityService:
                 reference_price=display_ask,
                 mark_price=raw_mark,
                 index_price=raw_index,
+                spot_mid_price=spot_mid,
                 live_probe=info.live_probe,
                 price_multiplier=1.0,
                 now_ms=now_ms,
@@ -1031,6 +1045,7 @@ class TradeAvailabilityService:
                 reference_price=display_bid,
                 mark_price=raw_mark,
                 index_price=raw_index,
+                spot_mid_price=spot_mid,
                 live_probe=info.live_probe,
                 price_multiplier=1.0,
                 now_ms=now_ms,
@@ -1038,12 +1053,30 @@ class TradeAvailabilityService:
                 approx_block_headroom_pct=OPEN_GATE_HARD_BREACH_HEADROOM_PCT,
                 include_volatile_warning=False,
             )
-            for label, gv in (("开多", buy_gate), ("开空", sell_gate)):
+            side_labels = (
+                (("买入", buy_gate), ("卖出", sell_gate))
+                if market.market_type == MarketType.SPOT
+                else (("开多", buy_gate), ("开空", sell_gate))
+            )
+            for label, gv in side_labels:
                 if gv.state in {"tight", "blocked"} and gv.detail and gv.detail not in restrictions:
                     restrictions.append(f"{label}：{gv.detail}")
 
         buy_limit_price = buy_gate.limit_price if buy_gate is not None else None
         sell_limit_price = sell_gate.limit_price if sell_gate is not None else None
+        compliant_sell_depth_usdt: float | None = None
+        blocked_bid_levels_count: int | None = None
+        if book is not None and book.bids and sell_limit_price is not None and sell_limit_price > 0:
+            size_scale = 1.0 if book.contract_size_applied else info.contract_size_multiplier
+            sell_liq = evaluate_compliant_liquidity(
+                book.bids,
+                side="bid",
+                limit_price=sell_limit_price,
+                size_scale=size_scale,
+            )
+            if sell_liq is not None:
+                compliant_sell_depth_usdt = round(sell_liq.compliant_depth_usdt, 2)
+                blocked_bid_levels_count = sell_liq.blocked_levels_count
         buy_limit_headroom = (
             round(buy_gate.headroom_pct, 3)
             if (buy_gate is not None and buy_gate.headroom_pct is not None)
@@ -1107,6 +1140,8 @@ class TradeAvailabilityService:
             sell_limit_headroom_pct=sell_limit_headroom,
             price_limit_source=price_limit_source,
             open_interest_ratio_pct=round(oi_ratio, 1) if oi_ratio is not None else None,
+            compliant_sell_depth_usdt=compliant_sell_depth_usdt,
+            blocked_bid_levels_count=blocked_bid_levels_count,
             spot_transfer=spot_transfer,
             buy_open=_open_action(
                 side="buy",
@@ -2202,18 +2237,21 @@ class TradeAvailabilityService:
         return self._info_from_rule(rule, volume_24h_usdt=volume_24h)
 
     async def _info_okx(self, market: MarketSnapshot) -> _PublicMarketInfo:
-        inst_type = "SPOT" if market.market_type == MarketType.SPOT else "SWAP"
+        is_spot = market.market_type == MarketType.SPOT
+        inst_type = "SPOT" if is_spot else "SWAP"
+        inst_id = _normalize_okx_spot_inst_id(market.raw_symbol) if is_spot else market.raw_symbol
         url = (
             "https://www.okx.com/api/v5/public/instruments"
-            f"?instType={inst_type}&instId={quote(market.raw_symbol)}"
+            f"?instType={inst_type}&instId={quote(inst_id)}"
         )
-        if market.market_type == MarketType.FUTURE:
-            pl_url = f"https://www.okx.com/api/v5/public/price-limit?instId={quote(market.raw_symbol)}"
-            oi_url = f"https://www.okx.com/api/v5/public/open-interest?instType=SWAP&instId={quote(market.raw_symbol)}"
+        pl_url = f"https://www.okx.com/api/v5/public/price-limit?instId={quote(inst_id)}"
+        pl_cache_key = f"okx:price-limit:{market.market_type.value}:{inst_id.upper()}"
+        if not is_spot:
+            oi_url = f"https://www.okx.com/api/v5/public/open-interest?instType=SWAP&instId={quote(inst_id)}"
             results = await asyncio.gather(
                 self._get_json(url),
-                self._get_json(pl_url, cache_key=f"okx:price-limit:{market.raw_symbol.upper()}", cache_seconds=5),
-                self._get_json(oi_url, cache_key=f"okx:open-interest:{market.raw_symbol.upper()}", cache_seconds=10),
+                self._get_json(pl_url, cache_key=pl_cache_key, cache_seconds=5),
+                self._get_json(oi_url, cache_key=f"okx:open-interest:{inst_id.upper()}", cache_seconds=10),
                 return_exceptions=True,
             )
             if isinstance(results[0], BaseException):
@@ -2222,11 +2260,18 @@ class TradeAvailabilityService:
             pl_payload = results[1] if isinstance(results[1], dict) else None
             oi_payload = results[2] if isinstance(results[2], dict) else None
         else:
-            payload = await self._get_json(url)
-            pl_payload = None
+            results = await asyncio.gather(
+                self._get_json(url),
+                self._get_json(pl_url, cache_key=pl_cache_key, cache_seconds=5),
+                return_exceptions=True,
+            )
+            if isinstance(results[0], BaseException):
+                raise results[0]
+            payload = results[0]
+            pl_payload = results[1] if isinstance(results[1], dict) else None
             oi_payload = None
 
-        row = self._find(payload.get("data", []), "instId", market.raw_symbol)
+        row = self._find(payload.get("data", []), "instId", inst_id)
         source = "OKX public instruments"
         if row is None:
             return _PublicMarketInfo(False, False, False, "NOT_FOUND", source, ["公开元数据不存在该原始市场"])
@@ -2240,24 +2285,26 @@ class TradeAvailabilityService:
 
         rule = parse_okx_open_rule(row, market_type=market.market_type, now_ms=now_ms, oi_usd=oi_usd)
         live_probe: LivePriceLimitSnapshot | None = None
-        if market.market_type == MarketType.FUTURE and pl_payload is not None and str(pl_payload.get("code", "")) == "0":
+        if pl_payload is not None and str(pl_payload.get("code", "")) == "0":
             pl_rows = pl_payload.get("data")
             pl_row = pl_rows[0] if isinstance(pl_rows, list) and pl_rows and isinstance(pl_rows[0], dict) else None
             if pl_row is not None and _is_truthy_enabled(pl_row.get("enabled")):
-                b_lmt = parse_float(pl_row.get("buyLmt"))
-                s_lmt = parse_float(pl_row.get("sellLmt"))
-                buy_v = b_lmt if (b_lmt is not None and b_lmt > 0) else None
-                sell_v = s_lmt if (s_lmt is not None and s_lmt > 0) else None
-                if buy_v is not None or sell_v is not None:
-                    live_probe = LivePriceLimitSnapshot(
-                        buy_limit=buy_v,
-                        sell_limit=sell_v,
-                        oi_ratio_pct=rule.oi_ratio_pct,
-                        at_oi_cap=None,
-                        source="OKX price-limit",
-                        observed_at_ms=now_ms,
-                        authoritative=True,
-                    )
+                row_type = str(pl_row.get("instType", "")).strip().upper()
+                if (not is_spot) or (not row_type) or (row_type in {"SPOT", "MARGIN"}):
+                    b_lmt = parse_float(pl_row.get("buyLmt"))
+                    s_lmt = parse_float(pl_row.get("sellLmt"))
+                    buy_v = b_lmt if (b_lmt is not None and b_lmt > 0) else None
+                    sell_v = s_lmt if (s_lmt is not None and s_lmt > 0) else None
+                    if buy_v is not None or sell_v is not None:
+                        live_probe = LivePriceLimitSnapshot(
+                            buy_limit=buy_v,
+                            sell_limit=sell_v,
+                            oi_ratio_pct=rule.oi_ratio_pct,
+                            at_oi_cap=None,
+                            source="OKX spot price-limit" if is_spot else "OKX price-limit",
+                            observed_at_ms=now_ms,
+                            authoritative=True,
+                        )
 
         contract_size = 1.0
         if market.market_type == MarketType.FUTURE:
@@ -2272,28 +2319,26 @@ class TradeAvailabilityService:
         )
 
     async def _info_bybit(self, market: MarketSnapshot) -> _PublicMarketInfo:
-        category = "spot" if market.market_type == MarketType.SPOT else "linear"
+        is_spot = market.market_type == MarketType.SPOT
+        category = "spot" if is_spot else "linear"
         url = (
             "https://api.bybit.com/v5/market/instruments-info"
             f"?category={category}&symbol={quote(market.raw_symbol)}"
         )
-        if market.market_type == MarketType.FUTURE:
-            pl_url = (
-                "https://api.bybit.com/v5/market/price-limit"
-                f"?category=linear&symbol={quote(market.raw_symbol)}"
-            )
-            results = await asyncio.gather(
-                self._get_json(url),
-                self._get_json(pl_url, cache_key=f"bybit:price-limit:{market.raw_symbol.upper()}", cache_seconds=5),
-                return_exceptions=True,
-            )
-            if isinstance(results[0], BaseException):
-                raise results[0]
-            payload = results[0]
-            pl_payload = results[1] if isinstance(results[1], dict) else None
-        else:
-            payload = await self._get_json(url)
-            pl_payload = None
+        pl_url = (
+            "https://api.bybit.com/v5/market/price-limit"
+            f"?category={category}&symbol={quote(market.raw_symbol)}"
+        )
+        pl_cache_key = f"bybit:price-limit:{market.market_type.value}:{market.raw_symbol.upper()}"
+        results = await asyncio.gather(
+            self._get_json(url),
+            self._get_json(pl_url, cache_key=pl_cache_key, cache_seconds=5),
+            return_exceptions=True,
+        )
+        if isinstance(results[0], BaseException):
+            raise results[0]
+        payload = results[0]
+        pl_payload = results[1] if isinstance(results[1], dict) else None
 
         rows = payload.get("result", {}).get("list", []) if isinstance(payload, dict) else []
         row = self._find(rows, "symbol", market.raw_symbol)
@@ -2310,7 +2355,7 @@ class TradeAvailabilityService:
         )
         assert rule is not None
         live_probe: LivePriceLimitSnapshot | None = None
-        if market.market_type == MarketType.FUTURE and pl_payload is not None and pl_payload.get("retCode") in (0, "0"):
+        if pl_payload is not None and pl_payload.get("retCode") in (0, "0"):
             pl_res = pl_payload.get("result")
             if isinstance(pl_res, dict):
                 b_lmt = parse_float(pl_res.get("buyLmt"))
@@ -2323,7 +2368,7 @@ class TradeAvailabilityService:
                         sell_limit=sell_v,
                         oi_ratio_pct=None,
                         at_oi_cap=None,
-                        source="Bybit price-limit",
+                        source="Bybit spot price-limit" if is_spot else "Bybit price-limit",
                         observed_at_ms=now_ms,
                         authoritative=True,
                     )

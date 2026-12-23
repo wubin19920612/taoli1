@@ -230,6 +230,9 @@ export function evaluateOneClickAutoConfirmBlockers(input: OneClickBrakeEvalInpu
   if (draft.in_reload_blackout === true) {
     reasons.push("当前处于关键死线重载禁窗，需人工勾选 force_reload_ack 后确认");
   }
+  if (draft.spot_exit_blocked === true) {
+    reasons.push("当前路线现货平仓退路受限，禁止一键自动建卡，请人工核对并显式勾选风险确认");
+  }
   if (hasRiskyConflictReason(draft.conflict_reason)) {
     reasons.push(`服务端返回冲突提示：${draft.conflict_reason?.trim()}`);
   }
@@ -368,6 +371,7 @@ export function AstroDraftDrawer({
 
   const [confirmPairInput, setConfirmPairInput] = useState("");
   const [forceReloadAck, setForceReloadAck] = useState(false);
+  const [forceSpotExitRiskAck, setForceSpotExitRiskAck] = useState(false);
   const [noDeadlineConfirmed, setNoDeadlineConfirmed] = useState(false);
   const [appliedPresetNotice, setAppliedPresetNotice] = useState<string | null>(null);
   const [requiresManualCloseAck, setRequiresManualCloseAck] = useState(false);
@@ -468,6 +472,7 @@ export function AstroDraftDrawer({
       setConflictDetail(null);
       setConfirmPairInput("");
       setForceReloadAck(false);
+      setForceSpotExitRiskAck(false);
       setNoDeadlineConfirmed(false);
       setAppliedPresetNotice(null);
       setRequiresManualCloseAck(false);
@@ -525,6 +530,7 @@ export function AstroDraftDrawer({
     setConflictDetail(null);
     setConfirmPairInput("");
     setForceReloadAck(false);
+    setForceSpotExitRiskAck(false);
     setOneClickBrakeReasons([]);
     setConfirmError(null);
     setAppliedPresetNotice(
@@ -732,6 +738,7 @@ export function AstroDraftDrawer({
       deadline_ms: number | null;
       no_deadline_confirmed: boolean;
       force_reload_ack: boolean;
+      force_spot_exit_risk_ack?: boolean;
     }
   ) => {
     const existingWrite = routeWriteMapRef.current.get(startIdentity);
@@ -811,6 +818,17 @@ export function AstroDraftDrawer({
               remaining_sec: 0,
               result_message: msg
             });
+          } else if (
+            err instanceof TriageApiError
+            && err.status === 422
+            && (err.detail?.spot_exit_blocked === true || msg.includes("现货平仓退路受限"))
+          ) {
+            setPreviewDraft({
+              ...draft,
+              spot_exit_blocked: true,
+              spot_exit_block_detail: msg
+            });
+            setForceSpotExitRiskAck(false);
           }
         }
       }
@@ -854,6 +872,7 @@ export function AstroDraftDrawer({
     setConfirmResult(null);
     setConfirmPairInput("");
     setForceReloadAck(false);
+    setForceSpotExitRiskAck(false);
     try {
       const draft = await previewWebAstroDraft(payload, controller.signal);
       if (
@@ -935,6 +954,7 @@ export function AstroDraftDrawer({
     setConfirmResult(null);
     setConfirmPairInput("");
     setForceReloadAck(false);
+    setForceSpotExitRiskAck(false);
 
     let draftToConfirm: AstroDraftRecord | null = null;
     try {
@@ -1061,7 +1081,8 @@ export function AstroDraftDrawer({
         deadline_ms: effectiveDeadlineMs,
         no_deadline_confirmed:
           previewDraft.source === "event_intel_hmac" && !effectiveDeadlineMs ? noDeadlineConfirmed : false,
-        force_reload_ack: forceReloadAck
+        force_reload_ack: forceReloadAck,
+        force_spot_exit_risk_ack: previewDraft.spot_exit_blocked ? forceSpotExitRiskAck : false
       });
       return;
     }
@@ -1079,6 +1100,7 @@ export function AstroDraftDrawer({
         no_deadline_confirmed:
           previewDraft.source === "event_intel_hmac" && !effectiveDeadlineMs ? noDeadlineConfirmed : false,
         force_reload_ack: forceReloadAck,
+        force_spot_exit_risk_ack: previewDraft.spot_exit_blocked ? forceSpotExitRiskAck : false,
         dry_run: true
       });
       if (!mountedRef.current) return;
@@ -1126,6 +1148,7 @@ export function AstroDraftDrawer({
   const needBlackoutAck = Boolean(
     previewDraft && previewDraft.expected_action === "CREATE_PAUSED" && previewDraft.in_reload_blackout
   );
+  const needSpotExitRiskAck = Boolean(previewDraft && previewDraft.spot_exit_blocked === true);
   const needEventNoDeadlineAck = Boolean(
     previewDraft
     && previewDraft.source === "event_intel_hmac"
@@ -1149,6 +1172,7 @@ export function AstroDraftDrawer({
     || isDraftConfirmed
     || !confirmNameMatched
     || (needBlackoutAck && !forceReloadAck)
+    || (needSpotExitRiskAck && !forceSpotExitRiskAck)
     || (needEventNoDeadlineAck && !noDeadlineConfirmed)
     || (requiresManualCloseAck && !manualCloseAck)
     || astroStatus?.dry_run_only === true
@@ -1661,9 +1685,33 @@ export function AstroDraftDrawer({
                 />
               ) : null}
 
+              {needSpotExitRiskAck ? (
+                <Alert
+                  type="error"
+                  showIcon
+                  data-testid="astro-spot-exit-risk-alert"
+                  message="现货平仓退路受限 — 仅允许在知晓风险后建立暂停埋伏卡"
+                  description={
+                    previewDraft.spot_exit_block_detail
+                    || previewDraft.warnings?.[0]
+                    || "当前现货买一低于交易所卖出限价下限或近 2% 合规流动性不足，开启后可能陷入买得进卖不出。"
+                  }
+                />
+              ) : null}
+
               {needBlackoutAck ? (
                 <Checkbox checked={forceReloadAck} onChange={(e) => setForceReloadAck(e.target.checked)}>
                   我已确认处于关键死线重载禁窗，仍需新建卡片并触发 astro-core 重载（force_reload_ack）
+                </Checkbox>
+              ) : null}
+
+              {needSpotExitRiskAck ? (
+                <Checkbox
+                  checked={forceSpotExitRiskAck}
+                  data-testid="astro-spot-exit-risk-ack-checkbox"
+                  onChange={(e) => setForceSpotExitRiskAck(e.target.checked)}
+                >
+                  已知晓现货平仓受限风险，仍建立暂停埋伏卡
                 </Checkbox>
               ) : null}
 

@@ -139,6 +139,8 @@ class MarketTradeAvailability(BaseModel):
     sell_limit_headroom_pct: float | None = None
     price_limit_source: str | None = None
     open_interest_ratio_pct: float | None = Field(default=None, ge=0)
+    compliant_sell_depth_usdt: float | None = Field(default=None, ge=0)
+    blocked_bid_levels_count: int | None = Field(default=None, ge=0)
     spot_transfer: SpotTransferAvailability | None = None
     buy_open: TradeActionStatus
     sell_open: TradeActionStatus

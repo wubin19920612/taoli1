@@ -8,6 +8,7 @@ import {
   type AccountMarginView,
   type LiqRiskOverviewResponse,
   type LiqRiskSeverity,
+  type SpotExitLimitRiskView,
   type VenuePositionRiskView,
 } from "../../api/liqRisk";
 import { formatCompactNum, formatUsdt } from "./AstroCardFormatters";
@@ -247,6 +248,86 @@ export function LiqRiskDrawer({
     },
   ];
 
+  const spotExitRisks = overview?.spot_exit_risks ?? [];
+  const hasActiveSpotExitAlert = spotExitRisks.some(
+    (item) => item.risk_level === "warn" || item.risk_level === "danger" || item.risk_level === "critical"
+  );
+  const spotExitCols: ColumnsType<SpotExitLimitRiskView> = [
+    {
+      title: "所 / 现货标的",
+      key: "spot_sym",
+      width: 175,
+      render: (_, row) => (
+        <Space direction="vertical" size={0}>
+          <Space size={4} wrap>
+            <Typography.Text strong>{row.raw_symbol}</Typography.Text>
+            <Tag color="blue" style={{ margin: 0, fontSize: 10 }}>
+              {EXCHANGE_NAMES[row.exchange] ?? row.exchange}
+            </Tag>
+            <Tag style={{ margin: 0, fontSize: 10 }}>
+              {row.source_kind === "both"
+                ? "Astro+账户"
+                : row.source_kind === "astro_card"
+                  ? "Astro 持仓卡"
+                  : "账户余额"}
+            </Tag>
+          </Space>
+          {row.related_label ? (
+            <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+              {row.related_label}
+              {row.holding_usd !== null ? ` · 持仓 ${formatUsdt(row.holding_usd, 0)}` : ""}
+            </Typography.Text>
+          ) : null}
+        </Space>
+      ),
+    },
+    {
+      title: "买一 / 限价下限",
+      key: "spot_px",
+      width: 150,
+      render: (_, row) => (
+        <Space direction="vertical" size={0} style={{ fontSize: 12 }}>
+          <span>参考 {formatCompactNum(row.reference_price, 6)}</span>
+          <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+            {row.close_side === "sell" ? "最低卖价" : "最高买价"} {formatCompactNum(row.limit_price, 6)}
+          </Typography.Text>
+        </Space>
+      ),
+    },
+    {
+      title: "限价余量 / 合规买量",
+      key: "spot_depth",
+      width: 170,
+      render: (_, row) => {
+        const meta = severityTagMeta(row.risk_level);
+        const hrText =
+          row.headroom_pct !== null
+            ? `${row.headroom_pct >= 0 ? "+" : ""}${row.headroom_pct.toFixed(2)}%`
+            : "--";
+        return (
+          <Space direction="vertical" size={2}>
+            <Tag color={meta.color} style={{ margin: 0, fontWeight: 600 }}>
+              余量 {hrText} · {meta.label}
+            </Tag>
+            <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+              合规可吃{" "}
+              <strong style={{ color: (row.compliant_depth_usdt ?? 0) < (row.min_required_depth_usdt ?? 200) ? "#ef4444" : undefined }}>
+                {row.compliant_depth_usdt !== null ? formatUsdt(row.compliant_depth_usdt, 0) : "--"}
+              </strong>
+            </Typography.Text>
+          </Space>
+        );
+      },
+    },
+    {
+      title: "风险说明",
+      key: "spot_reason",
+      render: (_, row) => (
+        <Typography.Text style={{ fontSize: 12 }}>{row.reason || "—"}</Typography.Text>
+      ),
+    },
+  ];
+
   const isMuted = Boolean(overview?.is_muted);
 
   return (
@@ -338,6 +419,34 @@ export function LiqRiskDrawer({
             showIcon
             message={`推送已静音至 ${new Date(overview.muted_until).toLocaleString("zh-CN", { hour12: false })}（前台仍持续实时展示风险）`}
           />
+        ) : null}
+
+        {spotExitRisks.length > 0 ? (
+          <div data-testid="liq-drawer-spot-exit-section">
+            <Divider orientation="left" style={{ margin: "4px 0 8px" }}>
+              现货卖出限价风险（{spotExitRisks.length}）
+            </Divider>
+            {hasActiveSpotExitAlert ? (
+              <Alert
+                type="error"
+                showIcon
+                style={{ marginBottom: 8 }}
+                message="现货卖出受限时切勿先平合约空单，避免暴露裸多敞口！"
+                description="请先确认现货合规可吃深度或等指数回落/限价放开后再联动减仓。"
+              />
+            ) : null}
+            <Table<SpotExitLimitRiskView>
+              size="small"
+              rowKey={(r) => r.key}
+              pagination={false}
+              columns={spotExitCols}
+              dataSource={spotExitRisks}
+              scroll={{ x: 640 }}
+            />
+            <Typography.Text type="secondary" style={{ fontSize: 11.5, display: "block", marginTop: 4 }}>
+              注：实盘扫描覆盖统一/交易账户，不含资金/理财子账户。
+            </Typography.Text>
+          </div>
         ) : null}
 
         {!overview || overview.accounts.length === 0 ? (

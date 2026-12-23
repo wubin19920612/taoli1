@@ -26,6 +26,8 @@ OKX_OI_MAX_AGE_SECONDS = 600.0
 OKX_INDEX_REFRESH_SECONDS = 10.0
 OKX_INDEX_FAILURE_BACKOFF_SECONDS = 15.0
 OKX_INDEX_MAX_AGE_SECONDS = 60.0
+OKX_SPOT_OPEN_RULES_REFRESH_SECONDS = 60.0
+OKX_SPOT_OPEN_RULES_FAILURE_BACKOFF_SECONDS = 20.0
 
 
 def okx_ticker_volume_24h_usdt(item: dict, market_type: MarketType) -> float | None:
@@ -65,6 +67,19 @@ class OKXAdapter(ExchangeAdapter):
         self._index_price_by_inst: dict[str, float] = {}
         self._index_refreshed_at: float | None = None
         self._index_retry_after: float = 0.0
+        self._index_lock = asyncio.Lock()
+        self._spot_open_rules_refreshed_at: float | None = None
+        self._spot_open_rules_retry_after: float = 0.0
+
+    def _merge_open_rules(
+        self,
+        market_type: MarketType,
+        fresh_rules: dict[tuple[str, str], ContractOpenRule],
+    ) -> None:
+        mt_val = market_type.value
+        merged = {k: v for k, v in self._open_rules.items() if k[0] != mt_val}
+        merged.update(fresh_rules)
+        self._open_rules = merged
 
     def _cache_contract_multiplier(self, inst_id: str, value: float | None) -> float | None:
         if value is None or not math.isfinite(value) or value <= 0:
@@ -84,8 +99,17 @@ class OKXAdapter(ExchangeAdapter):
         return None
 
     async def fetch_spot_tickers(self) -> list[MarketSnapshot]:
-        payload = await self.get_json("https://www.okx.com/api/v5/market/tickers?instType=SPOT")
-        return self._parse_tickers(payload.get("data", []), MarketType.SPOT)
+        payload, _ = await asyncio.gather(
+            self.get_json("https://www.okx.com/api/v5/market/tickers?instType=SPOT"),
+            self._refresh_spot_open_rules_if_stale(),
+        )
+        # 现货指数价严格零请求只读复用 _fresh_index_map()，杜绝同轮并发双拉 index-tickers
+        index_prices = self._fresh_index_map()
+        return self._parse_tickers(
+            payload.get("data", []),
+            MarketType.SPOT,
+            index_prices=index_prices,
+        )
 
     async def fetch_future_tickers(self) -> list[MarketSnapshot]:
         payload, mark_prices, oi_usd_by_inst, index_prices = await asyncio.gather(
@@ -259,33 +283,80 @@ class OKXAdapter(ExchangeAdapter):
             and (now_mono - self._index_refreshed_at) < OKX_INDEX_REFRESH_SECONDS
         ):
             return self._fresh_index_map(now_mono)
+        async with self._index_lock:
+            now_mono = monotonic()
+            if now_mono < self._index_retry_after:
+                return self._fresh_index_map(now_mono)
+            if (
+                self._index_refreshed_at is not None
+                and (now_mono - self._index_refreshed_at) < OKX_INDEX_REFRESH_SECONDS
+            ):
+                return self._fresh_index_map(now_mono)
+            try:
+                payload = await asyncio.wait_for(
+                    self.get_json("https://www.okx.com/api/v5/market/index-tickers?quoteCcy=USDT"),
+                    timeout=OKX_AUX_TIMEOUT_SECONDS,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - 指数价补拉失败设 15s 退避且绝不阻断主 ticker
+                self._index_retry_after = monotonic() + OKX_INDEX_FAILURE_BACKOFF_SECONDS
+                logger.debug("OKX index-tickers refresh skipped: %s", type(exc).__name__)
+                return self._fresh_index_map()
+            rows = payload.get("data", []) if isinstance(payload, dict) else []
+            out: dict[str, float] = {}
+            for item in rows if isinstance(rows, list) else ():
+                if not isinstance(item, dict):
+                    continue
+                inst_id = item.get("instId")
+                idx_px = parse_float(item.get("idxPx"))
+                if inst_id and idx_px is not None and math.isfinite(idx_px) and idx_px > 0:
+                    out[str(inst_id).upper()] = idx_px
+            if out:
+                self._index_price_by_inst = out
+                self._index_refreshed_at = monotonic()
+                self._index_retry_after = 0.0
+            else:
+                self._index_retry_after = monotonic() + OKX_INDEX_FAILURE_BACKOFF_SECONDS
+            return self._fresh_index_map()
+
+    async def _refresh_spot_open_rules_if_stale(self) -> None:
+        now_mono = monotonic()
+        if now_mono < self._spot_open_rules_retry_after:
+            return
+        if (
+            self._spot_open_rules_refreshed_at is not None
+            and (now_mono - self._spot_open_rules_refreshed_at) < OKX_SPOT_OPEN_RULES_REFRESH_SECONDS
+        ):
+            return
         try:
             payload = await asyncio.wait_for(
-                self.get_json("https://www.okx.com/api/v5/market/index-tickers?quoteCcy=USDT"),
+                self.get_json("https://www.okx.com/api/v5/public/instruments?instType=SPOT"),
                 timeout=OKX_AUX_TIMEOUT_SECONDS,
             )
+            rows = payload.get("data", []) if isinstance(payload, dict) else []
+            now_ms = int(utc_now().timestamp() * 1000)
+            rules: dict[tuple[str, str], ContractOpenRule] = {}
+            for item in rows if isinstance(rows, list) else ():
+                if not isinstance(item, dict):
+                    continue
+                inst_id = str(item.get("instId", "")).strip().upper()
+                if not inst_id.endswith("-USDT"):
+                    continue
+                rule = parse_okx_open_rule(item, market_type=MarketType.SPOT, now_ms=now_ms)
+                if rule.raw_symbol:
+                    rules[(MarketType.SPOT.value, rule.raw_symbol)] = rule
+            if rules:
+                self._merge_open_rules(MarketType.SPOT, rules)
+                self._spot_open_rules_refreshed_at = monotonic()
+                self._spot_open_rules_retry_after = 0.0
+            else:
+                self._spot_open_rules_retry_after = monotonic() + OKX_SPOT_OPEN_RULES_FAILURE_BACKOFF_SECONDS
         except asyncio.CancelledError:
             raise
-        except Exception as exc:  # noqa: BLE001 - 指数价补拉失败设 15s 退避且绝不阻断主 ticker
-            self._index_retry_after = monotonic() + OKX_INDEX_FAILURE_BACKOFF_SECONDS
-            logger.debug("OKX index-tickers refresh skipped: %s", type(exc).__name__)
-            return self._fresh_index_map()
-        rows = payload.get("data", []) if isinstance(payload, dict) else []
-        out: dict[str, float] = {}
-        for item in rows if isinstance(rows, list) else ():
-            if not isinstance(item, dict):
-                continue
-            inst_id = item.get("instId")
-            idx_px = parse_float(item.get("idxPx"))
-            if inst_id and idx_px is not None and math.isfinite(idx_px) and idx_px > 0:
-                out[str(inst_id).upper()] = idx_px
-        if out:
-            self._index_price_by_inst = out
-            self._index_refreshed_at = monotonic()
-            self._index_retry_after = 0.0
-        else:
-            self._index_retry_after = monotonic() + OKX_INDEX_FAILURE_BACKOFF_SECONDS
-        return self._fresh_index_map()
+        except Exception as exc:  # noqa: BLE001 - OKX 现货低频规则补拉失败设 20s 退避，绝不阻断主 ticker
+            self._spot_open_rules_retry_after = monotonic() + OKX_SPOT_OPEN_RULES_FAILURE_BACKOFF_SECONDS
+            logger.debug("OKX spot open rules refresh skipped: %s", type(exc).__name__)
 
     async def _fetch_contract_multipliers(
         self,
@@ -320,7 +391,7 @@ class OKXAdapter(ExchangeAdapter):
                 multipliers[inst_id] = multiplier
                 self._cache_contract_multiplier(inst_id, multiplier)
         if open_rules:
-            self._open_rules = open_rules
+            self._merge_open_rules(MarketType.FUTURE, open_rules)
         return multipliers
 
     async def _fetch_single_contract_multiplier(self, inst_id: str) -> float | None:
@@ -405,7 +476,13 @@ class OKXAdapter(ExchangeAdapter):
             if item.get("instId")
         }
 
-    def _parse_tickers(self, data: list[dict], market_type: MarketType) -> list[MarketSnapshot]:
+    def _parse_tickers(
+        self,
+        data: list[dict],
+        market_type: MarketType,
+        *,
+        index_prices: dict[str, float] | None = None,
+    ) -> list[MarketSnapshot]:
         rows: list[MarketSnapshot] = []
         now = utc_now()
         for item in data:
@@ -420,6 +497,11 @@ class OKXAdapter(ExchangeAdapter):
             ask = parse_float(item.get("askPx"))
             if not bid or not ask:
                 continue
+            idx_px = (
+                index_prices.get(raw.upper())
+                if (market_type == MarketType.SPOT and index_prices)
+                else None
+            )
             rows.append(
                 MarketSnapshot(
                     symbol=symbol,
@@ -432,6 +514,7 @@ class OKXAdapter(ExchangeAdapter):
                     bid_size=parse_float(item.get("bidSz")),
                     ask_size=parse_float(item.get("askSz")),
                     volume_24h_usdt=okx_ticker_volume_24h_usdt(item, market_type),
+                    index_price=idx_px,
                     timestamp=now,
                     raw_symbol=raw,
                     data_source=f"OKX public {market_type.value} tickers",

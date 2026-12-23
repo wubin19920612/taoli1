@@ -12,6 +12,7 @@ from __future__ import annotations
 from array import array
 import asyncio
 from collections import OrderedDict
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta, timezone
 import hashlib
@@ -3843,6 +3844,12 @@ class SemiSignalEngine:
         sell_market_type: MarketType | str,
         sell_raw_symbol: str | None,
         sell_bid: float | None,
+        buy_bid: float | None = None,
+        sell_ask: float | None = None,
+        buy_price_multiplier: float | None = None,
+        sell_price_multiplier: float | None = None,
+        buy_exit_levels: Sequence[tuple[float, float]] | None = None,
+        sell_exit_levels: Sequence[tuple[float, float]] | None = None,
         buy_dex: str | None = None,
         sell_dex: str | None = None,
         buy_market: MarketSnapshot | None = None,
@@ -3879,6 +3886,12 @@ class SemiSignalEngine:
             sell_market_type=sell_market_type,
             sell_raw_symbol=sell_raw_symbol or (s_mkt.raw_symbol if s_mkt is not None else None),
             sell_bid=sell_bid,
+            buy_bid=buy_bid,
+            sell_ask=sell_ask,
+            buy_price_multiplier=buy_price_multiplier,
+            sell_price_multiplier=sell_price_multiplier,
+            buy_exit_levels=buy_exit_levels,
+            sell_exit_levels=sell_exit_levels,
             buy_market=b_mkt,
             sell_market=s_mkt,
             buy_dex=buy_dex or (b_mkt.dex if b_mkt is not None else None),
@@ -4538,6 +4551,10 @@ class SemiSignalEngine:
                 sell_market_type=opp.sell_market_type,
                 sell_raw_symbol=opp.sell_raw_symbol,
                 sell_bid=opp.sell_bid,
+                buy_bid=opp.buy_bid,
+                sell_ask=opp.sell_ask,
+                buy_price_multiplier=opp.buy_price_multiplier,
+                sell_price_multiplier=opp.sell_price_multiplier,
                 buy_dex=opp.buy_dex,
                 sell_dex=opp.sell_dex,
                 regime=regime,
@@ -4742,6 +4759,12 @@ class SemiSignalEngine:
                         sell_market_type=opp.sell_market_type,
                         sell_raw_symbol=opp.sell_raw_symbol,
                         sell_bid=ladder.top_sell_bid if ladder.top_sell_bid is not None else opp.sell_bid,
+                        buy_bid=ladder.reverse_top_sell_bid if ladder.reverse_top_sell_bid is not None else opp.buy_bid,
+                        sell_ask=ladder.reverse_top_buy_ask if ladder.reverse_top_buy_ask is not None else opp.sell_ask,
+                        buy_price_multiplier=opp.buy_price_multiplier,
+                        sell_price_multiplier=opp.sell_price_multiplier,
+                        buy_exit_levels=ladder.buy_bids_top,
+                        sell_exit_levels=ladder.sell_asks_top,
                         buy_dex=opp.buy_dex,
                         sell_dex=opp.sell_dex,
                         regime=regime,
@@ -5280,6 +5303,8 @@ class SemiSignalEngine:
                 sell_market_type=cand.short_market_type,
                 sell_raw_symbol=cand.short_raw_symbol,
                 sell_bid=short_mkt.bid if short_mkt is not None else None,
+                buy_bid=long_mkt.bid if long_mkt is not None else None,
+                sell_ask=short_mkt.ask if short_mkt is not None else None,
                 buy_dex=buy_dex,
                 sell_dex=sell_dex,
                 buy_market=long_mkt,
@@ -5974,6 +5999,10 @@ class SemiSignalEngine:
                 sell_market_type=MarketType.FUTURE,
                 sell_raw_symbol=opp.sell_raw_symbol or sell_mkt.raw_symbol,
                 sell_bid=opp.sell_bid,
+                buy_bid=opp.buy_bid,
+                sell_ask=opp.sell_ask,
+                buy_price_multiplier=opp.buy_price_multiplier,
+                sell_price_multiplier=opp.sell_price_multiplier,
                 buy_dex=opp.buy_dex or buy_mkt.dex,
                 sell_dex=opp.sell_dex or sell_mkt.dex,
                 buy_market=buy_mkt,
@@ -6393,6 +6422,12 @@ class SemiSignalEngine:
                     sell_market_type=MarketType.FUTURE,
                     sell_raw_symbol=opp.sell_raw_symbol or sell_mkt.raw_symbol,
                     sell_bid=(ladder.top_sell_bid if (ladder and ladder.top_sell_bid is not None) else opp.sell_bid),
+                    buy_bid=(ladder.reverse_top_sell_bid if (ladder and ladder.reverse_top_sell_bid is not None) else opp.buy_bid),
+                    sell_ask=(ladder.reverse_top_buy_ask if (ladder and ladder.reverse_top_buy_ask is not None) else opp.sell_ask),
+                    buy_price_multiplier=opp.buy_price_multiplier,
+                    sell_price_multiplier=opp.sell_price_multiplier,
+                    buy_exit_levels=ladder.buy_bids_top if ladder is not None else None,
+                    sell_exit_levels=ladder.sell_asks_top if ladder is not None else None,
                     buy_dex=opp.buy_dex or buy_mkt.dex,
                     sell_dex=opp.sell_dex or sell_mkt.dex,
                     buy_market=buy_mkt,
@@ -7287,6 +7322,10 @@ class SemiSignalEngine:
                 sell_market_type=MarketType.FUTURE,
                 sell_raw_symbol=opp.sell_raw_symbol or sell_mkt.raw_symbol,
                 sell_bid=opp.sell_bid,
+                buy_bid=opp.buy_bid,
+                sell_ask=opp.sell_ask,
+                buy_price_multiplier=opp.buy_price_multiplier,
+                sell_price_multiplier=opp.sell_price_multiplier,
                 buy_dex=opp.buy_dex or buy_mkt.dex,
                 sell_dex=opp.sell_dex or sell_mkt.dex,
                 buy_market=buy_mkt,
@@ -7834,6 +7873,10 @@ class SemiSignalEngine:
                     sell_market_type=MarketType.FUTURE,
                     sell_raw_symbol=opp.sell_raw_symbol or sell_mkt.raw_symbol,
                     sell_bid=opp.sell_bid,
+                    buy_bid=opp.buy_bid,
+                    sell_ask=opp.sell_ask,
+                    buy_price_multiplier=opp.buy_price_multiplier,
+                    sell_price_multiplier=opp.sell_price_multiplier,
                     buy_dex=opp.buy_dex or buy_mkt.dex,
                     sell_dex=opp.sell_dex or sell_mkt.dex,
                     buy_market=buy_mkt,
@@ -8067,6 +8110,71 @@ class SemiSignalEngine:
                 return cleaned, changed
             return cleaned, had
 
+        # P1-3: 循环前收集活跃信号去重路线，以 Semaphore(4) 并发预热权威限价探针（依赖 Single-Flight 合并，消除循环内串行阻塞）
+        prewarmed_route_probes: dict[
+            tuple[str, str, str | None, str | None, str, str, str | None, str | None],
+            tuple[LivePriceLimitSnapshot | None, LivePriceLimitSnapshot | None],
+        ] = {}
+        if self.open_gate_index is not None and markets is not None and active:
+            unique_probe_routes: list[
+                tuple[str, str, str | None, str | None, str, str, str | None, str | None]
+            ] = []
+            seen_probe_routes: set[
+                tuple[str, str, str | None, str | None, str, str, str | None, str | None]
+            ] = set()
+            for sig in active:
+                if sig.get("status") != "ACTIVE" or int(sig.get("expires_at_ms") or 0) <= now_ms:
+                    continue
+                r = sig.get("route") or {}
+                b_ex_p = str(r.get("buy_exchange", "")).lower()
+                s_ex_p = str(r.get("sell_exchange", "")).lower()
+                if {b_ex_p, s_ex_p} & effective_excluded:
+                    continue
+                route_key_p = (
+                    b_ex_p,
+                    str(r.get("buy_market_type") or "future").lower(),
+                    r.get("buy_raw_symbol"),
+                    r.get("buy_hl_dex"),
+                    s_ex_p,
+                    str(r.get("sell_market_type") or "future").lower(),
+                    r.get("sell_raw_symbol"),
+                    r.get("sell_hl_dex"),
+                )
+                if route_key_p not in seen_probe_routes:
+                    seen_probe_routes.add(route_key_p)
+                    unique_probe_routes.append(route_key_p)
+            if unique_probe_routes:
+                probe_sem = asyncio.Semaphore(4)
+
+                async def _prewarm_route(
+                    rk_item: tuple[str, str, str | None, str | None, str, str, str | None, str | None],
+                ) -> tuple[
+                    tuple[str, str, str | None, str | None, str, str, str | None, str | None],
+                    tuple[LivePriceLimitSnapshot | None, LivePriceLimitSnapshot | None],
+                ]:
+                    async with probe_sem:
+                        try:
+                            res = await self.open_gate_index.probe_route_live(  # type: ignore[union-attr]
+                                buy_exchange=rk_item[0],
+                                buy_market_type=rk_item[1],
+                                buy_raw_symbol=rk_item[2],
+                                sell_exchange=rk_item[4],
+                                sell_market_type=rk_item[5],
+                                sell_raw_symbol=rk_item[6],
+                                buy_dex=rk_item[3],
+                                sell_dex=rk_item[7],
+                                now=current,
+                            )
+                            return rk_item, res
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception:  # noqa: BLE001 - 单路线预热降级绝不阻断活跃信号巡检
+                            return rk_item, (None, None)
+
+                warm_results = await asyncio.gather(*(_prewarm_route(item) for item in unique_probe_routes))
+                for rk_item, res_pair in warm_results:
+                    prewarmed_route_probes[rk_item] = res_pair
+
         for sig in active:
             if sig["status"] != "ACTIVE":
                 continue
@@ -8141,33 +8249,59 @@ class SemiSignalEngine:
                 continue
 
             if self.open_gate_index is not None and markets is not None:
-                rec_buy_mt = str(route.get("buy_market_type") or "future")
-                rec_sell_mt = str(route.get("sell_market_type") or "future")
+                rec_buy_mt = str(route.get("buy_market_type") or "future").lower()
+                rec_sell_mt = str(route.get("sell_market_type") or "future").lower()
                 rec_buy_raw = route.get("buy_raw_symbol")
                 rec_sell_raw = route.get("sell_raw_symbol")
                 rec_buy_dex = route.get("buy_hl_dex")
                 rec_sell_dex = route.get("sell_hl_dex")
-                rec_b_probe, rec_s_probe = await self.open_gate_index.probe_route_live(
-                    buy_exchange=buy_ex,
-                    buy_market_type=rec_buy_mt,
-                    buy_raw_symbol=rec_buy_raw,
-                    sell_exchange=sell_ex,
-                    sell_market_type=rec_sell_mt,
-                    sell_raw_symbol=rec_sell_raw,
-                    buy_dex=rec_buy_dex,
-                    sell_dex=rec_sell_dex,
-                    now=current,
+                rec_probe_key = (
+                    buy_ex,
+                    rec_buy_mt,
+                    rec_buy_raw,
+                    rec_buy_dex,
+                    sell_ex,
+                    rec_sell_mt,
+                    rec_sell_raw,
+                    rec_sell_dex,
                 )
+                if rec_probe_key in prewarmed_route_probes:
+                    rec_b_probe, rec_s_probe = prewarmed_route_probes[rec_probe_key]
+                else:
+                    rec_b_probe, rec_s_probe = await self.open_gate_index.probe_route_live(
+                        buy_exchange=buy_ex,
+                        buy_market_type=rec_buy_mt,
+                        buy_raw_symbol=rec_buy_raw,
+                        sell_exchange=sell_ex,
+                        sell_market_type=rec_sell_mt,
+                        sell_raw_symbol=rec_sell_raw,
+                        buy_dex=rec_buy_dex,
+                        sell_dex=rec_sell_dex,
+                        now=current,
+                    )
+                rec_rk = baseline_route_key(
+                    sig["pair_type"],
+                    sig["symbol"],
+                    buy_ex,
+                    rec_buy_mt,
+                    sell_ex,
+                    rec_sell_mt,
+                )
+                rec_opp = opp_by_route.get(rec_rk)
                 gate_live = self._evaluate_route_open_gate(
                     sym_markets=markets_by_sym.get(str(sig["symbol"]).upper(), []),
                     buy_exchange=buy_ex,
                     buy_market_type=rec_buy_mt,
                     buy_raw_symbol=rec_buy_raw,
-                    buy_ask=None,
+                    buy_ask=rec_opp.buy_ask if rec_opp is not None else None,
                     sell_exchange=sell_ex,
                     sell_market_type=rec_sell_mt,
                     sell_raw_symbol=rec_sell_raw,
-                    sell_bid=None,
+                    sell_bid=rec_opp.sell_bid if rec_opp is not None else None,
+                    buy_bid=rec_opp.buy_bid if rec_opp is not None else None,
+                    sell_ask=rec_opp.sell_ask if rec_opp is not None else None,
+                    buy_price_multiplier=rec_opp.buy_price_multiplier if rec_opp is not None else None,
+                    sell_price_multiplier=rec_opp.sell_price_multiplier if rec_opp is not None else None,
                     buy_dex=rec_buy_dex,
                     sell_dex=rec_sell_dex,
                     buy_probe=rec_b_probe,

@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 from collections import OrderedDict
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 import inspect
 from math import isfinite
@@ -51,6 +51,8 @@ from app.services.data_filters import ignored_exchange_set
 from app.services.delisting_context import DelistingContextIndex
 from app.services.event_intel_context import EventIntelContextReader
 from app.services.exchange_open_gate import (
+    CODE_SPOT_EXIT_LIQUIDITY_BLOCKED,
+    CODE_SPOT_EXIT_PRICE_LIMIT_BLOCKED,
     ExchangeOpenGateIndex,
     LivePriceLimitSnapshot,
     RouteMaxLeverage,
@@ -1544,6 +1546,91 @@ class TriageDossierService:
                     settle_dict["reason"] = "高溢价资费错配僵局（防抖/4h净息逆风），近端结算校验不放行"
                 funding_block["immediate_settlement"] = settle_dict
 
+        # P1-1 时序修正：提前至 recommend_astro_params 之前，用同次 depth20 顶档/退路买盘完成正向与反手方向性开仓及平仓退路门禁核算
+        open_gate_report: RouteOpenGateReport | None = None
+        reverse_open_gate_block_reason = ""
+        if open_gate_idx is not None:
+            ref_buy_ask = (
+                ladder.top_buy_ask
+                if (ladder is not None and ladder.top_buy_ask is not None)
+                else (opp.buy_ask if opp is not None else (buy_leg.ask if buy_leg is not None else None))
+            )
+            ref_sell_bid = (
+                ladder.top_sell_bid
+                if (ladder is not None and ladder.top_sell_bid is not None)
+                else (opp.sell_bid if opp is not None else (sell_leg.bid if sell_leg is not None else None))
+            )
+            ref_buy_bid = (
+                ladder.reverse_top_sell_bid
+                if (ladder is not None and ladder.reverse_top_sell_bid is not None)
+                else (opp.buy_bid if opp is not None else (buy_leg.bid if buy_leg is not None else None))
+            )
+            ref_sell_ask = (
+                ladder.reverse_top_buy_ask
+                if (ladder is not None and ladder.reverse_top_buy_ask is not None)
+                else (opp.sell_ask if opp is not None else (sell_leg.ask if sell_leg is not None else None))
+            )
+            open_gate_report = open_gate_idx.evaluate_route(
+                buy_exchange=spec.buy_exchange,
+                buy_market_type=spec.buy_market_type,
+                buy_raw_symbol=(opp.buy_raw_symbol if opp else spec.buy_raw_symbol) or (buy_leg.raw_symbol if buy_leg else None),
+                buy_ask=ref_buy_ask,
+                sell_exchange=spec.sell_exchange,
+                sell_market_type=spec.sell_market_type,
+                sell_raw_symbol=(opp.sell_raw_symbol if opp else spec.sell_raw_symbol) or (sell_leg.raw_symbol if sell_leg else None),
+                sell_bid=ref_sell_bid,
+                buy_bid=ref_buy_bid,
+                sell_ask=ref_sell_ask,
+                buy_price_multiplier=opp.buy_price_multiplier if opp is not None else None,
+                sell_price_multiplier=opp.sell_price_multiplier if opp is not None else None,
+                buy_exit_levels=ladder.buy_bids_top if ladder is not None else None,
+                sell_exit_levels=ladder.sell_asks_top if ladder is not None else None,
+                buy_market=buy_leg,
+                sell_market=sell_leg,
+                buy_dex=(opp.buy_dex if opp else spec.buy_hl_dex) or (buy_leg.dex if buy_leg else None),
+                sell_dex=(opp.sell_dex if opp else spec.sell_hl_dex) or (sell_leg.dex if sell_leg else None),
+                buy_probe=og_buy_probe,
+                sell_probe=og_sell_probe,
+                buy_premium_pct=regime.buy_leg.premium_pct,
+                buy_premium_peak_60m_pct=regime.buy_leg.premium_peak_60m_pct,
+                sell_premium_pct=regime.sell_leg.premium_pct,
+                sell_premium_peak_60m_pct=regime.sell_leg.premium_peak_60m_pct,
+                now=now,
+            )
+            if open_gate_probe_status != "ok" and og_probe_err:
+                open_gate_report = replace(
+                    open_gate_report,
+                    status="degraded",
+                    error=og_probe_err,
+                )
+            # 零额外网络开销复核反手方向（原卖腿改开多用 sell_probe，原买腿改开空用 buy_probe）
+            rev_buy_ask = ref_sell_ask
+            rev_sell_bid = ref_buy_bid
+            rev_gate = open_gate_idx.evaluate_route(
+                buy_exchange=spec.sell_exchange,
+                buy_market_type=spec.sell_market_type,
+                buy_raw_symbol=(opp.sell_raw_symbol if opp else spec.sell_raw_symbol) or (sell_leg.raw_symbol if sell_leg else None),
+                buy_ask=rev_buy_ask,
+                sell_exchange=spec.buy_exchange,
+                sell_market_type=spec.buy_market_type,
+                sell_raw_symbol=(opp.buy_raw_symbol if opp else spec.buy_raw_symbol) or (buy_leg.raw_symbol if buy_leg else None),
+                sell_bid=rev_sell_bid,
+                buy_bid=ref_sell_bid,
+                sell_ask=ref_buy_ask,
+                buy_price_multiplier=opp.sell_price_multiplier if opp is not None else None,
+                sell_price_multiplier=opp.buy_price_multiplier if opp is not None else None,
+                buy_market=sell_leg,
+                sell_market=buy_leg,
+                buy_dex=(opp.sell_dex if opp else spec.sell_hl_dex) or (sell_leg.dex if sell_leg else None),
+                sell_dex=(opp.buy_dex if opp else spec.buy_hl_dex) or (buy_leg.dex if buy_leg else None),
+                buy_probe=og_sell_probe,
+                sell_probe=og_buy_probe,
+                now=now,
+                include_volatile_warning=False,
+            )
+            if rev_gate.is_blocked:
+                reverse_open_gate_block_reason = f"反手方向命中交易所开仓门禁：{rev_gate.block_summary()}"
+
         # 区块 6 基础身份冲突判定（仅依赖路由身份，与 target_rr 无关；缓存中不驻留全量 astro_pairs）
         conflict_preview: dict[str, Any] | None = None
         same_symbol_cards: list[dict[str, Any]] = []
@@ -1653,81 +1740,6 @@ class TriageDossierService:
                             "web_card": web_card_dict,
                         })
 
-        # 区块 1 之前：用同次 depth20 顶档价（降级回退快照）完成正向与反手方向性开仓门禁最终核算
-        open_gate_report: RouteOpenGateReport | None = None
-        reverse_open_gate_block_reason = ""
-        if open_gate_idx is not None:
-            ref_buy_ask = (
-                ladder.top_buy_ask
-                if (ladder is not None and ladder.top_buy_ask is not None)
-                else (opp.buy_ask if opp is not None else (buy_leg.ask if buy_leg is not None else None))
-            )
-            ref_sell_bid = (
-                ladder.top_sell_bid
-                if (ladder is not None and ladder.top_sell_bid is not None)
-                else (opp.sell_bid if opp is not None else (sell_leg.bid if sell_leg is not None else None))
-            )
-            open_gate_report = open_gate_idx.evaluate_route(
-                buy_exchange=spec.buy_exchange,
-                buy_market_type=spec.buy_market_type,
-                buy_raw_symbol=(opp.buy_raw_symbol if opp else spec.buy_raw_symbol) or (buy_leg.raw_symbol if buy_leg else None),
-                buy_ask=ref_buy_ask,
-                sell_exchange=spec.sell_exchange,
-                sell_market_type=spec.sell_market_type,
-                sell_raw_symbol=(opp.sell_raw_symbol if opp else spec.sell_raw_symbol) or (sell_leg.raw_symbol if sell_leg else None),
-                sell_bid=ref_sell_bid,
-                buy_market=buy_leg,
-                sell_market=sell_leg,
-                buy_dex=(opp.buy_dex if opp else spec.buy_hl_dex) or (buy_leg.dex if buy_leg else None),
-                sell_dex=(opp.sell_dex if opp else spec.sell_hl_dex) or (sell_leg.dex if sell_leg else None),
-                buy_probe=og_buy_probe,
-                sell_probe=og_sell_probe,
-                buy_premium_pct=regime.buy_leg.premium_pct,
-                buy_premium_peak_60m_pct=regime.buy_leg.premium_peak_60m_pct,
-                sell_premium_pct=regime.sell_leg.premium_pct,
-                sell_premium_peak_60m_pct=regime.sell_leg.premium_peak_60m_pct,
-                now=now,
-            )
-            if open_gate_probe_status != "ok" and og_probe_err:
-                open_gate_report = RouteOpenGateReport(
-                    status="degraded",
-                    buy_leg=open_gate_report.buy_leg,
-                    sell_leg=open_gate_report.sell_leg,
-                    fetched_at_ms=open_gate_report.fetched_at_ms,
-                    error=og_probe_err,
-                )
-            # 零额外网络开销复核反手方向（原卖腿改开多用 sell_probe，原买腿改开空用 buy_probe）
-            rev_buy_ask = (
-                ladder.reverse_top_buy_ask
-                if (ladder is not None and ladder.reverse_top_buy_ask is not None)
-                else (sell_leg.ask if sell_leg is not None else None)
-            )
-            rev_sell_bid = (
-                ladder.reverse_top_sell_bid
-                if (ladder is not None and ladder.reverse_top_sell_bid is not None)
-                else (buy_leg.bid if buy_leg is not None else None)
-            )
-            rev_gate = open_gate_idx.evaluate_route(
-                buy_exchange=spec.sell_exchange,
-                buy_market_type=spec.sell_market_type,
-                buy_raw_symbol=(opp.sell_raw_symbol if opp else spec.sell_raw_symbol) or (sell_leg.raw_symbol if sell_leg else None),
-                buy_ask=rev_buy_ask,
-                sell_exchange=spec.buy_exchange,
-                sell_market_type=spec.buy_market_type,
-                sell_raw_symbol=(opp.buy_raw_symbol if opp else spec.buy_raw_symbol) or (buy_leg.raw_symbol if buy_leg else None),
-                sell_bid=rev_sell_bid,
-                buy_market=sell_leg,
-                sell_market=buy_leg,
-                buy_dex=(opp.sell_dex if opp else spec.sell_hl_dex) or (sell_leg.dex if sell_leg else None),
-                sell_dex=(opp.buy_dex if opp else spec.buy_hl_dex) or (buy_leg.dex if buy_leg else None),
-                buy_probe=og_sell_probe,
-                sell_probe=og_buy_probe,
-                now=now,
-                include_volatile_warning=False,
-            )
-            if rev_gate.is_blocked:
-                reverse_open_gate_block_reason = f"反手方向命中交易所开仓门禁：{rev_gate.block_summary()}"
-
         # 区块 1：结论与红绿灯（汇总所有硬红灯、开仓门禁、套利结构判别与软提醒）
         hard_flags: list[dict[str, Any]] = [f.to_dict() for f in intel_ctx.red_flags if f.severity == "hard"]
         soft_warnings: list[dict[str, Any]] = [f.to_dict() for f in intel_ctx.red_flags if f.severity != "hard"]
@@ -1774,6 +1786,11 @@ class TriageDossierService:
                     "title": "刚过结算整点（费率重置防抖中）",
                     "detail": "刚结算后瞬时归零不计作顺风，已按近期有效费率与溢价保守折算",
                 })
+        # 现货退路阻断独立置顶 hard_flags[0]（不破坏上方 PRICED_IN_FUNDING_TRAP 的 if/else 互斥分支）
+        spot_exit_codes = {CODE_SPOT_EXIT_PRICE_LIMIT_BLOCKED, CODE_SPOT_EXIT_LIQUIDITY_BLOCKED}
+        spot_exit_flags = [f for f in hard_flags if f.get("code") in spot_exit_codes]
+        if spot_exit_flags:
+            hard_flags = [*spot_exit_flags, *[f for f in hard_flags if f.get("code") not in spot_exit_codes]]
         if regime.rule_change_active:
             soft_warnings.append({
                 "code": FUNDING_RULE_CHANGE_FLAG_CODE,

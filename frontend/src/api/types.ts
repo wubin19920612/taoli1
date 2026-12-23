@@ -428,6 +428,8 @@ export interface MarketTradeAvailability {
   sell_limit_headroom_pct?: number | null;
   price_limit_source?: string | null;
   open_interest_ratio_pct?: number | null;
+  compliant_sell_depth_usdt?: number | null;
+  blocked_bid_levels_count?: number | null;
 }
 
 export interface ContractIndexComponent {

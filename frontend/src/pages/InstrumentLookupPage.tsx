@@ -792,7 +792,7 @@ function TradeActionSummaryMetric({ label, action, historical }: { label: string
     tooltip={action.reason} />;
 }
 
-function MarketDiagnosticDetails({
+export function MarketDiagnosticDetails({
   market, quote, source, watch, watchSaving, refreshFailed, onToggleWatch
 }: {
   market: MarketTradeAvailability;
@@ -862,12 +862,19 @@ function MarketDiagnosticDetails({
             />
           ) : null}
           {market.sell_limit_price != null ? (
-            <TradeMetric
-              label="卖出限价下限 (sellLmt)"
-              value={price(market.sell_limit_price) + (market.sell_limit_headroom_pct != null ? `（余量 ${signedPct(market.sell_limit_headroom_pct, 2)}）` : "")}
-              tone={market.sell_limit_headroom_pct != null && market.sell_limit_headroom_pct <= 0.5 ? "negative" : undefined}
-              tooltip={market.price_limit_source ?? undefined}
-            />
+            <>
+              <TradeMetric
+                label="卖出限价下限 (sellLmt)"
+                value={price(market.sell_limit_price) + (market.sell_limit_headroom_pct != null ? `（余量 ${signedPct(market.sell_limit_headroom_pct, 2)}）` : "")}
+                tone={market.sell_limit_headroom_pct != null && market.sell_limit_headroom_pct <= 0.5 ? "negative" : undefined}
+                tooltip={market.price_limit_source ?? undefined}
+              />
+              {market.blocked_bid_levels_count != null && market.blocked_bid_levels_count > 0 ? (
+                <Tag color="red" data-testid="instrument-compliant-sell-depth-tag" style={{ marginInlineEnd: 0 }}>
+                  合规买量 {compactUsdt(market.compliant_sell_depth_usdt ?? 0)}（{market.blocked_bid_levels_count} 档不可成交）
+                </Tag>
+              ) : null}
+            </>
           ) : null}
           {market.open_interest_ratio_pct != null ? (
             <TradeMetric

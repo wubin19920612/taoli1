@@ -303,6 +303,7 @@ SERVICE_PATHS = (
     "position_liq_monitor._stress_results",
     "position_liq_monitor._alert_states",
     "position_liq_monitor._poll_states",
+    "position_liq_monitor._spot_exit_risks",
     "mobile_index_component_cache._entries",
     "mobile_index_component_cache._negative_until",
 )

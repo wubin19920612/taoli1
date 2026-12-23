@@ -897,6 +897,101 @@
   color: var(--triage-muted);
 }
 
+.triage-open-gate-exit-wrap {
+  display: grid;
+  gap: 6px;
+  padding-top: 6px;
+  margin-top: 2px;
+  border-top: 1px dashed var(--triage-border);
+}
+
+.triage-open-gate-exit-wrap.is-blocked {
+  border-top-color: rgba(239, 68, 68, 0.45);
+}
+
+.triage-exit-book-box {
+  display: grid;
+  gap: 4px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--triage-border);
+  background: rgba(148, 163, 184, 0.06);
+  font-size: 11.5px;
+}
+
+.triage-exit-book-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--triage-muted);
+  font-weight: 500;
+}
+
+.triage-exit-book-warn {
+  color: #ef4444;
+  font-weight: 600;
+}
+
+.triage-exit-book-rows {
+  display: grid;
+  gap: 3px;
+  font-variant-numeric: tabular-nums;
+}
+
+.triage-exit-book-divider {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin: 2px 0;
+  padding: 2px 6px;
+  border-top: 1.5px dashed #ef4444;
+  border-bottom: 1.5px dashed #ef4444;
+  color: #ef4444;
+  font-size: 11px;
+  font-weight: 600;
+  background: rgba(239, 68, 68, 0.08);
+}
+
+.triage-exit-book-row {
+  display: grid;
+  grid-template-columns: 36px 1fr auto auto;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 6px;
+  border-radius: 4px;
+}
+
+.triage-exit-book-row.is-compliant {
+  background: rgba(16, 185, 129, 0.08);
+}
+
+.triage-exit-book-row.is-blocked {
+  background: repeating-linear-gradient(
+    -45deg,
+    rgba(239, 68, 68, 0.14),
+    rgba(239, 68, 68, 0.14) 6px,
+    rgba(239, 68, 68, 0.04) 6px,
+    rgba(239, 68, 68, 0.04) 12px
+  );
+  border: 1px solid rgba(239, 68, 68, 0.3);
+  color: #ef4444;
+}
+
+.triage-exit-book-row.is-blocked .triage-exit-book-px,
+.triage-exit-book-row.is-blocked .triage-exit-book-notional {
+  text-decoration: line-through;
+}
+
+.triage-exit-book-lvl {
+  font-weight: 600;
+}
+
+.triage-exit-book-tag {
+  font-size: 11px;
+  font-weight: 600;
+}
+
 /* 各所现货充提状态紧凑矩阵（跨所报价卡片内） */
 .triage-transfer-box {
   display: grid;

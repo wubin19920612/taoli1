@@ -874,6 +874,41 @@ def _build_risk_metrics(
         if (holding and any_theoretical_hit)
         else None
     )
+    spot_exit_limit_severity: Any = None
+    spot_exit_limit_brief: str | None = None
+    if holding and liq_risk_monitor is not None:
+        match_spot_fn = getattr(liq_risk_monitor, "match_spot_exit_risk", None)
+        if callable(match_spot_fn):
+            spot_sev_order = {"warn": 1, "danger": 2, "critical": 3}
+            for is_fut, qty_leg, raw_ex_leg, leg_obj, mkt_leg, close_side in (
+                (leg_a_is_future, qty_a, buy_ex, leg_a, market_a, "sell"),
+                (leg_b_is_future, qty_b, sell_ex, leg_b, market_b, "buy"),
+            ):
+                if is_fut or qty_leg <= 0.0:
+                    continue
+                ex_arg = raw_ex_leg or (getattr(leg_obj, "exchange", "") if leg_obj is not None else "")
+                raw_sym_arg = getattr(mkt_leg, "raw_symbol", None) if mkt_leg is not None else None
+                sym_hint = getattr(leg_obj, "symbol", "") if leg_obj is not None else ""
+                base_arg, _ = extract_canonical_base_and_multiplier(raw_sym_arg or sym_hint)
+                hit = match_spot_fn(
+                    exchange=ex_arg,
+                    raw_symbol=raw_sym_arg,
+                    canonical_base=base_arg,
+                    close_side=close_side,
+                )
+                if hit is not None:
+                    sev_val = (
+                        "critical"
+                        if hit.severity_int >= 3
+                        else ("danger" if hit.severity_int == 2 else "warn")
+                    )
+                    if spot_exit_limit_severity is None or spot_sev_order[sev_val] > spot_sev_order[spot_exit_limit_severity]:
+                        spot_exit_limit_severity = sev_val
+                        action_zh = "卖出" if hit.close_side == "sell" else "买回"
+                        hr_txt = f"{hit.headroom_pct:+.1f}%" if hit.headroom_pct is not None else "--"
+                        comp_txt = f"${hit.compliant_depth_usdt:.0f}" if hit.compliant_depth_usdt is not None else "--"
+                        spot_exit_limit_brief = f"现货{action_zh}受限 · 余量 {hr_txt} · 合规 {comp_txt}"
+
     return WebAstroCardRiskMetrics(
         is_estimate=is_estimate,
         data_source=data_source,
@@ -910,6 +945,8 @@ def _build_risk_metrics(
         adl_proxy_score=adl_score,
         adl_proxy_level=adl_level,
         adl_proxy_drivers=adl_drivers,
+        spot_exit_limit_severity=spot_exit_limit_severity,
+        spot_exit_limit_brief=spot_exit_limit_brief,
     )
 
 

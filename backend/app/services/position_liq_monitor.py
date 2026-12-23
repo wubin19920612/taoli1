@@ -41,16 +41,24 @@ from app.models.position_liq_risk import (
     LiqRiskSeverity,
     LiqRiskSummaryView,
     LiqStressView,
+    SpotExitLimitRiskView,
     VenuePositionRiskView,
 )
 from app.runtime.supervisor import beat
+from app.services.exchange_open_gate import (
+    _normalize_leverage_exchange,
+    _normalize_okx_spot_inst_id,
+    _safe_price_multiplier,
+)
 from app.services.liq_stress_model import (
     AccountMarginSnapshot,
     CrossStressResult,
     VenuePositionRisk,
     compute_cross_stress,
+    extract_canonical_base_and_multiplier,
 )
 from app.services.mobile_summary import legs_for, number, positive, select_default_hyperliquid_dex, text_field
+from app.services.orderbook_validator import evaluate_compliant_liquidity
 from app.services.position_liq_fetchers import (
     DEFAULT_REQUEST_TIMEOUT,
     fetch_binance_risk,
@@ -81,6 +89,14 @@ P1_COOLDOWN_SECONDS = 1800.0
 STALE_COOLDOWN_SECONDS = 1800.0
 ALERT_STATE_MAX_ENTRIES = 256
 ALERT_STATE_TTL_SECONDS = 86_400.0
+
+SPOT_EXIT_RISKS_MAX_ENTRIES = 64
+SPOT_EXIT_PROBE_CONCURRENCY = 3
+SPOT_EXIT_PROBE_TIMEOUT_SECONDS = 1.5
+SPOT_EXIT_P0_HEADROOM_PCT = 0.5
+SPOT_EXIT_P1_HEADROOM_PCT = 1.5
+SPOT_EXIT_RECOVERY_HEADROOM_PCT = 2.5
+SPOT_EXIT_SUPPORTED_EXCHANGES = frozenset({"bybit", "okx"})
 
 SEVERITY_SAFE = 0
 SEVERITY_P1 = 1
@@ -177,6 +193,29 @@ class MatchedLegLiveRisk:
     stale: bool
 
 
+@dataclass(frozen=True, slots=True)
+class SpotExitLimitRiskSnapshot:
+    """在持现货平仓限价风险只读快照（仅含轻量标量，严禁驻留 MarketSnapshot/OrderBookSnapshot）。"""
+
+    key: str
+    exchange: str
+    raw_symbol: str
+    canonical_base: str
+    close_side: str  # "sell" | "buy"
+    source_kind: str  # "astro_card" | "account_balance" | "both"
+    related_label: str
+    holding_usd: float | None
+    reference_price: float | None
+    limit_price: float | None
+    headroom_pct: float | None
+    compliant_depth_usdt: float | None
+    min_required_depth_usdt: float
+    severity_int: int  # 0=safe, 1=P1, 2=P0, 3=CRITICAL
+    reason: str
+    updated_at: float
+    updated_mono: float
+
+
 @dataclass(slots=True)
 class _PendingAlertMessage:
     key: str
@@ -203,6 +242,8 @@ class LiquidationRiskMonitorService:
         astro_client: Any = None,
         feishu_notifier: Any = None,
         hyperliquid_adapter: Any = None,
+        open_gate_index: Any = None,
+        order_book_fetcher: Callable[[str, str, MarketType, str, int], Awaitable[Any]] | None = None,
         http_client: httpx.AsyncClient | None = None,
         poll_interval_seconds: float = DEFAULT_POLL_INTERVAL_SECONDS,
         request_timeout_seconds: float = DEFAULT_REQUEST_TIMEOUT,
@@ -217,6 +258,8 @@ class LiquidationRiskMonitorService:
         self.astro_client = astro_client
         self.feishu_notifier = feishu_notifier
         self.hyperliquid_adapter = hyperliquid_adapter
+        self.open_gate_index = open_gate_index
+        self._order_book_fetcher = order_book_fetcher
 
         self._http_client = http_client
         self._owns_client = http_client is None
@@ -232,12 +275,13 @@ class LiquidationRiskMonitorService:
         self._wakeup_event = asyncio.Event()
         self._poll_lock = asyncio.Lock()
 
-        # 全部纳入 cache_census.py 显式路径盘点
+        # 全部纳入 cache_census.py 显式路径盘点（在 __init__ 急切初始化为空）
         self._account_snapshots: dict[tuple[str, str], AccountMarginSnapshot] = {}
         self._position_risks: dict[tuple[str, str], list[VenuePositionRisk]] = {}
         self._stress_results: dict[tuple[str, str], CrossStressResult] = {}
         self._alert_states: OrderedDict[str, LiqAlertKeyState] = OrderedDict()
         self._poll_states: dict[tuple[str, str], AccountPollScheduleState] = {}
+        self._spot_exit_risks: OrderedDict[str, SpotExitLimitRiskSnapshot] = OrderedDict()
 
         # 6 元组快速内存索引（仅指向 _position_risks 内的同一 slots 对象，每拍原子重建）
         # key: (exchange, sub_exchange, canonical_base, side, dex or "") -> list[(AccountMarginSnapshot, VenuePositionRisk, CrossStressResult | None)]
@@ -451,9 +495,16 @@ class LiquidationRiskMonitorService:
             legs = legs_for(pair)
             for idx, leg in enumerate(legs):
                 leg_qty = qty_a if idx == 0 else qty_b
-                if leg_qty <= 0.0 or leg.market_type != MarketType.FUTURE:
+                if leg_qty <= 0.0:
                     continue
                 raw_ex = buy_raw if idx == 0 else sell_raw
+                if leg.market_type == MarketType.SPOT:
+                    spot_ex = _normalize_leverage_exchange(raw_ex or leg.exchange)
+                    if spot_ex in SPOT_EXIT_SUPPORTED_EXCHANGES:
+                        holding_exchanges.add(spot_ex)
+                    continue
+                if leg.market_type != MarketType.FUTURE:
+                    continue
                 if raw_ex.startswith("gc-"):
                     holding_exchanges.add("gate_crossex")
                 else:
@@ -1079,6 +1130,672 @@ class LiquidationRiskMonitorService:
             if delivered:
                 msg.commit()
 
+    def _resolve_spot_market_and_raw(
+        self,
+        exchange: str,
+        canonical_base: str,
+        symbol_hint: str | None = None,
+    ) -> tuple[Any | None, str]:
+        """精确解析现货 MarketSnapshot 与交易所原始 raw_symbol（OKX 兜底 BASE-USDT，杜绝 51001）。"""
+        ex_low = exchange.strip().lower()
+        base = canonical_base.strip().upper()
+        sym_candidates: list[str] = []
+        if symbol_hint:
+            sh = symbol_hint.strip().upper()
+            if sh:
+                sym_candidates.append(sh)
+                if not sh.endswith("USDT"):
+                    sym_candidates.append(f"{sh}USDT")
+        if base:
+            sym_u = f"{base}USDT"
+            if sym_u not in sym_candidates:
+                sym_candidates.append(sym_u)
+
+        store = self.snapshot_store
+        if store is not None:
+            index_getter = getattr(store, "get_instrument_symbol_index", None)
+            if callable(index_getter):
+                by_sym = index_getter()
+                for cand in sym_candidates:
+                    for row in by_sym.get(cand, ()):
+                        if (
+                            getattr(row, "exchange", "").lower() == ex_low
+                            and getattr(row, "market_type", None) == MarketType.SPOT
+                        ):
+                            raw_s = str(getattr(row, "raw_symbol", "") or "").strip().upper()
+                            if ex_low == "okx" and raw_s:
+                                raw_s = _normalize_okx_spot_inst_id(raw_s)
+                            if raw_s:
+                                return row, raw_s
+            get_mkts = getattr(store, "get_markets", None)
+            if callable(get_mkts):
+                sym_set = set(sym_candidates)
+                for row in get_mkts():
+                    if (
+                        getattr(row, "exchange", "").lower() == ex_low
+                        and getattr(row, "market_type", None) == MarketType.SPOT
+                        and getattr(row, "symbol", "").upper() in sym_set
+                    ):
+                        raw_s = str(getattr(row, "raw_symbol", "") or "").strip().upper()
+                        if ex_low == "okx" and raw_s:
+                            raw_s = _normalize_okx_spot_inst_id(raw_s)
+                        if raw_s:
+                            return row, raw_s
+
+        fallback_raw = f"{base}-USDT" if ex_low == "okx" else f"{base}USDT"
+        return None, fallback_raw
+
+    def _short_bases_and_astro_spot_cards(self) -> tuple[dict[str, set[str]], dict[str, list[str]]]:
+        """汇总所有已连账户（含 GC 子持仓）永续空单币种，及全部 Astro SF/FS/SS 卡片币种。"""
+        short_bases: dict[str, set[str]] = {}
+        for acct_key, positions in self._position_risks.items():
+            snap = self._account_snapshots.get(acct_key)
+            if snap is None or snap.status != "ok":
+                continue
+            for pos in positions:
+                if pos.side != "short" or not pos.canonical_base:
+                    continue
+                if pos.exchange == "okx" and pos.inst_type not in ("SWAP", "FUTURES"):
+                    continue
+                venue_tag = (
+                    f"GC({_ex_short(pos.sub_exchange)})"
+                    if pos.exchange == "gate_crossex"
+                    else _ex_short(pos.sub_exchange)
+                )
+                short_bases.setdefault(pos.canonical_base.upper(), set()).add(venue_tag)
+
+        astro_spot_cards: dict[str, list[str]] = {}
+        for pair in self._latest_astro_pairs:
+            ptype = text_field(pair, "type").strip().upper()
+            if ptype not in {"SF", "FS", "SS"}:
+                continue
+            card_name = text_field(pair, "name") or text_field(pair, "id") or ptype
+            legs = legs_for(pair)
+            bases: set[str] = set()
+            for leg in legs:
+                b, _ = extract_canonical_base_and_multiplier(leg.symbol)
+                if b:
+                    bases.add(b.upper())
+            if not bases:
+                b, _ = extract_canonical_base_and_multiplier(card_name.split("-", 1)[0])
+                if b:
+                    bases.add(b.upper())
+            for b in bases:
+                cards = astro_spot_cards.setdefault(b, [])
+                if card_name not in cards:
+                    cards.append(card_name)
+        return short_bases, astro_spot_cards
+
+    def _has_paired_spot_holding(
+        self,
+        snap: AccountMarginSnapshot,
+        short_bases: dict[str, set[str]],
+        astro_spot_cards: dict[str, list[str]],
+    ) -> bool:
+        if snap.status != "ok" or snap.exchange not in SPOT_EXIT_SUPPORTED_EXCHANGES or not snap.spot_holdings:
+            return False
+        for h in snap.spot_holdings:
+            base = h.coin.strip().upper()
+            if base and (base in short_bases or base in astro_spot_cards):
+                return True
+        return False
+
+    def _collect_spot_exit_targets(self, now_mono: float) -> list[dict[str, Any]]:
+        """发现全部需要监控的在持现货退路目标：来源① Astro 持仓卡现货腿（免密）+ 来源② 配对空单的 Bybit UTA / OKX 余额。"""
+        short_bases, astro_spot_cards = self._short_bases_and_astro_spot_cards()
+        targets: dict[str, dict[str, Any]] = {}
+
+        # 来源 ①：Astro 活跃持仓卡（零 API Key 亦可工作）
+        for pair in self._latest_astro_pairs:
+            qty_a = abs(number(pair.get("aExPosition")) or 0.0)
+            qty_b = abs(number(pair.get("bExPosition")) or 0.0)
+            if not (qty_a > 0.0 or qty_b > 0.0):
+                continue
+            legs = legs_for(pair)
+            if not legs:
+                continue
+            card_name = text_field(pair, "name") or text_field(pair, "id") or "Astro卡"
+            ptype = text_field(pair, "type").strip().upper()
+            buy_raw = text_field(pair, "buyEx").strip().lower()
+            sell_raw = text_field(pair, "sellEx").strip().lower()
+            avg_a = positive(pair.get("avgOpenAExPrice"))
+            avg_b = positive(pair.get("avgOpenBExPrice"))
+            for idx, leg in enumerate(legs):
+                leg_qty = qty_a if idx == 0 else qty_b
+                if leg_qty <= 0.0 or leg.market_type != MarketType.SPOT:
+                    continue
+                raw_ex = buy_raw if idx == 0 else sell_raw
+                ex_norm = _normalize_leverage_exchange(raw_ex or leg.exchange)
+                if ex_norm not in SPOT_EXIT_SUPPORTED_EXCHANGES:
+                    continue
+                close_side = "sell" if idx == 0 else "buy"
+                base, _ = extract_canonical_base_and_multiplier(leg.symbol)
+                if not base:
+                    base, _ = extract_canonical_base_and_multiplier(card_name.split("-", 1)[0])
+                if not base:
+                    continue
+                mkt, raw_sym = self._resolve_spot_market_and_raw(ex_norm, base, leg.symbol)
+                avg_px = avg_a if idx == 0 else avg_b
+                ref_est = avg_px or (
+                    (getattr(mkt, "bid", None) if close_side == "sell" else getattr(mkt, "ask", None))
+                    if mkt is not None
+                    else None
+                )
+                hold_usd = round(leg_qty * float(ref_est), 2) if (ref_est is not None and ref_est > 0) else None
+                key = f"{ex_norm}:{raw_sym}:{close_side}"
+                card_tag = f"Astro卡 {card_name}-{ptype}" if ptype and not card_name.upper().endswith(ptype) else f"Astro卡 {card_name}"
+                entry = targets.get(key)
+                if entry is None:
+                    targets[key] = {
+                        "key": key,
+                        "exchange": ex_norm,
+                        "raw_symbol": raw_sym,
+                        "canonical_base": base,
+                        "close_side": close_side,
+                        "source_kind": "astro_card",
+                        "holding_usd": hold_usd,
+                        "market": mkt,
+                        "tags": [card_tag],
+                    }
+                else:
+                    if hold_usd is not None:
+                        entry["holding_usd"] = max(entry["holding_usd"] or 0.0, hold_usd)
+                    if card_tag not in entry["tags"]:
+                        entry["tags"].append(card_tag)
+
+        # 来源 ②：Bybit UTA / OKX 实盘只读余额（严格配对过滤：须有同币永续空单或同币 Astro SF/FS/SS 卡）
+        for acct_key, snap in self._account_snapshots.items():
+            if snap.status != "ok" or snap.exchange not in SPOT_EXIT_SUPPORTED_EXCHANGES or not snap.spot_holdings:
+                continue
+            if self._is_snapshot_stale(acct_key, now_mono):
+                continue
+            for h in snap.spot_holdings:
+                base = h.coin.strip().upper()
+                if not base:
+                    continue
+                paired_venues = short_bases.get(base, set())
+                paired_cards = astro_spot_cards.get(base, [])
+                if not paired_venues and not paired_cards:
+                    continue
+                mkt, raw_sym = self._resolve_spot_market_and_raw(snap.exchange, base)
+                key = f"{snap.exchange}:{raw_sym}:sell"
+                venue_desc = "/".join(sorted(paired_venues)) + "空单" if paired_venues else ""
+                bal_tag = venue_desc or f"{_ex_short(snap.exchange)}现货余额"
+                entry = targets.get(key)
+                if entry is None:
+                    tags: list[str] = []
+                    if paired_cards:
+                        tags.append(f"Astro卡 {paired_cards[0]}")
+                    if bal_tag and bal_tag not in tags:
+                        tags.append(bal_tag)
+                    targets[key] = {
+                        "key": key,
+                        "exchange": snap.exchange,
+                        "raw_symbol": raw_sym,
+                        "canonical_base": base,
+                        "close_side": "sell",
+                        "source_kind": "account_balance",
+                        "holding_usd": h.usd_value,
+                        "market": mkt,
+                        "tags": tags,
+                    }
+                else:
+                    entry["source_kind"] = "both"
+                    entry["holding_usd"] = max(entry["holding_usd"] or 0.0, h.usd_value)
+                    if bal_tag and bal_tag not in entry["tags"]:
+                        entry["tags"].append(bal_tag)
+
+        # 补充关联永续空单标签（供 Astro 来源也展示对手空单所）
+        for entry in targets.values():
+            base = entry["canonical_base"]
+            pv = short_bases.get(base)
+            if pv:
+                short_tag = f"{'/'.join(sorted(pv))}空单"
+                if short_tag not in entry["tags"]:
+                    entry["tags"].append(short_tag)
+            entry["related_label"] = " / ".join(entry["tags"][:2]) or f"{_ex_short(entry['exchange'])}现货"
+
+        return list(targets.values())[:SPOT_EXIT_RISKS_MAX_ENTRIES]
+
+    def _step_spot_exit_alert_state(
+        self,
+        key: str,
+        observed_level: int,
+        *,
+        is_fully_safe: bool,
+        now_mono: float,
+        label: str,
+        symbol: str,
+        exchange: str,
+        build_alert_content: Callable[[int], tuple[str, list[tuple[str, str]]]],
+        build_recovery_content: Callable[[], tuple[str, list[tuple[str, str]]]],
+    ) -> _PendingAlertMessage | None:
+        """现货退路单调迟滞状态机（P0-3：1.5%/2.5% 无重叠迟滞带；恢复绝不清冷却；仅 P0/CRITICAL 升级可破冷却）。"""
+        st = self._get_or_create_alert_state(key, now_mono)
+        st.label = label
+        st.symbol = symbol
+        st.exchange = exchange
+
+        if observed_level > SEVERITY_SAFE:
+            st.safe_streak = 0
+            if observed_level == SEVERITY_CRITICAL:
+                st.pending_level = SEVERITY_CRITICAL
+                st.pending_streak = 1
+            elif st.pending_level >= observed_level:
+                st.pending_streak += 1
+                st.pending_level = observed_level
+            else:
+                st.pending_level = observed_level
+                st.pending_streak = 1
+
+            required_ticks = 1 if observed_level == SEVERITY_CRITICAL else 2
+            if st.pending_streak < required_ticks:
+                return None
+
+            cooldown = P0_COOLDOWN_SECONDS if observed_level >= SEVERITY_P0 else P1_COOLDOWN_SECONDS
+            elapsed = now_mono - st.last_sent_mono if st.last_sent_mono > 0.0 else float("inf")
+            # P0-3 冷却纪律：仅升级至 P0/CRITICAL 允许突破冷却；P1 复发严格遵守 1800s 冷却！
+            can_bypass_cooldown = (observed_level >= SEVERITY_P0) and (observed_level > st.last_sent_level)
+            if not can_bypass_cooldown and elapsed < cooldown:
+                return None
+
+            title, kv_rows = build_alert_content(observed_level)
+            is_urgent = observed_level >= SEVERITY_P0
+
+            def _commit_alert(
+                _st: LiqAlertKeyState = st,
+                _lvl: int = observed_level,
+                _t: float = now_mono,
+            ) -> None:
+                _st.active_level = max(_st.active_level, _lvl)
+                _st.last_sent_level = _lvl
+                _st.last_sent_mono = _t
+                _st.safe_streak = 0
+
+            return _PendingAlertMessage(
+                key=key,
+                target_level=observed_level,
+                is_recovery=False,
+                is_stale_notice=False,
+                kind="card_control" if is_urgent else "price_watch",
+                level="urgent" if is_urgent else "normal",
+                symbol=symbol,
+                title=title,
+                kv_rows=kv_rows,
+                commit=_commit_alert,
+            )
+
+        # observed_level == SEVERITY_SAFE
+        st.pending_level = 0
+        st.pending_streak = 0
+        if not is_fully_safe:
+            # 处于 [1.5%, 2.5%) 迟滞缓冲带或探针缺失：既不发新警，也不推进安全恢复拍
+            return None
+        if st.active_level > SEVERITY_SAFE:
+            st.safe_streak += 1
+            if st.safe_streak >= 3:
+                if st.active_level >= SEVERITY_P0:
+                    title, kv_rows = build_recovery_content()
+
+                    def _commit_recovery(_st: LiqAlertKeyState = st) -> None:
+                        # 严禁清零 last_sent_mono，防止震荡期间 P1 绕过 1800s 冷却刷屏
+                        _st.active_level = 0
+                        _st.last_sent_level = 0
+                        _st.safe_streak = 0
+                        _st.pending_level = 0
+                        _st.pending_streak = 0
+
+                    return _PendingAlertMessage(
+                        key=key,
+                        target_level=0,
+                        is_recovery=True,
+                        is_stale_notice=False,
+                        kind="price_watch",
+                        level="normal",
+                        symbol=symbol or st.symbol or None,
+                        title=title,
+                        kv_rows=kv_rows,
+                        commit=_commit_recovery,
+                    )
+                # P1 恢复满 3 拍静默清除 active_level，保留 last_sent_mono
+                st.active_level = 0
+                st.last_sent_level = 0
+                st.safe_streak = 0
+        return None
+
+    async def _evaluate_spot_exit_risks(
+        self,
+        now_mono: float,
+        *,
+        evaluate_alerts: bool = True,
+    ) -> list[_PendingAlertMessage]:
+        """独立持仓现货退路限价监测阶段（零 API Key 亦可对 Astro 卡工作，零独立盘口缓存容器）。"""
+        if self.open_gate_index is None:
+            self._spot_exit_risks.clear()
+            return []
+
+        targets = self._collect_spot_exit_targets(now_mono)
+        now_ts = time.time()
+        sem = asyncio.Semaphore(SPOT_EXIT_PROBE_CONCURRENCY)
+
+        async def _eval_one(target: dict[str, Any]) -> tuple[SpotExitLimitRiskSnapshot, bool]:
+            ex = str(target["exchange"])
+            raw_sym = str(target["raw_symbol"])
+            base = str(target["canonical_base"])
+            close_side = str(target["close_side"])
+            mkt = target["market"]
+            holding_usd: float | None = target["holding_usd"]
+            min_req_depth = (
+                min(holding_usd * 0.25, 200.0)
+                if (holding_usd is not None and holding_usd > 0.0)
+                else 200.0
+            )
+
+            # P0-2：无 opp 的持仓监控统一还原至交易所原始报价空间评估（price_multiplier=1.0）
+            raw_ref_px: float | None = None
+            raw_top_size: float | None = None
+            raw_index: float | None = None
+            raw_mid: float | None = None
+            if mkt is not None:
+                mult = _safe_price_multiplier(getattr(mkt, "symbol_alias_price_multiplier", 1.0))
+                orig_q = str(getattr(mkt, "original_quote_currency", None) or "").strip().upper()
+                fx_raw = getattr(mkt, "quote_conversion_rate", 1.0)
+                fx = float(fx_raw) if (orig_q and orig_q != "USDT" and fx_raw and isfinite(fx_raw) and fx_raw > 0) else 1.0
+                scale = mult * fx
+                b_raw = getattr(mkt, "bid", None)
+                a_raw = getattr(mkt, "ask", None)
+                raw_bid = (float(b_raw) / scale) if (b_raw is not None and isfinite(b_raw) and b_raw > 0) else None
+                raw_ask = (float(a_raw) / scale) if (a_raw is not None and isfinite(a_raw) and a_raw > 0) else None
+                raw_ref_px = raw_bid if close_side == "sell" else raw_ask
+                sz_raw = getattr(mkt, "bid_size", None) if close_side == "sell" else getattr(mkt, "ask_size", None)
+                if sz_raw is not None and isfinite(sz_raw) and sz_raw > 0:
+                    raw_top_size = float(sz_raw) * mult
+                idx_raw = getattr(mkt, "index_price", None)
+                if idx_raw is not None and isfinite(idx_raw) and idx_raw > 0:
+                    raw_index = float(idx_raw) / scale
+                if raw_bid is not None and raw_ask is not None:
+                    raw_mid = (raw_bid + raw_ask) * 0.5
+                else:
+                    raw_mid = raw_ref_px
+
+            probe = None
+            async with sem:
+                try:
+                    probe = await asyncio.wait_for(
+                        self.open_gate_index.probe_leg_live(
+                            ex,
+                            MarketType.SPOT,
+                            raw_sym,
+                            timeout_seconds=SPOT_EXIT_PROBE_TIMEOUT_SECONDS,
+                        ),
+                        timeout=SPOT_EXIT_PROBE_TIMEOUT_SECONDS + 0.3,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:  # noqa: BLE001
+                    probe = None
+
+            verdict = self.open_gate_index.evaluate_close_leg(
+                exchange=ex,
+                market_type=MarketType.SPOT,
+                raw_symbol=raw_sym,
+                close_side=close_side,
+                reference_price=raw_ref_px,
+                index_price=raw_index,
+                spot_mid_price=raw_mid,
+                live_probe=probe,
+                price_multiplier=1.0,
+            )
+            limit_px = verdict.limit_price
+            headroom = verdict.headroom_pct
+
+            # YAGNI-2：零独立盘口缓存，先数学恒等式与 bid_size O(1) 短路，仅压线薄买一时直调 5 档即用即弃
+            compliant_depth: float | None = None
+            if headroom is not None and limit_px is not None:
+                if headroom < 0.0:
+                    compliant_depth = 0.0
+                else:
+                    top_notional = (
+                        raw_ref_px * raw_top_size
+                        if (raw_ref_px is not None and raw_top_size is not None and raw_top_size > 0)
+                        else None
+                    )
+                    if top_notional is not None and top_notional >= min_req_depth:
+                        compliant_depth = round(top_notional, 2)
+                    elif headroom < SPOT_EXIT_P1_HEADROOM_PCT and self._order_book_fetcher is not None:
+                        book = None
+                        try:
+                            book = await asyncio.wait_for(
+                                self._order_book_fetcher(ex, f"{base}USDT", MarketType.SPOT, raw_sym, 5),
+                                timeout=SPOT_EXIT_PROBE_TIMEOUT_SECONDS,
+                            )
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception:  # noqa: BLE001
+                            book = None
+                        if book is not None:
+                            book_levels = book.bids if close_side == "sell" else book.asks
+                            liq = evaluate_compliant_liquidity(
+                                book_levels,
+                                side="bid" if close_side == "sell" else "ask",
+                                limit_price=limit_px,
+                            )
+                            if liq is not None:
+                                compliant_depth = round(liq.compliant_depth_usdt, 2)
+                        if compliant_depth is None and top_notional is not None:
+                            compliant_depth = round(top_notional, 2)
+                    elif top_notional is not None:
+                        compliant_depth = round(top_notional, 2)
+
+            # 严格单调不交叠分级（P0-3）；非权威估算（探针超时降级）严禁判定 is_fully_safe 推进消警，防假绿灯/假消警
+            sev = SEVERITY_SAFE
+            is_fully_safe = False
+            reason = verdict.detail
+            if headroom is not None:
+                if headroom <= 0.0 or (compliant_depth is not None and compliant_depth <= 0.0):
+                    sev = SEVERITY_CRITICAL
+                    reason = (
+                        f"{'买一跌破最低卖价' if close_side == 'sell' else '卖一突破最高买价'}"
+                        f"（余量 {headroom:+.2f}%，合规可吃 ${compliant_depth or 0:.0f}）"
+                    )
+                elif headroom <= SPOT_EXIT_P0_HEADROOM_PCT or (
+                    compliant_depth is not None and compliant_depth < min_req_depth
+                ):
+                    sev = SEVERITY_P0
+                    reason = (
+                        f"紧贴限价红线或合规深度不足"
+                        f"（余量 {headroom:+.2f}%，合规可吃 ${compliant_depth if compliant_depth is not None else 0:.0f} < ${min_req_depth:.0f}）"
+                    )
+                elif headroom < SPOT_EXIT_P1_HEADROOM_PCT:
+                    sev = SEVERITY_P1
+                    reason = f"逼近现货限价墙（余量 {headroom:+.2f}% < {SPOT_EXIT_P1_HEADROOM_PCT:.1f}%）"
+                elif verdict.state == "tight":
+                    # 例如 Bybit bybit_spot_xy 探针降级且价格落入动态限价风险区：不得误报绿灯或推进消警
+                    sev = SEVERITY_P1
+                    reason = verdict.detail or f"现货限价动态风险区（估算余量 {headroom:+.2f}%，待实时探针确认）"
+                elif verdict.authoritative and headroom >= SPOT_EXIT_RECOVERY_HEADROOM_PCT and (
+                    compliant_depth is None or compliant_depth >= min_req_depth
+                ):
+                    is_fully_safe = True
+                    reason = f"安全（余量 {headroom:+.2f}%）"
+                else:
+                    # [1.5%, 2.5%) 迟滞缓冲带或非权威估算降级态：不触发新告警，亦绝不清活跃告警
+                    is_fully_safe = False
+                    reason = (
+                        f"探针降级估算观察中（估算余量 {headroom:+.2f}%，未推进消警）"
+                        if not verdict.authoritative
+                        else f"观察缓冲带（余量 {headroom:+.2f}%）"
+                    )
+            elif verdict.state == "blocked":
+                sev = SEVERITY_CRITICAL
+            elif verdict.state == "tight":
+                sev = SEVERITY_P1
+            if verdict.state == "blocked" and sev < SEVERITY_CRITICAL:
+                sev = SEVERITY_CRITICAL
+                is_fully_safe = False
+
+            snap_obj = SpotExitLimitRiskSnapshot(
+                key=str(target["key"]),
+                exchange=ex,
+                raw_symbol=raw_sym,
+                canonical_base=base,
+                close_side=close_side,
+                source_kind=str(target["source_kind"]),
+                related_label=str(target["related_label"]),
+                holding_usd=holding_usd,
+                reference_price=raw_ref_px,
+                limit_price=limit_px,
+                headroom_pct=round(headroom, 3) if headroom is not None else None,
+                compliant_depth_usdt=compliant_depth,
+                min_required_depth_usdt=round(min_req_depth, 2),
+                severity_int=sev,
+                reason=reason,
+                updated_at=now_ts,
+                updated_mono=now_mono,
+            )
+            return snap_obj, is_fully_safe
+
+        eval_results = (
+            await asyncio.gather(*(_eval_one(t) for t in targets))
+            if targets
+            else []
+        )
+
+        # 原子刷新有界容器 _spot_exit_risks（<= 64 条）
+        next_map: OrderedDict[str, SpotExitLimitRiskSnapshot] = OrderedDict()
+        safety_by_key: dict[str, bool] = {}
+        for snap_obj, is_safe in eval_results[:SPOT_EXIT_RISKS_MAX_ENTRIES]:
+            next_map[snap_obj.key] = snap_obj
+            safety_by_key[snap_obj.key] = is_safe
+        self._spot_exit_risks.clear()
+        self._spot_exit_risks.update(next_map)
+
+        if not evaluate_alerts:
+            return []
+
+        pending: list[_PendingAlertMessage] = []
+        active_alert_keys: set[str] = set()
+        for snap_obj in self._spot_exit_risks.values():
+            akey = f"spot_exit:{snap_obj.key}"
+            active_alert_keys.add(akey)
+            ex_name = _ex_short(snap_obj.exchange)
+            sym_tag = f"{snap_obj.canonical_base}USDT"
+            is_sell = snap_obj.close_side == "sell"
+            op_char = "<" if is_sell else ">"
+            hr_s = f"{snap_obj.headroom_pct:+.1f}%" if snap_obj.headroom_pct is not None else "--"
+            comp_s = f"${snap_obj.compliant_depth_usdt:.0f}" if snap_obj.compliant_depth_usdt is not None else "--"
+            hold_s = f"~${snap_obj.holding_usd:.0f}" if snap_obj.holding_usd is not None else "--"
+
+            def _build_spot_alert(
+                lvl: int,
+                _s: SpotExitLimitRiskSnapshot = snap_obj,
+                _ex: str = ex_name,
+                _sell: bool = is_sell,
+                _op: str = op_char,
+                _hr: str = hr_s,
+                _comp: str = comp_s,
+                _hold: str = hold_s,
+            ) -> tuple[str, list[tuple[str, str]]]:
+                if _sell:
+                    state_txt = "买一跌破限价" if (_s.headroom_pct is not None and _s.headroom_pct <= 0.0) else "逼近最低卖价"
+                    t = f"⚠️ [现货卖出受限] {_ex} {_s.raw_symbol} {state_txt}"
+                    depth_key = "买量"
+                    advice = "现货暂无法卖出，切勿先平合约空单"
+                else:
+                    state_txt = "卖一突破限价" if (_s.headroom_pct is not None and _s.headroom_pct <= 0.0) else "逼近最高买价"
+                    t = f"⚠️ [现货买回受限] {_ex} {_s.raw_symbol} {state_txt}"
+                    depth_key = "卖量"
+                    advice = "现货暂无法买回，切勿先平合约多单"
+                book_val = _trim_kv(f"{_fmt_price(_s.reference_price)} {_op} 限{_fmt_price(_s.limit_price)} ({_hr})", 32)
+                rows = [
+                    ("盘口", book_val),
+                    (depth_key, f"合规可吃 {_comp} / 持仓 {_hold}"),
+                    ("关联", _s.related_label),
+                    ("建议", advice),
+                ]
+                return t, rows
+
+            def _build_spot_recovery(
+                _s: SpotExitLimitRiskSnapshot = snap_obj,
+                _ex: str = ex_name,
+                _sell: bool = is_sell,
+                _hr: str = hr_s,
+                _comp: str = comp_s,
+            ) -> tuple[str, list[tuple[str, str]]]:
+                action_zh = "卖出" if _sell else "买回"
+                return (
+                    f"✅ [现货{action_zh}恢复] {_ex} {_s.raw_symbol} 脱离限价区",
+                    [
+                        ("盘口", f"余量 {_hr}（连续 3 拍 >= 2.5%）"),
+                        ("买量" if _sell else "卖量", f"合规可吃 {_comp}"),
+                        ("关联", _s.related_label),
+                    ],
+                )
+
+            msg = self._step_spot_exit_alert_state(
+                akey,
+                snap_obj.severity_int,
+                is_fully_safe=safety_by_key.get(snap_obj.key, False),
+                now_mono=now_mono,
+                label=f"{ex_name} {snap_obj.raw_symbol}",
+                symbol=sym_tag,
+                exchange=snap_obj.exchange,
+                build_alert_content=_build_spot_alert,
+                build_recovery_content=_build_spot_recovery,
+            )
+            if msg is not None:
+                pending.append(msg)
+
+        # 平仓消失连续 3 拍自动消警
+        for k, st in list(self._alert_states.items()):
+            if k.startswith("spot_exit:") and k not in active_alert_keys and st.active_level > SEVERITY_SAFE:
+                rec = self._step_spot_exit_alert_state(
+                    k,
+                    SEVERITY_SAFE,
+                    is_fully_safe=True,
+                    now_mono=now_mono,
+                    label=st.label,
+                    symbol=st.symbol or "",
+                    exchange=st.exchange,
+                    build_alert_content=lambda _lvl: ("", []),
+                    build_recovery_content=lambda _lbl=st.label or k: (
+                        f"✅ [现货退路消警] {_lbl} 持仓已平清",
+                        [("状态", "在持现货连续 3 拍消失，限价卡死风险解除")],
+                    ),
+                )
+                if rec is not None:
+                    pending.append(rec)
+        return pending
+
+    def match_spot_exit_risk(
+        self,
+        *,
+        exchange: str,
+        raw_symbol: str | None = None,
+        canonical_base: str = "",
+        close_side: str = "sell",
+    ) -> SpotExitLimitRiskSnapshot | None:
+        """供 Astro 卡片投影 O(1) 查询在持现货平仓限价风险（仅返回 warn/danger/critical，健康返回 None）。"""
+        ex_norm = _normalize_leverage_exchange(exchange)
+        if ex_norm not in SPOT_EXIT_SUPPORTED_EXCHANGES or not self._spot_exit_risks:
+            return None
+        raw_u = (raw_symbol or "").strip().upper()
+        if ex_norm == "okx" and raw_u:
+            raw_u = _normalize_okx_spot_inst_id(raw_u)
+        base_u = canonical_base.strip().upper()
+        best: SpotExitLimitRiskSnapshot | None = None
+        for snap in self._spot_exit_risks.values():
+            if snap.severity_int <= SEVERITY_SAFE:
+                continue
+            if snap.exchange != ex_norm or snap.close_side != close_side:
+                continue
+            if raw_u and snap.raw_symbol.upper() == raw_u:
+                return snap
+            if base_u and snap.canonical_base.upper() == base_u:
+                if best is None or snap.severity_int > best.severity_int:
+                    best = snap
+        return best
+
     def _rebuild_leg_index(self) -> None:
         """O(1) 卡片 6 元组匹配索引（原子替换，不持有任何外部原始 JSON）。"""
         index: dict[
@@ -1345,6 +2062,7 @@ class LiquidationRiskMonitorService:
                     error_message=snap.error_message,
                     fetched_at=prev.fetched_at,
                     fetched_mono=prev.fetched_mono,
+                    spot_holdings=prev.spot_holdings,
                 )
 
     async def manual_refresh(self) -> bool:
@@ -1383,15 +2101,20 @@ class LiquidationRiskMonitorService:
 
             has_any_holding, holding_exchanges, holding_hl_dexes = await self._discover_holding_venues_from_astro()
             if not enabled_pairs:
-                # 无启用连接：清理陈旧内存态，零 HTTP 返回（若显式开启 D2 理论推送仍可评估）
+                # 无启用连接：清理陈旧账户内存态，但独立执行免密 Astro 持仓卡现货退路限价监测（P0-4）
                 self._account_snapshots.clear()
                 self._position_risks.clear()
                 self._stress_results.clear()
                 self._poll_states.clear()
                 self._leg_index = {}
+                now_no_key = self._clock()
+                pending_no_key: list[_PendingAlertMessage] = []
                 if evaluate_alerts and self._config.theoretical_push_enabled and self._astro_pairs_authoritative:
-                    pending_theo = self._evaluate_theoretical_card_alerts(self._clock())
-                    await self._deliver_pending_alerts(pending_theo)
+                    pending_no_key.extend(self._evaluate_theoretical_card_alerts(now_no_key))
+                spot_alerts = await self._evaluate_spot_exit_risks(now_no_key, evaluate_alerts=evaluate_alerts)
+                if evaluate_alerts:
+                    pending_no_key.extend(spot_alerts)
+                    await self._deliver_pending_alerts(pending_no_key)
                 return True
 
             # 组装全部监控目标 (conn, creds, dex_or_none)，HL 额外发现活跃持仓卡及仍有实盘残仓/未消警活跃告警的子 DEX
@@ -1401,7 +2124,10 @@ class LiquidationRiskMonitorService:
             seen_hl_addr_dex: set[tuple[str, str]] = set()
 
             for conn, creds in enabled_pairs:
-                if not conn.include_futures:
+                if conn.exchange in (AccountConnectionExchange.BYBIT, AccountConnectionExchange.OKX):
+                    if not (conn.include_futures or conn.include_spot):
+                        continue
+                elif not conn.include_futures:
                     continue
                 if conn.exchange == AccountConnectionExchange.HYPERLIQUID:
                     base_dex = (conn.dex or "main").strip().lower() or "main"
@@ -1574,18 +2300,27 @@ class LiquidationRiskMonitorService:
 
             post_mono = self._clock()
             polled_keys: set[tuple[str, str]] = set()
-            for acct_key, snap, pos, has_hold in [*cex_results, *hl_results]:
+            # 先同步最新持仓列表再判定配对现货（确保本拍新开空单立刻维持对侧现货账户 20s 轮询）
+            all_polled = [*cex_results, *hl_results]
+            for acct_key, snap, pos, _ in all_polled:
+                if snap.status == "ok":
+                    self._account_snapshots[acct_key] = snap
+                    self._position_risks[acct_key] = pos
+            short_bases_now, astro_spot_cards_now = self._short_bases_and_astro_spot_cards()
+            for acct_key, snap, pos, has_hold in all_polled:
                 polled_keys.add(acct_key)
+                effective_hold = has_hold or self._has_paired_spot_holding(snap, short_bases_now, astro_spot_cards_now)
                 self._apply_poll_outcome(
                     acct_key,
                     snap,
                     pos,
-                    has_holding_card_for_target=has_hold,
+                    has_holding_card_for_target=effective_hold,
                     now_mono=post_mono,
                     advance_schedule=evaluate_alerts,
                 )
 
             self._rebuild_leg_index()
+            spot_alerts = await self._evaluate_spot_exit_risks(post_mono, evaluate_alerts=evaluate_alerts)
 
             if evaluate_alerts:
                 # 仅对本拍实际采样过（或已超时陈旧）的活跃键推进状态机，避免对降频休眠中的健康账户重复计数确认拍
@@ -1599,6 +2334,7 @@ class LiquidationRiskMonitorService:
                 }
                 eval_keys = polled_keys | stale_due_keys
                 pending_alerts = self._evaluate_all_alerts(eval_keys, post_mono)
+                pending_alerts.extend(spot_alerts)
                 await self._deliver_pending_alerts(pending_alerts)
             return True
 
@@ -1641,7 +2377,7 @@ class LiquidationRiskMonitorService:
                 logger.exception("position-liq-monitor-loop tick failed")
             beat(POSITION_LIQ_MONITOR_TASK_NAME, ok)
 
-            if not self._account_snapshots:
+            if not self._account_snapshots and not self._spot_exit_risks:
                 await self._sleep_or_wakeup(stop_event, IDLE_SLEEP_SECONDS)
             else:
                 elapsed = self._clock() - t0
@@ -1787,6 +2523,46 @@ class LiquidationRiskMonitorService:
             )
         )
 
+        spot_exit_views: list[SpotExitLimitRiskView] = []
+        for s_snap in self._spot_exit_risks.values():
+            s_lvl = _severity_to_label(s_snap.severity_int)
+            if severity_rank[s_lvl] > severity_rank[highest_level]:
+                highest_level = s_lvl
+            spot_exit_views.append(
+                SpotExitLimitRiskView(
+                    key=s_snap.key,
+                    exchange=s_snap.exchange,
+                    raw_symbol=s_snap.raw_symbol,
+                    canonical_base=s_snap.canonical_base,
+                    close_side="buy" if s_snap.close_side == "buy" else "sell",
+                    source_kind=s_snap.source_kind,  # type: ignore[arg-type]
+                    related_label=s_snap.related_label,
+                    holding_usd=s_snap.holding_usd,
+                    reference_price=s_snap.reference_price,
+                    limit_price=s_snap.limit_price,
+                    headroom_pct=s_snap.headroom_pct,
+                    compliant_depth_usdt=s_snap.compliant_depth_usdt,
+                    min_required_depth_usdt=s_snap.min_required_depth_usdt,
+                    risk_level=s_lvl,
+                    reason=s_snap.reason,
+                    updated_at=(
+                        datetime.fromtimestamp(s_snap.updated_at, tz=UTC)
+                        if s_snap.updated_at > 0.0
+                        else None
+                    ),
+                )
+            )
+        spot_exit_views.sort(
+            key=lambda item: (
+                -severity_rank[item.risk_level],
+                item.headroom_pct if item.headroom_pct is not None else 1e9,
+                item.raw_symbol,
+            )
+        )
+        spot_exit_risk_count = sum(
+            1 for item in spot_exit_views if item.risk_level in ("warn", "danger", "critical")
+        )
+
         gc_acct = next((a for a in account_views if a.exchange == "gate_crossex"), None)
         other_accts = [a for a in account_views if a.exchange != "gate_crossex"]
         worst_other = other_accts[0] if other_accts else None
@@ -1800,6 +2576,7 @@ class LiquidationRiskMonitorService:
             account_count=len(account_views),
             total_positions=len(position_views),
             stale_count=stale_count,
+            spot_exit_risk_count=spot_exit_risk_count,
             highest_level=highest_level,
             gc_account=gc_acct,
             worst_other_account=worst_other,
@@ -1813,5 +2590,6 @@ class LiquidationRiskMonitorService:
             summary=summary,
             accounts=account_views,
             risky_positions=position_views,
+            spot_exit_risks=spot_exit_views,
             updated_at=now_dt,
         )

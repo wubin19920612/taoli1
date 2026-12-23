@@ -159,11 +159,31 @@ class VenuePositionRiskView(BaseModel):
     stale: bool = False
 
 
+class SpotExitLimitRiskView(BaseModel):
+    key: str
+    exchange: str
+    raw_symbol: str
+    canonical_base: str
+    close_side: Literal["sell", "buy"] = "sell"
+    source_kind: Literal["astro_card", "account_balance", "both"] = "astro_card"
+    related_label: str = ""
+    holding_usd: float | None = None
+    reference_price: float | None = None
+    limit_price: float | None = None
+    headroom_pct: float | None = None
+    compliant_depth_usdt: float | None = None
+    min_required_depth_usdt: float | None = None
+    risk_level: LiqRiskSeverity = "safe"
+    reason: str = ""
+    updated_at: datetime | None = None
+
+
 class LiqRiskSummaryView(BaseModel):
     has_configured_accounts: bool = False
     account_count: int = 0
     total_positions: int = 0
     stale_count: int = 0
+    spot_exit_risk_count: int = 0
     highest_level: LiqRiskSeverity = "safe"
     gc_account: AccountMarginView | None = None
     worst_other_account: AccountMarginView | None = None
@@ -178,4 +198,5 @@ class LiqRiskOverviewResponse(BaseModel):
     summary: LiqRiskSummaryView
     accounts: list[AccountMarginView] = Field(default_factory=list)
     risky_positions: list[VenuePositionRiskView] = Field(default_factory=list)
+    spot_exit_risks: list[SpotExitLimitRiskView] = Field(default_factory=list)
     updated_at: datetime

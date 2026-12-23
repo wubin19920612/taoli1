@@ -478,7 +478,13 @@ export function AstroCardsGrid({
   const renderCard = (card: WebAstroCard) => {
     const cardKey = card.id || `${card.name}-${card.buy_ex}-${card.sell_ex}`;
     const isPinned = Boolean(card.id && pinnedIds.has(card.id));
-    const isDanger = card.has_unresolved_op || card.leg_imbalance || card.risk.liq_level === "danger" || card.risk.liq_level === "breached";
+    const isDanger =
+      card.has_unresolved_op
+      || card.leg_imbalance
+      || card.risk.liq_level === "danger"
+      || card.risk.liq_level === "breached"
+      || card.risk.spot_exit_limit_severity === "danger"
+      || card.risk.spot_exit_limit_severity === "critical";
     const isHighlighted = Boolean(highlightCardId && card.id === highlightCardId);
     const editAllowed = (effectiveWritable || previewOnlyDryRun) && !card.has_unresolved_op && Boolean(card.id);
     const isSpotA = isSpotBuyLeg(card.type);
@@ -775,8 +781,19 @@ export function AstroCardsGrid({
         </div>
 
         {/* 仅异常时出现的微警徽条 */}
-        {card.has_unresolved_op || card.leg_imbalance || card.stale ? (
+        {card.has_unresolved_op || card.leg_imbalance || card.stale || card.risk.spot_exit_limit_severity ? (
           <div className="astro-card-alert-strip">
+            {card.risk.spot_exit_limit_severity ? (
+              <Tooltip title={card.risk.spot_exit_limit_brief || "现货卖出临近或跌穿交易所限价下限"}>
+                <Tag
+                  color={card.risk.spot_exit_limit_severity === "warn" ? "orange" : "red"}
+                  data-testid={`astro-card-spot-exit-tag-${card.id ?? card.name}`}
+                  style={{ margin: 0, fontSize: 11, fontWeight: 600 }}
+                >
+                  现货卖出受限
+                </Tag>
+              </Tooltip>
+            ) : null}
             {card.has_unresolved_op ? (
               <Tag icon={<ExclamationCircleOutlined />} color="error" style={{ margin: 0, fontSize: 11 }}>
                 未决待对账

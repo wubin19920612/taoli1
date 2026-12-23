@@ -56,6 +56,8 @@ export interface WebAstroCardRiskMetrics {
   adl_proxy_level: AdlLevel;
   adl_proxy_drivers: string[];
   adl_proxy_note: string;
+  spot_exit_limit_severity?: "warn" | "danger" | "critical" | null;
+  spot_exit_limit_brief?: string | null;
 }
 
 export interface WebAstroSpreadRationality {

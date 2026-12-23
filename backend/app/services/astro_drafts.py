@@ -596,6 +596,8 @@ class AstroDraftRecord:
             "status": effective_status,
             "result_message": self.result_message,
             "confirmed_at_ms": self.confirmed_at_ms,
+            "spot_exit_blocked": bool(self.plan.get("spot_exit_blocked", False)),
+            "spot_exit_block_detail": self.plan.get("spot_exit_block_detail"),
         }
 
 

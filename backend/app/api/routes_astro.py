@@ -55,7 +55,10 @@ from app.services.astro_drafts import (
     compute_pair_diff,
 )
 from app.services.astro_fr import verify_upstream_fr_cards
-from app.services.exchange_open_gate import _normalize_leverage_exchange
+from app.services.exchange_open_gate import (
+    _normalize_leverage_exchange,
+    _normalize_okx_spot_inst_id,
+)
 from app.services.astro_planner import (
     AstroPairPlanner,
     AstroPlannerConfig,
@@ -590,6 +593,165 @@ async def _build_arb_preview(request, opportunity, target, manual_warnings=None)
         context.log("arb_mvp_manual_preview_timing", opportunity.symbol)
 
 
+async def _evaluate_card_spot_exit_gate(
+    request: Request,
+    *,
+    symbol: str,
+    buy_exchange: str,
+    buy_market_type: MarketType | str,
+    buy_raw_symbol: str | None,
+    sell_exchange: str,
+    sell_market_type: MarketType | str,
+    sell_raw_symbol: str | None,
+    buy_dex: str | None = None,
+    sell_dex: str | None = None,
+    buy_bid: float | None = None,
+    buy_ask: float | None = None,
+    sell_bid: float | None = None,
+    sell_ask: float | None = None,
+    buy_price_multiplier: float | None = None,
+    sell_price_multiplier: float | None = None,
+    buy_market: MarketSnapshot | None = None,
+    sell_market: MarketSnapshot | None = None,
+) -> tuple[bool, list[str], str]:
+    """统一评估建卡路径（运行卡/暂停卡预览/确认）的现货平仓退路门禁。
+
+    返回 `(spot_exit_blocked, warnings, block_detail)`；探针超时且无规则时 fail-open 附 warning。
+    """
+    b_mt = buy_market_type.value if isinstance(buy_market_type, MarketType) else str(buy_market_type).strip().lower()
+    s_mt = sell_market_type.value if isinstance(sell_market_type, MarketType) else str(sell_market_type).strip().lower()
+    if b_mt != MarketType.SPOT.value and s_mt != MarketType.SPOT.value:
+        return False, [], ""
+
+    open_gate = getattr(request.app.state, "exchange_open_gate", None)
+    if open_gate is None:
+        return False, [], ""
+
+    b_ex = _normalize_leverage_exchange(buy_exchange)
+    s_ex = _normalize_leverage_exchange(sell_exchange)
+    b_raw_hint = buy_raw_symbol.strip() if isinstance(buy_raw_symbol, str) and buy_raw_symbol.strip() else None
+    s_raw_hint = sell_raw_symbol.strip() if isinstance(sell_raw_symbol, str) and sell_raw_symbol.strip() else None
+    if b_mt == MarketType.SPOT.value and b_ex == "okx" and b_raw_hint:
+        b_raw_hint = _normalize_okx_spot_inst_id(b_raw_hint)
+    if s_mt == MarketType.SPOT.value and s_ex == "okx" and s_raw_hint:
+        s_raw_hint = _normalize_okx_spot_inst_id(s_raw_hint)
+
+    snapshot_store = getattr(request.app.state, "snapshot_store", None)
+    b_mkt = buy_market
+    s_mkt = sell_market
+    if snapshot_store is not None and (b_mkt is None or s_mkt is None):
+        try:
+            sym_up = normalize_pair_spread_symbol(symbol)
+        except ValueError:
+            sym_up = symbol.strip().upper()
+        get_all_fn = getattr(snapshot_store, "get_all_markets", None)
+        all_markets = get_all_fn() if callable(get_all_fn) else snapshot_store.get_markets()
+        b_fallback: MarketSnapshot | None = None
+        s_fallback: MarketSnapshot | None = None
+        for m in all_markets:
+            m_ex = m.exchange.lower()
+            m_mt = m.market_type.value
+            m_raw_up = m.raw_symbol.upper()
+            if m_mt == MarketType.SPOT.value and m_ex == "okx":
+                m_raw_up = _normalize_okx_spot_inst_id(m_raw_up)
+            if b_mkt is None and m_ex == b_ex and m_mt == b_mt:
+                if b_raw_hint and m_raw_up == b_raw_hint.upper():
+                    b_mkt = m
+                elif m.symbol.upper() == sym_up:
+                    b_fallback = m
+            if s_mkt is None and m_ex == s_ex and m_mt == s_mt:
+                if s_raw_hint and m_raw_up == s_raw_hint.upper():
+                    s_mkt = m
+                elif m.symbol.upper() == sym_up:
+                    s_fallback = m
+            if b_mkt is not None and s_mkt is not None:
+                break
+        if b_mkt is None:
+            b_mkt = b_fallback
+        if s_mkt is None:
+            s_mkt = s_fallback
+
+    b_raw = b_raw_hint or (b_mkt.raw_symbol if b_mkt is not None else None)
+    s_raw = s_raw_hint or (s_mkt.raw_symbol if s_mkt is not None else None)
+    if b_mt == MarketType.SPOT.value and b_ex == "okx" and b_raw:
+        b_raw = _normalize_okx_spot_inst_id(b_raw)
+    if s_mt == MarketType.SPOT.value and s_ex == "okx" and s_raw:
+        s_raw = _normalize_okx_spot_inst_id(s_raw)
+
+    probe_degraded = False
+    buy_probe = None
+    sell_probe = None
+    try:
+        buy_probe, sell_probe = await open_gate.probe_route_live(
+            buy_exchange=b_ex,
+            buy_market_type=b_mt,
+            buy_raw_symbol=b_raw,
+            sell_exchange=s_ex,
+            sell_market_type=s_mt,
+            sell_raw_symbol=s_raw,
+            buy_dex=buy_dex or (b_mkt.dex if b_mkt is not None else None),
+            sell_dex=sell_dex or (s_mkt.dex if s_mkt is not None else None),
+            timeout_seconds=1.2,
+        )
+    except Exception:  # noqa: BLE001 - 探针异常降级至缓存规则或 fail-open
+        probe_degraded = True
+
+    report = open_gate.evaluate_route(
+        buy_exchange=b_ex,
+        buy_market_type=b_mt,
+        buy_raw_symbol=b_raw,
+        buy_ask=buy_ask,
+        sell_exchange=s_ex,
+        sell_market_type=s_mt,
+        sell_raw_symbol=s_raw,
+        sell_bid=sell_bid,
+        buy_bid=buy_bid,
+        sell_ask=sell_ask,
+        buy_price_multiplier=buy_price_multiplier,
+        sell_price_multiplier=sell_price_multiplier,
+        buy_market=b_mkt,
+        sell_market=s_mkt,
+        buy_dex=buy_dex or (b_mkt.dex if b_mkt is not None else None),
+        sell_dex=sell_dex or (s_mkt.dex if s_mkt is not None else None),
+        buy_probe=buy_probe,
+        sell_probe=sell_probe,
+        include_volatile_warning=False,
+    )
+
+    warnings: list[str] = []
+    if report.spot_exit_blocked:
+        spot_details: list[str] = []
+        for exit_leg in (report.buy_exit_leg, report.sell_exit_leg):
+            if exit_leg is not None and exit_leg.market_type == MarketType.SPOT.value and exit_leg.state == "blocked":
+                spot_details.append(f"{exit_leg.exchange} {exit_leg.raw_symbol} {exit_leg.title}（{exit_leg.detail}）")
+        detail = "；".join(spot_details) or report.block_summary()
+        warnings.append(f"⛔ 现货平仓退路受限：{detail}")
+        return True, warnings, detail
+
+    for exit_leg in (report.buy_exit_leg, report.sell_exit_leg):
+        if exit_leg is None or exit_leg.market_type != MarketType.SPOT.value:
+            continue
+        if exit_leg.state == "tight":
+            warnings.append(f"⚠ 现货平仓退路贴近限价墙：{exit_leg.exchange} {exit_leg.raw_symbol} {exit_leg.detail}")
+        elif exit_leg.limit_price is not None and exit_leg.reference_price is None:
+            warnings.append(
+                f"⚠ 现货平仓限价核验缺盘口参考价（{exit_leg.exchange} {exit_leg.raw_symbol} "
+                f"限价 {exit_leg.limit_price:g}），暂无法确认与盘口距离，建卡前请人工复核"
+            )
+
+    # 探针超时且无静态规则时 fail-open 并附带提醒，绝不破坏离线单测
+    need_probe_missing_warn = probe_degraded
+    if not need_probe_missing_warn:
+        if b_mt == MarketType.SPOT.value and b_ex in {"bybit", "okx"} and buy_probe is None and open_gate.get_rule(b_ex, MarketType.SPOT, b_raw) is None:
+            need_probe_missing_warn = True
+        if s_mt == MarketType.SPOT.value and s_ex in {"bybit", "okx"} and sell_probe is None and open_gate.get_rule(s_ex, MarketType.SPOT, s_raw) is None:
+            need_probe_missing_warn = True
+    if need_probe_missing_warn:
+        warnings.append("现货限价实时探针暂不可用，已降级放行；请建卡前人工核对现货限价保护带")
+
+    return False, warnings, ""
+
+
 async def _create_arb_card(request, opportunity, card_request, manual_warnings=None):
     target = card_request.target
     started = time.monotonic()
@@ -609,8 +771,31 @@ async def _create_arb_card(request, opportunity, card_request, manual_warnings=N
             result = result.model_copy(update={"status": "skipped", "action": failure_action,
                                               "message": "；".join(plan.blockers), "warnings": plan.warnings})
             return result
+        spot_blocked, spot_warnings, spot_detail = await _evaluate_card_spot_exit_gate(
+            request,
+            symbol=reviewed.symbol,
+            buy_exchange=reviewed.buy_exchange,
+            buy_market_type=reviewed.buy_market_type,
+            buy_raw_symbol=reviewed.buy_raw_symbol,
+            sell_exchange=reviewed.sell_exchange,
+            sell_market_type=reviewed.sell_market_type,
+            sell_raw_symbol=reviewed.sell_raw_symbol,
+            buy_dex=reviewed.buy_dex,
+            sell_dex=reviewed.sell_dex,
+            buy_bid=reviewed.buy_bid,
+            buy_ask=reviewed.buy_ask,
+            sell_bid=reviewed.sell_bid,
+            sell_ask=reviewed.sell_ask,
+            buy_price_multiplier=reviewed.buy_price_multiplier,
+            sell_price_multiplier=reviewed.sell_price_multiplier,
+        )
+        if spot_blocked:
+            raise HTTPException(
+                status_code=422,
+                detail=f"现货平仓退路受限，禁止直接创建运行卡：{spot_detail}",
+            )
         pair_name = plan.pair["name"]
-        warnings = list(plan.warnings)
+        warnings = [*spot_warnings, *plan.warnings]
         try:
             depth_failure = await _validate_order_book_before_create(request, reviewed, risk, effective, context)
             if depth_failure is not None:
@@ -698,6 +883,31 @@ async def _create_astro_card_reviewed(
                 message="；".join(validation_plan.blockers),
                 warnings=_unique_warnings(warnings),
             )
+    spot_blocked, spot_warnings, spot_detail = await _evaluate_card_spot_exit_gate(
+        request,
+        symbol=opportunity.symbol,
+        buy_exchange=opportunity.buy_exchange,
+        buy_market_type=opportunity.buy_market_type,
+        buy_raw_symbol=opportunity.buy_raw_symbol,
+        sell_exchange=opportunity.sell_exchange,
+        sell_market_type=opportunity.sell_market_type,
+        sell_raw_symbol=opportunity.sell_raw_symbol,
+        buy_dex=opportunity.buy_dex,
+        sell_dex=opportunity.sell_dex,
+        buy_bid=opportunity.buy_bid,
+        buy_ask=opportunity.buy_ask,
+        sell_bid=opportunity.sell_bid,
+        sell_ask=opportunity.sell_ask,
+        buy_price_multiplier=opportunity.buy_price_multiplier,
+        sell_price_multiplier=opportunity.sell_price_multiplier,
+    )
+    if spot_blocked:
+        raise HTTPException(
+            status_code=422,
+            detail=f"现货平仓退路受限，禁止直接创建运行卡：{spot_detail}",
+        )
+    if spot_warnings:
+        warnings = [*spot_warnings, *warnings]
     if symbol_is_excluded(opportunity.symbol, risk_settings):
         warnings.append(
             _manual_override_warning(f"{opportunity.symbol} 已在全局黑名单")
@@ -993,6 +1203,7 @@ class AstroDraftConfirmRequest(BaseModel):
     deadline_ms: int | None = None
     no_deadline_confirmed: bool = False
     force_reload_ack: bool = False
+    force_spot_exit_risk_ack: bool = False
     dry_run: bool = False
 
 
@@ -1457,6 +1668,30 @@ async def preview_paused_draft(
     if body.open_spread_pct < 0:
         warnings.append("开仓条件为负值且已自动锁定禁止清仓，开启后价差倒挂也可能开仓")
 
+    # 暂停卡预览绝不抛 422：保留草案预览但在 warnings 置顶高亮并在响应标 spot_exit_blocked
+    spot_exit_blocked, spot_exit_warnings, spot_exit_detail = await _evaluate_card_spot_exit_gate(
+        request,
+        symbol=body.symbol,
+        buy_exchange=buy_ex_norm,
+        buy_market_type=expected_buy_mt,
+        buy_raw_symbol=body.buy_raw_symbol or (matched_opp.buy_raw_symbol if matched_opp is not None else None),
+        sell_exchange=sell_ex_norm,
+        sell_market_type=expected_sell_mt,
+        sell_raw_symbol=body.sell_raw_symbol or (matched_opp.sell_raw_symbol if matched_opp is not None else None),
+        buy_dex=body.buy_hl_dex or (matched_opp.buy_dex if matched_opp is not None else None),
+        sell_dex=body.sell_hl_dex or (matched_opp.sell_dex if matched_opp is not None else None),
+        buy_bid=matched_opp.buy_bid if matched_opp is not None else (buy_mkt.bid if buy_mkt is not None else None),
+        buy_ask=matched_opp.buy_ask if matched_opp is not None else (buy_mkt.ask if buy_mkt is not None else None),
+        sell_bid=matched_opp.sell_bid if matched_opp is not None else (sell_mkt.bid if sell_mkt is not None else None),
+        sell_ask=matched_opp.sell_ask if matched_opp is not None else (sell_mkt.ask if sell_mkt is not None else None),
+        buy_price_multiplier=matched_opp.buy_price_multiplier if matched_opp is not None else None,
+        sell_price_multiplier=matched_opp.sell_price_multiplier if matched_opp is not None else None,
+        buy_market=buy_mkt,
+        sell_market=sell_mkt,
+    )
+    if spot_exit_warnings:
+        warnings = [*spot_exit_warnings, *warnings]
+
     plan_record: dict[str, Any] = {
         "symbol": body.symbol.upper(),
         "signal_id": body.signal_id,
@@ -1484,6 +1719,8 @@ async def preview_paused_draft(
         "regression_value": effective_reg,
         "rate_multiply": effective_mult,
         "deadline_ms": body.deadline_ms,
+        "spot_exit_blocked": spot_exit_blocked,
+        "spot_exit_block_detail": spot_exit_detail or None,
     }
 
     store = _draft_store(request)
@@ -1504,6 +1741,8 @@ async def preview_paused_draft(
     out = rec.to_public_dict(now_ms=now_ms)
     out["in_reload_blackout"] = in_blackout
     out["conflict_reason"] = conflict.reason
+    out["spot_exit_blocked"] = spot_exit_blocked
+    out["spot_exit_block_detail"] = spot_exit_detail or None
     return out
 
 
@@ -1634,15 +1873,53 @@ async def execute_confirm_paused_draft(
                 authoritative_pair["status"] = False
                 authoritative_pair["disableOpen"] = True
 
+            # 暂停卡确认与 dry_run 前均执行 5s LRU 实时复检现货平仓退路，保证返回草稿状态与前端勾选框实时同步
+            spot_blocked_now = False
+            spot_detail_now = ""
+            draft_ptype = str(authoritative_pair.get("type") or rec.plan.get("pair_type") or "").strip().upper()
+            draft_buy_mt = MarketType.SPOT if draft_ptype in {"SF", "SS"} else MarketType.FUTURE
+            draft_sell_mt = MarketType.SPOT if draft_ptype in {"FS", "SS"} else MarketType.FUTURE
+            if draft_buy_mt == MarketType.SPOT or draft_sell_mt == MarketType.SPOT:
+                spot_blocked_now, _spot_warns_now, spot_detail_now = await _evaluate_card_spot_exit_gate(
+                    request,
+                    symbol=str(rec.plan.get("symbol") or expected_name),
+                    buy_exchange=str(rec.plan.get("buy_exchange") or authoritative_pair.get("buyEx") or ""),
+                    buy_market_type=draft_buy_mt,
+                    buy_raw_symbol=rec.plan.get("buy_raw_symbol"),
+                    sell_exchange=str(rec.plan.get("sell_exchange") or authoritative_pair.get("sellEx") or ""),
+                    sell_market_type=draft_sell_mt,
+                    sell_raw_symbol=rec.plan.get("sell_raw_symbol"),
+                    buy_dex=rec.plan.get("buy_hl_dex"),
+                    sell_dex=rec.plan.get("sell_hl_dex"),
+                )
+                if rec.source != "event_intel_hmac":
+                    rec.plan["spot_exit_blocked"] = spot_blocked_now
+                    rec.plan["spot_exit_block_detail"] = spot_detail_now or None
+
             if body.dry_run:
+                draft_public = rec.to_public_dict(now_ms=now_ms)
+                draft_public["spot_exit_blocked"] = spot_blocked_now
+                draft_public["spot_exit_block_detail"] = spot_detail_now or None
                 return {
                     "ok": True,
                     "dry_run": True,
                     "action": rec.expected_action,
                     "message": "dry-run 权威重算通过，未写入 Astro",
                     "authoritative_pair": authoritative_pair,
-                    "draft": rec.to_public_dict(now_ms=now_ms),
+                    "draft": draft_public,
                 }
+
+            if spot_blocked_now and not body.force_spot_exit_risk_ack:
+                raise HTTPException(
+                    status_code=422,
+                    detail={
+                        "spot_exit_blocked": True,
+                        "message": (
+                            f"现货平仓退路受限，已拦截提交暂停卡：{spot_detail_now}"
+                            "（若确需提前埋伏建暂停卡，请勾选风险确认并传入 force_spot_exit_risk_ack=True）"
+                        ),
+                    },
+                )
 
             settings = request.app.state.settings
             if getattr(settings, "astro_dry_run_only", True):
