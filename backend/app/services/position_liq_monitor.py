@@ -1475,7 +1475,8 @@ class LiquidationRiskMonitorService:
             return []
 
         targets = self._collect_spot_exit_targets(now_mono)
-        now_ts = time.time()
+        now_dt = self._now_fn()
+        now_ts = now_dt.timestamp()
         sem = asyncio.Semaphore(SPOT_EXIT_PROBE_CONCURRENCY)
 
         async def _eval_one(target: dict[str, Any]) -> tuple[SpotExitLimitRiskSnapshot, bool]:
@@ -1545,6 +1546,7 @@ class LiquidationRiskMonitorService:
                 spot_mid_price=raw_mid,
                 live_probe=probe,
                 price_multiplier=1.0,
+                now=now_dt,
             )
             limit_px = verdict.limit_price
             headroom = verdict.headroom_pct

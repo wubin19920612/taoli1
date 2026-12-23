@@ -487,6 +487,7 @@ describe("现货平仓限价防护前端 UI 与交互", () => {
   });
 
   it("AstroDraftDrawer：spot_exit_blocked 时刹停一键建卡，且勾选风险确认前禁点确认，勾选后透传 force_spot_exit_risk_ack=true", async () => {
+    const draftNowMs = Date.now();
     const blockedDraft: AstroDraftRecord = {
       draft_id: "draft-init-1",
       source: "web_session",
@@ -506,8 +507,8 @@ describe("现货平仓限价防护前端 UI 与交互", () => {
       },
       diff: [],
       warnings: ["⛔ 现货平仓退路受限：买一 0.1395 低于 sellLmt 0.14162"],
-      created_at_ms: NOW_MS,
-      expires_at_ms: NOW_MS + 180_000,
+      created_at_ms: draftNowMs,
+      expires_at_ms: draftNowMs + 180_000,
       remaining_sec: 180,
       expired: false,
       status: "pending",
@@ -527,7 +528,7 @@ describe("现货平仓限价防护前端 UI 与交互", () => {
       requiresManualCloseAck: false,
       effectiveDeadlineMs: null,
       dryRunOnly: false,
-      nowMs: NOW_MS,
+      nowMs: draftNowMs,
     });
     expect(blockers.some((b) => b.includes("现货平仓退路受限"))).toBe(true);
 
@@ -808,6 +809,7 @@ describe("现货平仓限价防护前端 UI 与交互", () => {
   });
 
   it("AstroDraftDrawer（红队回归）：预览健康但确认瞬间后端返回现货退路 422 时自动展开风险勾选框，勾选后可正常提交", async () => {
+    const draftNowMs = Date.now();
     const cleanDraft: AstroDraftRecord = {
       draft_id: "draft-init-race",
       source: "web_session",
@@ -827,8 +829,8 @@ describe("现货平仓限价防护前端 UI 与交互", () => {
       },
       diff: [],
       warnings: [],
-      created_at_ms: NOW_MS,
-      expires_at_ms: NOW_MS + 180_000,
+      created_at_ms: draftNowMs,
+      expires_at_ms: draftNowMs + 180_000,
       remaining_sec: 180,
       expired: false,
       status: "pending",

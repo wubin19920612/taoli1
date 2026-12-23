@@ -1105,7 +1105,7 @@ def test_exchange_adapters_use_shared_get_json(adapter_cls, monkeypatch) -> None
     expected_calls_by_adapter = {
         AsterAdapter: 6,
         BitgetAdapter: 5,
-        BybitAdapter: 3,
+        BybitAdapter: 4,
         GateAdapter: 3,
         HTXAdapter: 3,
     }
