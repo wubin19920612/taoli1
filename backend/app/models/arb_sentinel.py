@@ -3,12 +3,15 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 import re
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 MAX_ARB_SENTINEL_SYMBOLS = 20
 ARB_SENTINEL_SETTINGS_KEY = "arb_sentinel_watch_v1"
+RadarP0Mode = Literal["actionable_only", "p1_only", "all"]
+DEFAULT_RADAR_P0_MODE: RadarP0Mode = "actionable_only"
+_VALID_RADAR_P0_MODES = frozenset({"actionable_only", "p1_only", "all"})
 
 # 复用与 trade_availability.py 一致的显式倍率规则：严禁裸剥 'K' 防 KAVA → AVA 串台
 SENTINEL_MULTIPLIER_PREFIX_RE = re.compile(
@@ -147,7 +150,17 @@ class ArbSentinelWatchStore(BaseModel):
 
     version: int = 1
     radar_enabled: bool = True
+    radar_p0_mode: RadarP0Mode = DEFAULT_RADAR_P0_MODE
     items: dict[str, ArbSentinelWatchItem] = Field(default_factory=dict)
+
+    @field_validator("radar_p0_mode", mode="before")
+    @classmethod
+    def _clean_radar_p0_mode(cls, value: Any) -> RadarP0Mode:
+        if isinstance(value, str):
+            norm = value.strip().lower()
+            if norm in _VALID_RADAR_P0_MODES:
+                return norm  # type: ignore[return-value]
+        return DEFAULT_RADAR_P0_MODE
 
     @field_validator("items", mode="before")
     @classmethod
@@ -203,6 +216,13 @@ class ArbSentinelUpsertRequest(BaseModel):
 
 
 class ArbSentinelRadarSettingsRequest(BaseModel):
-    """POST /api/triage/sentinels/radar/settings 请求体。"""
+    """POST /api/triage/sentinels/radar/settings 请求体（向后兼容仅传 enabled）。"""
 
-    enabled: bool
+    enabled: bool | None = None
+    p0_mode: RadarP0Mode | None = None
+
+    @model_validator(mode="after")
+    def _require_any_field(self) -> "ArbSentinelRadarSettingsRequest":
+        if self.enabled is None and self.p0_mode is None:
+            raise ValueError("enabled 与 p0_mode 不能同时为空")
+        return self

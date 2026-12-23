@@ -939,6 +939,42 @@ export function TriagePage() {
     }
   }, []);
 
+  const handleChangeRadarP0Mode = useCallback(
+    async (p0Mode: "actionable_only" | "p1_only" | "all"): Promise<boolean> => {
+      if (sentinelRadarBusyRef.current || sentinelBusyRef.current) return false;
+      sentinelRadarBusyRef.current = true;
+      sentinelSeqRef.current += 1;
+      sentinelAbortRef.current?.abort();
+      setSentinelRadarBusy(true);
+      try {
+        const resp = await updateTriageSentinelRadarSettings({ p0_mode: p0Mode });
+        sentinelSeqRef.current += 1;
+        if (Array.isArray(resp.items)) {
+          setSentinels(resp.items);
+        }
+        if (resp.radar !== undefined) {
+          setSentinelRadar(resp.radar);
+        }
+        setSentinelNotifierReady(Boolean(resp.notifier_ready));
+        const modeLabel =
+          p0Mode === "actionable_only"
+            ? "仅强信号进 P0"
+            : p0Mode === "p1_only"
+              ? "全降 P1 观察"
+              : "全部进 P0";
+        message.success(`全市场改表雷达已切为「${modeLabel}」`);
+        return true;
+      } catch (err) {
+        message.error(err instanceof Error ? err.message : String(err));
+        return false;
+      } finally {
+        sentinelRadarBusyRef.current = false;
+        setSentinelRadarBusy(false);
+      }
+    },
+    []
+  );
+
   const handleMuteRadarSymbol = useCallback(
     async (symbol: string): Promise<boolean> => {
       if (sentinelBusyRef.current || sentinelRadarBusyRef.current) return false;
@@ -3809,6 +3845,7 @@ export function TriagePage() {
         onUpsert={handleUpsertSentinel}
         onDelete={handleDeleteSentinel}
         onToggleRadar={handleToggleSentinelRadar}
+        onChangeRadarP0Mode={handleChangeRadarP0Mode}
         onMuteRadarSymbol={handleMuteRadarSymbol}
         onRefresh={() => void loadSentinels()}
       />

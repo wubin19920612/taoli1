@@ -895,10 +895,15 @@ async def update_triage_sentinel_radar_settings(
     payload: ArbSentinelRadarSettingsRequest,
     request: Request,
 ) -> dict:
-    """切换全市场指数改表雷达与自动热池总开关（原子落库并立即同步内存）。"""
+    """更新全市场指数改表雷达总开关与 P0 推送档位（原子落库并立即同步内存）。"""
     svc = _sentinel_service_or_503(request)
-    await svc.settings_repo.set_arb_sentinel_radar_enabled(payload.enabled)
-    svc.on_radar_enabled_changed(payload.enabled)
+    await svc.settings_repo.set_arb_sentinel_radar_settings(
+        enabled=payload.enabled,
+        p0_mode=payload.p0_mode,
+    )
+    if not svc._cache_loaded:
+        await svc.load_watch_cache()
+    svc.on_radar_settings_changed(enabled=payload.enabled, p0_mode=payload.p0_mode)
     listing = await svc.list_serialized()
     return {
         "ok": True,

@@ -27,6 +27,7 @@ from app.models.arb_sentinel import (
     ArbSentinelWatchItem,
     ArbSentinelWatchStore,
     MAX_ARB_SENTINEL_SYMBOLS,
+    RadarP0Mode,
     extract_multiplier_base,
     normalize_sentinel_symbol,
 )
@@ -39,6 +40,8 @@ from app.services.arb_sentinel_radar import (
     FetchedComponentInfo,
     RADAR_CEX_EXCHANGES,
     RADAR_MANUAL_S1_MUTEX_SECONDS,
+    RADAR_MAX_CROSS_VENUE_PRICE_RATIO,
+    RADAR_MAX_SPOT_PERP_PRICE_RATIO,
     RADAR_POLL_INTERVAL_SECONDS,
     RADAR_SINGLEFLIGHT_TIMEOUT_SECONDS,
     RadarAlertPlan,
@@ -48,9 +51,13 @@ from app.services.arb_sentinel_radar import (
     extract_comp_debounce_signature,
     extract_constituent_pair_signature,
     extract_radar_market_snapshots,
+    is_price_ratio_sane,
+    is_radar_eligible_crypto_market,
+    is_spot_price_sane,
     normalize_constituent_source,
     normalize_constituent_weights,
     prepare_component_query_market,
+    select_price_consistent_futures,
 )
 from app.services.pair_validation import same_asset_eligible
 from app.services.snapshot_store import SnapshotStore
@@ -409,13 +416,9 @@ def extract_symbol_views_batch(
         ex = (m.exchange or "").strip().lower()
         if ex not in _SENTINEL_EXCHANGE_SET or ex in ignored_exchanges:
             continue
-        if m.tradfi_underlying_type is not None:
-            continue
-        if m.identity_status == "conflict" or (m.identity_collision and not m.asset_id):
+        if not is_radar_eligible_crypto_market(m):
             continue
         if ex == "hyperliquid" and (m.dex or "main").strip().lower() != "main":
-            continue
-        if m.contract_kind == "inverse":
             continue
         if not (isfinite(m.bid) and isfinite(m.ask) and m.bid > 0 and m.ask > 0):
             continue
@@ -447,56 +450,22 @@ def extract_symbol_views_batch(
         spot_cands = by_sym_spots[sym]
         sym_usdt = f"{sym}USDT"
 
-        # 选定锚定参考永续 ref_market
-        ref_market: MarketSnapshot | None = None
-        if fut_cands:
-            ref_market = max(
-                fut_cands,
-                key=lambda pair: (
-                    pair[0].identity_status == "verified",
-                    (pair[0].quote or "").strip().upper() == "USDT",
-                    (pair[0].symbol or "").strip().upper() == sym_usdt,
-                    float(pair[0].volume_24h_usdt or 0.0),
-                    -_EXCHANGE_PRIORITY.get((pair[0].exchange or "").strip().lower(), 99),
-                ),
-            )[0]
+        # 复用跨所 1x 价格一致簇筛选（P1-1：防未核验美股 CATUSDT 与加密 1000CATUSDT 撞名污染 S2/S4/S6）
+        ref_market, consistent_futs = select_price_consistent_futures(
+            [(m, pf, 1.0) for m, pf in fut_cands],
+            sym,
+            min_exchanges=1,
+            max_ratio=RADAR_MAX_CROSS_VENUE_PRICE_RATIO,
+        )
         ref_markets[sym] = ref_market
-
-        # 按同资产资格校验与每所确定性择优挑选主永续
-        best_fut_by_ex: dict[str, tuple[tuple[bool, bool, float], MarketSnapshot, float]] = {}
-        for m, pf in fut_cands:
-            if ref_market is not None and not same_asset_eligible(ref_market, m):
-                continue
-            ex = m.exchange.strip().lower()
-            rank = (
-                (m.quote or "").strip().upper() == "USDT",
-                (m.symbol or "").strip().upper() == sym_usdt,
-                float(m.volume_24h_usdt or 0.0),
-            )
-            prev = best_fut_by_ex.get(ex)
-            if prev is None or rank > prev[0]:
-                best_fut_by_ex[ex] = (rank, m, pf)
-
-        best_spot_by_ex: dict[str, tuple[tuple[bool, bool, float], MarketSnapshot, float]] = {}
-        for m, pf in spot_cands:
-            if ref_market is not None and not same_asset_eligible(ref_market, m):
-                continue
-            ex = m.exchange.strip().lower()
-            rank = (
-                (m.quote or "").strip().upper() == "USDT",
-                (m.symbol or "").strip().upper() == sym_usdt,
-                float(m.volume_24h_usdt or 0.0),
-            )
-            prev = best_spot_by_ex.get(ex)
-            if prev is None or rank > prev[0]:
-                best_spot_by_ex[ex] = (rank, m, pf)
 
         perps: dict[str, SentinelPerpQuote] = {}
         sym_comp_markets: dict[str, MarketSnapshot] = {}
-        for ex, (_, m, pf) in best_fut_by_ex.items():
+        for ex, (m, pf, _) in consistent_futs.items():
             price_div = _price_divisor_for_market(m, pf)
             bid = m.bid / price_div
             ask = m.ask / price_div
+            mid_1x = (bid + ask) / 2.0
             raw_mark = (
                 float(m.mark_price)
                 if (m.mark_price is not None and isfinite(m.mark_price) and m.mark_price > 0)
@@ -527,6 +496,9 @@ def extract_symbol_views_batch(
             )
             mark = (raw_mark * fx_rate) / price_div if raw_mark is not None else None
             index = (raw_index * fx_rate) / price_div if raw_index is not None else None
+            if index is not None and not is_price_ratio_sane(index, mid_1x, max_ratio=RADAR_MAX_CROSS_VENUE_PRICE_RATIO):
+                index = None
+                prem_pct = None
             fr_pct = (
                 float(m.funding_rate_pct)
                 if (m.funding_rate_pct is not None and isfinite(m.funding_rate_pct))
@@ -550,6 +522,28 @@ def extract_symbol_views_batch(
             )
             if ex in _SENTINEL_SPOT_SET and orig_q != "USDC":
                 sym_comp_markets[ex] = m
+
+        perp_mids = [q.mid for q in perps.values() if isfinite(q.mid) and q.mid > 0]
+        perp_med = statistics.median(perp_mids) if perp_mids else None
+        best_spot_by_ex: dict[str, tuple[tuple[bool, bool, float], MarketSnapshot, float]] = {}
+        for m, pf in spot_cands:
+            if ref_market is not None and not same_asset_eligible(ref_market, m):
+                continue
+            spot_div = _price_divisor_for_market(m, pf)
+            if not isfinite(spot_div) or spot_div <= 0:
+                continue
+            spot_px = ((m.bid + m.ask) / 2.0) / spot_div
+            if not is_spot_price_sane(spot_px, perp_med, max_ratio=RADAR_MAX_SPOT_PERP_PRICE_RATIO):
+                continue
+            ex = m.exchange.strip().lower()
+            rank = (
+                (m.quote or "").strip().upper() == "USDT",
+                (m.symbol or "").strip().upper() == sym_usdt,
+                float(m.volume_24h_usdt or 0.0),
+            )
+            prev = best_spot_by_ex.get(ex)
+            if prev is None or rank > prev[0]:
+                best_spot_by_ex[ex] = (rank, m, pf)
 
         spots: dict[str, float] = {}
         for ex, (_, m, pf) in best_spot_by_ex.items():
@@ -735,6 +729,7 @@ class ArbSentinelService:
         n = max(1, len(active_syms))
         self._watch_cache = {sym: item.model_copy(deep=True) for sym, item in store.items.items()}
         self.radar.set_enabled(store.radar_enabled)
+        self.radar.set_p0_mode(store.radar_p0_mode)
         for sym in list(self._states):
             if sym not in self._watch_cache:
                 del self._states[sym]
@@ -794,13 +789,24 @@ class ArbSentinelService:
         self._watch_cache.pop(sym, None)
         self._states.pop(sym, None)
 
-    def on_radar_enabled_changed(self, enabled: bool) -> None:
-        """由 POST /api/triage/sentinels/radar/settings 写库后立即同步内存态。"""
-        self.radar.set_enabled(enabled)
-        self._cache_loaded = True
+    def on_radar_settings_changed(
+        self,
+        *,
+        enabled: bool | None = None,
+        p0_mode: RadarP0Mode | None = None,
+    ) -> None:
+        """由 POST /api/triage/sentinels/radar/settings 写库后立即同步内存态（切 p0_mode 不清热池，不盲置 _cache_loaded）。"""
+        if p0_mode is not None:
+            self.radar.set_p0_mode(p0_mode)
+        if enabled is not None:
+            self.radar.set_enabled(enabled)
         if enabled:
             self._last_radar_markets_version = -1
             self.notify_wakeup()
+
+    def on_radar_enabled_changed(self, enabled: bool) -> None:
+        """向后兼容封装：仅同步雷达总开关。"""
+        self.on_radar_settings_changed(enabled=enabled)
 
     def sync_runtime_mutes(
         self,
@@ -912,6 +918,7 @@ class ArbSentinelService:
         store = await self.settings_repo.get_arb_sentinel_store()
         if not self._cache_loaded:
             self.radar.set_enabled(store.radar_enabled)
+            self.radar.set_p0_mode(store.radar_p0_mode)
         # 与内存状态合并，不强行重置运行态，仅同步新落库项
         items_sorted = sorted(
             store.items.values(),

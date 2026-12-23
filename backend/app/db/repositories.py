@@ -50,6 +50,7 @@ from app.models.arb_sentinel import (
     ArbSentinelWatchItem,
     ArbSentinelWatchStore,
     MAX_ARB_SENTINEL_SYMBOLS,
+    RadarP0Mode,
     normalize_sentinel_symbol,
 )
 from app.models.position_liq_risk import (
@@ -2258,15 +2259,30 @@ class SettingsRepository:
             await self._save_arb_sentinel_store_unlocked(store)
             return True
 
-    async def set_arb_sentinel_radar_enabled(self, enabled: bool) -> ArbSentinelWatchStore:
-        """持连接级锁原子更新全市场指数改表雷达总开关（复用 app_settings，零迁移）。"""
-        flag = bool(enabled)
+    async def set_arb_sentinel_radar_settings(
+        self,
+        *,
+        enabled: bool | None = None,
+        p0_mode: RadarP0Mode | None = None,
+    ) -> ArbSentinelWatchStore:
+        """持连接级锁原子更新全市场指数改表雷达总开关与 P0 推送档位（复用 app_settings，零迁移）。"""
         async with self._arb_sentinel_lock:
             store = await self._get_arb_sentinel_store_unlocked()
-            if store.radar_enabled != flag:
-                store = store.model_copy(update={"radar_enabled": flag})
+            updates: dict[str, Any] = {}
+            if enabled is not None:
+                flag = bool(enabled)
+                if store.radar_enabled != flag:
+                    updates["radar_enabled"] = flag
+            if p0_mode is not None and store.radar_p0_mode != p0_mode:
+                updates["radar_p0_mode"] = p0_mode
+            if updates:
+                store = store.model_copy(update=updates)
                 await self._save_arb_sentinel_store_unlocked(store)
             return store.model_copy(deep=True)
+
+    async def set_arb_sentinel_radar_enabled(self, enabled: bool) -> ArbSentinelWatchStore:
+        """向后兼容封装：仅更新全市场指数改表雷达总开关。"""
+        return await self.set_arb_sentinel_radar_settings(enabled=bool(enabled))
 
     async def get_liq_risk_config(self) -> LiqRiskMonitorConfig:
         """读取爆仓风控监控配置（零 SQLite Schema 迁移，存 app_settings）。"""

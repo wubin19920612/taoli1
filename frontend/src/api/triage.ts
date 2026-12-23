@@ -1022,8 +1022,11 @@ export interface ArbSentinelRadarAlertRecord {
   delivered: boolean;
 }
 
+export type ArbSentinelRadarP0Mode = "actionable_only" | "p1_only" | "all";
+
 export interface ArbSentinelRadarStatus {
   enabled: boolean;
+  p0_mode?: ArbSentinelRadarP0Mode;
   tracked_symbol_count: number;
   hotlist_max: number;
   last_scan_at: string | null;
@@ -1405,12 +1408,19 @@ export function deleteTriageSentinel(symbol: string): Promise<ArbSentinelDeleteR
   });
 }
 
+export interface ArbSentinelRadarSettingsRequest {
+  enabled?: boolean;
+  p0_mode?: ArbSentinelRadarP0Mode;
+}
+
 export function updateTriageSentinelRadarSettings(
-  enabled: boolean
+  payload: boolean | ArbSentinelRadarSettingsRequest
 ): Promise<ArbSentinelRadarSettingsResponse> {
+  const body: ArbSentinelRadarSettingsRequest =
+    typeof payload === "boolean" ? { enabled: payload } : payload;
   return requestJson<ArbSentinelRadarSettingsResponse>("/triage/sentinels/radar/settings", {
     method: "POST",
-    body: { enabled }
+    body
   });
 }
 

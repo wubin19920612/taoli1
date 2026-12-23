@@ -3841,6 +3841,24 @@ describe("TriagePage & AstroDraftDrawer (Phase 2)", () => {
       expect(screen.queryByTestId("sentinel-hotlist-row-INIT")).toBeNull();
     });
 
+    // 2.5) 切换全市场改表雷达 P0 范围档位 -> 调用 updateTriageSentinelRadarSettings({ p0_mode: "p1_only" })
+    expect(screen.getByTestId("sentinel-radar-p0-mode-bar")).toBeTruthy();
+    vi.mocked(updateTriageSentinelRadarSettings).mockResolvedValueOnce({
+      ok: true,
+      max_symbols: 20,
+      active_count: 0,
+      notifier_ready: true,
+      items: [],
+      radar: { ...initialRadar, p0_mode: "p1_only" }
+    });
+    fireEvent.click(within(screen.getByTestId("sentinel-radar-p0-mode-segmented")).getByText("全降P1观察"));
+    await waitFor(() => {
+      expect(updateTriageSentinelRadarSettings).toHaveBeenCalledWith({ p0_mode: "p1_only" });
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("sentinel-radar-p0-mode-bar").textContent).toContain("全部降为 P1 留档观察");
+    });
+
     // 3) 关闭全市场改表雷达总开关 -> 调用 updateTriageSentinelRadarSettings(false)
     vi.mocked(updateTriageSentinelRadarSettings).mockResolvedValueOnce({
       ok: true,

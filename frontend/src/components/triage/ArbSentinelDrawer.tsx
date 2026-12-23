@@ -16,6 +16,7 @@ import {
   Empty,
   Input,
   InputNumber,
+  Segmented,
   Space,
   Switch,
   Tag,
@@ -25,9 +26,22 @@ import { useMemo, useState } from "react";
 import type {
   ArbSentinelDwVenueRuntime,
   ArbSentinelItem,
+  ArbSentinelRadarP0Mode,
   ArbSentinelRadarStatus,
   ArbSentinelUpsertRequest
 } from "../../api/triage";
+
+const RADAR_P0_MODE_OPTIONS: { label: string; value: ArbSentinelRadarP0Mode }[] = [
+  { label: "仅强信号进P0", value: "actionable_only" },
+  { label: "全降P1观察", value: "p1_only" },
+  { label: "全部进P0", value: "all" }
+];
+
+const RADAR_P0_MODE_HINTS: Record<ArbSentinelRadarP0Mode, string> = {
+  actionable_only: "仅「起爆·前半场」「终结·吃回归(≥0.8%)」与起爆后撤表止损发 P0；成分调整/已砸平/盘口受限自动降 P1。",
+  p1_only: "雷达与自动热池全部降为 P1 留档观察，不触发 P0 强响铃（不影响手动盯盘币种）。",
+  all: "所有实锤改表与大跳变均发 P0 强响铃（噪声较多，仅建议全量盯盘时开启）。"
+};
 
 interface ArbSentinelDrawerProps {
   open: boolean;
@@ -42,6 +56,7 @@ interface ArbSentinelDrawerProps {
   onUpsert: (payload: ArbSentinelUpsertRequest) => Promise<boolean>;
   onDelete: (symbol: string) => Promise<boolean>;
   onToggleRadar?: (enabled: boolean) => Promise<boolean>;
+  onChangeRadarP0Mode?: (mode: ArbSentinelRadarP0Mode) => Promise<boolean>;
   onMuteRadarSymbol?: (symbol: string) => Promise<boolean>;
   onRefresh: () => void;
 }
@@ -134,6 +149,7 @@ export function ArbSentinelDrawer({
   onUpsert,
   onDelete,
   onToggleRadar,
+  onChangeRadarP0Mode,
   onMuteRadarSymbol,
   onRefresh
 }: ArbSentinelDrawerProps) {
@@ -333,6 +349,39 @@ export function ArbSentinelDrawer({
               </Typography.Text>
             ) : (
               <Space direction="vertical" size={8} style={{ width: "100%" }}>
+                {onChangeRadarP0Mode ? (
+                  <div
+                    data-testid="sentinel-radar-p0-mode-bar"
+                    style={{
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 4,
+                      padding: "6px 8px",
+                      borderRadius: 6,
+                      background: "var(--ant-color-fill-quaternary, rgba(128,128,128,0.06))"
+                    }}
+                  >
+                    <Space size={8} wrap style={{ justifyContent: "space-between", width: "100%" }}>
+                      <Typography.Text style={{ fontSize: 12, fontWeight: 500 }}>
+                        雷达 P0 范围
+                      </Typography.Text>
+                      <Segmented
+                        size="small"
+                        data-testid="sentinel-radar-p0-mode-segmented"
+                        options={RADAR_P0_MODE_OPTIONS}
+                        value={radar.p0_mode ?? "actionable_only"}
+                        disabled={radarBusy || busySymbol !== null}
+                        onChange={(val) =>
+                          void onChangeRadarP0Mode(val as ArbSentinelRadarP0Mode)
+                        }
+                      />
+                    </Space>
+                    <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                      {RADAR_P0_MODE_HINTS[radar.p0_mode ?? "actionable_only"]}
+                    </Typography.Text>
+                  </div>
+                ) : null}
+
                 {radar.storm_paused_exchanges.length > 0 ? (
                   <Tag color="orange" style={{ marginInlineEnd: 0 }}>
                     风暴熔断暂停：{radar.storm_paused_exchanges.map(exShort).join(" / ")}

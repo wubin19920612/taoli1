@@ -19,6 +19,8 @@ import statistics
 from typing import Any
 
 from app.models.arb_sentinel import (
+    DEFAULT_RADAR_P0_MODE,
+    RadarP0Mode,
     extract_multiplier_base,
     normalize_sentinel_symbol,
     strip_quote_suffix,
@@ -97,6 +99,12 @@ RADAR_SINGLE_SOURCE_ANOMALY_PCT = 80.0
 RADAR_PEER_L1_ANOMALY_PCT = 50.0
 RADAR_WEIGHT_DIFF_THRESHOLD_PCT = 5.0
 RADAR_HOTLIST_DISLOCATION_P0_PCT = 2.0
+RADAR_MAX_CROSS_VENUE_PRICE_RATIO = 3.0
+RADAR_MAX_SPOT_PERP_PRICE_RATIO = 8.0
+RADAR_MAX_SANE_DEV_PCT = 150.0
+RADAR_TERM_P0_MIN_SPREAD_PCT = 0.8
+RADAR_IGNITION_ACCEL_DELTA_MIN_PCT = 4.0
+RADAR_IGNITION_ACCEL_POST_MIN_PCT = 6.0
 
 RADAR_STORM_WINDOW_SECONDS = 15.0
 RADAR_STORM_MIN_SYMBOLS = 4
@@ -107,6 +115,8 @@ RADAR_SINGLEFLIGHT_TIMEOUT_SECONDS = 2.5
 RADAR_VERIFY_REJECT_COOLDOWN_SECONDS = 120.0
 RADAR_ALERT_COOLDOWN_SECONDS = 300.0
 RADAR_COMP_ALERT_COOLDOWN_SECONDS = 45.0
+RADAR_P1_COMP_COOLDOWN_SECONDS = 300.0
+RADAR_P0_IGNITION_PROTECT_SECONDS = 1800.0
 RADAR_REVERSAL_ANTI_BOUNCE_SECONDS = 30.0
 RADAR_MANUAL_S1_MUTEX_SECONDS = 120.0
 
@@ -413,7 +423,7 @@ class RadarSymbolSnapshot:
 
 @dataclass(slots=True)
 class RadarVenueTrack:
-    """YAGNI-2：按 (symbol, exchange) 收敛单槽位跟踪结构（解耦隐式阶跃与显式改表冷却）。"""
+    """YAGNI-2：按 (symbol, exchange) 收敛单槽位跟踪结构（解耦隐式阶跃、P0/P1 显式改表冷却与起爆止损保护）。"""
 
     samples: deque[tuple[float, float, float, float]] = field(
         default_factory=lambda: deque(maxlen=RADAR_SAMPLES_MAXLEN)
@@ -422,6 +432,9 @@ class RadarVenueTrack:
     verify_cooldown_until: float = 0.0
     alert_cooldown_until: float = 0.0
     comp_alert_cooldown_until: float = 0.0
+    p1_comp_cooldown_until: float = 0.0
+    last_p0_ignition_mono: float = 0.0
+    last_p0_ignition_sign: int = 0
     last_alert_mono: float = 0.0
     last_alert_delta_sign: int = 0
     last_seen_mono: float = 0.0
@@ -453,7 +466,8 @@ class AutoHotlistEntry:
     clear_since_mono: float | None = None
     next_comp_poll_mono: float = 0.0
     comp_ref: dict[str, dict[str, float]] = field(default_factory=dict)
-    comp_pending_diff: dict[str, tuple[frozenset[str], int, float]] = field(default_factory=dict)
+    # ex -> (debounce_sig, streak, first_seen_m, frozen_pre_idx_dev, frozen_pre_perp_dev)
+    comp_pending_diff: dict[str, tuple[frozenset[str], int, float, float, float]] = field(default_factory=dict)
     pair_sig_ref: dict[str, frozenset[tuple[str, str]]] = field(default_factory=dict)
     latest_constituents: dict[str, dict[str, float]] = field(default_factory=dict)
     last_idx_dev_by_ex: dict[str, float] = field(default_factory=dict)
@@ -487,6 +501,7 @@ class RadarDirectionVerdict:
     badge: str
     route_kv: str
     action: str
+    actionable: bool = False
 
 
 @dataclass(slots=True)
@@ -517,6 +532,144 @@ class RadarAlertRecord:
     delivered: bool
 
 
+def is_radar_eligible_crypto_market(m: MarketSnapshot) -> bool:
+    """过滤非加密资产（TradFi/股票/商品/指数/估值合约）、反向合约及身份冲突行，防美股 CAT 与加密 1000CAT 撞名。"""
+    if m.tradfi_underlying_type is not None:
+        return False
+    asset_kind = (m.asset_kind or "").strip().lower()
+    if asset_kind not in {"", "crypto"}:
+        return False
+    contract_kind = (m.contract_kind or "").strip().lower()
+    if contract_kind in {"inverse", "valuation"}:
+        return False
+    if m.identity_status == "conflict" or (m.identity_collision and not m.asset_id):
+        return False
+    return True
+
+
+def is_price_ratio_sane(
+    px: float | None,
+    ref_px: float | None,
+    *,
+    max_ratio: float = RADAR_MAX_CROSS_VENUE_PRICE_RATIO,
+) -> bool:
+    """校验两价是否处于同一量级带 [1/max_ratio, max_ratio]，阻断跨资产或倍率错配。"""
+    if px is None or ref_px is None or not (isfinite(px) and isfinite(ref_px)) or px <= 0 or ref_px <= 0:
+        return False
+    ratio = px / ref_px
+    return (1.0 / max_ratio) <= ratio <= max_ratio
+
+
+def is_spot_price_sane(
+    spot_px: float,
+    perp_med: float | None,
+    *,
+    max_ratio: float = RADAR_MAX_SPOT_PERP_PRICE_RATIO,
+) -> bool:
+    """现货异资产防线：放宽至 [1/8, 8] 保留真实孤岛现货拉盘/崩盘，同时拦住 >=10x 倍率与美股碰撞。"""
+    if not isfinite(spot_px) or spot_px <= 0:
+        return False
+    if perp_med is None or not isfinite(perp_med) or perp_med <= 0:
+        return True
+    return is_price_ratio_sane(spot_px, perp_med, max_ratio=max_ratio)
+
+
+def is_rest_index_sane(
+    live_idx_norm: float | None,
+    snap_ref: float | None,
+    *,
+    max_ratio: float = RADAR_MAX_CROSS_VENUE_PRICE_RATIO,
+) -> bool:
+    """校验 REST 归算指数相对同腿快照参考价是否合理，防接口倍率失真造出幽灵跳变。"""
+    if live_idx_norm is None or not isfinite(live_idx_norm) or live_idx_norm <= 0:
+        return False
+    if snap_ref is None or not isfinite(snap_ref) or snap_ref <= 0:
+        return True
+    return is_price_ratio_sane(live_idx_norm, snap_ref, max_ratio=max_ratio)
+
+
+def select_price_consistent_futures(
+    fut_cands: list[tuple[MarketSnapshot, float, float]],
+    sym: str,
+    *,
+    min_exchanges: int = 2,
+    max_ratio: float = RADAR_MAX_CROSS_VENUE_PRICE_RATIO,
+) -> tuple[MarketSnapshot | None, dict[str, tuple[MarketSnapshot, float, float]]]:
+    """按 1x 归一化盘口中价双指针滑窗 [lo, lo * max_ratio] 选出最大一致价格簇。
+
+    严格保证簇内任意两所价格比 <= max_ratio（消除单锚点 9x 跨度），并杜绝同所并存
+    美股 CATUSDT ($380) 与加密 1000CATUSDT ($0.008) 时误挑美股作锚或进入比对。
+    """
+    sym_usdt = f"{sym}USDT"
+    priced: list[tuple[float, MarketSnapshot, float, float]] = []
+    for m, pf, fx_rate in fut_cands:
+        price_div = _price_divisor_for_market(m, pf)
+        if not isfinite(price_div) or price_div <= 0:
+            continue
+        # m.bid / m.ask 已在采集层折算为 USDT 口径，严禁重复乘 fx_rate
+        mid_1x = ((m.bid + m.ask) / 2.0) / price_div
+        if isfinite(mid_1x) and mid_1x > 0:
+            priced.append((mid_1x, m, pf, fx_rate))
+    if not priced:
+        return None, {}
+
+    priced.sort(key=lambda it: it[0])
+    n = len(priced)
+    best_score: tuple[int, int, float, int] | None = None
+    best_ref: MarketSnapshot | None = None
+    best_selected: dict[str, tuple[MarketSnapshot, float, float]] = {}
+
+    right = 0
+    for left in range(n):
+        lo_px = priced[left][0]
+        limit_px = lo_px * max_ratio
+        while right < n and priced[right][0] <= limit_px:
+            right += 1
+        window = priced[left:right]
+        if not window:
+            continue
+        win_ref = max(
+            window,
+            key=lambda it: (
+                it[1].identity_status == "verified",
+                (it[1].quote or "").strip().upper() == "USDT",
+                (it[1].symbol or "").strip().upper() == sym_usdt,
+                float(it[1].volume_24h_usdt or 0.0),
+                -_EXCHANGE_PRIORITY.get((it[1].exchange or "").strip().lower(), 99),
+            ),
+        )[1]
+
+        win_by_ex: dict[str, tuple[tuple[bool, bool, float], MarketSnapshot, float, float]] = {}
+        for _, m, pf, fx_rate in window:
+            if not same_asset_eligible(win_ref, m):
+                continue
+            ex = m.exchange.strip().lower()
+            rank = (
+                (m.quote or "").strip().upper() == "USDT",
+                (m.symbol or "").strip().upper() == sym_usdt,
+                float(m.volume_24h_usdt or 0.0),
+            )
+            prev = win_by_ex.get(ex)
+            if prev is None or rank > prev[0]:
+                win_by_ex[ex] = (rank, m, pf, fx_rate)
+
+        ex_count = len(win_by_ex)
+        if ex_count < min_exchanges:
+            continue
+        verified_count = sum(1 for _, m, _, _ in win_by_ex.values() if m.identity_status == "verified")
+        total_vol = sum(float(m.volume_24h_usdt or 0.0) for _, m, _, _ in win_by_ex.values())
+        best_ex_prio = min((_EXCHANGE_PRIORITY.get(ex, 99) for ex in win_by_ex), default=99)
+        score = (ex_count, verified_count, total_vol, -best_ex_prio)
+        if best_score is None or score > best_score:
+            best_score = score
+            best_ref = win_ref
+            best_selected = {ex: (m, pf, fx_rate) for ex, (_, m, pf, fx_rate) in win_by_ex.items()}
+
+    if best_ref is None or len(best_selected) < min_exchanges:
+        return None, {}
+    return best_ref, best_selected
+
+
 def extract_radar_market_snapshots(
     all_markets: list[MarketSnapshot],
     *,
@@ -526,7 +679,7 @@ def extract_radar_market_snapshots(
     muted_symbol_exchanges: frozenset[tuple[str, str]] = frozenset(),
     exchange_errors: dict[str, str] | None = None,
 ) -> dict[str, RadarSymbolSnapshot]:
-    """全市场单遍纯标量提取：严格应用 P0-1 断联/新鲜度/USDC FX/现货流动性/同资产与单所单币静音护栏，零返回 MarketSnapshot。"""
+    """全市场单遍纯标量提取：严格应用 P0-1 断联/新鲜度/USDC FX/现货流动性/同资产与跨所价格量级一致性护栏，零返回 MarketSnapshot。"""
     now_u = _as_utc(now_dt)
     now_ts = now_u.timestamp()
     errors_map = exchange_errors or {}
@@ -538,13 +691,9 @@ def extract_radar_market_snapshots(
         ex = (m.exchange or "").strip().lower()
         if ex not in _RADAR_EXCHANGE_SET or ex in ignored_exchanges:
             continue
-        if m.tradfi_underlying_type is not None:
-            continue
-        if m.identity_status == "conflict" or (m.identity_collision and not m.asset_id):
+        if not is_radar_eligible_crypto_market(m):
             continue
         if ex == "hyperliquid" and (m.dex or "main").strip().lower() != "main":
-            continue
-        if m.contract_kind == "inverse":
             continue
         if not (isfinite(m.bid) and isfinite(m.ask) and m.bid > 0 and m.ask > 0):
             continue
@@ -605,39 +754,21 @@ def extract_radar_market_snapshots(
         if len(fut_cands) < 2:
             continue
         sym_usdt = f"{sym}USDT"
-        ref_market = max(
+        ref_market, best_fut_by_ex = select_price_consistent_futures(
             fut_cands,
-            key=lambda item: (
-                item[0].identity_status == "verified",
-                (item[0].quote or "").strip().upper() == "USDT",
-                (item[0].symbol or "").strip().upper() == sym_usdt,
-                float(item[0].volume_24h_usdt or 0.0),
-                -_EXCHANGE_PRIORITY.get((item[0].exchange or "").strip().lower(), 99),
-            ),
-        )[0]
-
-        best_fut_by_ex: dict[str, tuple[tuple[bool, bool, float], MarketSnapshot, float, float]] = {}
-        for m, pf, fx_rate in fut_cands:
-            if not same_asset_eligible(ref_market, m):
-                continue
-            ex = m.exchange.strip().lower()
-            rank = (
-                (m.quote or "").strip().upper() == "USDT",
-                (m.symbol or "").strip().upper() == sym_usdt,
-                float(m.volume_24h_usdt or 0.0),
-            )
-            prev = best_fut_by_ex.get(ex)
-            if prev is None or rank > prev[0]:
-                best_fut_by_ex[ex] = (rank, m, pf, fx_rate)
-
-        if len(best_fut_by_ex) < 2:
+            sym,
+            min_exchanges=2,
+            max_ratio=RADAR_MAX_CROSS_VENUE_PRICE_RATIO,
+        )
+        if ref_market is None or len(best_fut_by_ex) < 2:
             continue
 
         perps: dict[str, RadarPerpQuote] = {}
-        for ex, (_, m, pf, fx_rate) in best_fut_by_ex.items():
+        for ex, (m, pf, fx_rate) in best_fut_by_ex.items():
             price_div = _price_divisor_for_market(m, pf)
             bid = m.bid / price_div
             ask = m.ask / price_div
+            mid_1x = (bid + ask) / 2.0
             raw_mark = (
                 float(m.mark_price)
                 if (m.mark_price is not None and isfinite(m.mark_price) and m.mark_price > 0)
@@ -656,6 +787,10 @@ def extract_radar_market_snapshots(
 
             mark = (raw_mark * fx_rate) / price_div if raw_mark is not None else None
             index = (raw_index * fx_rate) / price_div if raw_index is not None else None
+            # 单腿 index/mid 量级校验：阻断交易所 ticker 返回 1000x 错位 index_price 污染雷达
+            if index is not None and not is_price_ratio_sane(index, mid_1x, max_ratio=RADAR_MAX_CROSS_VENUE_PRICE_RATIO):
+                index = None
+                prem_pct = None
             fr_pct = (
                 float(m.funding_rate_pct)
                 if (m.funding_rate_pct is not None and isfinite(m.funding_rate_pct))
@@ -684,9 +819,16 @@ def extract_radar_market_snapshots(
                 alias_price_multiplier=float(m.symbol_alias_price_multiplier),
             )
 
+        perp_med = statistics.median([q.mid for q in perps.values() if isfinite(q.mid) and q.mid > 0])
         best_spot_by_ex: dict[str, tuple[tuple[bool, bool, float], MarketSnapshot, float]] = {}
         for m, pf in by_sym_spots.get(sym, ()):
             if not same_asset_eligible(ref_market, m):
+                continue
+            spot_div = _price_divisor_for_market(m, pf)
+            if not isfinite(spot_div) or spot_div <= 0:
+                continue
+            spot_px = ((m.bid + m.ask) / 2.0) / spot_div
+            if not is_spot_price_sane(spot_px, perp_med, max_ratio=RADAR_MAX_SPOT_PERP_PRICE_RATIO):
                 continue
             ex = m.exchange.strip().lower()
             rank = (
@@ -852,13 +994,21 @@ def classify_index_change_direction(
         ref_px = e_q.mark if (e_q.mark is not None and e_q.mark > 0) else e_q.mid
         eff_prem_pct = (ref_px - e_q.index) / e_q.index * 100.0
 
-    # === 1. 起爆型 · 向上拉偏（前半场，复刻 INITUSDT 10:44：改表前正常 -> 改表后指数骤升） ===
-    if (
-        abs(pre_idx_dev) < IGNITION_PRE_MAX_DEV_PCT
-        and post_idx_dev >= IGNITION_POST_MIN_DEV_PCT
-        and delta_idx >= IGNITION_DELTA_MIN_PCT
-        and abs(post_idx_dev) > abs(pre_idx_dev)
-    ):
+    # === 1. 起爆型 · 向上拉偏（前半场，含首次起爆与同向二次加速拉偏，严格过 P0-4 三道门禁） ===
+    is_ign_up = (
+        (
+            abs(pre_idx_dev) < IGNITION_PRE_MAX_DEV_PCT
+            and post_idx_dev >= IGNITION_POST_MIN_DEV_PCT
+            and delta_idx >= IGNITION_DELTA_MIN_PCT
+            and abs(post_idx_dev) > abs(pre_idx_dev)
+        )
+        or (
+            pre_idx_dev >= 0.0
+            and delta_idx >= RADAR_IGNITION_ACCEL_DELTA_MIN_PCT
+            and post_idx_dev >= RADAR_IGNITION_ACCEL_POST_MIN_PCT
+        )
+    )
+    if is_ign_up:
         # 拟多 E（买 E.ask）/ 空干净外所 P（卖 P.bid），真实 Taker 吃单成本越低越好，且严防空高负费率外所
         best_p: RadarPerpQuote | None = None
         best_cost = float("inf")
@@ -895,6 +1045,7 @@ def classify_index_change_direction(
                     f"{e_name} 实时溢价 {_fmt_pct(eff_prem_pct)}，{fr_note}），两头吃负费率收息 + 价差扩张；"
                     f"若 {e_name} 突发撤回改表须立即止损。"
                 ),
+                actionable=True,
             )
 
         # 未通过 P0-4 三道门禁：降级为谨慎提示，严禁反指
@@ -919,15 +1070,24 @@ def classify_index_change_direction(
                 f"起爆型向上拉偏但门禁受限（{'；'.join(reasons)}；{ref_txt}）。"
                 f"严禁市价盲目追多或提前摸顶空 {e_name}，等盘口回踩核对净息或转固定哨兵盯后续回归。"
             ),
+            actionable=False,
         )
 
-    # === 2. 起爆型 · 向下拉偏（对称前半场：改表前正常 -> 改表后指数骤降） ===
-    if (
-        abs(pre_idx_dev) < IGNITION_PRE_MAX_DEV_PCT
-        and post_idx_dev <= -IGNITION_POST_MIN_DEV_PCT
-        and delta_idx <= -IGNITION_DELTA_MIN_PCT
-        and abs(post_idx_dev) > abs(pre_idx_dev)
-    ):
+    # === 2. 起爆型 · 向下拉偏（对称前半场：含首次起爆与同向二次加速下偏） ===
+    is_ign_down = (
+        (
+            abs(pre_idx_dev) < IGNITION_PRE_MAX_DEV_PCT
+            and post_idx_dev <= -IGNITION_POST_MIN_DEV_PCT
+            and delta_idx <= -IGNITION_DELTA_MIN_PCT
+            and abs(post_idx_dev) > abs(pre_idx_dev)
+        )
+        or (
+            pre_idx_dev <= 0.0
+            and delta_idx <= -RADAR_IGNITION_ACCEL_DELTA_MIN_PCT
+            and post_idx_dev <= -RADAR_IGNITION_ACCEL_POST_MIN_PCT
+        )
+    )
+    if is_ign_down:
         best_p = None
         best_cost = float("inf")
         best_ok_p = None
@@ -957,6 +1117,7 @@ def classify_index_change_direction(
                     f"{e_name} 实时溢价 {_fmt_pct(eff_prem_pct)}），两头吃正费率收息 + 补跌价差扩张；"
                     f"若 {e_name} 撤回改表须立即止损。"
                 ),
+                actionable=True,
             )
 
         reasons = []
@@ -974,6 +1135,7 @@ def classify_index_change_direction(
                 f"起爆型向下拉偏但门禁受限（{'；'.join(reasons)}）。"
                 f"严禁市价盲目追空 {e_name}，核对盘口与净息后再决策。"
             ),
+            actionable=False,
         )
 
     # === 3. 终结型 · 虚高回归（后半场：改表前已显著高偏/盘口虚高 -> 指数向真实价回落） ===
@@ -1004,6 +1166,7 @@ def classify_index_change_direction(
                     f"终结型回归但【多 {p_name} / 空 {e_name}】现裸价差 {best_sp:+.2f}% 未转正，"
                     f"暂观望/核对盘面与深度；若未联动其他所，暂勿顺手空其他未改表交易所。"
                 ),
+                actionable=False,
             )
         okx_note = "（若多腿为 OKX，清仓留 1.0%~1.5% 封顶贴水）" if p_best.exchange == "okx" else "（清仓可设 0.3%~0.5%）"
         return RadarDirectionVerdict(
@@ -1014,6 +1177,7 @@ def classify_index_change_direction(
                 f"后半场回归确认！立刻点启【多 {p_name} / 空 {e_name}】（现裸价差 {best_sp:+.2f}%）{okx_note}！"
                 f"若未联动其他所，暂勿顺手空其他未改表交易所。"
             ),
+            actionable=best_sp >= RADAR_TERM_P0_MIN_SPREAD_PCT,
         )
 
     # === 4. 终结型 · 折价回归（对称后半场：改表前显著负偏/折价 -> 指数向真实价回升） ===
@@ -1041,12 +1205,14 @@ def classify_index_change_direction(
                     f"折价回归但【多 {e_name} / 空 {p_name}】现裸价差 {best_sp:+.2f}% 未转正，"
                     f"暂观望/核对盘面深度，严禁追高。"
                 ),
+                actionable=False,
             )
         return RadarDirectionVerdict(
             regime="TERMINATION_LOW",
             badge="🎯 终结型·吃回归",
             route_kv=f"多{e_short}/空{p_short} {best_sp:+.2f}%",
             action=f"折价回归确认！立刻点启【多 {e_name} / 空 {p_name}】（现裸价差 {best_sp:+.2f}%）吃向上收敛！",
+            actionable=best_sp >= RADAR_TERM_P0_MIN_SPREAD_PCT,
         )
 
     # === 5. 其余情形：常规成分调整或方向未明 ===
@@ -1073,6 +1239,7 @@ class ArbSentinelRadarEngine:
         self._recent_alerts: deque[RadarAlertRecord] = deque(maxlen=RADAR_RECENT_ALERTS_MAXLEN)
 
         self.enabled: bool = True
+        self.p0_mode: RadarP0Mode = DEFAULT_RADAR_P0_MODE
         self._radar_revision: int = 0
         self._tracked_symbol_count: int = 0
         self._last_scan_at: datetime | None = None
@@ -1097,6 +1264,44 @@ class ArbSentinelRadarEngine:
             self._radar_revision += 1
         if not flag:
             self.clear_runtime_state()
+
+    def set_p0_mode(self, mode: RadarP0Mode) -> None:
+        """热更新雷达 P0 推送档位（严禁清空热池基线或递增 _radar_revision 丢弃在途告警）。"""
+        if mode in ("actionable_only", "p1_only", "all"):
+            self.p0_mode = mode
+
+    def _is_active_p0_ignition_reversal(
+        self,
+        tr: RadarVenueTrack,
+        now_m: float,
+        *,
+        delta_idx: float,
+        verdict_regime: str,
+    ) -> bool:
+        """P0-2 止损保护：最近 30m 内刚发过 P0 起爆的 (sym, ex) 突发反号跳变或终结撤表时，豁免降级强保 P0。"""
+        if tr.last_p0_ignition_mono <= 0.0 or tr.last_p0_ignition_sign == 0:
+            return False
+        if (now_m - tr.last_p0_ignition_mono) > RADAR_P0_IGNITION_PROTECT_SECONDS:
+            return False
+        if tr.last_p0_ignition_sign > 0 and (delta_idx <= -1.5 or verdict_regime == "TERMINATION_HIGH"):
+            return True
+        if tr.last_p0_ignition_sign < 0 and (delta_idx >= 1.5 or verdict_regime == "TERMINATION_LOW"):
+            return True
+        return False
+
+    def _resolve_final_p0(
+        self,
+        base_is_p0: bool,
+        *,
+        verdict: RadarDirectionVerdict,
+        stop_loss_reversal: bool,
+    ) -> bool:
+        if self.p0_mode == "p1_only":
+            return False
+        if self.p0_mode == "all":
+            return base_is_p0
+        # actionable_only（默认）：仅真可操作强信号，或处于 P0 起爆保护窗内的突发撤表止损发 P0
+        return base_is_p0 and (verdict.actionable or stop_loss_reversal)
 
     def clear_runtime_state(self) -> None:
         """总开关关闭时立即释放热池与全市场瞬态跟踪，守住 1.9G 内存底线。"""
@@ -1184,7 +1389,12 @@ class ArbSentinelRadarEngine:
             if (now_m - tr.last_seen_mono) > RADAR_TRACK_STALE_SECONDS
             and now_m >= tr.alert_cooldown_until
             and now_m >= tr.comp_alert_cooldown_until
+            and now_m >= tr.p1_comp_cooldown_until
             and now_m >= tr.verify_cooldown_until
+            and (
+                tr.last_p0_ignition_mono <= 0.0
+                or (now_m - tr.last_p0_ignition_mono) > RADAR_P0_IGNITION_PROTECT_SECONDS
+            )
         ]
         for k in expired:
             del self._tracks[k]
@@ -1399,15 +1609,26 @@ class ArbSentinelRadarEngine:
                 continue
             if now_m < tr.verify_cooldown_until:
                 continue
-            # P0 止损保护：反向跳变（如起爆后突发撤回改表）经 30s 防抖即绕过 300s 同向冷却
+            # P0 止损保护：反向跳变（如起爆后突发撤回改表）经 30s 防抖即绕过 300s 同向冷却；
+            # 同步兜底处于 30m P0 起爆保护窗内的反号跳变，绝不被热池期间的 P1 微调噪声干扰
             delta_sign = 1 if hit.delta_idx > 0 else (-1 if hit.delta_idx < 0 else 0)
             is_reversal = (
                 delta_sign != 0
                 and tr.last_alert_delta_sign != 0
                 and delta_sign == -tr.last_alert_delta_sign
+                and (now_m - tr.last_alert_mono) >= RADAR_REVERSAL_ANTI_BOUNCE_SECONDS
+            )
+            is_ignition_reversal = (
+                delta_sign != 0
+                and tr.last_p0_ignition_mono > 0.0
+                and tr.last_p0_ignition_sign != 0
+                and delta_sign == -tr.last_p0_ignition_sign
+                and RADAR_REVERSAL_ANTI_BOUNCE_SECONDS
+                <= (now_m - tr.last_p0_ignition_mono)
+                <= RADAR_P0_IGNITION_PROTECT_SECONDS
             )
             if now_m < tr.alert_cooldown_until:
-                if not (is_reversal and (now_m - tr.last_alert_mono) >= RADAR_REVERSAL_ANTI_BOUNCE_SECONDS):
+                if not (is_reversal or is_ignition_reversal):
                     continue
             if (
                 hit.symbol in manual_active_symbols
@@ -1724,7 +1945,7 @@ class ArbSentinelRadarEngine:
         jump_info = fetched.get(ex)
         live_idx_norm: float | None = None
         if jump_info is not None and jump_info.raw_index_price is not None:
-            live_idx_norm = normalize_rest_index_price(
+            cand_live = normalize_rest_index_price(
                 jump_info.raw_index_price,
                 raw_symbol=e_q.raw_symbol,
                 symbol=e_q.symbol,
@@ -1732,6 +1953,17 @@ class ArbSentinelRadarEngine:
                 symbol_alias_price_multiplier=e_q.alias_price_multiplier,
                 fx_rate=e_q.fx_rate,
             )
+            snap_ref = e_q.index if (e_q.index is not None and e_q.index > 0) else e_q.mid
+            if is_rest_index_sane(cand_live, snap_ref):
+                live_idx_norm = cand_live
+            else:
+                logger.warning(
+                    "arb_sentinel_radar ignored out-of-scale REST index on %s %s (live=%s, snap_ref=%s)",
+                    sym,
+                    ex,
+                    cand_live,
+                    snap_ref,
+                )
 
         # 用实时 REST index_price 与同行最新指数（优先同行 REST，其次快照）复核 live_idx_dev
         peer_live_vals: list[float] = []
@@ -1751,7 +1983,8 @@ class ArbSentinelRadarEngine:
                 if (p_info is not None and p_info.raw_index_price is not None)
                 else None
             )
-            if p_live is not None:
+            p_ref = pq.index if (pq.index is not None and pq.index > 0) else pq.mid
+            if p_live is not None and is_rest_index_sane(p_live, p_ref):
                 peer_live_vals.append(p_live)
             elif pq.index is not None and pq.index > 0:
                 peer_live_vals.append(pq.index)
@@ -1765,6 +1998,24 @@ class ArbSentinelRadarEngine:
                 effective_post_idx_dev = (live_idx_norm - live_peer_med) / live_peer_med * 100.0
                 effective_delta_idx = effective_post_idx_dev - cand.base_idx_dev
                 rest_confirmed_idx = True
+
+        # 门禁 3：物理上限熔断，彻底拦住跨资产撞名/倍率异常（如 +4769368% / -1246%）反复破冷却刷屏
+        if (
+            not isfinite(effective_delta_idx)
+            or not isfinite(effective_post_idx_dev)
+            or abs(effective_delta_idx) > RADAR_MAX_SANE_DEV_PCT
+            or abs(effective_post_idx_dev) > RADAR_MAX_SANE_DEV_PCT
+        ):
+            tr.verify_cooldown_until = now_m + RADAR_VERIFY_REJECT_COOLDOWN_SECONDS
+            tr.step_streak = 0
+            logger.warning(
+                "arb_sentinel_radar blocked abnormal index jump on %s %s (delta=%+.2f%%, post=%+.2f%%)",
+                sym,
+                ex,
+                effective_delta_idx,
+                effective_post_idx_dev,
+            )
+            return None
 
         # 查找内存历史成分基线（优先手动哨兵，其次自动热池）
         hot_entry = self._hotlist.get(sym)
@@ -1800,7 +2051,7 @@ class ArbSentinelRadarEngine:
             )
             return None
 
-        # 确定实锤分级与描述
+        # 确定实锤分级与描述（先算结构实锤 base_is_p0，再结合方向 verdict 与 p0_mode 统一决策最终级别）
         peer_weights_list = [
             info.weights for pex, info in fetched.items() if pex != ex and info.weights
         ]
@@ -1808,13 +2059,11 @@ class ArbSentinelRadarEngine:
         ex_short = _ex_short(ex)
         comp_kv = ""
         comp_detail = ""
-        priority = "critical"
-        kind = "arb_sentinel"
-        level = "urgent"
+        base_is_p0 = True
         code = f"RADAR_STEP_{ex.upper()}"
 
         if prev_weights is not None and (diffs or pair_sig_changed):
-            # 1) 精确改表实锤（P0）
+            # 1) 精确改表实锤
             diff_str = ", ".join(diffs[:4]) if diffs else "成分交易对变更"
             comp_kv = f"改表({diff_str})"
             comp_detail = (
@@ -1824,7 +2073,7 @@ class ArbSentinelRadarEngine:
         else:
             cold_anom, anom_reason = has_cold_constituent_anomaly(curr_weights, peer_weights_list)
             if prev_weights is None and cold_anom:
-                # 2) 冷币结构异常实锤（P0）
+                # 2) 冷币结构异常实锤
                 peer_ref_str = " | ".join(
                     f"{_ex_short(pex)}({_fmt_top_weights(info.weights, 2)})"
                     for pex, info in sorted(fetched.items())
@@ -1837,11 +2086,9 @@ class ArbSentinelRadarEngine:
                     + "。"
                 )
             else:
-                # 3) 疑似隐式剔除/单源异动（>=5% P0，2.5%~5% P1）
+                # 3) 疑似隐式剔除/单源异动（>=5% 具备 P0 资格，2.5%~5% 仅 P1）
                 if abs(effective_delta_idx) < RADAR_IMPLICIT_P0_JUMP_PCT:
-                    priority = "high"
-                    kind = "price_watch"
-                    level = "normal"
+                    base_is_p0 = False
                 comp_kv = f"疑似隐式({_fmt_top_weights(curr_weights, 2)})" if curr_weights else "待核成分(REST无返回)"
                 comp_detail = (
                     f"指数实时跳变确认，静态成分暂未见显式变更（疑似隐式剔除/单源异动），"
@@ -1875,7 +2122,22 @@ class ArbSentinelRadarEngine:
             override_prem_pct=override_prem,
         )
 
-        p_tag = "P0 改表雷达" if level == "urgent" else "P1 指数跳变"
+        stop_loss_reversal = self._is_active_p0_ignition_reversal(
+            tr,
+            now_m,
+            delta_idx=effective_delta_idx,
+            verdict_regime=verdict.regime,
+        )
+        # 起爆后 30m 内的突发撤表止损即使属于隐式跳变 (<5%) 也保留 P0 强提醒止损资格
+        final_is_p0 = self._resolve_final_p0(
+            base_is_p0 or stop_loss_reversal,
+            verdict=verdict,
+            stop_loss_reversal=stop_loss_reversal,
+        )
+        priority = "critical" if final_is_p0 else "high"
+        kind = "arb_sentinel" if final_is_p0 else "price_watch"
+        level = "urgent" if final_is_p0 else "normal"
+        p_tag = "P0 改表雷达" if final_is_p0 else "P1 指数跳变"
         title = (
             f"{verdict.badge}【{p_tag}】[{sym}] {ex_name} 指数骤变 {effective_delta_idx:+.1f}%"
             f"（偏离 {effective_post_idx_dev:+.1f}%）"
@@ -1911,8 +2173,14 @@ class ArbSentinelRadarEngine:
                 1 if effective_delta_idx > 0 else (-1 if effective_delta_idx < 0 else 0)
             )
             tr.step_streak = 0
+            if final_is_p0 and verdict.regime in ("IGNITION_UP", "IGNITION_DOWN"):
+                tr.last_p0_ignition_mono = now_m
+                tr.last_p0_ignition_sign = 1 if verdict.regime == "IGNITION_UP" else -1
+            elif final_is_p0 and stop_loss_reversal:
+                tr.last_p0_ignition_mono = 0.0
+                tr.last_p0_ignition_sign = 0
             # P0 解耦：仅发生显式成分变更时才写入 45s 成分冷却与同步手动哨兵 S1，绝不让隐式跳变压制后续真改表或污染手动 S1
-            if has_explicit_comp_diff:
+            if has_explicit_comp_diff and final_is_p0:
                 tr.comp_alert_cooldown_until = now_m + RADAR_COMP_ALERT_COOLDOWN_SECONDS
             if is_manual_active:
                 if has_explicit_comp_diff and on_manual_commit is not None and curr_weights:
@@ -1972,8 +2240,8 @@ class ArbSentinelRadarEngine:
             return []
         entry.next_comp_poll_mono = now_m + HOTLIST_COMP_POLL_INTERVAL_SECONDS
         for stale_ex in [
-            k for k, (_, _, seen_m) in entry.comp_pending_diff.items()
-            if (now_m - seen_m) > HOTLIST_COMP_PENDING_TTL_SECONDS
+            k for k, tup in entry.comp_pending_diff.items()
+            if (now_m - tup[2]) > HOTLIST_COMP_PENDING_TTL_SECONDS
         ]:
             entry.comp_pending_diff.pop(stale_ex, None)
         if not fetched:
@@ -1984,6 +2252,7 @@ class ArbSentinelRadarEngine:
         plans: list[RadarAlertPlan] = []
         planned_exchanges: set[str] = set()
         cooldown_blocked_until: list[float] = []
+        now_ts_u = _as_utc(now_dt).timestamp()
         for ex, info in fetched.items():
             if not info.weights:
                 continue
@@ -2002,6 +2271,7 @@ class ArbSentinelRadarEngine:
                 entry.comp_pending_diff.pop(ex, None)
                 continue
 
+            tr = self._get_or_create_track(sym, ex, now_m)
             debounce_sig = extract_comp_debounce_signature(
                 prev_weights,
                 info.weights,
@@ -2016,31 +2286,41 @@ class ArbSentinelRadarEngine:
             ):
                 streak = pending[1] + 1
                 first_seen_m = pending[2]
+                frozen_pre_idx_dev = pending[3]
+                frozen_pre_perp_dev = pending[4]
             else:
                 streak = 1
                 first_seen_m = now_m
-            entry.comp_pending_diff[ex] = (debounce_sig, streak, first_seen_m)
+                # P1-3：首拍冻结改表前基线，防止第 2 轮确认时 15~65s 滑窗被跳变后指数覆写导致 delta_idx 归零
+                frozen_pre_idx_dev = entry.last_idx_dev_by_ex.get(ex, 0.0)
+                frozen_pre_perp_dev = entry.last_perp_dev_by_ex.get(ex, 0.0)
+                if tr.samples:
+                    base_samples = [
+                        s
+                        for s in tr.samples
+                        if RADAR_BASE_MIN_AGE_SECONDS <= (now_ts_u - s[0]) <= RADAR_BASE_MAX_AGE_SECONDS
+                    ]
+                    if base_samples:
+                        frozen_pre_idx_dev = statistics.median(s[1] for s in base_samples)
+                        frozen_pre_perp_dev = statistics.median(s[2] for s in base_samples)
+            entry.comp_pending_diff[ex] = (
+                debounce_sig,
+                streak,
+                first_seen_m,
+                frozen_pre_idx_dev,
+                frozen_pre_perp_dev,
+            )
             if streak < HOTLIST_COMP_CONFIRM_POLLS:
                 continue
 
-            tr = self._get_or_create_track(sym, ex, now_m)
             # P0 修复：显式改表使用独立 45s comp_alert_cooldown_until（不被 300s 隐式跳变冷却压制），且冷却拦截时严禁覆写 comp_ref 吞告警
             if now_m < tr.comp_alert_cooldown_until:
                 cooldown_blocked_until.append(tr.comp_alert_cooldown_until + 0.5)
                 continue
 
             e_q = snap.perps.get(ex)
-            pre_idx_dev = entry.last_idx_dev_by_ex.get(ex, 0.0)
-            pre_perp_dev = entry.last_perp_dev_by_ex.get(ex, 0.0)
-            if tr.samples:
-                base_samples = [
-                    s
-                    for s in tr.samples
-                    if RADAR_BASE_MIN_AGE_SECONDS <= (_as_utc(now_dt).timestamp() - s[0]) <= RADAR_BASE_MAX_AGE_SECONDS
-                ]
-                if base_samples:
-                    pre_idx_dev = statistics.median(s[1] for s in base_samples)
-                    pre_perp_dev = statistics.median(s[2] for s in base_samples)
+            pre_idx_dev = frozen_pre_idx_dev
+            pre_perp_dev = frozen_pre_perp_dev
 
             post_idx_dev = idx_devs.get(ex, pre_idx_dev)
             if e_q is not None and info.raw_index_price is not None:
@@ -2052,6 +2332,16 @@ class ArbSentinelRadarEngine:
                     symbol_alias_price_multiplier=e_q.alias_price_multiplier,
                     fx_rate=e_q.fx_rate,
                 )
+                snap_ref = e_q.index if (e_q.index is not None and e_q.index > 0) else e_q.mid
+                if live_norm is not None and not is_rest_index_sane(live_norm, snap_ref):
+                    logger.warning(
+                        "arb_sentinel_radar hotlist ignored out-of-scale REST index on %s %s (live=%s, snap_ref=%s)",
+                        sym,
+                        ex,
+                        live_norm,
+                        snap_ref,
+                    )
+                    live_norm = None
                 peer_indices = [
                     pq.index for pex, pq in snap.perps.items() if pex != ex and pq.index is not None and pq.index > 0
                 ]
@@ -2060,6 +2350,23 @@ class ArbSentinelRadarEngine:
                     if p_med > 0:
                         post_idx_dev = (live_norm - p_med) / p_med * 100.0
             delta_idx = post_idx_dev - pre_idx_dev
+            if (
+                not isfinite(delta_idx)
+                or not isfinite(post_idx_dev)
+                or abs(delta_idx) > RADAR_MAX_SANE_DEV_PCT
+                or abs(post_idx_dev) > RADAR_MAX_SANE_DEV_PCT
+            ):
+                entry.comp_pending_diff.pop(ex, None)
+                tr.verify_cooldown_until = now_m + RADAR_VERIFY_REJECT_COOLDOWN_SECONDS
+                logger.warning(
+                    "arb_sentinel_radar hotlist blocked abnormal jump on %s %s (delta=%+.2f%%, post=%+.2f%%)",
+                    sym,
+                    ex,
+                    delta_idx,
+                    post_idx_dev,
+                )
+                continue
+
             peer_mids = [pq.mid for pex, pq in snap.perps.items() if pex != ex and pq.mid > 0]
             post_perp_dev = (
                 ((e_q.mid - statistics.median(peer_mids)) / statistics.median(peer_mids) * 100.0)
@@ -2071,15 +2378,13 @@ class ArbSentinelRadarEngine:
                 s.endswith("_future") for s in info.weights
             )
             involves_iso = bool(touched_sources & entry.isolated_spot_exchanges)
-            single_dom = max(info.weights.values()) >= RADAR_SINGLE_SOURCE_ANOMALY_PCT
-            is_material_p0 = (
+            has_dislocation = (
                 abs(delta_idx) >= RADAR_HOTLIST_DISLOCATION_P0_PCT
                 or abs(post_idx_dev) >= RADAR_HOTLIST_DISLOCATION_P0_PCT
                 or abs(post_perp_dev) >= RADAR_HOTLIST_DISLOCATION_P0_PCT
-                or involves_deriv
-                or involves_iso
-                or single_dom
             )
+            # 剔除裸 single_dom（如 binancealpha 占 80%+ 权重微调）无偏离单独升 P0 的刷屏漏洞
+            is_material_p0 = has_dislocation or involves_deriv or involves_iso
             dropped_iso = bool(
                 any(
                     info.weights.get(s, 0.0) < prev_weights.get(s, 0.0)
@@ -2100,14 +2405,30 @@ class ArbSentinelRadarEngine:
                 dropped_isolated_spot=dropped_iso,
             )
 
+            stop_loss_reversal = self._is_active_p0_ignition_reversal(
+                tr,
+                now_m,
+                delta_idx=delta_idx,
+                verdict_regime=verdict.regime,
+            )
+            final_is_p0 = self._resolve_final_p0(
+                is_material_p0 or stop_loss_reversal,
+                verdict=verdict,
+                stop_loss_reversal=stop_loss_reversal,
+            )
+            # P1-3：P1 成分微调走独立 300s 冷却（不阻塞 45s 后的真 P0 改表），冷却期不覆写 comp_ref
+            if not final_is_p0 and now_m < tr.p1_comp_cooldown_until:
+                cooldown_blocked_until.append(tr.p1_comp_cooldown_until + 0.5)
+                continue
+
             ex_name = _ex_label(ex)
             ex_short = _ex_short(ex)
             diff_str = ", ".join(diffs[:4]) if diffs else "成分交易对切换"
-            priority = "critical" if is_material_p0 else "high"
-            kind = "arb_sentinel" if is_material_p0 else "price_watch"
-            level = "urgent" if is_material_p0 else "normal"
+            priority = "critical" if final_is_p0 else "high"
+            kind = "arb_sentinel" if final_is_p0 else "price_watch"
+            level = "urgent" if final_is_p0 else "normal"
             code = f"HOTLIST_COMP_{ex.upper()}"
-            p_tag = "P0 热池改表" if is_material_p0 else "P1 成分微调"
+            p_tag = "P0 热池改表" if final_is_p0 else "P1 成分微调"
             title = f"{verdict.badge}【{p_tag}】[{sym}] {ex_name} 指数改表：{diff_str}"
             detail = (
                 f"自动热池留底实锤：{ex_name} 旧成分[{_fmt_top_weights(prev_weights)}] → "
@@ -2142,6 +2463,9 @@ class ArbSentinelRadarEngine:
                 _title: str = title,
                 _reg: str = verdict.regime,
                 _sent_iso: str = _as_utc(now_dt).isoformat(),
+                _is_p0: bool = final_is_p0,
+                _is_sl: bool = stop_loss_reversal,
+                _d_idx: float = delta_idx,
             ) -> None:
                 _entry.comp_ref[_ex] = _w
                 _entry.comp_pending_diff.pop(_ex, None)
@@ -2149,10 +2473,20 @@ class ArbSentinelRadarEngine:
                 _entry.promoted_until_mono = max(_entry.promoted_until_mono, _t_m + HOTLIST_PROMOTE_PROTECT_SECONDS)
                 _entry.clear_since_mono = None
                 _entry.last_event_summary = _ev_sum
-                _tr.comp_alert_cooldown_until = _t_m + RADAR_COMP_ALERT_COOLDOWN_SECONDS
-                _tr.last_alert_mono = _t_m
-                if delta_idx != 0:
-                    _tr.last_alert_delta_sign = 1 if delta_idx > 0 else -1
+                if _is_p0:
+                    _tr.comp_alert_cooldown_until = _t_m + RADAR_COMP_ALERT_COOLDOWN_SECONDS
+                    _tr.last_alert_mono = _t_m
+                    if _d_idx != 0:
+                        _tr.last_alert_delta_sign = 1 if _d_idx > 0 else -1
+                    if _reg in ("IGNITION_UP", "IGNITION_DOWN"):
+                        _tr.last_p0_ignition_mono = _t_m
+                        _tr.last_p0_ignition_sign = 1 if _reg == "IGNITION_UP" else -1
+                    elif _is_sl:
+                        _tr.last_p0_ignition_mono = 0.0
+                        _tr.last_p0_ignition_sign = 0
+                else:
+                    # 仅写热池 P1 独立 300s 冷却，绝不覆写 last_alert_mono/last_alert_delta_sign 干扰起爆撤表破冷却
+                    _tr.p1_comp_cooldown_until = _t_m + RADAR_P1_COMP_COOLDOWN_SECONDS
                 self._recent_alerts.append(
                     RadarAlertRecord(
                         symbol=_entry.symbol,
@@ -2187,8 +2521,8 @@ class ArbSentinelRadarEngine:
         # 统一尾部重调度：未达 2 轮确认或本拍超时缺席的待复核交易所保持 10s 快速复核；冷却拦截按到期点复核
         has_fast_recheck = any(
             pend_ex not in planned_exchanges
-            and (st_cnt < HOTLIST_COMP_CONFIRM_POLLS or pend_ex not in fetched)
-            for pend_ex, (_, st_cnt, _) in entry.comp_pending_diff.items()
+            and (tup[1] < HOTLIST_COMP_CONFIRM_POLLS or pend_ex not in fetched)
+            for pend_ex, tup in entry.comp_pending_diff.items()
         )
         if has_fast_recheck:
             entry.next_comp_poll_mono = min(
@@ -2213,6 +2547,7 @@ class ArbSentinelRadarEngine:
         )
         return {
             "enabled": self.enabled,
+            "p0_mode": self.p0_mode,
             "tracked_symbol_count": self._tracked_symbol_count,
             "hotlist_max": MAX_AUTO_HOTLIST_SYMBOLS,
             "last_scan_at": self._last_scan_at.isoformat() if self._last_scan_at else None,

@@ -1247,7 +1247,7 @@ async def test_redteam_p1_p2_multiplier_gt1_excluded_sym_venue_mute_fail_closed_
     try:
         await initialize_schema(db)
         repo = SettingsRepository(db)
-        now_dt = datetime(2026, 12, 22, 10, 0, 0, tzinfo=UTC)
+        now_dt = datetime.now(UTC).replace(microsecond=0)
         await repo.set_risk_settings(
             RiskSettings(
                 excluded_symbols=["SCAMUSDT"],
@@ -1503,3 +1503,372 @@ async def test_hotlist_debounce_redteam_normalized_cross_glitch_promote_preserve
     assert entry.comp_ref["gate"] == gate_base
     assert "gate" in entry.comp_pending_diff
     assert entry.next_comp_poll_mono <= 1065.0
+
+
+# ---------------------------------------------------------------------------
+# 11. 跨资产/倍率假跳变防线（[CAT] 美股 $380 vs 1000CAT $0.008）与 P0 三档降噪回归
+# ---------------------------------------------------------------------------
+
+
+def test_cross_asset_price_cluster_and_rest_sanity_block_cat_collision() -> None:
+    """根治 [CAT] +4769368% 假跳变：跨资产非 crypto、未核验美股碰撞、单腿错位 index、现货 8x 护栏与 REST 失真。"""
+    from app.services.arb_sentinel import extract_symbol_views_batch
+    from app.services.arb_sentinel_radar import ArbSentinelRadarEngine, FetchedComponentInfo, StepJumpCandidate
+
+    now_dt = datetime(2026, 12, 23, 9, 0, 0, tzinfo=UTC)
+
+    # 1) 多所加密 1000CAT ($0.008 -> 1x $0.000008) 与 Bitget 未标注美股 CATUSDT ($380) 同名碰撞：
+    #    无论雷达还是手动哨兵都必须选出加密主簇，剔除 $380 美股；且保留 Bitget 真正的 1000CATUSDT
+    markets = [
+        _mk_market("binance", symbol="1000CATUSDT", base="1000CAT", index_price=0.0080, mark_price=0.0080, bid=0.0080, ask=0.00801, volume_24h_usdt=2_000_000.0, timestamp=now_dt),
+        _mk_market("bybit", symbol="1000CATUSDT", base="1000CAT", index_price=0.0080, mark_price=0.0080, bid=0.0080, ask=0.00801, volume_24h_usdt=1_500_000.0, timestamp=now_dt),
+        _mk_market("bitget", symbol="CATUSDT", base="CAT", index_price=380.0, mark_price=380.0, bid=380.0, ask=380.2, volume_24h_usdt=5_000_000.0, timestamp=now_dt),
+        _mk_market("bitget", symbol="1000CATUSDT", base="1000CAT", index_price=0.00805, mark_price=0.00805, bid=0.00805, ask=0.00806, volume_24h_usdt=800_000.0, timestamp=now_dt),
+        # 异资产 $380 现货被剔除；真实 3x 孤岛现货 (+200%) 在 8x 护栏内保留
+        _mk_market("bitget", symbol="CATUSDT", base="CAT", market_type=MarketType.SPOT, bid=380.0, ask=380.2, volume_24h_usdt=500_000.0, timestamp=now_dt),
+        _mk_market("gate", symbol="CATUSDT", base="CAT", market_type=MarketType.SPOT, bid=0.000024, ask=0.0000241, volume_24h_usdt=200_000.0, timestamp=now_dt),
+    ]
+    snaps = extract_radar_market_snapshots(markets, now_dt=now_dt)
+    assert "CAT" in snaps
+    cat_snap = snaps["CAT"]
+    assert set(cat_snap.perps) == {"binance", "bybit", "bitget"}
+    assert cat_snap.perps["bitget"].raw_symbol == "1000CATUSDT"
+    assert cat_snap.perps["bitget"].mid == pytest.approx(0.000008055, rel=1e-3)
+    assert "bitget" not in cat_snap.spots  # $380 异资产现货被剔除
+    assert "gate" in cat_snap.spots  # +200% 真实孤岛现货保留
+
+    # 手动哨兵同步复用价格一致簇（P1-1）
+    views, _, _ = extract_symbol_views_batch(markets, target_symbols={"CAT"}, now_dt=now_dt)
+    assert views["CAT"].perps["bitget"].raw_symbol == "1000CATUSDT"
+    assert "bitget" not in views["CAT"].spots
+
+    # 2) 仅 2 所且 1 美股 ($380) + 1 加密 ($0.000008)：一致簇仅 1 所 < 2，雷达直接跳过
+    two_venue_collision = [
+        _mk_market("binance", symbol="1000CATUSDT", base="1000CAT", index_price=0.0080, mark_price=0.0080, bid=0.0080, ask=0.00801, timestamp=now_dt),
+        _mk_market("bitget", symbol="CATUSDT", base="CAT", index_price=380.0, mark_price=380.0, bid=380.0, ask=380.2, timestamp=now_dt),
+    ]
+    assert "CAT" not in extract_radar_market_snapshots(two_venue_collision, now_dt=now_dt)
+
+    # 3) 显式 asset_kind="equity" / contract_kind="valuation" 过滤 + 单腿 1000x 损坏 index_price 清洗
+    mixed_bad = [
+        _mk_market("binance", symbol="NVDAUSDT", base="NVDA", index_price=130.0, mark_price=130.0, bid=130.0, ask=130.1, timestamp=now_dt).model_copy(update={"asset_kind": "equity"}),
+        _mk_market("bitget", symbol="NVDAUSDT", base="NVDA", index_price=130.0, mark_price=130.0, bid=130.0, ask=130.1, timestamp=now_dt).model_copy(update={"asset_kind": "equity"}),
+        _mk_market("binance", symbol="BADIDXUSDT", base="BADIDX", index_price=1.0, mark_price=1.0, bid=1.0, ask=1.001, timestamp=now_dt),
+        _mk_market("bitget", symbol="BADIDXUSDT", base="BADIDX", index_price=1000.0, mark_price=1.0, bid=1.0, ask=1.001, timestamp=now_dt),
+    ]
+    snaps_bad = extract_radar_market_snapshots(mixed_bad, now_dt=now_dt)
+    assert "NVDA" not in snaps_bad
+    assert snaps_bad["BADIDX"].perps["bitget"].index is None
+
+    # 4) 单飞评估门禁 3：REST 返回 1000x 失真指数被忽略；若计算后 delta_idx 仍 >150% 直接拦截并置冷却+清连拍
+    radar = ArbSentinelRadarEngine()
+    radar.set_p0_mode("all")
+    snap_ok = extract_radar_market_snapshots(
+        [
+            _mk_market("binance", symbol="SANUSDT", base="SAN", index_price=1.0, mark_price=1.0, bid=1.0, ask=1.001, timestamp=now_dt),
+            _mk_market("bitget", symbol="SANUSDT", base="SAN", index_price=1.05, mark_price=1.0, bid=1.0, ask=1.001, timestamp=now_dt),
+        ],
+        now_dt=now_dt,
+    )["SAN"]
+    # REST 1000x 失真应被忽略，沿用快照 +5% 跳变而非变成 +99900%
+    cand_normal = StepJumpCandidate(
+        symbol="SAN", exchange="bitget", base_idx_dev=0.0, post_idx_dev=5.0, delta_idx=5.0,
+        base_perp_dev=0.0, post_perp_dev=0.0, self_ret_pct=5.0, streak=2,
+    )
+    plan_rest_sanitized = radar.evaluate_singleflight_result(
+        cand_normal,
+        snap_ok,
+        {"bitget": FetchedComponentInfo(weights={"bitget": 100.0}, pair_sig=frozenset(), raw_index_price=1050.0)},
+        idx_devs={"binance": 0.0, "bitget": 5.0},
+        now_dt=now_dt,
+        now_m=1000.0,
+    )
+    assert plan_rest_sanitized is not None
+    assert "+5.0%" in plan_rest_sanitized.title
+
+    # 若快照本身携带 >150% 极端跳变，门禁 3 拦截并写 verify_cooldown_until + 清 step_streak
+    tr_san = radar._get_or_create_track("SAN", "bitget", 1000.0)
+    tr_san.step_streak = 4
+    cand_huge = StepJumpCandidate(
+        symbol="SAN", exchange="bitget", base_idx_dev=0.0, post_idx_dev=250.0, delta_idx=250.0,
+        base_perp_dev=0.0, post_perp_dev=0.0, self_ret_pct=250.0, streak=4,
+    )
+    blocked = radar.evaluate_singleflight_result(
+        cand_huge,
+        snap_ok,
+        {"bitget": FetchedComponentInfo(weights={"bitget": 100.0}, pair_sig=frozenset(), raw_index_price=None)},
+        idx_devs={"binance": 0.0, "bitget": 250.0},
+        now_dt=now_dt,
+        now_m=1000.0,
+    )
+    assert blocked is None
+    assert tr_san.step_streak == 0
+    assert tr_san.verify_cooldown_until > 1000.0
+
+
+@pytest.mark.asyncio
+async def test_radar_p0_modes_actionable_gating_stoploss_exemption_and_hotlist_p1_cooldown() -> None:
+    """验证三档模式（actionable_only/p1_only/all）、非操作降 P1、起爆后撤表止损豁免、热池 P1 300s 独立冷却及接口兼容。"""
+    from app.models.arb_sentinel import ArbSentinelRadarSettingsRequest, ArbSentinelWatchStore
+    from app.services.arb_sentinel_radar import ArbSentinelRadarEngine, FetchedComponentInfo, StepJumpCandidate
+
+    now_dt = datetime(2026, 12, 23, 9, 30, 0, tzinfo=UTC)
+
+    # 0) 模型向后兼容：旧 JSON 无 radar_p0_mode 默认 actionable_only；请求体不能全空
+    legacy_store = ArbSentinelWatchStore.model_validate({"version": 1, "radar_enabled": True, "items": {}})
+    assert legacy_store.radar_p0_mode == "actionable_only"
+    with pytest.raises(ValueError):
+        ArbSentinelRadarSettingsRequest()
+    assert ArbSentinelRadarSettingsRequest(enabled=False).p0_mode is None
+    assert ArbSentinelRadarSettingsRequest(p0_mode="p1_only").enabled is None
+
+    # 1) 默认 actionable_only：
+    #    - 成分调整 / 已砸平 / 盘口受限 / 微弱吃回归 (+0.3% < 0.8%) 一律降为 P1
+    radar = ArbSentinelRadarEngine()
+    assert radar.p0_mode == "actionable_only"
+    snap_flat = extract_radar_market_snapshots(
+        [
+            _mk_market("binance", symbol="NOISEUSDT", base="NOISE", index_price=1.00, mark_price=1.00, bid=1.00, ask=1.001, timestamp=now_dt),
+            _mk_market("bybit", symbol="NOISEUSDT", base="NOISE", index_price=1.03, mark_price=1.029, bid=1.029, ask=1.030, timestamp=now_dt),
+            _mk_market("okx", symbol="NOISEUSDT", base="NOISE", index_price=1.00, mark_price=1.00, bid=1.00, ask=1.001, timestamp=now_dt),
+        ],
+        now_dt=now_dt,
+    )["NOISE"]
+    # 盘口已追上（IGNITION_UP_LATE：溢价未达负溢价且吃单成本高）-> actionable=False -> 降 P1
+    cand_late = StepJumpCandidate(
+        symbol="NOISE", exchange="bybit", base_idx_dev=0.0, post_idx_dev=3.0, delta_idx=3.0,
+        base_perp_dev=0.0, post_perp_dev=2.9, self_ret_pct=3.0, streak=2,
+    )
+    plan_late = radar.evaluate_singleflight_result(
+        cand_late,
+        snap_flat,
+        {"bybit": FetchedComponentInfo(weights={"bybit": 100.0}, pair_sig=frozenset(), raw_index_price=1.03)},
+        idx_devs={"binance": 0.0, "okx": 0.0, "bybit": 3.0},
+        now_dt=now_dt,
+        now_m=2000.0,
+    )
+    assert plan_late is not None
+    assert plan_late.regime == "IGNITION_UP_LATE"
+    assert plan_late.level == "normal"
+    assert plan_late.kind == "price_watch"
+    assert "P1 指数跳变" in plan_late.title
+
+    # 切为 all 模式 -> 同一冷币异常事件恢复发 P0，且不递增 revision 也不清热池
+    rev_before = radar.revision
+    radar.set_p0_mode("all")
+    assert radar.revision == rev_before
+    plan_all = radar.evaluate_singleflight_result(
+        cand_late,
+        snap_flat,
+        {"bybit": FetchedComponentInfo(weights={"bybit": 100.0}, pair_sig=frozenset(), raw_index_price=1.03)},
+        idx_devs={"binance": 0.0, "okx": 0.0, "bybit": 3.0},
+        now_dt=now_dt,
+        now_m=2001.0,
+    )
+    assert plan_all is not None
+    assert plan_all.level == "urgent"
+    assert "P0 改表雷达" in plan_all.title
+
+    # 2) P0-2 起爆后撤表止损保护：先在 actionable_only 发出真起爆 P0，60s 后突发撤表即使已砸平（best_sp <= 0）也必须豁免发 P0 止损！
+    radar.set_p0_mode("actionable_only")
+    snap_ign = extract_radar_market_snapshots(
+        [
+            _mk_market("binance", symbol="STOPUSDT", base="STOP", index_price=1.10, mark_price=1.00, bid=1.00, ask=1.001, timestamp=now_dt),
+            _mk_market("okx", symbol="STOPUSDT", base="STOP", index_price=1.00, mark_price=1.00, bid=1.00, ask=1.001, timestamp=now_dt),
+            _mk_market("bybit", symbol="STOPUSDT", base="STOP", index_price=1.00, mark_price=1.00, bid=1.00, ask=1.001, timestamp=now_dt),
+        ],
+        now_dt=now_dt,
+    )["STOP"]
+    cand_ign = StepJumpCandidate(
+        symbol="STOP", exchange="binance", base_idx_dev=0.0, post_idx_dev=10.0, delta_idx=10.0,
+        base_perp_dev=0.0, post_perp_dev=0.0, self_ret_pct=10.0, streak=2,
+    )
+    plan_ign = radar.evaluate_singleflight_result(
+        cand_ign,
+        snap_ign,
+        {"binance": FetchedComponentInfo(weights={"binance": 100.0}, pair_sig=frozenset(), raw_index_price=1.10)},
+        idx_devs={"binance": 10.0, "okx": 0.0, "bybit": 0.0},
+        now_dt=now_dt,
+        now_m=3000.0,
+    )
+    assert plan_ign is not None and plan_ign.level == "urgent" and plan_ign.regime == "IGNITION_UP"
+    plan_ign.commit()
+
+    # 60s 后反向撤回且盘口已砸平（best_sp = -0.1% <= 0 -> 终结型·已砸平）-> 豁免降级仍发 P0 止损！
+    snap_slammed = extract_radar_market_snapshots(
+        [
+            _mk_market("binance", symbol="STOPUSDT", base="STOP", index_price=1.00, mark_price=1.00, bid=1.00, ask=1.001, timestamp=now_dt),
+            _mk_market("okx", symbol="STOPUSDT", base="STOP", index_price=1.00, mark_price=1.00, bid=1.00, ask=1.001, timestamp=now_dt),
+            _mk_market("bybit", symbol="STOPUSDT", base="STOP", index_price=1.00, mark_price=1.00, bid=1.00, ask=1.001, timestamp=now_dt),
+        ],
+        now_dt=now_dt,
+    )["STOP"]
+    cand_rev = StepJumpCandidate(
+        symbol="STOP", exchange="binance", base_idx_dev=10.0, post_idx_dev=0.0, delta_idx=-10.0,
+        base_perp_dev=0.0, post_perp_dev=0.0, self_ret_pct=-9.1, streak=2,
+    )
+    plan_rev = radar.evaluate_singleflight_result(
+        cand_rev,
+        snap_slammed,
+        {"binance": FetchedComponentInfo(weights={"binance": 50.0, "okx": 50.0}, pair_sig=frozenset(), raw_index_price=1.00)},
+        idx_devs={"binance": 0.0, "okx": 0.0, "bybit": 0.0},
+        now_dt=now_dt,
+        now_m=3060.0,
+    )
+    assert plan_rev is not None
+    assert plan_rev.regime == "TERMINATION_HIGH"
+    assert "已砸平" in plan_rev.title
+    assert plan_rev.level == "urgent"  # 止损豁免生效！
+    plan_rev.commit()
+
+    # p1_only 模式：连真起爆也全部降 P1
+    radar.set_p0_mode("p1_only")
+    plan_p1_only = radar.evaluate_singleflight_result(
+        cand_ign,
+        snap_ign,
+        {"binance": FetchedComponentInfo(weights={"binance": 100.0}, pair_sig=frozenset(), raw_index_price=1.10)},
+        idx_devs={"binance": 10.0, "okx": 0.0, "bybit": 0.0},
+        now_dt=now_dt,
+        now_m=3500.0,
+    )
+    assert plan_p1_only is not None and plan_p1_only.level == "normal" and "P1 指数跳变" in plan_p1_only.title
+
+    # 3) 热池 single_dom(>=80%) 微调降 P1 + P1 独立 300s 冷却绝不阻塞 50s 后的真 P0 起爆改表（P1-3）
+    radar.set_p0_mode("actionable_only")
+    snap_hot = extract_radar_market_snapshots(
+        [
+            _mk_market("gate", symbol="BTWUSDT", base="BTW", index_price=1.00, mark_price=1.00, bid=1.00, ask=1.001, timestamp=now_dt),
+            _mk_market("bybit", symbol="BTWUSDT", base="BTW", index_price=1.00, mark_price=1.00, bid=1.00, ask=1.001, timestamp=now_dt),
+        ],
+        now_dt=now_dt,
+    )["BTW"]
+    radar.promote_to_hotlist(
+        "BTW",
+        snap_hot,
+        fetched={"gate": FetchedComponentInfo(weights={"binancealpha": 82.0, "gate": 18.0}, pair_sig=frozenset(), raw_index_price=1.00)},
+        now_dt=now_dt,
+        now_m=4000.0,
+        all_idx_devs={"BTW": {"gate": 0.0, "bybit": 0.0}},
+    )
+    # 连续 2 轮 single_dom 微调（82% -> 89%，无价差偏离）-> 降为 P1 成分微调，写 300s p1_comp_cooldown_until
+    w_tweak1 = {"binancealpha": 89.0, "gate": 11.0}
+    assert radar.evaluate_hotlist_poll_result(
+        "BTW", snap_hot, {"gate": FetchedComponentInfo(weights=w_tweak1, pair_sig=frozenset(), raw_index_price=1.00)},
+        idx_devs={"gate": 0.0, "bybit": 0.0}, now_dt=now_dt, now_m=4030.0,
+    ) == []
+    p1_plans = radar.evaluate_hotlist_poll_result(
+        "BTW", snap_hot, {"gate": FetchedComponentInfo(weights=w_tweak1, pair_sig=frozenset(), raw_index_price=1.00)},
+        idx_devs={"gate": 0.0, "bybit": 0.0}, now_dt=now_dt, now_m=4041.0,
+    )
+    assert len(p1_plans) == 1
+    assert p1_plans[0].level == "normal"
+    assert "P1 成分微调" in p1_plans[0].title
+    p1_plans[0].commit()
+
+    # 30s 后再微调（89% -> 95%，无偏离）-> 被 P1 300s 独立冷却拦下，不刷屏
+    w_tweak2 = {"binancealpha": 95.0, "gate": 5.0}
+    assert radar.evaluate_hotlist_poll_result(
+        "BTW", snap_hot, {"gate": FetchedComponentInfo(weights=w_tweak2, pair_sig=frozenset(), raw_index_price=1.00)},
+        idx_devs={"gate": 0.0, "bybit": 0.0}, now_dt=now_dt, now_m=4070.0,
+    ) == []
+    assert radar.evaluate_hotlist_poll_result(
+        "BTW", snap_hot, {"gate": FetchedComponentInfo(weights=w_tweak2, pair_sig=frozenset(), raw_index_price=1.00)},
+        idx_devs={"gate": 0.0, "bybit": 0.0}, now_dt=now_dt, now_m=4081.0,
+    ) == []
+
+    # 仍在 P1 300s 冷却内（4095s），Gate 突发真起爆改表（指数跳 +10%，负溢价 -9.1%，吃单成本 +0.1%）-> 必须立即放行报 P0！
+    snap_hot_boom = extract_radar_market_snapshots(
+        [
+            _mk_market("gate", symbol="BTWUSDT", base="BTW", index_price=1.10, mark_price=1.00, bid=1.00, ask=1.001, timestamp=now_dt),
+            _mk_market("bybit", symbol="BTWUSDT", base="BTW", index_price=1.00, mark_price=1.00, bid=1.00, ask=1.001, timestamp=now_dt),
+        ],
+        now_dt=now_dt,
+    )["BTW"]
+    w_boom = {"gate_future": 100.0}
+    assert radar.evaluate_hotlist_poll_result(
+        "BTW", snap_hot_boom, {"gate": FetchedComponentInfo(weights=w_boom, pair_sig=frozenset(), raw_index_price=1.10)},
+        idx_devs={"gate": 10.0, "bybit": 0.0}, now_dt=now_dt, now_m=4095.0,
+    ) == []
+    p0_plans = radar.evaluate_hotlist_poll_result(
+        "BTW", snap_hot_boom, {"gate": FetchedComponentInfo(weights=w_boom, pair_sig=frozenset(), raw_index_price=1.10)},
+        idx_devs={"gate": 10.0, "bybit": 0.0}, now_dt=now_dt, now_m=4106.0,
+    )
+    assert len(p0_plans) == 1
+    assert p0_plans[0].level == "urgent"
+    assert "P0 热池改表" in p0_plans[0].title
+
+    # 4) 持久化与设置更新（不丢热池且落库生效）
+    db = await connect_database(":memory:", uri=False)
+    try:
+        await initialize_schema(db)
+        repo = SettingsRepository(db)
+        saved_mode = await repo.set_arb_sentinel_radar_settings(p0_mode="p1_only")
+        assert saved_mode.radar_enabled is True
+        assert saved_mode.radar_p0_mode == "p1_only"
+        reloaded = await repo.get_arb_sentinel_store()
+        assert reloaded.radar_p0_mode == "p1_only"
+        saved_off = await repo.set_arb_sentinel_radar_enabled(False)
+        assert saved_off.radar_enabled is False
+        assert saved_off.radar_p0_mode == "p1_only"  # 仅改 enabled 不丢失 p0_mode
+
+        # 5) 红队回归：冷启动未加载 watch cache 时先切 p0_mode，不得盲置 _cache_loaded=True 吞掉库内手动盯盘项
+        await repo.upsert_arb_sentinel_watch(ArbSentinelWatchItem(symbol="INIT"))
+        svc_cold = ArbSentinelService(
+            store=SnapshotStore(),
+            settings_repo=repo,
+            index_component_provider=None,
+            feishu_notifier=None,
+        )
+        assert svc_cold._cache_loaded is False
+        svc_cold.on_radar_settings_changed(p0_mode="actionable_only")
+        assert svc_cold._cache_loaded is False  # 必须保持未加载，确保后续 load_watch_cache 载入 INIT
+        await svc_cold.load_watch_cache()
+        assert "INIT" in svc_cold._watch_cache
+    finally:
+        await db.close()
+
+    # 6) 红队回归：单飞起爆 P0 写入 300s 冷却后，若热池 P1 微调携带微弱负噪声 (-0.1%)，绝不覆写 last_alert_delta_sign 阻断后续撤表止损破冷却
+    radar_sl = ArbSentinelRadarEngine()
+    snap_sl0 = extract_radar_market_snapshots(
+        [
+            _mk_market("binance", symbol="SLTESTUSDT", base="SLTEST", index_price=1.10, mark_price=1.00, bid=1.00, ask=1.001, timestamp=now_dt),
+            _mk_market("okx", symbol="SLTESTUSDT", base="SLTEST", index_price=1.00, mark_price=1.00, bid=1.00, ask=1.001, timestamp=now_dt),
+        ],
+        now_dt=now_dt,
+    )["SLTEST"]
+    cand_sl_ign = StepJumpCandidate(
+        symbol="SLTEST", exchange="binance", base_idx_dev=0.0, post_idx_dev=10.0, delta_idx=10.0,
+        base_perp_dev=0.0, post_perp_dev=0.0, self_ret_pct=10.0, streak=2,
+    )
+    p_ign = radar_sl.evaluate_singleflight_result(
+        cand_sl_ign, snap_sl0,
+        {"binance": FetchedComponentInfo(weights={"binance": 82.0, "okx": 18.0}, pair_sig=frozenset(), raw_index_price=1.10)},
+        idx_devs={"binance": 10.0, "okx": 0.0}, now_dt=now_dt, now_m=5000.0,
+    )
+    assert p_ign is not None and p_ign.level == "urgent"
+    p_ign.commit()
+    tr_sl = radar_sl._tracks[("SLTEST", "binance")]
+    assert tr_sl.last_alert_delta_sign == 1
+    assert tr_sl.last_p0_ignition_sign == 1
+
+    # 30s 后热池发生 1 次 P1 微调且指数轻微回撤 -0.1%（1.10 -> 1.099）-> 绝不覆写 last_alert_delta_sign！
+    snap_sl_tweak = extract_radar_market_snapshots(
+        [
+            _mk_market("binance", symbol="SLTESTUSDT", base="SLTEST", index_price=1.099, mark_price=1.00, bid=1.00, ask=1.001, timestamp=now_dt),
+            _mk_market("okx", symbol="SLTESTUSDT", base="SLTEST", index_price=1.00, mark_price=1.00, bid=1.00, ask=1.001, timestamp=now_dt),
+        ],
+        now_dt=now_dt,
+    )["SLTEST"]
+    w_sl_tweak = {"binance": 88.0, "okx": 12.0}
+    radar_sl.evaluate_hotlist_poll_result(
+        "SLTEST", snap_sl_tweak, {"binance": FetchedComponentInfo(weights=w_sl_tweak, pair_sig=frozenset(), raw_index_price=1.099)},
+        idx_devs={"binance": 9.9, "okx": 0.0}, now_dt=now_dt, now_m=5030.0,
+    )
+    p1_tweak = radar_sl.evaluate_hotlist_poll_result(
+        "SLTEST", snap_sl_tweak, {"binance": FetchedComponentInfo(weights=w_sl_tweak, pair_sig=frozenset(), raw_index_price=1.099)},
+        idx_devs={"binance": 9.9, "okx": 0.0}, now_dt=now_dt, now_m=5041.0,
+    )
+    assert len(p1_tweak) == 1 and p1_tweak[0].level == "normal"
+    p1_tweak[0].commit()
+    assert tr_sl.last_alert_delta_sign == 1  # 未被热池 P1 的 -0.1% 噪声翻成 -1！
+    assert tr_sl.last_alert_mono == 5000.0
