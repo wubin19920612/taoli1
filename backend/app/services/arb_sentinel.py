@@ -45,6 +45,7 @@ from app.services.arb_sentinel_radar import (
     RadarSymbolSnapshot,
     extract_active_triage_mutes,
     extract_active_triage_symbol_mutes,
+    extract_comp_debounce_signature,
     extract_constituent_pair_signature,
     extract_radar_market_snapshots,
     normalize_constituent_source,
@@ -85,6 +86,9 @@ DEFAULT_POLL_INTERVAL_SECONDS = 8.0
 IDLE_SLEEP_SECONDS = 15.0
 SNAPSHOT_MAX_AGE_SECONDS = 30.0
 COMP_POLL_INTERVAL_SECONDS = 25.0
+S1_COMP_CONFIRM_POLLS = 2
+S1_COMP_RECHECK_INTERVAL_SECONDS = 8.0
+S1_COMP_PENDING_TTL_SECONDS = 90.0
 COMP_PER_CALL_TIMEOUT_SECONDS = 3.0
 COMP_CONCURRENCY = 5
 COMP_NEGATIVE_CACHE_SECONDS = 1800.0
@@ -324,6 +328,7 @@ class SymbolSentinelState:
 
     # 6 路状态机内存基线
     comp_ref: dict[str, dict[str, float]] = field(default_factory=dict)
+    comp_pending_diff: dict[str, tuple[frozenset[str], int, float]] = field(default_factory=dict)  # ex -> (debounce_sig, streak, first_seen_ts)
     latest_constituents: dict[str, dict[str, float]] = field(default_factory=dict)
     deep_prem_venues: set[str] = field(default_factory=set)
     prem_hist: dict[str, deque[tuple[float, float]]] = field(default_factory=dict)
@@ -1224,6 +1229,119 @@ class ArbSentinelService:
         state.initialized = True
         return {}, removed_stale
 
+    @staticmethod
+    def _compute_s1_comp_diffs(
+        prev_map: dict[str, float],
+        curr_map: dict[str, float],
+        weight_drop_pct: float,
+    ) -> tuple[list[str], frozenset[str]]:
+        prev_keys = set(prev_map)
+        curr_keys = set(curr_map)
+        diffs: list[str] = []
+        touched: set[str] = set()
+        for k in sorted(curr_keys - prev_keys):
+            diffs.append(f"+{k}({curr_map[k]:.1f}%)")
+            touched.add(k)
+        for k in sorted(prev_keys - curr_keys):
+            diffs.append(f"-{k}({prev_map[k]:.1f}%)")
+            touched.add(k)
+        for k in sorted(prev_keys & curr_keys):
+            old_w = prev_map[k]
+            new_w = curr_map[k]
+            if abs(new_w - old_w) >= weight_drop_pct:
+                diffs.append(f"{k}: {old_w:.1f}%→{new_w:.1f}%")
+                touched.add(k)
+        return diffs, frozenset(touched)
+
+    def _eval_s1_for_exchange(
+        self,
+        state: SymbolSentinelState,
+        view: SentinelMarketView,
+        cfg: ArbSentinelConfig,
+        ex: str,
+        curr_map: dict[str, float],
+        now: float,
+        *,
+        is_fresh: bool = True,
+    ) -> SentinelAlertEvent | None:
+        """S1 成分异动连续 2 轮确认防抖：过滤单拍 REST 丢源/被动归一化漂移毛刺，仅连续 2 轮独立相关偏离才告警。"""
+        prev_map = state.comp_ref.get(ex)
+        if prev_map is None:
+            if not is_fresh:
+                return None
+            state.comp_ref[ex] = dict(curr_map)
+            state.comp_pending_diff.pop(ex, None)
+            return None
+
+        diffs, _ = self._compute_s1_comp_diffs(prev_map, curr_map, cfg.weight_drop_pct)
+        if not diffs:
+            if is_fresh:
+                state.comp_pending_diff.pop(ex, None)
+            return None
+
+        pending = state.comp_pending_diff.get(ex)
+        if not is_fresh:
+            # 非新鲜成分拍：仅允许已达 streak>=2 且未超 TTL 的待提交项复用 latest_constituents 重试投递（不递增 streak、不刷新时间戳）
+            if (
+                pending is None
+                or pending[1] < S1_COMP_CONFIRM_POLLS
+                or (now - pending[2]) > S1_COMP_PENDING_TTL_SECONDS
+            ):
+                return None
+        else:
+            debounce_sig = extract_comp_debounce_signature(
+                prev_map,
+                curr_map,
+                weight_drop_pct=cfg.weight_drop_pct,
+            )
+            if (
+                pending is not None
+                and (now - pending[2]) <= S1_COMP_PENDING_TTL_SECONDS
+                and bool(pending[0] & debounce_sig)
+            ):
+                streak = pending[1] + 1
+                first_seen_ts = pending[2]
+            else:
+                streak = 1
+                first_seen_ts = now
+
+            state.comp_pending_diff[ex] = (debounce_sig, streak, first_seen_ts)
+            if streak < S1_COMP_CONFIRM_POLLS:
+                return None
+
+        cooldown_key = f"S1_comp_{ex}"
+        if not self._can_fire(state, cooldown_key, now, 45.0):
+            # 冷却期内严禁静默覆写 comp_ref 吞告警，保留待确认态待冷却后复核
+            return None
+
+        sym = view.symbol
+        ex_name = _ex_label(ex)
+        q = view.perps[ex]
+
+        def _commit_s1(
+            _ex: str = ex,
+            _cm: dict[str, float] = dict(curr_map),
+            _ck: str = cooldown_key,
+            _t: float = now,
+        ) -> None:
+            state.comp_ref[_ex] = dict(_cm)
+            state.last_fired[_ck] = _t
+            state.comp_pending_diff.pop(_ex, None)
+
+        return SentinelAlertEvent(
+            code=f"S1_COMP_{ex.upper()}",
+            title=f"🚨【P0 变盘】[{sym}] {ex_name} 指数成分异动：{'; '.join(diffs[:3])}",
+            priority="critical",
+            detail=(
+                f"{ex_name} 指数成分变化：{', '.join(diffs)}"
+                f"（现指数 {_fmt_px(q.index)}，溢价 {_fmt_pct(q.prem_pct)}）。"
+            ),
+            action=self._recommend_action_for_short(view, ex),
+            kind="arb_sentinel",
+            level="urgent",
+            commit=_commit_s1,
+        )
+
     def evaluate_symbol(
         self,
         state: SymbolSentinelState,
@@ -1231,14 +1349,24 @@ class ArbSentinelService:
         item: ArbSentinelWatchItem,
         *,
         awaiting_first_dw: bool = False,
+        fresh_comp_exchanges: set[str] | frozenset[str] | None = None,
     ) -> tuple[list[SentinelAlertEvent], dict[str, float], list[str]]:
         """纯内存 6 路状态机评估：返回 (待投递告警列表, 新增孤岛现货, 消解孤岛现货)。
 
         所有告警的冷却时间与一次性状态跃迁全部封装在 ev.commit 中，仅当投递确认成功时提交。
+        fresh_comp_exchanges 为 None 时默认本视图所有非空 constituents 均为新拉样本（供单测）；
+        运行态由 run_once 精确传入本拍新拉取的交易所集合，防止缓存旧成分被误计为第 2 轮确认。
         """
         cfg = item.config
         now = view.ts
         sym = view.symbol
+
+        # 清理超期未确认的待复核项（以首次观测时间计算 90s TTL，防无通知器/通道故障永久锁 8s 死循环）
+        for stale_ex in [
+            k for k, (_, _, first_ts) in state.comp_pending_diff.items()
+            if (now - first_ts) > S1_COMP_PENDING_TTL_SECONDS
+        ]:
+            state.comp_pending_diff.pop(stale_ex, None)
 
         if not state.initialized:
             # 该币永续行情尚未采集到时暂缓建线，防推送「0 所实时盯盘」残缺上线卡或误删持久化基线
@@ -1249,54 +1377,18 @@ class ArbSentinelService:
             events: list[SentinelAlertEvent] = []
             if state.pending_startup_alert and not awaiting_first_dw:
                 events.append(self._build_startup_event(view, state, cfg))
-            # P1-5：[转固定] 若继承了热池旧成分基线，首拍建线后即刻执行 S1 成分 diff，实现零盲窗接力
+            # P1-5：[转固定] 若继承了热池旧成分基线，首拍建线后走 S1 防抖状态机接力（第 1 轮挂待确认并 8s 复核）
             if preseeded_comp_exchanges:
                 for ex in sorted(preseeded_comp_exchanges):
                     q = view.perps.get(ex)
                     if q is None or not q.constituents:
                         continue
-                    prev_map = state.comp_ref.get(ex)
-                    if prev_map is None:
-                        continue
-                    curr_map = dict(q.constituents)
-                    prev_keys, curr_keys = set(prev_map), set(curr_map)
-                    diffs: list[str] = []
-                    for k in sorted(curr_keys - prev_keys):
-                        diffs.append(f"+{k}({curr_map[k]:.1f}%)")
-                    for k in sorted(prev_keys - curr_keys):
-                        diffs.append(f"-{k}({prev_map[k]:.1f}%)")
-                    for k in sorted(prev_keys & curr_keys):
-                        if abs(curr_map[k] - prev_map[k]) >= cfg.weight_drop_pct:
-                            diffs.append(f"{k}: {prev_map[k]:.1f}%→{curr_map[k]:.1f}%")
-                    if diffs:
-                        ck = f"S1_comp_{ex}"
-                        if self._can_fire(state, ck, now, 45.0):
-                            ex_name = _ex_label(ex)
-
-                            def _commit_s1_handoff(
-                                _ex: str = ex,
-                                _cm: dict[str, float] = curr_map,
-                                _ck: str = ck,
-                                _t: float = now,
-                            ) -> None:
-                                state.comp_ref[_ex] = dict(_cm)
-                                state.last_fired[_ck] = _t
-
-                            events.append(
-                                SentinelAlertEvent(
-                                    code=f"S1_COMP_{ex.upper()}",
-                                    title=f"🚨【P0 变盘】[{sym}] {ex_name} 指数成分异动：{'; '.join(diffs[:3])}",
-                                    priority="critical",
-                                    detail=(
-                                        f"{ex_name} 指数成分变化：{', '.join(diffs)}"
-                                        f"（现指数 {_fmt_px(q.index)}，溢价 {_fmt_pct(q.prem_pct)}）。"
-                                    ),
-                                    action=self._recommend_action_for_short(view, ex),
-                                    kind="arb_sentinel",
-                                    level="urgent",
-                                    commit=_commit_s1_handoff,
-                                )
-                            )
+                    is_fresh = fresh_comp_exchanges is None or ex in fresh_comp_exchanges
+                    ev_s1 = self._eval_s1_for_exchange(
+                        state, view, cfg, ex, dict(q.constituents), now, is_fresh=is_fresh,
+                    )
+                    if ev_s1 is not None:
+                        events.append(ev_s1)
             return events, added, removed
 
         events = []
@@ -1306,55 +1398,16 @@ class ArbSentinelService:
         if state.pending_startup_alert and not awaiting_first_dw:
             events.append(self._build_startup_event(view, state, cfg))
 
-        # === S1 (P0): 5 所指数成分集合增删（无条件触发）或任一权重变动 >= weight_drop_pct ===
+        # === S1 (P0): 5 所指数成分集合增删（无条件）或权重变动 >= weight_drop_pct，连续 2 轮独立样本确认后告警 ===
         for ex, q in view.perps.items():
             if not q.constituents:
                 continue
-            prev_map = state.comp_ref.get(ex)
-            if prev_map is None:
-                state.comp_ref[ex] = dict(q.constituents)
-                continue
-            curr_map = dict(q.constituents)
-            prev_keys = set(prev_map)
-            curr_keys = set(curr_map)
-            added_keys = sorted(curr_keys - prev_keys)
-            removed_keys = sorted(prev_keys - curr_keys)
-            diffs: list[str] = []
-            for k in added_keys:
-                diffs.append(f"+{k}({curr_map[k]:.1f}%)")
-            for k in removed_keys:
-                diffs.append(f"-{k}({prev_map[k]:.1f}%)")
-            for k in sorted(prev_keys & curr_keys):
-                old_w = prev_map[k]
-                new_w = curr_map[k]
-                if abs(new_w - old_w) >= cfg.weight_drop_pct:
-                    diffs.append(f"{k}: {old_w:.1f}%→{new_w:.1f}%")
-            if diffs:
-                cooldown_key = f"S1_comp_{ex}"
-                if self._can_fire(state, cooldown_key, now, 45.0):
-                    ex_name = _ex_label(ex)
-
-                    def _commit_s1(_ex: str = ex, _cm: dict[str, float] = curr_map, _ck: str = cooldown_key, _t: float = now) -> None:
-                        state.comp_ref[_ex] = dict(_cm)
-                        state.last_fired[_ck] = _t
-
-                    events.append(
-                        SentinelAlertEvent(
-                            code=f"S1_COMP_{ex.upper()}",
-                            title=f"🚨【P0 变盘】[{sym}] {ex_name} 指数成分异动：{'; '.join(diffs[:3])}",
-                            priority="critical",
-                            detail=(
-                                f"{ex_name} 指数成分变化：{', '.join(diffs)}"
-                                f"（现指数 {_fmt_px(q.index)}，溢价 {_fmt_pct(q.prem_pct)}）。"
-                            ),
-                            action=self._recommend_action_for_short(view, ex),
-                            kind="arb_sentinel",
-                            level="urgent",
-                            commit=_commit_s1,
-                        )
-                    )
-                else:
-                    state.comp_ref[ex] = curr_map
+            is_fresh = fresh_comp_exchanges is None or ex in fresh_comp_exchanges
+            ev_s1 = self._eval_s1_for_exchange(
+                state, view, cfg, ex, dict(q.constituents), now, is_fresh=is_fresh,
+            )
+            if ev_s1 is not None:
+                events.append(ev_s1)
 
         # === S2 (P0): 深度溢价骤缩（|prem|>=15% -> <=9%）或 3m 急缩（>=11% 缩 >=8% 至 <=5%）；触发后 15m 重装观察期（|prem|>=18% 连 6 拍重装） ===
         for ex, q in view.perps.items():
@@ -2166,12 +2219,14 @@ class ArbSentinelService:
                 continue
             view = views[sym]
 
+            fresh_comp_exchanges: set[str] = set()
             if sym in due_comp_syms:
                 st.next_comp_poll_at = post_m + COMP_POLL_INTERVAL_SECONDS
                 fetched_c = comp_results.get(sym)
                 if fetched_c:
                     for ex, wmap in fetched_c.items():
                         st.latest_constituents[ex] = dict(wmap)
+                        fresh_comp_exchanges.add(ex)
             for ex, q in view.perps.items():
                 if ex in st.latest_constituents:
                     q.constituents = dict(st.latest_constituents[ex])
@@ -2187,7 +2242,11 @@ class ArbSentinelService:
 
             awaiting_first_dw = bool(has_dw_service and not st.dw_polled_once)
             events, added_iso, removed_iso = self.evaluate_symbol(
-                st, view, item, awaiting_first_dw=awaiting_first_dw,
+                st,
+                view,
+                item,
+                awaiting_first_dw=awaiting_first_dw,
+                fresh_comp_exchanges=fresh_comp_exchanges,
             )
             self._update_runtime_display(st, view, now_dt)
 
@@ -2217,6 +2276,28 @@ class ArbSentinelService:
                 delivered = await self._deliver_event(ev, view, st, rev=rev, now_dt=now_dt)
                 if not delivered:
                     any_manual_delivery_failed = True
+
+            # 在投递提交之后重调度：仅未达确认轮数（streak<2）压至 8s 快速复核；冷却拦截项按冷却结束点复核，防成功投递多刷一拍与冷却期死循环
+            if self._is_active_revision(sym, rev) and st.comp_pending_diff:
+                has_unconfirmed = any(
+                    st_cnt < S1_COMP_CONFIRM_POLLS for _, st_cnt, _ in st.comp_pending_diff.values()
+                )
+                if has_unconfirmed:
+                    st.next_comp_poll_at = min(st.next_comp_poll_at, post_m + S1_COMP_RECHECK_INTERVAL_SECONDS)
+                else:
+                    now_ts_sym = view.ts
+                    cd_delays: list[float] = []
+                    for pend_ex in st.comp_pending_diff:
+                        last_f = st.last_fired.get(f"S1_comp_{pend_ex}")
+                        if last_f is not None:
+                            remain = 45.0 - (now_ts_sym - last_f)
+                            if remain > 0:
+                                cd_delays.append(remain + 0.5)
+                    if cd_delays:
+                        st.next_comp_poll_at = min(
+                            st.next_comp_poll_at,
+                            post_m + max(S1_COMP_RECHECK_INTERVAL_SECONDS, min(cd_delays)),
+                        )
 
         if run_manual:
             self._manual_needs_retry = any_manual_delivery_failed
@@ -2253,6 +2334,7 @@ class ArbSentinelService:
                         st_ref.comp_ref[_ex] = dict(_weights)
                         st_ref.latest_constituents[_ex] = dict(_weights)
                         st_ref.last_fired[f"S1_comp_{_ex}"] = _ts
+                        st_ref.comp_pending_diff.pop(_ex, None)
 
                 fetched = sf_comp_results.get(sym, {})
                 plan = self.radar.evaluate_singleflight_result(

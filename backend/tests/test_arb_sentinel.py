@@ -345,7 +345,7 @@ def test_p0_3_weight_normalization_and_s1_unconditional_set_change() -> None:
     ])
     assert w3 == {"binance": 60.0, "okx": 40.0}
 
-    # S1：成分集合增删无条件触发（即使新增权重仅 2% < weight_drop_pct=5%）
+    # S1：成分集合增删无条件触发（即使新增权重仅 2% < weight_drop_pct=5%），且须连续 2 轮独立样本确认防单拍抖动
     svc = ArbSentinelService(store=SnapshotStore(), settings_repo=SimpleNamespace())  # type: ignore[arg-type]
     item = ArbSentinelWatchItem(symbol="INIT", config=ArbSentinelConfig(weight_drop_pct=5.0))
     st = SymbolSentinelState(symbol="INIT")
@@ -354,14 +354,151 @@ def test_p0_3_weight_normalization_and_s1_unconditional_set_change() -> None:
     })
     svc.evaluate_symbol(st, v1, item)
 
+    # 第 1 轮检出新增 htx(2.0%)：进入待确认态，暂不发告警、不覆写 comp_ref
     v2 = _mk_view("INIT", ts=1030.0, perps={
         "binance": SentinelPerpQuote("binance", "INITUSDT", 0.16, 0.161, 0.1605, 0.16, 0.3, -0.1, 4.0, {"gate": 48.0, "okx": 50.0, "htx": 2.0}),
     })
-    evs, _, _ = svc.evaluate_symbol(st, v2, item)
+    evs1, _, _ = svc.evaluate_symbol(st, v2, item)
+    assert evs1 == []
+    assert st.comp_ref["binance"] == {"gate": 50.0, "okx": 50.0}
+    assert "binance" in st.comp_pending_diff
+
+    # 非成分轮询拍（fresh_comp_exchanges=frozenset()）：缓存的旧成分绝不得推进第 2 轮确认
+    evs_cached, _, _ = svc.evaluate_symbol(st, v2, item, fresh_comp_exchanges=frozenset())
+    assert evs_cached == []
+
+    # 第 2 轮独立样本仍检出新增 htx(2.0%)：确认触发 S1 P0
+    v3 = _mk_view("INIT", ts=1038.0, perps={
+        "binance": SentinelPerpQuote("binance", "INITUSDT", 0.16, 0.161, 0.1605, 0.16, 0.3, -0.1, 4.0, {"gate": 48.0, "okx": 50.0, "htx": 2.0}),
+    })
+    evs, _, _ = svc.evaluate_symbol(st, v3, item)
     assert len(evs) == 1
     assert evs[0].code == "S1_COMP_BINANCE"
     assert evs[0].kind == "arb_sentinel" and evs[0].level == "urgent"
     assert "+htx(2.0%)" in evs[0].title
+    assert evs[0].commit is not None
+    evs[0].commit()
+    assert st.comp_ref["binance"] == {"gate": 48.0, "okx": 50.0, "htx": 2.0}
+    assert "binance" not in st.comp_pending_diff
+
+
+def test_s1_two_poll_debounce_suppresses_gate_single_drop_jitter_and_unrelated_glitches() -> None:
+    """Gate 接口偶发 1 拍丢 bybit_future（16.7%→0%→16.7%）及跨源随机毛刺必须 0 误报，冷却期禁静默覆写 comp_ref。"""
+    svc = ArbSentinelService(store=SnapshotStore(), settings_repo=SimpleNamespace())  # type: ignore[arg-type]
+    item = ArbSentinelWatchItem(symbol="INIT", config=ArbSentinelConfig(weight_drop_pct=5.0))
+    st = SymbolSentinelState(symbol="INIT")
+    normal_gate = {"binance": 33.3, "okx": 25.0, "bitget": 25.0, "bybit_future": 16.7}
+
+    # 基线建线
+    svc.evaluate_symbol(
+        st,
+        _mk_view("INIT", ts=2000.0, perps={"gate": SentinelPerpQuote("gate", "INITUSDT", 0.2, 0.201, 0.2, 0.2, 0.0, -0.1, 4.0, normal_gate)}),
+        item,
+    )
+    assert st.comp_ref["gate"] == normal_gate
+
+    # 第 1 拍：Gate 偶发丢 bybit_future -> 挂待确认，0 告警，基线不动
+    dropped_gate = {"binance": 40.0, "okx": 30.0, "bitget": 30.0}
+    evs1, _, _ = svc.evaluate_symbol(
+        st,
+        _mk_view("INIT", ts=2025.0, perps={"gate": SentinelPerpQuote("gate", "INITUSDT", 0.2, 0.201, 0.2, 0.2, 0.0, -0.1, 4.0, dropped_gate)}),
+        item,
+        fresh_comp_exchanges={"gate"},
+    )
+    assert evs1 == []
+    assert st.comp_ref["gate"] == normal_gate
+
+    # 第 2 拍：Gate 恢复正常 -> 清除待确认，全程 0 告警
+    evs2, _, _ = svc.evaluate_symbol(
+        st,
+        _mk_view("INIT", ts=2033.0, perps={"gate": SentinelPerpQuote("gate", "INITUSDT", 0.2, 0.201, 0.2, 0.2, 0.0, -0.1, 4.0, normal_gate)}),
+        item,
+        fresh_comp_exchanges={"gate"},
+    )
+    assert evs2 == []
+    assert "gate" not in st.comp_pending_diff
+    assert st.comp_ref["gate"] == normal_gate
+
+    # 跨源不相关毛刺（严格 100% 归一化样本）：第 1 拍丢 bybit_future(16.7%) 导致 binance/okx/bitget 被动涨 5~6.7%，
+    # 第 2 拍 bybit_future 恢复但改为丢 okx(25%) 导致 binance/bitget/bybit_future 被动涨 -> 被动漂移被剔除，签名无交集，重置 streak=1 不误报！
+    drop_bybit_norm = {"binance": 40.0, "okx": 30.0, "bitget": 30.0}
+    drop_okx_norm = {"binance": 44.4, "bitget": 33.3, "bybit_future": 22.3}
+    assert svc.evaluate_symbol(
+        st,
+        _mk_view("INIT", ts=2060.0, perps={"gate": SentinelPerpQuote("gate", "INITUSDT", 0.2, 0.201, 0.2, 0.2, 0.0, -0.1, 4.0, drop_bybit_norm)}),
+        item,
+        fresh_comp_exchanges={"gate"},
+    )[0] == []
+    assert st.comp_pending_diff["gate"][0] == frozenset({"-:bybit_future"})
+    assert svc.evaluate_symbol(
+        st,
+        _mk_view("INIT", ts=2068.0, perps={"gate": SentinelPerpQuote("gate", "INITUSDT", 0.2, 0.201, 0.2, 0.2, 0.0, -0.1, 4.0, drop_okx_norm)}),
+        item,
+        fresh_comp_exchanges={"gate"},
+    )[0] == []
+    assert st.comp_pending_diff["gate"][1] == 1
+    assert st.comp_pending_diff["gate"][0] == frozenset({"-:okx"})
+
+    # 超过 90s TTL 未复核（即便中途未确认，也按首次观测时间到期）：自动清理 pending
+    assert svc.evaluate_symbol(
+        st,
+        _mk_view("INIT", ts=2200.0, perps={"gate": SentinelPerpQuote("gate", "INITUSDT", 0.2, 0.201, 0.2, 0.2, 0.0, -0.1, 4.0, drop_okx_norm)}),
+        item,
+        fresh_comp_exchanges=frozenset(),
+    )[0] == []
+    assert "gate" not in st.comp_pending_diff
+
+    # 真实永久剔除 bybit_future：连 2 轮实锤触发；投递失败时非新鲜重试拍复用 latest_constituents 仍可重试投递且不递增 streak
+    assert svc.evaluate_symbol(
+        st,
+        _mk_view("INIT", ts=2210.0, perps={"gate": SentinelPerpQuote("gate", "INITUSDT", 0.2, 0.201, 0.2, 0.2, 0.0, -0.1, 4.0, dropped_gate)}),
+        item,
+        fresh_comp_exchanges={"gate"},
+    )[0] == []
+    evs_real, _, _ = svc.evaluate_symbol(
+        st,
+        _mk_view("INIT", ts=2218.0, perps={"gate": SentinelPerpQuote("gate", "INITUSDT", 0.2, 0.201, 0.2, 0.2, 0.0, -0.1, 4.0, dropped_gate)}),
+        item,
+        fresh_comp_exchanges={"gate"},
+    )
+    assert len(evs_real) == 1 and "-bybit_future(16.7%)" in evs_real[0].title
+    # 模拟投递失败未调用 commit：下一拍（非新鲜成分拍）必须仍可重试产出事件，不丢重试链
+    evs_retry, _, _ = svc.evaluate_symbol(
+        st,
+        _mk_view("INIT", ts=2223.0, perps={"gate": SentinelPerpQuote("gate", "INITUSDT", 0.2, 0.201, 0.2, 0.2, 0.0, -0.1, 4.0, dropped_gate)}),
+        item,
+        fresh_comp_exchanges=frozenset(),
+    )
+    assert len(evs_retry) == 1 and evs_retry[0].code == "S1_COMP_GATE"
+    assert st.comp_pending_diff["gate"][1] == 2  # 重试拍不虚增 streak
+    assert evs_retry[0].commit is not None
+    evs_retry[0].commit()
+    assert st.comp_ref["gate"] == dropped_gate
+    assert "gate" not in st.comp_pending_diff
+
+    # 45s 冷却期内连续 2 轮出现新变动（剔除 bitget）：被冷却拦截但不得静默覆写 comp_ref
+    drop_bitget = {"binance": 55.0, "okx": 45.0}
+    assert svc.evaluate_symbol(
+        st,
+        _mk_view("INIT", ts=2230.0, perps={"gate": SentinelPerpQuote("gate", "INITUSDT", 0.2, 0.201, 0.2, 0.2, 0.0, -0.1, 4.0, drop_bitget)}),
+        item,
+        fresh_comp_exchanges={"gate"},
+    )[0] == []
+    assert svc.evaluate_symbol(
+        st,
+        _mk_view("INIT", ts=2238.0, perps={"gate": SentinelPerpQuote("gate", "INITUSDT", 0.2, 0.201, 0.2, 0.2, 0.0, -0.1, 4.0, drop_bitget)}),
+        item,
+        fresh_comp_exchanges={"gate"},
+    )[0] == []
+    assert st.comp_ref["gate"] == dropped_gate  # 冷却期内绝不静默覆写！
+    # 冷却期结束后再次复核即如实补报
+    evs_after_cd, _, _ = svc.evaluate_symbol(
+        st,
+        _mk_view("INIT", ts=2270.0, perps={"gate": SentinelPerpQuote("gate", "INITUSDT", 0.2, 0.201, 0.2, 0.2, 0.0, -0.1, 4.0, drop_bitget)}),
+        item,
+        fresh_comp_exchanges={"gate"},
+    )
+    assert len(evs_after_cd) == 1 and "-bitget(30.0%)" in evs_after_cd[0].title
 
 
 @pytest.mark.asyncio

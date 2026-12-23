@@ -807,10 +807,24 @@ async def test_hotlist_lifecycle_30s_diff_p0_vs_p1_and_promote_handoff() -> None
         assert svc.radar._hotlist["HOT"].comp_ref["binance"] == {"binance": 34.0, "okx": 33.0, "bybit": 33.0}
         assert len(notifier.sent) == 0
 
-        # +31s：常规小幅权重调整（okx 33%->41%, bybit 33%->25%，指数与盘口未拉偏）-> P1 降噪防半夜误炸
+        # +31s：常规小幅权重调整（okx 33%->41%, bybit 33%->25%，指数与盘口未拉偏）-> 第 1 轮挂待确认（10s 快速复核），第 2 轮确认报 P1 降噪
         cur_dt[0] = t0 + timedelta(seconds=36)
         cur_mono[0] = 5036.0
         bn_weights["HOT"] = [("binance", "HOTUSDT", 0.34), ("okx", "HOT-USDT", 0.41), ("bybit", "HOTUSDT", 0.25)]
+        store.set_all_markets(
+            [
+                _mk_market("binance", symbol="HOTUSDT", base="HOT", index_price=0.200, mark_price=0.199, bid=0.199, ask=0.200, premium_index_pct=-0.5, timestamp=cur_dt[0]),
+                _mk_market("okx", symbol="HOTUSDT", base="HOT", index_price=0.200, mark_price=0.199, bid=0.199, ask=0.200, premium_index_pct=-0.5, timestamp=cur_dt[0]),
+                _mk_market("gate", symbol="HOTUSDT", base="HOT", market_type=MarketType.SPOT, bid=0.232, ask=0.233, volume_24h_usdt=250_000.0, timestamp=cur_dt[0]),
+            ]
+        )
+        await svc.run_once()
+        assert len(notifier.sent) == 0  # 第 1 轮待复核，防单拍接口抖动
+        assert "binance" in svc.radar._hotlist["HOT"].comp_pending_diff
+
+        # +11s 快速复核第 2 轮仍保持变动 -> 确认发出 P1
+        cur_dt[0] = t0 + timedelta(seconds=47)
+        cur_mono[0] = 5047.0
         store.set_all_markets(
             [
                 _mk_market("binance", symbol="HOTUSDT", base="HOT", index_price=0.200, mark_price=0.199, bid=0.199, ask=0.200, premium_index_pct=-0.5, timestamp=cur_dt[0]),
@@ -824,15 +838,28 @@ async def test_hotlist_lifecycle_30s_diff_p0_vs_p1_and_promote_handoff() -> None
         assert notifier.sent[0]["level"] == "normal"
         assert "旧成分" in notifier.sent[0]["text"] and "新成分" in notifier.sent[0]["text"]
 
-        # P1-5：[转固定] 手动哨兵，零盲窗继承热池旧成分；恰好就在转固定首拍，币安切入 binance_future -> 首拍立刻报 S1 P0！
+        # P1-5：[转固定] 手动哨兵，零盲窗继承热池旧成分；切入 binance_future 后第 1 轮挂待确认并在 8s 快速复核第 2 轮实锤报 S1 P0
         _, saved, prev = await repo.upsert_arb_sentinel_watch(ArbSentinelWatchItem(symbol="HOT"))
         svc.on_watch_upserted(saved, prev_item=prev)
         assert "HOT" not in svc.radar._hotlist
         assert svc._states["HOT"].comp_ref["binance"] == {"binance": 34.0, "okx": 41.0, "bybit": 25.0}
 
-        cur_dt[0] = t0 + timedelta(seconds=42)
-        cur_mono[0] = 5042.0
+        cur_dt[0] = t0 + timedelta(seconds=53)
+        cur_mono[0] = 5053.0
         bn_weights["HOT"] = [("binance", "HOTUSDT", 0.50), ("binance_future", "HOTUSDT", 0.50)]
+        store.set_all_markets(
+            [
+                _mk_market("binance", symbol="HOTUSDT", base="HOT", index_price=0.220, mark_price=0.200, bid=0.200, ask=0.201, timestamp=cur_dt[0]),
+                _mk_market("okx", symbol="HOTUSDT", base="HOT", index_price=0.200, mark_price=0.199, bid=0.199, ask=0.200, timestamp=cur_dt[0]),
+            ]
+        )
+        await svc.run_once()
+        assert [m for m in notifier.sent if "指数成分异动" in m["text"]] == []
+        assert "binance" in svc._states["HOT"].comp_pending_diff
+
+        # 8s 快速复核第 2 轮确认触发 S1 P0
+        cur_dt[0] = t0 + timedelta(seconds=62)
+        cur_mono[0] = 5062.0
         store.set_all_markets(
             [
                 _mk_market("binance", symbol="HOTUSDT", base="HOT", index_price=0.220, mark_price=0.200, bid=0.200, ask=0.201, timestamp=cur_dt[0]),
@@ -1133,7 +1160,7 @@ async def test_redteam_p0_cooldown_decoupling_reversal_and_no_silent_comp_overwr
         assert tr.alert_cooldown_until > cur_mono[0] + 200.0
         assert tr.comp_alert_cooldown_until == 0.0  # 未污染成分冷却！
 
-        # 2) 仅 35s 后（远在 300s 冷却内），币安发生真实显式改表（+binance_future 50%）-> Layer-2 热池 30s 轮询必报 P0，严禁被 300s 压制或覆写吞掉！
+        # 2) 仅 35s 后（远在 300s 冷却内），币安发生真实显式改表（+binance_future 50%）-> 第 1 轮待复核，10s 后第 2 轮实锤报 P0，严禁被 300s 压制或覆写吞掉！
         bn_rows[:] = [("binance", "REVUSDT", 0.5), ("binance_future", "REVUSDT", 0.5)]
         bn_rest_idx[0] = 1.12
         cur_dt[0] = t0 + timedelta(seconds=60)
@@ -1144,22 +1171,34 @@ async def test_redteam_p0_cooldown_decoupling_reversal_and_no_silent_comp_overwr
             _mk_market("bybit", symbol="REVUSDT", base="REV", index_price=1.00, mark_price=1.00, bid=1.00, ask=1.001, timestamp=cur_dt[0]),
         ])
         await svc.run_once()
-        assert len(notifier.sent) == 2
-        assert notifier.sent[1]["level"] == "urgent"
-        assert "binance_future" in notifier.sent[1]["text"]
+        assert len(notifier.sent) == 1  # 第 1 轮待复核
 
-        # 3) 45s 成分冷却期内若再次变更，严禁静默覆写 entry.comp_ref
-        saved_ref = dict(svc.radar._hotlist["REV"].comp_ref["binance"])
-        svc.radar._hotlist["REV"].next_comp_poll_mono = 0.0
-        bn_rows[:] = [("binance", "REVUSDT", 0.34), ("okx", "REV-USDT", 0.33), ("bybit", "REVUSDT", 0.33)]
-        cur_dt[0] = t0 + timedelta(seconds=75)
-        cur_mono[0] = 9075.0
+        # +11s 快速复核第 2 轮仍为新成分 -> 实锤报 P0
+        cur_dt[0] = t0 + timedelta(seconds=71)
+        cur_mono[0] = 9071.0
         store.set_all_markets([
             _mk_market("binance", symbol="REVUSDT", base="REV", index_price=1.12, mark_price=1.00, bid=1.00, ask=1.001, timestamp=cur_dt[0]),
             _mk_market("okx", symbol="REVUSDT", base="REV", index_price=1.00, mark_price=1.00, bid=1.00, ask=1.001, timestamp=cur_dt[0]),
             _mk_market("bybit", symbol="REVUSDT", base="REV", index_price=1.00, mark_price=1.00, bid=1.00, ask=1.001, timestamp=cur_dt[0]),
         ])
         await svc.run_once()
+        assert len(notifier.sent) == 2
+        assert notifier.sent[1]["level"] == "urgent"
+        assert "binance_future" in notifier.sent[1]["text"]
+
+        # 3) 45s 成分冷却期内若再次变更（含连续 2 轮），严禁静默覆写 entry.comp_ref
+        saved_ref = dict(svc.radar._hotlist["REV"].comp_ref["binance"])
+        bn_rows[:] = [("binance", "REVUSDT", 0.34), ("okx", "REV-USDT", 0.33), ("bybit", "REVUSDT", 0.33)]
+        for dt_s, m_s in ((80, 9080.0), (92, 9092.0)):
+            svc.radar._hotlist["REV"].next_comp_poll_mono = 0.0
+            cur_dt[0] = t0 + timedelta(seconds=dt_s)
+            cur_mono[0] = m_s
+            store.set_all_markets([
+                _mk_market("binance", symbol="REVUSDT", base="REV", index_price=1.12, mark_price=1.00, bid=1.00, ask=1.001, timestamp=cur_dt[0]),
+                _mk_market("okx", symbol="REVUSDT", base="REV", index_price=1.00, mark_price=1.00, bid=1.00, ask=1.001, timestamp=cur_dt[0]),
+                _mk_market("bybit", symbol="REVUSDT", base="REV", index_price=1.00, mark_price=1.00, bid=1.00, ask=1.001, timestamp=cur_dt[0]),
+            ])
+            await svc.run_once()
         assert svc.radar._hotlist["REV"].comp_ref["binance"] == saved_ref  # 绝不被静默覆写！
 
         # 4) 反向撤表止损（从 +12% 骤跌回 0%，仍在 300s alert_cooldown 内但过 30s 防抖）-> 绕过 300s 冷却即刻触发反向单飞 P0！
@@ -1270,3 +1309,197 @@ async def test_redteam_p1_p2_multiplier_gt1_excluded_sym_venue_mute_fail_closed_
         assert "okx" not in comp_mkts["SOL"]
     finally:
         await db.close()
+
+
+@pytest.mark.asyncio
+async def test_hotlist_two_poll_debounce_suppresses_single_gate_drop_jitter() -> None:
+    """自动热池 30s 成分轮询遇到 Gate 单拍偶发丢 bybit_future（16.7%→0%→16.7%）必须 0 误报且恢复常规节拍。"""
+    db = await connect_database(":memory:", uri=False)
+    try:
+        await initialize_schema(db)
+        repo = SettingsRepository(db)
+        store = SnapshotStore()
+        notifier = _StubNotifier(succeed=True)
+        t0 = datetime(2026, 12, 23, 3, 0, 0, tzinfo=UTC)
+        cur_dt = [t0]
+        cur_mono = [12000.0]
+
+        normal_gate = [
+            ("binance", "JITUSDT", 0.333),
+            ("okx", "JIT-USDT", 0.25),
+            ("bitget", "JITUSDT", 0.25),
+            ("bybitfutures", "JITUSDT", 0.167),
+        ]
+        dropped_gate = [
+            ("binance", "JITUSDT", 0.40),
+            ("okx", "JIT-USDT", 0.30),
+            ("bitget", "JITUSDT", 0.30),
+        ]
+        gate_rows = list(normal_gate)
+        gate_prov = _StubCompProvider(
+            "gate",
+            lambda m: _comp_snap("gate", m.symbol, gate_rows, index_price=0.20),
+        )
+        svc = ArbSentinelService(
+            store=store,
+            settings_repo=repo,
+            index_component_provider=MultiIndexComponentProvider([gate_prov]),
+            feishu_notifier=notifier,
+            now_fn=lambda: cur_dt[0],
+            mono_fn=lambda: cur_mono[0],
+        )
+
+        # 连续 2 拍入热池并完成正常成分留底
+        for step in range(2):
+            cur_dt[0] = t0 + timedelta(seconds=step * 5)
+            cur_mono[0] = 12000.0 + step * 5.0
+            store.set_all_markets(
+                [
+                    _mk_market("gate", symbol="JITUSDT", base="JIT", index_price=0.200, mark_price=0.188, bid=0.188, ask=0.189, premium_index_pct=-6.0, timestamp=cur_dt[0]),
+                    _mk_market("binance", symbol="JITUSDT", base="JIT", index_price=0.200, mark_price=0.199, bid=0.199, ask=0.200, premium_index_pct=-0.5, timestamp=cur_dt[0]),
+                    _mk_market("okx", symbol="JITUSDT", base="JIT", market_type=MarketType.SPOT, bid=0.232, ask=0.233, volume_24h_usdt=250_000.0, timestamp=cur_dt[0]),
+                ]
+            )
+            await svc.run_once()
+        assert "JIT" in svc.radar._hotlist
+        baseline = dict(svc.radar._hotlist["JIT"].comp_ref["gate"])
+        assert "bybitfutures" in baseline
+
+        # +31s：Gate 单拍偶发丢 bybitfutures -> 挂待确认并 10s 快速复核，0 误报
+        gate_rows[:] = dropped_gate
+        cur_dt[0] = t0 + timedelta(seconds=36)
+        cur_mono[0] = 12036.0
+        store.set_all_markets(
+            [
+                _mk_market("gate", symbol="JITUSDT", base="JIT", index_price=0.200, mark_price=0.188, bid=0.188, ask=0.189, premium_index_pct=-6.0, timestamp=cur_dt[0]),
+                _mk_market("binance", symbol="JITUSDT", base="JIT", index_price=0.200, mark_price=0.199, bid=0.199, ask=0.200, premium_index_pct=-0.5, timestamp=cur_dt[0]),
+                _mk_market("okx", symbol="JITUSDT", base="JIT", market_type=MarketType.SPOT, bid=0.232, ask=0.233, volume_24h_usdt=250_000.0, timestamp=cur_dt[0]),
+            ]
+        )
+        await svc.run_once()
+        assert notifier.sent == []
+        assert "gate" in svc.radar._hotlist["JIT"].comp_pending_diff
+        assert svc.radar._hotlist["JIT"].next_comp_poll_mono <= 12036.0 + 10.5
+
+        # +11s 复核：Gate 恢复正常 -> 清除待确认，基线未脏，0 误报
+        gate_rows[:] = normal_gate
+        cur_dt[0] = t0 + timedelta(seconds=47)
+        cur_mono[0] = 12047.0
+        store.set_all_markets(
+            [
+                _mk_market("gate", symbol="JITUSDT", base="JIT", index_price=0.200, mark_price=0.188, bid=0.188, ask=0.189, premium_index_pct=-6.0, timestamp=cur_dt[0]),
+                _mk_market("binance", symbol="JITUSDT", base="JIT", index_price=0.200, mark_price=0.199, bid=0.199, ask=0.200, premium_index_pct=-0.5, timestamp=cur_dt[0]),
+                _mk_market("okx", symbol="JITUSDT", base="JIT", market_type=MarketType.SPOT, bid=0.232, ask=0.233, volume_24h_usdt=250_000.0, timestamp=cur_dt[0]),
+            ]
+        )
+        await svc.run_once()
+        assert notifier.sent == []
+        assert "gate" not in svc.radar._hotlist["JIT"].comp_pending_diff
+        assert svc.radar._hotlist["JIT"].comp_ref["gate"] == baseline
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_hotlist_debounce_redteam_normalized_cross_glitch_promote_preserve_and_timeout_recheck() -> None:
+    """红队回归：
+    1) 100% 归一化下两轮不同源单拍偶发丢源（先丢 bybitfutures、次拍丢 okx）不得因公共源被动缩放误判连 2 轮；
+    2) 单所 REST 超时（仅他所返回）不得丢失该所 10s 快速复核节拍；
+    3) 单飞晋升 promote_to_hotlist 不得静默覆写热池兄弟所的 comp_ref 与 comp_pending_diff。
+    """
+    from app.services.arb_sentinel_radar import (
+        ArbSentinelRadarEngine,
+        FetchedComponentInfo,
+        RadarPerpQuote,
+        RadarSymbolSnapshot,
+    )
+
+    radar = ArbSentinelRadarEngine()
+    now_dt = datetime(2026, 12, 23, 4, 0, 0, tzinfo=UTC)
+    snap = RadarSymbolSnapshot(
+        symbol="REDT",
+        ts=now_dt.timestamp(),
+        perps={
+            "gate": RadarPerpQuote("gate", "REDT_USDT", "REDTUSDT", "USDT", bid=1.0, ask=1.001, index=1.0, mark=1.0, prem_pct=-6.0),
+            "binance": RadarPerpQuote("binance", "REDTUSDT", "REDTUSDT", "USDT", bid=1.0, ask=1.001, index=1.0, mark=1.0, prem_pct=-0.5),
+            "okx": RadarPerpQuote("okx", "REDT-USDT-SWAP", "REDTUSDT", "USDT", bid=1.0, ask=1.001, index=1.0, mark=1.0, prem_pct=-0.5),
+        },
+    )
+    gate_base = {"binance": 33.33, "okx": 25.0, "bitget": 25.0, "bybitfutures": 16.67}
+    bn_base = {"binance": 50.0, "okx": 50.0}
+    radar.promote_to_hotlist(
+        "REDT",
+        snap,
+        fetched={
+            "gate": FetchedComponentInfo(weights=gate_base, pair_sig=frozenset(), raw_index_price=1.0),
+            "binance": FetchedComponentInfo(weights=bn_base, pair_sig=frozenset(), raw_index_price=1.0),
+        },
+        now_dt=now_dt,
+        now_m=1000.0,
+        all_idx_devs={},
+    )
+    entry = radar._hotlist["REDT"]
+    assert entry.comp_ref["gate"] == gate_base
+    assert entry.comp_ref["binance"] == bn_base
+
+    # 1) 第 1 拍 Gate 偶发丢 bybitfutures（公共源被动缩放 +6.7%/+5%/+5%）-> streak=1 挂待确认
+    drop_bybit = {"binance": 40.0, "okx": 30.0, "bitget": 30.0}
+    plans1 = radar.evaluate_hotlist_poll_result(
+        "REDT",
+        snap,
+        {"gate": FetchedComponentInfo(weights=drop_bybit, pair_sig=frozenset(), raw_index_price=1.0)},
+        idx_devs={},
+        now_dt=now_dt,
+        now_m=1030.0,
+    )
+    assert plans1 == []
+    assert entry.comp_pending_diff["gate"][0] == frozenset({"-:bybitfutures"})
+    assert entry.comp_pending_diff["gate"][1] == 1
+    assert entry.next_comp_poll_mono == pytest.approx(1040.0)
+
+    # 2) 单所 REST 超时：Gate 缺席，仅 binance 返回正常 -> 仍保持 Gate 10s 快速复核，不得退回 30s
+    plans_timeout = radar.evaluate_hotlist_poll_result(
+        "REDT",
+        snap,
+        {"binance": FetchedComponentInfo(weights=bn_base, pair_sig=frozenset(), raw_index_price=1.0)},
+        idx_devs={},
+        now_dt=now_dt,
+        now_m=1040.0,
+    )
+    assert plans_timeout == []
+    assert "gate" in entry.comp_pending_diff
+    assert entry.next_comp_poll_mono == pytest.approx(1050.0)
+
+    # 3) 第 2 拍 Gate 换丢 okx（bybitfutures 恢复，binance/bitget 仍被动缩放）-> 签名无交集，重置 streak=1，0 误报
+    drop_okx = {"binance": 44.44, "bitget": 33.33, "bybitfutures": 22.22}
+    plans2 = radar.evaluate_hotlist_poll_result(
+        "REDT",
+        snap,
+        {"gate": FetchedComponentInfo(weights=drop_okx, pair_sig=frozenset(), raw_index_price=1.0)},
+        idx_devs={},
+        now_dt=now_dt,
+        now_m=1050.0,
+    )
+    assert plans2 == []
+    assert entry.comp_pending_diff["gate"][0] == frozenset({"-:okx"})
+    assert entry.comp_pending_diff["gate"][1] == 1
+
+    # 4) 此时 binance 触发单飞实锤并调用 promote_to_hotlist(commit_exchanges={"binance"})：
+    #    binance 基线更新，但兄弟所 gate 的 comp_ref 与 comp_pending_diff 及 10s 复核节拍必须完整保留！
+    bn_new = {"binance": 50.0, "binance_future": 50.0}
+    radar.promote_to_hotlist(
+        "REDT",
+        snap,
+        fetched={
+            "binance": FetchedComponentInfo(weights=bn_new, pair_sig=frozenset(), raw_index_price=1.10),
+            "gate": FetchedComponentInfo(weights=drop_okx, pair_sig=frozenset(), raw_index_price=1.0),
+        },
+        now_dt=now_dt,
+        now_m=1055.0,
+        all_idx_devs={},
+        commit_exchanges=frozenset({"binance"}),
+    )
+    assert entry.comp_ref["binance"] == bn_new
+    assert entry.comp_ref["gate"] == gate_base
+    assert "gate" in entry.comp_pending_diff
+    assert entry.next_comp_poll_mono <= 1065.0

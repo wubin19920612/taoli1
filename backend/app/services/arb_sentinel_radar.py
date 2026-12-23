@@ -128,6 +128,9 @@ HOTLIST_MIN_RESIDENCY_SECONDS = 300.0
 HOTLIST_PREEMPT_SCORE_RATIO = 1.25
 HOTLIST_PROMOTE_PROTECT_SECONDS = 1800.0
 HOTLIST_COMP_POLL_INTERVAL_SECONDS = 30.0
+HOTLIST_COMP_CONFIRM_POLLS = 2
+HOTLIST_COMP_RECHECK_SECONDS = 10.0
+HOTLIST_COMP_PENDING_TTL_SECONDS = 90.0
 HOTLIST_MAX_POLLS_PER_TICK = 2
 HOTLIST_ENTRY_STREAK_MAX_ENTRIES = 1024
 
@@ -450,6 +453,7 @@ class AutoHotlistEntry:
     clear_since_mono: float | None = None
     next_comp_poll_mono: float = 0.0
     comp_ref: dict[str, dict[str, float]] = field(default_factory=dict)
+    comp_pending_diff: dict[str, tuple[frozenset[str], int, float]] = field(default_factory=dict)
     pair_sig_ref: dict[str, frozenset[tuple[str, str]]] = field(default_factory=dict)
     latest_constituents: dict[str, dict[str, float]] = field(default_factory=dict)
     last_idx_dev_by_ex: dict[str, float] = field(default_factory=dict)
@@ -728,6 +732,45 @@ def diff_constituent_maps(
             diffs.append(f"{k}:{old_w:.0f}%→{new_w:.0f}%")
             touched.add(k)
     return diffs, touched
+
+
+def extract_comp_debounce_signature(
+    prev_map: dict[str, float],
+    curr_map: dict[str, float],
+    *,
+    weight_drop_pct: float = RADAR_WEIGHT_DIFF_THRESHOLD_PCT,
+    pair_sig_changed: bool = False,
+) -> frozenset[str]:
+    """提取成分变更防抖核心签名，剔除单源增删导致的 100% 归一化被动漂移并区分权重增减方向。"""
+    prev_keys = set(prev_map)
+    curr_keys = set(curr_map)
+    sig: set[str] = set()
+    for k in curr_keys - prev_keys:
+        sig.add(f"+:{k}")
+    for k in prev_keys - curr_keys:
+        sig.add(f"-:{k}")
+
+    common = prev_keys & curr_keys
+    if common:
+        if prev_keys != curr_keys:
+            prev_common_sum = sum(prev_map[k] for k in common)
+            curr_common_sum = sum(curr_map[k] for k in common)
+            if prev_common_sum > 0 and curr_common_sum > 0:
+                for k in common:
+                    old_rel = prev_map[k] / prev_common_sum * 100.0
+                    new_rel = curr_map[k] / curr_common_sum * 100.0
+                    if abs(new_rel - old_rel) >= weight_drop_pct:
+                        sig.add(f"w+:{k}" if new_rel > old_rel else f"w-:{k}")
+        else:
+            for k in common:
+                old_w = prev_map[k]
+                new_w = curr_map[k]
+                if abs(new_w - old_w) >= weight_drop_pct:
+                    sig.add(f"w+:{k}" if new_w > old_w else f"w-:{k}")
+
+    if pair_sig_changed:
+        sig.add("__pair_sig__")
+    return frozenset(sig)
 
 
 def has_cold_constituent_anomaly(
@@ -1108,6 +1151,7 @@ class ArbSentinelRadarEngine:
             entry = self._hotlist.get(sym)
             if entry is not None:
                 entry.comp_ref.pop(ex, None)
+                entry.comp_pending_diff.pop(ex, None)
                 entry.pair_sig_ref.pop(ex, None)
                 entry.latest_constituents.pop(ex, None)
                 changed = True
@@ -1597,6 +1641,7 @@ class ArbSentinelRadarEngine:
         now_m: float,
         all_idx_devs: dict[str, dict[str, float]],
         last_event: dict[str, Any] | None = None,
+        commit_exchanges: frozenset[str] | set[str] = frozenset(),
     ) -> None:
         """雷达确认实锤后立刻晋升/刷新至自动热池并种子化 5 所成分基线（保护期 30m）。"""
         now_iso = _as_utc(now_dt).isoformat()
@@ -1629,17 +1674,30 @@ class ArbSentinelRadarEngine:
         entry.isolated_spot_exchanges = iso_exs
         entry.promoted_until_mono = max(entry.promoted_until_mono, now_m + HOTLIST_PROMOTE_PROTECT_SECONDS)
         entry.clear_since_mono = None
-        entry.next_comp_poll_mono = now_m + HOTLIST_COMP_POLL_INTERVAL_SECONDS
         if sym in all_idx_devs:
             entry.last_idx_dev_by_ex = dict(all_idx_devs[sym])
         if last_event is not None:
             entry.last_event_summary = last_event
         for ex, info in fetched.items():
             if info.weights:
-                entry.comp_ref[ex] = dict(info.weights)
                 entry.latest_constituents[ex] = dict(info.weights)
-            if info.pair_sig:
+                # 仅对首次留底或本次单飞显式提交的触发所更新 comp_ref 并清待确认；兄弟所与隐式跳变严禁静默覆写基线吞改表
+                if ex not in entry.comp_ref or ex in commit_exchanges:
+                    entry.comp_ref[ex] = dict(info.weights)
+                    entry.comp_pending_diff.pop(ex, None)
+                    if info.pair_sig:
+                        entry.pair_sig_ref[ex] = info.pair_sig
+            elif info.pair_sig and (ex not in entry.pair_sig_ref or ex in commit_exchanges):
                 entry.pair_sig_ref[ex] = info.pair_sig
+        if entry.comp_pending_diff:
+            target_poll = now_m + HOTLIST_COMP_RECHECK_SECONDS
+            entry.next_comp_poll_mono = (
+                min(entry.next_comp_poll_mono, target_poll)
+                if entry.next_comp_poll_mono > now_m
+                else target_poll
+            )
+        else:
+            entry.next_comp_poll_mono = now_m + HOTLIST_COMP_POLL_INTERVAL_SECONDS
         self._hotlist_entry_streak.pop(sym, None)
 
     def evaluate_singleflight_result(
@@ -1868,6 +1926,7 @@ class ArbSentinelRadarEngine:
                     now_m=now_m,
                     all_idx_devs=all_idx_devs_map,
                     last_event=event_summary,
+                    commit_exchanges=frozenset({ex}) if has_explicit_comp_diff else frozenset(),
                 )
             self._recent_alerts.append(
                 RadarAlertRecord(
@@ -1912,10 +1971,19 @@ class ArbSentinelRadarEngine:
         if entry is None:
             return []
         entry.next_comp_poll_mono = now_m + HOTLIST_COMP_POLL_INTERVAL_SECONDS
+        for stale_ex in [
+            k for k, (_, _, seen_m) in entry.comp_pending_diff.items()
+            if (now_m - seen_m) > HOTLIST_COMP_PENDING_TTL_SECONDS
+        ]:
+            entry.comp_pending_diff.pop(stale_ex, None)
         if not fetched:
+            if entry.comp_pending_diff:
+                entry.next_comp_poll_mono = min(entry.next_comp_poll_mono, now_m + HOTLIST_COMP_RECHECK_SECONDS)
             return []
 
         plans: list[RadarAlertPlan] = []
+        planned_exchanges: set[str] = set()
+        cooldown_blocked_until: list[float] = []
         for ex, info in fetched.items():
             if not info.weights:
                 continue
@@ -1924,17 +1992,41 @@ class ArbSentinelRadarEngine:
             prev_pair_sig = entry.pair_sig_ref.get(ex)
             if prev_weights is None:
                 entry.comp_ref[ex] = dict(info.weights)
+                entry.comp_pending_diff.pop(ex, None)
                 entry.pair_sig_ref[ex] = info.pair_sig
                 continue
 
             diffs, touched_sources = diff_constituent_maps(prev_weights, info.weights)
             pair_sig_changed = bool(prev_pair_sig and info.pair_sig and prev_pair_sig != info.pair_sig)
             if not diffs and not pair_sig_changed:
+                entry.comp_pending_diff.pop(ex, None)
+                continue
+
+            debounce_sig = extract_comp_debounce_signature(
+                prev_weights,
+                info.weights,
+                weight_drop_pct=RADAR_WEIGHT_DIFF_THRESHOLD_PCT,
+                pair_sig_changed=pair_sig_changed,
+            )
+            pending = entry.comp_pending_diff.get(ex)
+            if (
+                pending is not None
+                and (now_m - pending[2]) <= HOTLIST_COMP_PENDING_TTL_SECONDS
+                and bool(pending[0] & debounce_sig)
+            ):
+                streak = pending[1] + 1
+                first_seen_m = pending[2]
+            else:
+                streak = 1
+                first_seen_m = now_m
+            entry.comp_pending_diff[ex] = (debounce_sig, streak, first_seen_m)
+            if streak < HOTLIST_COMP_CONFIRM_POLLS:
                 continue
 
             tr = self._get_or_create_track(sym, ex, now_m)
             # P0 修复：显式改表使用独立 45s comp_alert_cooldown_until（不被 300s 隐式跳变冷却压制），且冷却拦截时严禁覆写 comp_ref 吞告警
             if now_m < tr.comp_alert_cooldown_until:
+                cooldown_blocked_until.append(tr.comp_alert_cooldown_until + 0.5)
                 continue
 
             e_q = snap.perps.get(ex)
@@ -2052,6 +2144,7 @@ class ArbSentinelRadarEngine:
                 _sent_iso: str = _as_utc(now_dt).isoformat(),
             ) -> None:
                 _entry.comp_ref[_ex] = _w
+                _entry.comp_pending_diff.pop(_ex, None)
                 _entry.pair_sig_ref[_ex] = _ps
                 _entry.promoted_until_mono = max(_entry.promoted_until_mono, _t_m + HOTLIST_PROMOTE_PROTECT_SECONDS)
                 _entry.clear_since_mono = None
@@ -2073,6 +2166,7 @@ class ArbSentinelRadarEngine:
                     )
                 )
 
+            planned_exchanges.add(ex)
             plans.append(
                 RadarAlertPlan(
                     symbol=sym,
@@ -2088,6 +2182,22 @@ class ArbSentinelRadarEngine:
                     regime=verdict.regime,
                     commit=_commit_hotlist,
                 )
+            )
+
+        # 统一尾部重调度：未达 2 轮确认或本拍超时缺席的待复核交易所保持 10s 快速复核；冷却拦截按到期点复核
+        has_fast_recheck = any(
+            pend_ex not in planned_exchanges
+            and (st_cnt < HOTLIST_COMP_CONFIRM_POLLS or pend_ex not in fetched)
+            for pend_ex, (_, st_cnt, _) in entry.comp_pending_diff.items()
+        )
+        if has_fast_recheck:
+            entry.next_comp_poll_mono = min(
+                entry.next_comp_poll_mono, now_m + HOTLIST_COMP_RECHECK_SECONDS
+            )
+        elif cooldown_blocked_until:
+            entry.next_comp_poll_mono = min(
+                entry.next_comp_poll_mono,
+                max(now_m + HOTLIST_COMP_RECHECK_SECONDS, min(cooldown_blocked_until)),
             )
 
         return plans
