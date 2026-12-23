@@ -87,12 +87,23 @@ LISTING_KEYWORDS = (
     "will open trading",
     "opens for trading",
     "available for trading",
+    "new trading support",
+    "new market support",
+    "market addition",
     "上线",
     "上線",
     "正式上线",
     "正式上線",
     "开启",
     "開啟",
+    "新增交易支持",
+    "新增交易支援",
+    "新增市场支持",
+    "新增市場支持",
+    "[新增市场]",
+    "[新增市場]",
+    "【新增市场】",
+    "【新增市場】",
 )
 DELISTING_KEYWORDS = (
     "delist",
@@ -101,11 +112,45 @@ DELISTING_KEYWORDS = (
     "removal",
     "suspend trading",
     "cease trading",
+    "termination of trading support",
+    "trading support termination",
+    "trading support to end",
     "下线",
     "下線",
     "下架",
     "暂停交易",
     "暫停交易",
+    "终止交易支持",
+    "終止交易支持",
+    "终止交易支援",
+    "終止交易支援",
+    "结束交易支持",
+    "結束交易支持",
+    "结束交易支援",
+    "結束交易支援",
+)
+# 匹配韩所（Upbit/Bithumb）带币种插词的终止交易支持标题，如：
+# "Notice of Termination of Civic (CVC) Trading Support" / "Trading support for AHT and CVC has ended."
+_TRADING_SUPPORT_DELISTING_RE = re.compile(
+    r"(?:"
+    r"\b(?:termination|end|ending|discontinuation|cessation)\s+of\s+[^.;!?\n]{0,60}?\b(?:trading|market)\s+support\b"
+    r"|\b(?:trading|market)\s+support\b[^.;!?\n]{0,80}?\b(?:has\s+ended|will\s+end|to\s+end|termination)\b"
+    r"|终[止结][^。；！？\n]{0,12}交易支[持援]"
+    r"|終[止結][^。；！？\n]{0,12}交易支[持援]"
+    r"|结束[^。；！？\n]{0,12}交易支[持援]"
+    r"|結束[^。；！？\n]{0,12}交易支[持援]"
+    r")"
+)
+_TRADING_SUPPORT_DELISTING_EXCLUDE_RE = re.compile(
+    r"\b(?:caution|warning|suspension|suspended|maintenance|event|fee|fees|resum\w*|reopen\w*)\b"
+)
+# 避免无分词子串把「更新交易支持」「重新交易支持」误判为上币
+_NEW_TRADING_SUPPORT_ZH_RE = re.compile(r"(?<![更重])新交易支[持援]")
+_MARKET_SUPPORT_LISTING_RE = re.compile(
+    r"^(?:\[[^\]]+\]\s*)?(?:notice\s+(?:of|on)\s+)?(?:new\s+)?market\s+support\s+for\b"
+)
+_MARKET_SUPPORT_LISTING_EXCLUDE_RE = re.compile(
+    r"(?:\b(?:suspend\w*|suspension|resum\w*|reopen\w*|postpon\w*|delay\w*|cancel\w*|change\w*|updat\w*|event|airdrop|discontinu\w*|cessation|end\s+of|termination)\b|暂停|暫停|恢复|恢復|延期|取消|活动|活動|变更|變更|更新)"
 )
 
 MARKET_TYPE_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -341,14 +386,26 @@ def _contains_keyword(text: str, keywords: tuple[str, ...]) -> bool:
     return any(keyword in normalized for keyword in keywords)
 
 
+def _is_trading_support_delisting(normalized_title: str) -> bool:
+    for match in _TRADING_SUPPORT_DELISTING_RE.finditer(normalized_title):
+        if _TRADING_SUPPORT_DELISTING_EXCLUDE_RE.search(match.group(0)) is None:
+            return True
+    return False
+
+
 def classify_announcement(title: str, category: str | None = None) -> AnnouncementKind:
     category_value = (category or "").lower()
     title_value = title.lower()
+    normalized_title = re.sub(r"\s+", " ", title_value.strip())
     if _contains_keyword(category_value, LAUNCHPOOL_KEYWORDS) or _contains_keyword(
         title_value, LAUNCHPOOL_KEYWORDS
     ):
         return AnnouncementKind.LAUNCHPOOL
-    if "delist" in category_value or _contains_keyword(title_value, DELISTING_KEYWORDS):
+    if (
+        "delist" in category_value
+        or _contains_keyword(title_value, DELISTING_KEYWORDS)
+        or _is_trading_support_delisting(normalized_title)
+    ):
         return AnnouncementKind.DELISTING
     if (
         "listing" in category_value
@@ -359,6 +416,11 @@ def classify_announcement(title: str, category: str | None = None) -> Announceme
         or "newfutureslistings" in category_value
         or "newconvertlistings" in category_value
         or _contains_keyword(title_value, LISTING_KEYWORDS)
+        or _NEW_TRADING_SUPPORT_ZH_RE.search(normalized_title) is not None
+        or (
+            _MARKET_SUPPORT_LISTING_RE.search(normalized_title) is not None
+            and _MARKET_SUPPORT_LISTING_EXCLUDE_RE.search(normalized_title) is None
+        )
     ):
         return AnnouncementKind.LISTING
     return AnnouncementKind.OTHER

@@ -334,6 +334,31 @@ def test_classify_announcement_uses_category_and_title_fallbacks() -> None:
     assert classify_announcement("Bitget Spot Cross Margin adds GENIUS/USDT") == AnnouncementKind.LISTING
     assert classify_announcement("Initial Listing: Gate to List QAIT (QAIT) for Spot", "newspotlistings") == AnnouncementKind.LISTING
     assert classify_announcement("Binance Futures Will Launch QNTXUSDT USDⓈ-Margined Perpetual Contract") == AnnouncementKind.LISTING
+    assert classify_announcement("DIA、GEN、DNA 新增交易支持公告", "korea") == AnnouncementKind.LISTING
+    assert classify_announcement("STABLE、OUSD、FDUSD 新交易支持公告", "korea") == AnnouncementKind.LISTING
+    assert classify_announcement("[新增市场] 新增 Neo Soul(DNA) 韩元市场", "korea") == AnnouncementKind.LISTING
+    assert classify_announcement("Notice of New Trading Support for Rocket Pool (RPL)", "korea") == AnnouncementKind.LISTING
+    assert classify_announcement("Market Support for DIA (KRW, BTC, USDT Market)", "korea") == AnnouncementKind.LISTING
+    assert classify_announcement("Notice of Market Support for DIA (KRW)", "korea") == AnnouncementKind.LISTING
+    assert classify_announcement("New Trading Support for XYZ (Fee Event Will End Tomorrow)", "korea") == AnnouncementKind.LISTING
+    assert classify_announcement("Notice of termination of trading support for AHT (1/18 15:00)", "korea") == AnnouncementKind.DELISTING
+    assert classify_announcement("Notice of Termination of Civic (CVC) Trading Support (1/18 15:00)", "korea") == AnnouncementKind.DELISTING
+    assert classify_announcement("Trading support for Aha Token (AHT) and Civic (CVC) has ended.", "korea") == AnnouncementKind.DELISTING
+    assert classify_announcement("WAVES, MAPO trading support to end", "korea") == AnnouncementKind.DELISTING
+    assert classify_announcement("REI trading support termination", "korea") == AnnouncementKind.DELISTING
+    assert classify_announcement("Notice of Termination of Market Support for XYZ", "korea") == AnnouncementKind.DELISTING
+    assert classify_announcement("Notice of Discontinuation of Market Support for XYZ", "korea") == AnnouncementKind.DELISTING
+    assert classify_announcement("Notice of End of Market Support for XYZ", "korea") == AnnouncementKind.DELISTING
+    assert classify_announcement("关于更新交易支持规则的公告", "korea") == AnnouncementKind.OTHER
+    assert classify_announcement("关于重新交易支持 ETH 的通知", "korea") == AnnouncementKind.OTHER
+    assert classify_announcement("Notice of Resumption of Market Support for XYZ", "korea") == AnnouncementKind.OTHER
+    assert classify_announcement("Notice of Postponement of Market Support for XYZ", "korea") == AnnouncementKind.OTHER
+    assert classify_announcement("[Event] Market Support for XYZ Airdrop", "korea") == AnnouncementKind.OTHER
+    assert classify_announcement("Trading Support for XYZ (Temporary Suspension Has Ended)", "korea") == AnnouncementKind.OTHER
+    assert classify_announcement("Termination of Caution Designation and Resumption of Trading Support", "korea") == AnnouncementKind.OTHER
+    assert classify_announcement("Notice of Temporary Suspension of Deposits, Withdrawals, and Trading Support Due to ClearPool (CPOOL) Rebranding and Token Swap", "korea") == AnnouncementKind.OTHER
+    assert classify_announcement("Notice of Temporary Suspension of Market Support for XYZ", "korea") == AnnouncementKind.OTHER
+    assert classify_announcement("Bitget CFD copy trading supports Standard+ account mode") == AnnouncementKind.OTHER
     assert classify_announcement("Proof of reserves updated") == AnnouncementKind.OTHER
 
 

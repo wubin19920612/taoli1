@@ -56,10 +56,10 @@ def rtoken_spot_symbols(products: list[dict]) -> set[str]:
     """Return Bitget stock RToken pairs, excluding ordinary R-prefixed assets."""
     symbols: set[str] = set()
     for product in products:
-        raw_symbol = str(product.get("symbol", "")).upper()
+        raw_symbol = str(product.get("symbol", "")).strip().upper()
         base_coin = str(product.get("baseCoin", "")).strip()
         is_rtoken = (
-            str(product.get("areaSymbol", "")).lower() == "yes"
+            str(product.get("areaSymbol", "")).strip().lower() == "yes"
             and raw_symbol.endswith("USDT")
             and base_coin.startswith("r")
             and len(base_coin) > 1
@@ -91,8 +91,14 @@ class BitgetAdapter(ExchangeAdapter):
             self.get_json("https://api.bitget.com/api/v2/spot/market/tickers"),
             self._fetch_rtoken_spot_symbols(),
         )
+        rows = payload.get("data", []) if isinstance(payload, dict) else []
+        rows = rows if isinstance(rows, list) else []
+        if rows and self._rtoken_symbols_refreshed_at is None:
+            # 首次拉取尚未拿到任何有效 R-Token 符号表时严格 fail-closed，
+            # 避免 3,000+ R*USDT 美股现货涌入并与 R 开头加密币（如 RON/RARE/RLC/REQ）跨所错配。
+            raise RuntimeError("Bitget spot R-token symbol metadata unavailable")
         return self._parse(
-            payload.get("data", []),
+            rows,
             MarketType.SPOT,
             rtoken_symbols=rtoken_symbols,
             upstream_timestamp=parse_datetime_ms(
@@ -235,7 +241,12 @@ class BitgetAdapter(ExchangeAdapter):
         except Exception:  # noqa: BLE001 - retain the last verified product metadata.
             return self._rtoken_spot_symbols
 
-        self._rtoken_spot_symbols = discovered or set(KNOWN_RTOKEN_SPOT_SYMBOLS)
+        if not discovered:
+            # 上游返回空列表或结构异常时，保留已有已核验 R-Token 集合且不推进刷新时间戳，
+            # 防止用 27 个硬编码回退集覆写 3,000+ 热缓存并锁死 300s。
+            return self._rtoken_spot_symbols
+
+        self._rtoken_spot_symbols = discovered
         self._rtoken_symbols_refreshed_at = now
         return self._rtoken_spot_symbols
 
@@ -251,18 +262,18 @@ class BitgetAdapter(ExchangeAdapter):
         now = utc_now()
         rtoken_symbols = rtoken_symbols or set()
         for item in data:
-            raw = item.get("symbol", "")
-            if not raw.endswith("USDT"):
+            raw = str(item.get("symbol") or "").strip().upper()
+            if not raw.endswith("USDT") or len(raw) <= 4:
+                continue
+            if market_type == MarketType.SPOT and raw in rtoken_symbols:
+                # Bitget 代币化美股现货（R*USDT）不参与跨所套利采集，
+                # 避免 3,000+ R-Token 挤占采集开销并与同名加密币（如 DIA/ENS/SUN/AVA）触发 identity_collision。
                 continue
             bid = parse_float(item.get("bidPr") or item.get("bid"))
             ask = parse_float(item.get("askPr") or item.get("ask"))
             if not bid or not ask:
                 continue
             symbol, base, quote = normalize_usdt_symbol(raw)
-            is_rtoken_spot = market_type == MarketType.SPOT and raw in rtoken_symbols
-            if is_rtoken_spot:
-                base = base.removeprefix("R")
-                symbol = f"{base}{quote}"
             funding = parse_float(item.get("fundingRate"))
             next_time = parse_datetime_ms(item.get("nextUpdate"))
             interval = parse_float(item.get("fundingRateInterval"))
@@ -285,8 +296,6 @@ class BitgetAdapter(ExchangeAdapter):
                     raw_symbol=raw,
                     data_source=f"Bitget public {market_type.value} tickers",
                     upstream_timestamp=upstream_timestamp,
-                    symbol_alias_original_symbol=raw if is_rtoken_spot else None,
-                    asset_kind="equity" if is_rtoken_spot else None,
                 )
             )
         return rows
