@@ -95,7 +95,12 @@ import { cardConflictBucket } from "../components/astro/AstroCardFormatters";
 import { AstroCardsTable } from "../components/astro/AstroCardsTable";
 import { AstroDraftDrawer } from "../components/triage/AstroDraftDrawer";
 import { ArbSentinelDrawer } from "../components/triage/ArbSentinelDrawer";
-import { TriageEquilibriumCard } from "../components/triage/TriageEquilibriumCard";
+import {
+  buildTriageFundingModel,
+  fmtFundingPct,
+  TriageEquilibriumCard,
+  TriageHeroFundingTable
+} from "../components/triage/TriageEquilibriumCard";
 import { TriageSpreadChart } from "../components/triage/TriageSpreadChart";
 import { marketTypeText } from "../constants/marketLabels";
 import { astroCardsStore } from "../stores/astroCardsStore";
@@ -593,6 +598,7 @@ export function TriagePage() {
   const [indexChanges, setIndexChanges] = useState<IndexComponentChange[]>([]);
   const [indexCompOpen, setIndexCompOpen] = useState(false);
   const [transferDetailsOpen, setTransferDetailsOpen] = useState(false);
+  const [reviewExpanded, setReviewExpanded] = useState(false);
 
   // 跨所变盘哨兵（Arb Sentinel）状态与控制台 Drawer
   const [sentinels, setSentinels] = useState<ArbSentinelItem[]>([]);
@@ -1964,12 +1970,149 @@ export function TriagePage() {
   );
 
   const dossierRouteKey = dossier
-    ? `${dossier.route.symbol}|${dossier.route.buy_exchange}|${dossier.route.buy_market_type}|${dossier.route.sell_exchange}|${dossier.route.sell_market_type}|${dossier.route.buy_hl_dex ?? ""}|${dossier.route.sell_hl_dex ?? ""}`
+    ? `${dossier.route.symbol}|${dossier.route.buy_exchange}|${dossier.route.buy_market_type}|${dossier.route.buy_raw_symbol ?? ""}|${dossier.route.sell_exchange}|${dossier.route.sell_market_type}|${dossier.route.sell_raw_symbol ?? ""}|${dossier.route.buy_hl_dex ?? ""}|${dossier.route.sell_hl_dex ?? ""}`
     : "";
 
   useEffect(() => {
     setTransferDetailsOpen(false);
+    setReviewExpanded(false);
   }, [dossierRouteKey]);
+
+  const fundingModel = useMemo(
+    () =>
+      dossier
+        ? buildTriageFundingModel({
+            analysis: dossier.equilibrium_analysis,
+            regime: dossier.regime_analysis,
+            venueAnchor: dossier.venue_anchor,
+            openSpreadPct: dossier.route.open_spread_pct,
+            fundingEvents: dossier.funding_and_events,
+            route: dossier.route
+          })
+        : null,
+    [dossier]
+  );
+
+  const reviewBundle = useMemo(() => {
+    if (!dossier) {
+      return {
+        delistAlerts: [] as TriageDossierResponse["verdict"]["hard_flags"],
+        hardFlags: [] as TriageDossierResponse["verdict"]["hard_flags"],
+        regimeTag: null as { label: string; color: string; tone: "error" | "success" | "info" | "warning" } | null,
+        reviewItems: [] as Array<{
+          key: string;
+          tag: string;
+          tagColor: string;
+          title: string;
+          detail: string;
+          isWarning: boolean;
+          countsTowardTotal: boolean;
+        }>,
+        reviewWarningCount: 0,
+        totalAlertCount: 0
+      };
+    }
+
+    const delistSeen = new Set<string>();
+    const delistAlerts = [...dossier.verdict.hard_flags, ...dossier.verdict.soft_warnings].filter((f) => {
+      if (f.code !== "DELISTING_ANNOUNCED") return false;
+      const dedupKey = `${f.title}|${f.detail}`;
+      if (delistSeen.has(dedupKey)) return false;
+      delistSeen.add(dedupKey);
+      return true;
+    });
+
+    const hardFlags = dossier.verdict.hard_flags.filter((f) => f.code !== "DELISTING_ANNOUNCED");
+    const hardCodeSet = new Set(hardFlags.map((f) => f.code));
+    const hardIdentitySet = new Set(hardFlags.map((f) => `${f.code}|${f.title}`));
+    const softWarnings = dossier.verdict.soft_warnings.filter((f) => f.code !== "DELISTING_ANNOUNCED");
+
+    const regime = dossier.regime_analysis ?? null;
+    const regimeTag = regime
+      ? {
+          label: regime.label,
+          color:
+            regime.code === "PRICED_IN_FUNDING_TRAP"
+              ? "red"
+              : regime.code === "PREMIUM_COLLAPSE_LAG" || regime.code === "PURE_SPREAD_IMPULSE"
+                ? "green"
+                : regime.code === "PREMIUM_SURGE_LAG"
+                  ? "blue"
+                  : "orange",
+          tone: (
+            regime.code === "PRICED_IN_FUNDING_TRAP"
+              ? "error"
+              : regime.code === "PREMIUM_COLLAPSE_LAG" || regime.code === "PURE_SPREAD_IMPULSE"
+                ? "success"
+                : regime.code === "PREMIUM_SURGE_LAG"
+                  ? "info"
+                  : "warning"
+          ) as "error" | "success" | "info" | "warning"
+        }
+      : null;
+
+    const reviewItems: Array<{
+      key: string;
+      tag: string;
+      tagColor: string;
+      title: string;
+      detail: string;
+      isWarning: boolean;
+      countsTowardTotal: boolean;
+    }> = [];
+
+    const consumedSoftIdx = new Set<number>();
+    if (regime && regimeTag) {
+      let mergedDetail = "";
+      if (regime.code === "FUNDING_INTERVAL_CHANGE") {
+        const matchIdx = softWarnings.findIndex((w) => w.code === "FUNDING_RULE_CHANGE_NOTICE");
+        if (matchIdx >= 0) {
+          consumedSoftIdx.add(matchIdx);
+          const matched = softWarnings[matchIdx];
+          if (matched.detail && matched.detail !== regime.headline) {
+            mergedDetail = matched.detail;
+          }
+        }
+      }
+      const isWarning = regimeTag.tone === "warning" || regimeTag.tone === "error";
+      const dupHard = hardCodeSet.has(regime.code);
+      reviewItems.push({
+        key: `regime-${regime.code}`,
+        tag: regimeTag.label,
+        tagColor: regimeTag.color,
+        title: regime.headline,
+        detail: mergedDetail,
+        isWarning,
+        countsTowardTotal: isWarning && !dupHard
+      });
+    }
+
+    softWarnings.forEach((flag, idx) => {
+      if (consumedSoftIdx.has(idx)) return;
+      if (hardIdentitySet.has(`${flag.code}|${flag.title}`)) return;
+      reviewItems.push({
+        key: `w-${flag.code}-${idx}`,
+        tag: "提醒",
+        tagColor: "orange",
+        title: flag.title,
+        detail: flag.detail && flag.detail !== flag.title ? flag.detail : "",
+        isWarning: true,
+        countsTowardTotal: true
+      });
+    });
+
+    const reviewWarningCount = reviewItems.filter((item) => item.countsTowardTotal).length;
+    const totalAlertCount = hardFlags.length + delistAlerts.length + reviewWarningCount;
+
+    return {
+      delistAlerts,
+      hardFlags,
+      regimeTag,
+      reviewItems,
+      reviewWarningCount,
+      totalAlertCount
+    };
+  }, [dossier]);
 
   const transferNoticeByExchange = useMemo(() => {
     const out = new Map<string, string>();
@@ -2340,63 +2483,106 @@ export function TriagePage() {
             </Card>
           ) : (
             <>
-              {/* 区块 1：顶栏结论与极简 3 按钮（方案 1） */}
+              {/* 区块 1：首屏核心决策区（顶栏合行 + 4 格 KPI + 置顶双腿资费/周期/溢价表 + 下沉路由与去重风控） */}
               <section className={`triage-verdict-banner level-${dossier.verdict.level}`}>
                 <div className="triage-verdict-top">
-                  <Space direction="vertical" size={4}>
-                    <Space wrap size={6}>
-                      <Tag
-                        color={
-                          dossier.verdict.level === "GREEN_FOCUS"
-                            ? "green"
-                            : dossier.verdict.level === "AMBER_CAUTION"
-                              ? "orange"
-                              : "red"
-                        }
-                        icon={
-                          dossier.verdict.level === "GREEN_FOCUS"
-                            ? <CheckCircleOutlined />
-                            : dossier.verdict.level === "AMBER_CAUTION"
-                              ? <WarningOutlined />
-                              : <StopOutlined />
-                        }
-                      >
-                        {dossier.verdict.label}
-                      </Tag>
-                      <Typography.Title level={4} style={{ margin: 0 }}>
-                        {dossier.route.symbol}
-                      </Typography.Title>
-                      <Tooltip title={`Astro 卡片类型：${dossier.route.pair_type}`}>
-                        <Tag>{formatPairTypePlain(dossier.route.pair_type)}</Tag>
-                      </Tooltip>
-                      {(() => {
-                        const verdictBadge = resolveSignalBadge(
-                          dossier.verdict.strategy_type,
-                          dossier.verdict.trigger_mode || activeQuery?.trigger_mode
-                        );
-                        return <Tag color={verdictBadge.color}>{verdictBadge.label}</Tag>;
-                      })()}
-                      {dossier.verdict.muted ? <Tag color="default">路线已静音</Tag> : null}
-                      {dossier.quote_age_ms !== null ? (
-                        <Tag color={dossier.quote_age_ms > 10_000 ? "orange" : "default"}>
-                          行情延迟 {fmtAgeMs(dossier.quote_age_ms)}
+                  <div className="triage-hero-title-group">
+                    <Typography.Title level={4} style={{ margin: 0 }}>
+                      {dossier.route.symbol}
+                    </Typography.Title>
+                    <Tooltip title={`Astro 卡片类型：${dossier.route.pair_type}`}>
+                      <Tag style={{ marginInlineEnd: 0 }}>{formatPairTypePlain(dossier.route.pair_type)}</Tag>
+                    </Tooltip>
+                    {(() => {
+                      const verdictBadge = resolveSignalBadge(
+                        dossier.verdict.strategy_type,
+                        dossier.verdict.trigger_mode || activeQuery?.trigger_mode
+                      );
+                      return (
+                        <Tag color={verdictBadge.color} style={{ marginInlineEnd: 0 }}>
+                          {verdictBadge.label}
                         </Tag>
-                      ) : null}
-                    </Space>
-                    <Typography.Text type="secondary" className="triage-mono">
-                      买 {dossier.route.buy_exchange}（{marketTypeText(dossier.route.buy_exchange, dossier.route.buy_market_type, dossier.route.buy_raw_symbol)}
-                      {dossier.route.buy_hl_dex ? ` · ${dossier.route.buy_hl_dex}` : ""}）
-                      {dossier.route.buy_ask ? ` @ ${fmtGatePrice(dossier.route.buy_ask)}` : ""}
-                      {"  →  "}
-                      卖 {dossier.route.sell_exchange}（{marketTypeText(dossier.route.sell_exchange, dossier.route.sell_market_type, dossier.route.sell_raw_symbol)}
-                      {dossier.route.sell_hl_dex ? ` · ${dossier.route.sell_hl_dex}` : ""}）
-                      {dossier.route.sell_bid ? ` @ ${fmtGatePrice(dossier.route.sell_bid)}` : ""}
-                    </Typography.Text>
-                  </Space>
+                      );
+                    })()}
+                    {reviewBundle.totalAlertCount > 0 ? (() => {
+                      const isDanger =
+                        dossier.verdict.level === "RED_BLOCKED"
+                        || reviewBundle.hardFlags.length > 0
+                        || reviewBundle.delistAlerts.length > 0
+                        || reviewBundle.regimeTag?.tone === "error";
+                      const canToggle = reviewBundle.reviewItems.length > 0;
+                      const pillLabel =
+                        reviewBundle.hardFlags.length > 0 || reviewBundle.delistAlerts.length > 0 || isDanger
+                          ? `${reviewBundle.totalAlertCount} 项风控`
+                          : `${reviewBundle.totalAlertCount} 项复核`;
+                      const pillIcon = isDanger ? <StopOutlined /> : <WarningOutlined />;
+                      const pillClass = `triage-hero-review-pill ${isDanger ? "is-danger" : "is-warn"}${canToggle ? "" : " is-static"}`;
+                      return (
+                        <Tooltip title={dossier.verdict.label}>
+                          {canToggle ? (
+                            <button
+                              type="button"
+                              data-testid="triage-hero-review-pill"
+                              aria-expanded={reviewExpanded}
+                              className={pillClass}
+                              onClick={() => setReviewExpanded((v) => !v)}
+                            >
+                              {pillIcon}
+                              <span>{pillLabel}</span>
+                              <span>{reviewExpanded ? "▴" : "▾"}</span>
+                            </button>
+                          ) : (
+                            <span data-testid="triage-hero-review-pill" className={pillClass}>
+                              {pillIcon}
+                              <span>{pillLabel}</span>
+                            </span>
+                          )}
+                        </Tooltip>
+                      );
+                    })() : (
+                      <Tooltip title={dossier.verdict.label}>
+                        <Tag
+                          color={
+                            dossier.verdict.level === "GREEN_FOCUS"
+                              ? "green"
+                              : dossier.verdict.level === "AMBER_CAUTION"
+                                ? "orange"
+                                : "red"
+                          }
+                          icon={
+                            dossier.verdict.level === "GREEN_FOCUS" ? (
+                              <CheckCircleOutlined />
+                            ) : dossier.verdict.level === "AMBER_CAUTION" ? (
+                              <WarningOutlined />
+                            ) : (
+                              <StopOutlined />
+                            )
+                          }
+                          style={{ marginInlineEnd: 0 }}
+                        >
+                          {dossier.verdict.level === "GREEN_FOCUS" ? "门禁通过" : dossier.verdict.label}
+                        </Tag>
+                      </Tooltip>
+                    )}
+                    {dossier.verdict.muted ? (
+                      <Tag color="default" style={{ marginInlineEnd: 0 }}>
+                        路线已静音
+                      </Tag>
+                    ) : null}
+                    {dossier.quote_age_ms !== null ? (
+                      <Tag
+                        color={dossier.quote_age_ms > 10_000 ? "orange" : "default"}
+                        style={{ marginInlineEnd: 0 }}
+                      >
+                        行情延迟 {fmtAgeMs(dossier.quote_age_ms)}
+                      </Tag>
+                    ) : null}
+                  </div>
 
-                  {/* 方案 1：9 按钮收为 3 按钮 */}
-                  <Space wrap>
+                  {/* 操作按钮与标题合并为同行，释放首屏纵深 */}
+                  <Space wrap size={6} className="triage-hero-actions">
                     <Button
+                      size="small"
                       type="primary"
                       icon={<SafetyCertificateOutlined />}
                       disabled={primaryCtaDisabled}
@@ -2405,6 +2591,7 @@ export function TriagePage() {
                       {primaryCtaLabel}
                     </Button>
                     <Button
+                      size="small"
                       icon={<LineChartOutlined />}
                       onClick={() => openPairMonitorFromDossier(dossier)}
                     >
@@ -2416,6 +2603,7 @@ export function TriagePage() {
                       disabled={dossierLoading || muteLoading !== null || removingMuteKey !== null}
                     >
                       <Button
+                        size="small"
                         icon={<AudioMutedOutlined />}
                         loading={muteLoading !== null}
                         disabled={dossierLoading || muteLoading !== null || removingMuteKey !== null}
@@ -2426,152 +2614,224 @@ export function TriagePage() {
                   </Space>
                 </div>
 
-                {/* 实时核心 4 项（已删除「扣费开仓」） */}
-                <div className="triage-verdict-kpis">
-                  <span>
-                    现开仓价差{" "}
-                    <strong style={{ color: (dossier.route.open_spread_pct ?? 0) > 0 ? "#10b981" : undefined }}>
+                {/* 核心 4 格 KPI：开平价差 / 深度 / 净资费 / 双腿溢价差 一眼对照 */}
+                <div className="triage-hero-kpis triage-mono">
+                  <div className="triage-hero-kpi-card">
+                    <div className="triage-hero-kpi-label">现开仓价差</div>
+                    <div
+                      className="triage-hero-kpi-val"
+                      style={{ color: (dossier.route.open_spread_pct ?? 0) > 0 ? "#10b981" : undefined }}
+                    >
                       {fmtSignedPct(dossier.route.open_spread_pct)}
-                    </strong>
-                  </span>
-                  <Tooltip title="反向平仓时两所盘口价差；回落至 0% 以下平仓可赚取全部价差">
-                    <span>
-                      现平仓价差{" "}
-                      <strong>
-                        {fmtSignedPct(dossier.route.close_spread_pct)}
-                        {isFiniteNum(bookWidthPct) ? ` (盘口宽 ${bookWidthPct.toFixed(2)}%)` : ""}
-                      </strong>
-                    </span>
-                  </Tooltip>
+                    </div>
+                    <Tooltip title="反向平仓时两所盘口价差；回落至 0% 以下平仓可赚取全部价差">
+                      <div className="triage-hero-kpi-sub" style={{ cursor: "help" }}>
+                        平仓 {fmtSignedPct(dossier.route.close_spread_pct)}
+                        {isFiniteNum(bookWidthPct) ? ` · 宽 ${bookWidthPct.toFixed(2)}%` : ""}
+                      </div>
+                    </Tooltip>
+                  </div>
+
                   <Tooltip
                     title={
                       isFundingCarryStrategy
-                        ? "资费套利策略主显双腿前 20 档盘口较浅一侧的真实挂单深度（min_depth_usdt）；次级灰标「纯价差扣费」为不含未来资费收益时仅靠开仓价差扣费仍为正收益的最大深度（0 U 不代表盘口无深度）"
-                        : "按双腿前 20 档真实盘口逐档测算，扣除滑点、双边手续费与近期资费后净收益仍为正的最大可开仓深度；次级灰标「实深」为双腿前 20 档盘口较浅一侧的物理挂单深度"
+                        ? "资费套利策略主显双腿前 20 档盘口较浅一侧的真实挂单深度（min_depth_usdt）；次级指标「纯价差扣费」为不含未来资费收益时仅靠开仓价差扣费仍为正收益的最大深度（0 U 不代表盘口无深度）"
+                        : "按双腿前 20 档真实盘口逐档测算，扣除滑点、双边手续费与近期资费后净收益仍为正的最大可开仓深度；次级指标「实深」为双腿前 20 档盘口较浅一侧的物理挂单深度"
                     }
                   >
-                    <span className="triage-depth-kpi" data-testid="triage-topbar-depth-kpi">
+                    <div
+                      className="triage-hero-kpi-card triage-depth-kpi"
+                      data-testid="triage-topbar-depth-kpi"
+                    >
                       {isFundingCarryStrategy ? (
                         <>
-                          <span>盘口实深</span>
-                          <strong>{fmtUsd(actualBookDepthUsdt)}</strong>
-                          <span className="triage-kpi-sub-badge">
+                          <div className="triage-hero-kpi-label">
+                            <span>盘口实深</span>
+                            <QuestionCircleOutlined className="triage-kpi-help-icon" />
+                          </div>
+                          <div className="triage-hero-kpi-val">{fmtUsd(actualBookDepthUsdt)}</div>
+                          <div className="triage-hero-kpi-sub">
                             纯价差扣费 {fmtUsd(dossier.depth_ladder.max_positive_edge_usdt)}
-                          </span>
-                          <QuestionCircleOutlined className="triage-kpi-help-icon" />
+                          </div>
                         </>
                       ) : (
                         <>
-                          <span>正收益可做深度</span>
-                          <strong>{fmtUsd(dossier.depth_ladder.max_positive_edge_usdt)}</strong>
-                          <span className="triage-kpi-sub-badge">
-                            实深 {fmtUsd(actualBookDepthUsdt)}
-                          </span>
-                          <QuestionCircleOutlined className="triage-kpi-help-icon" />
+                          <div className="triage-hero-kpi-label">
+                            <span>正收益可做深度</span>
+                            <QuestionCircleOutlined className="triage-kpi-help-icon" />
+                          </div>
+                          <div className="triage-hero-kpi-val">
+                            {fmtUsd(dossier.depth_ladder.max_positive_edge_usdt)}
+                          </div>
+                          <div className="triage-hero-kpi-sub">实深 {fmtUsd(actualBookDepthUsdt)}</div>
                         </>
                       )}
-                    </span>
+                    </div>
                   </Tooltip>
-                  {dossier.astro_context.conflict_preview ? (
-                    <Space size={6} wrap>
-                      <Tag
-                        color={
-                          conflictAction === "BLOCKED_ACTIVE_OR_HOLDING"
-                            ? "red"
-                            : conflictAction === "UPDATE_PAUSED_EMPTY"
-                              ? "geekblue"
-                              : "green"
-                        }
+
+                  <Tooltip title="下次结算预计净收支与未来 4h 累计净资费（+ 绿字收息 / - 红字付息）">
+                    <div className="triage-hero-kpi-card" data-testid="triage-topbar-net-funding-kpi">
+                      <div className="triage-hero-kpi-label">
+                        {fundingModel?.nextNetFundingLabel ?? "下次净资费"}
+                      </div>
+                      <div
+                        className="triage-hero-kpi-val"
+                        style={{
+                          color: isFiniteNum(fundingModel?.nextNetFundingPct)
+                            ? fundingModel!.nextNetFundingPct! > 0.005
+                              ? "#10b981"
+                              : fundingModel!.nextNetFundingPct! < -0.005
+                                ? "#ef4444"
+                                : undefined
+                            : undefined
+                        }}
                       >
-                        Astro：{dossier.astro_context.conflict_preview.reason}
-                      </Tag>
-                      {conflictAction === "BLOCKED_ACTIVE_OR_HOLDING" && conflictTargetWebCard ? (
-                        <Button
-                          size="small"
-                          type="primary"
-                          ghost
-                          disabled={drawerOpen}
-                          onClick={() => {
-                            existingCardsSectionRef.current?.scrollIntoView?.({ behavior: "smooth", block: "center" });
-                            setInlineEditShowRefParams(true);
-                            setInlineEditCard(conflictTargetWebCard);
-                          }}
-                        >
-                          原地编辑该现存卡
-                        </Button>
-                      ) : null}
-                    </Space>
-                  ) : null}
+                        {fmtFundingPct(fundingModel?.nextNetFundingPct)}
+                      </div>
+                      <div className="triage-hero-kpi-sub">
+                        {isFiniteNum(fundingModel?.cum4h)
+                          ? `4h 累计 ${fmtFundingPct(fundingModel?.cum4h)}`
+                          : fundingModel?.hasIntervalMismatch
+                            ? `周期不同 (${fundingModel.buyRow.intervalHours}h / ${fundingModel.sellRow.intervalHours}h)`
+                            : "双腿净资费汇总"}
+                      </div>
+                    </div>
+                  </Tooltip>
+
+                  <Tooltip title="两所合约溢价指数之差（卖腿溢价 − 买腿溢价）及当前资费/指数态势判断">
+                    <div className="triage-hero-kpi-card" data-testid="triage-topbar-prem-diff-kpi">
+                      <div className="triage-hero-kpi-label">
+                        {fundingModel?.hasSpotLeg ? "现合溢价差" : "双腿溢价差 (卖-买)"}
+                      </div>
+                      <div className="triage-hero-kpi-val" style={{ color: "var(--triage-accent)" }}>
+                        {fmtFundingPct(fundingModel?.decomp.premDiff)}
+                      </div>
+                      <div
+                        className={`triage-hero-kpi-sub triage-tone-${fundingModel?.ledgerBadge.color ?? "default"}`}
+                      >
+                        {fundingModel?.ledgerBadge.text ?? "—"}
+                      </div>
+                    </div>
+                  </Tooltip>
                 </div>
 
-                {dossier.regime_analysis ? (
-                  <Alert
-                    type={
-                      dossier.regime_analysis.code === "PRICED_IN_FUNDING_TRAP"
-                        ? "error"
-                        : dossier.regime_analysis.code === "PREMIUM_COLLAPSE_LAG" || dossier.regime_analysis.code === "PURE_SPREAD_IMPULSE"
-                          ? "success"
-                          : dossier.regime_analysis.code === "PREMIUM_SURGE_LAG"
-                            ? "info"
-                            : "warning"
-                    }
-                    showIcon
-                    style={{ marginTop: 4 }}
-                    message={
-                      <Space size={6} wrap>
-                        <Tag
-                          color={
-                            dossier.regime_analysis.code === "PRICED_IN_FUNDING_TRAP"
-                              ? "red"
-                              : dossier.regime_analysis.code === "PREMIUM_COLLAPSE_LAG" || dossier.regime_analysis.code === "PURE_SPREAD_IMPULSE"
-                                ? "green"
-                                : dossier.regime_analysis.code === "PREMIUM_SURGE_LAG"
-                                  ? "blue"
-                                  : "orange"
-                          }
-                        >
-                          {dossier.regime_analysis.label}
-                        </Tag>
-                        <span>{dossier.regime_analysis.headline}</span>
-                      </Space>
-                    }
-                  />
+                {/* 首屏直出：双腿核心 4 列速览表（当前费率为主 + 资费周期/变周期时机 + 溢价指数；资费降级时仍保留双腿路线与盘口价） */}
+                {fundingModel ? (
+                  <TriageHeroFundingTable model={fundingModel} canonicalSymbol={dossier.route.symbol} />
                 ) : null}
 
-                {(() => {
-                  const delistAlert = [...dossier.verdict.hard_flags, ...dossier.verdict.soft_warnings].find(
-                    (f) => f.code === "DELISTING_ANNOUNCED"
-                  );
-                  return delistAlert ? (
-                    <Alert
-                      type="error"
-                      showIcon
-                      style={{ marginTop: 4 }}
-                      message={`⚠️ ${delistAlert.title}`}
-                      description={delistAlert.detail}
-                    />
-                  ) : null;
-                })()}
+                {/* 下沉区：Astro 单行路由提示 + 高危必显红灯 + 去重折叠的人工复核条 */}
+                {dossier.astro_context.conflict_preview ? (
+                  <div
+                    className={`triage-astro-strip ${
+                      conflictAction === "BLOCKED_ACTIVE_OR_HOLDING"
+                        ? "is-danger"
+                        : conflictAction === "UPDATE_PAUSED_EMPTY"
+                          ? "is-info"
+                          : "is-ok"
+                    }`}
+                  >
+                    <span className="triage-astro-strip-text">
+                      <strong>Astro：</strong>
+                      {dossier.astro_context.conflict_preview.reason}
+                    </span>
+                    {conflictAction === "BLOCKED_ACTIVE_OR_HOLDING" && conflictTargetWebCard ? (
+                      <Button
+                        size="small"
+                        type="primary"
+                        ghost
+                        disabled={drawerOpen}
+                        onClick={() => {
+                          existingCardsSectionRef.current?.scrollIntoView?.({ behavior: "smooth", block: "center" });
+                          setInlineEditShowRefParams(true);
+                          setInlineEditCard(conflictTargetWebCard);
+                        }}
+                      >
+                        原地编辑该现存卡
+                      </Button>
+                    ) : null}
+                  </div>
+                ) : null}
 
-                {dossier.verdict.hard_flags.length > 0 || dossier.verdict.soft_warnings.length > 0 ? (
-                  <div className="triage-flags-row">
-                    {dossier.verdict.hard_flags.map((flag, i) => (
-                      <Tooltip key={`h-${i}`} title={flag.detail}>
-                        <Tag color="red" icon={<ExclamationCircleOutlined />}>
+                {reviewBundle.delistAlerts.map((delistAlert, idx) => (
+                  <Alert
+                    key={`delist-${idx}-${delistAlert.title}`}
+                    type="error"
+                    showIcon
+                    message={`⚠️ ${delistAlert.title}`}
+                    description={delistAlert.detail}
+                  />
+                ))}
+
+                {reviewBundle.hardFlags.length > 0 ? (
+                  <div className="triage-hard-flags-box" data-testid="triage-hard-flags-box">
+                    {reviewBundle.hardFlags.map((flag, i) => (
+                      <Tooltip key={`h-${flag.code}-${i}`} title={flag.detail}>
+                        <Tag color="red" icon={<ExclamationCircleOutlined />} style={{ marginInlineEnd: 0 }}>
                           硬红灯：{flag.title}
                         </Tag>
                       </Tooltip>
                     ))}
-                    {dossier.verdict.soft_warnings.map((flag, i) => (
-                      <Tooltip key={`w-${i}`} title={flag.detail}>
-                        <Tag
-                          color={flag.code === "DELISTING_ANNOUNCED" ? "red" : "orange"}
-                          icon={<WarningOutlined />}
-                        >
-                          {flag.code === "DELISTING_ANNOUNCED" ? `下架提醒：${flag.title}` : `提醒：${flag.title}`}
-                        </Tag>
-                      </Tooltip>
-                    ))}
+                  </div>
+                ) : null}
+
+                {reviewBundle.reviewItems.length > 0 ? (
+                  <div
+                    className={`triage-review-box ${
+                      reviewBundle.regimeTag?.tone === "error"
+                        ? "is-danger"
+                        : reviewBundle.reviewWarningCount > 0
+                          ? "is-warn"
+                          : reviewBundle.regimeTag?.tone === "success"
+                            ? "is-ok"
+                            : "is-info"
+                    }`}
+                    data-testid="triage-review-box"
+                  >
+                    <button
+                      type="button"
+                      className="triage-review-bar"
+                      data-testid="triage-review-bar"
+                      aria-expanded={reviewExpanded}
+                      onClick={() => setReviewExpanded((v) => !v)}
+                    >
+                      <div className="triage-review-bar-left">
+                        {reviewBundle.reviewWarningCount > 0 ? (
+                          <span className="triage-review-badge">
+                            <WarningOutlined /> 人工复核 ({reviewBundle.reviewWarningCount})
+                          </span>
+                        ) : null}
+                        {reviewBundle.regimeTag ? (
+                          <Tag color={reviewBundle.regimeTag.color} style={{ marginInlineEnd: 0 }}>
+                            {reviewBundle.regimeTag.label}
+                          </Tag>
+                        ) : null}
+                        <span className="triage-review-preview">
+                          {reviewBundle.reviewItems.map((item) => item.title).join(" · ")}
+                        </span>
+                      </div>
+                      <span className="triage-review-toggle-text">
+                        {reviewExpanded ? "收起 ▴" : "展开 ▾"}
+                      </span>
+                    </button>
+
+                    {reviewExpanded ? (
+                      <div className="triage-review-list" data-testid="triage-review-list">
+                        {reviewBundle.reviewItems.map((item) => (
+                          <div key={item.key} className="triage-review-item">
+                            <Tag color={item.tagColor} style={{ marginInlineEnd: 0 }}>
+                              {item.tag}
+                            </Tag>
+                            <div className="triage-review-item-body">
+                              <div className="triage-review-item-title">{item.title}</div>
+                              {item.detail ? (
+                                <div className="triage-review-item-detail">{item.detail}</div>
+                              ) : null}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    ) : null}
                   </div>
                 ) : null}
               </section>
@@ -2584,7 +2844,7 @@ export function TriagePage() {
                 />
               ) : null}
 
-              {/* 区块 2：双腿资费与溢价变化（2 行 6 列大白话表 + 价差来源物理拆解 + 条件反手条 + 双折叠） */}
+              {/* 区块 2：双腿资费与溢价拆解明细（价差来源 + 合理性账本 + 反手/周期切换 + 三合一折叠抽屉） */}
               <TriageEquilibriumCard
                 analysis={dossier.equilibrium_analysis}
                 regime={dossier.regime_analysis}
@@ -2592,6 +2852,7 @@ export function TriagePage() {
                 openSpreadPct={dossier.route.open_spread_pct}
                 fundingEvents={dossier.funding_and_events}
                 route={dossier.route}
+                model={fundingModel ?? undefined}
                 onSwitchRoute={selectPureRoute}
               />
 

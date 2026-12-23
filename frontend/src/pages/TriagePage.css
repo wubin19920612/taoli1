@@ -213,10 +213,466 @@
 
 .triage-verdict-top {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: 10px 16px;
+  gap: 8px 12px;
+}
+
+.triage-hero-title-group {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.triage-hero-actions {
+  flex-shrink: 0;
+}
+
+.triage-hero-review-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 8px;
+  border-radius: 5px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.5;
+  cursor: pointer;
+  white-space: nowrap;
+  border: 1px solid transparent;
+  transition: opacity 0.15s ease;
+}
+
+.triage-hero-review-pill:hover {
+  opacity: 0.85;
+}
+
+.triage-hero-review-pill.is-static {
+  cursor: default;
+}
+
+.triage-hero-review-pill.is-static:hover {
+  opacity: 1;
+}
+
+.triage-hero-review-pill.is-warn {
+  color: #b45309;
+  background: rgba(245, 158, 11, 0.13);
+  border-color: rgba(245, 158, 11, 0.42);
+}
+
+.triage-hero-review-pill.is-danger {
+  color: #dc2626;
+  background: rgba(239, 68, 68, 0.12);
+  border-color: rgba(239, 68, 68, 0.42);
+}
+
+.taoli-theme-dark .triage-hero-review-pill.is-warn {
+  color: #fbbf24;
+  background: rgba(251, 191, 36, 0.15);
+  border-color: rgba(251, 191, 36, 0.42);
+}
+
+.taoli-theme-dark .triage-hero-review-pill.is-danger {
+  color: #f87171;
+  background: rgba(248, 113, 113, 0.16);
+  border-color: rgba(248, 113, 113, 0.45);
+}
+
+.triage-hero-kpis {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+@media (max-width: 960px) {
+  .triage-hero-kpis {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.triage-hero-kpi-card {
+  display: grid;
+  gap: 2px;
+  padding: 7px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--triage-border);
+  background: var(--triage-subtle);
+  min-width: 0;
+}
+
+.triage-hero-kpi-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--triage-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.triage-hero-kpi-val {
+  font-size: 16px;
+  font-weight: 700;
+  line-height: 1.25;
+  color: var(--triage-text);
+  white-space: nowrap;
+}
+
+.triage-hero-kpi-sub {
+  font-size: 11.5px;
+  color: var(--triage-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.triage-tone-orange {
+  color: #d97706;
+}
+
+.triage-tone-red {
+  color: #ef4444;
+}
+
+.triage-tone-green {
+  color: #10b981;
+}
+
+.triage-tone-blue {
+  color: #2563eb;
+}
+
+.triage-tone-default {
+  color: var(--triage-muted);
+}
+
+.triage-hero-kpi-val.triage-tone-default {
+  color: var(--triage-text);
+}
+
+.taoli-theme-dark .triage-tone-orange {
+  color: #fbbf24;
+}
+
+.taoli-theme-dark .triage-tone-red {
+  color: #f87171;
+}
+
+.taoli-theme-dark .triage-tone-green {
+  color: #34d399;
+}
+
+.taoli-theme-dark .triage-tone-blue {
+  color: #60a5fa;
+}
+
+.triage-hero-table-wrap {
+  border: 1px solid var(--triage-border);
+  border-radius: 7px;
+  overflow-x: auto;
+  background: var(--triage-surface);
+}
+
+.triage-hero-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.triage-hero-table thead tr {
+  background: var(--triage-subtle);
+  border-bottom: 1px solid var(--triage-border);
+}
+
+.triage-hero-table th {
+  padding: 6px 10px;
+  text-align: left;
+  font-weight: 600;
+  font-size: 12px;
+  color: var(--triage-muted);
+  white-space: nowrap;
+}
+
+.triage-hero-table th.is-right,
+.triage-hero-table td.is-right {
+  text-align: right;
+}
+
+.triage-hero-table tbody tr + tr {
+  border-top: 1px solid var(--triage-border);
+}
+
+.triage-hero-table td {
+  padding: 7px 10px;
+  vertical-align: top;
+  white-space: nowrap;
+}
+
+.triage-hero-cell-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  line-height: 1.35;
+}
+
+.triage-hero-cell-main.is-right,
+.triage-hero-cell-sub.is-right {
+  justify-content: flex-end;
+  width: 100%;
+}
+
+.triage-hero-cell-sub {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 3px;
+  font-size: 11.5px;
+  line-height: 1.3;
+  color: var(--triage-muted);
+}
+
+.triage-hero-rate-cell,
+.triage-hero-prem-cell {
+  display: grid;
+}
+
+.triage-hero-exchange {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--triage-text);
+}
+
+.triage-hero-primary-num {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--triage-text);
+}
+
+.triage-hero-muted {
+  color: var(--triage-muted);
+}
+
+.triage-hero-delta.is-good {
+  color: #10b981;
+  font-weight: 600;
+}
+
+.triage-hero-delta.is-bad {
+  color: #ef4444;
+  font-weight: 600;
+}
+
+.taoli-theme-dark .triage-hero-delta.is-good {
+  color: #34d399;
+}
+
+.taoli-theme-dark .triage-hero-delta.is-bad {
+  color: #f87171;
+}
+
+.triage-astro-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  padding: 5px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--triage-border);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.triage-astro-strip.is-info {
+  color: #1d4ed8;
+  background: rgba(59, 130, 246, 0.08);
+  border-color: rgba(59, 130, 246, 0.28);
+}
+
+.triage-astro-strip.is-ok {
+  color: #047857;
+  background: rgba(16, 185, 129, 0.08);
+  border-color: rgba(16, 185, 129, 0.30);
+}
+
+.triage-astro-strip.is-danger {
+  color: #dc2626;
+  background: rgba(239, 68, 68, 0.08);
+  border-color: rgba(239, 68, 68, 0.35);
+}
+
+.taoli-theme-dark .triage-astro-strip.is-info {
+  color: #93c5fd;
+  background: rgba(59, 130, 246, 0.14);
+  border-color: rgba(96, 165, 250, 0.34);
+}
+
+.taoli-theme-dark .triage-astro-strip.is-ok {
+  color: #6ee7b7;
+  background: rgba(16, 185, 129, 0.14);
+  border-color: rgba(52, 211, 153, 0.34);
+}
+
+.taoli-theme-dark .triage-astro-strip.is-danger {
+  color: #fca5a5;
+  background: rgba(239, 68, 68, 0.15);
+  border-color: rgba(248, 113, 113, 0.40);
+}
+
+.triage-astro-strip-text {
+  min-width: 0;
+  flex: 1;
+}
+
+.triage-hard-flags-box {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.triage-review-box {
+  border-radius: 7px;
+  border: 1px solid var(--triage-border);
+  overflow: hidden;
+  font-size: 12px;
+}
+
+.triage-review-box.is-warn {
+  border-color: rgba(245, 158, 11, 0.42);
+  background: rgba(245, 158, 11, 0.09);
+}
+
+.triage-review-box.is-danger {
+  border-color: rgba(239, 68, 68, 0.42);
+  background: rgba(239, 68, 68, 0.08);
+}
+
+.triage-review-box.is-ok {
+  border-color: rgba(16, 185, 129, 0.38);
+  background: rgba(16, 185, 129, 0.08);
+}
+
+.triage-review-box.is-info {
+  border-color: rgba(59, 130, 246, 0.35);
+  background: rgba(59, 130, 246, 0.08);
+}
+
+.taoli-theme-dark .triage-review-box.is-warn {
+  border-color: rgba(251, 191, 36, 0.38);
+  background: rgba(251, 191, 36, 0.11);
+}
+
+.taoli-theme-dark .triage-review-box.is-danger {
+  border-color: rgba(248, 113, 113, 0.40);
+  background: rgba(248, 113, 113, 0.12);
+}
+
+.taoli-theme-dark .triage-review-box.is-ok {
+  border-color: rgba(52, 211, 153, 0.36);
+  background: rgba(52, 211, 153, 0.11);
+}
+
+.taoli-theme-dark .triage-review-box.is-info {
+  border-color: rgba(96, 165, 250, 0.36);
+  background: rgba(96, 165, 250, 0.11);
+}
+
+.triage-review-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  padding: 6px 10px;
+  border: 0;
+  background: transparent;
+  color: var(--triage-text);
+  text-align: left;
+  cursor: pointer;
+}
+
+.triage-review-bar-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.triage-review-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-weight: 600;
+  color: #b45309;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.taoli-theme-dark .triage-review-badge {
+  color: #fbbf24;
+}
+
+.triage-review-box.is-danger .triage-review-badge {
+  color: #dc2626;
+}
+
+.taoli-theme-dark .triage-review-box.is-danger .triage-review-badge {
+  color: #f87171;
+}
+
+.triage-review-preview {
+  min-width: 0;
+  flex: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--triage-text);
+  opacity: 0.9;
+}
+
+.triage-review-toggle-text {
+  font-weight: 600;
+  color: var(--triage-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.triage-review-list {
+  display: grid;
+  gap: 6px;
+  padding: 8px 10px;
+  border-top: 1px solid var(--triage-border);
+  background: var(--triage-surface);
+}
+
+.triage-review-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.triage-review-item-body {
+  min-width: 0;
+  flex: 1;
+  display: grid;
+  gap: 2px;
+}
+
+.triage-review-item-title {
+  color: var(--triage-text);
+  line-height: 1.45;
+}
+
+.triage-review-item-detail {
+  font-size: 11.5px;
+  color: var(--triage-muted);
+  line-height: 1.4;
 }
 
 .triage-verdict-kpis {
@@ -235,10 +691,6 @@
 }
 
 .triage-depth-kpi {
-  display: inline-flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 5px;
   cursor: help;
 }
 
@@ -281,6 +733,8 @@
   line-height: 16px;
   font-weight: 500;
   cursor: help;
+  white-space: nowrap;
+  flex-shrink: 0;
   border: 1px solid var(--triage-border);
 }
 

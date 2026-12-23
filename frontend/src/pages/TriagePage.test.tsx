@@ -2430,9 +2430,11 @@ describe("TriagePage & AstroDraftDrawer (Phase 2)", () => {
     );
 
     const first = render(<TriagePage />);
-    expect((await screen.findAllByText("预计结算 (实际收支)")).length).toBeGreaterThanOrEqual(1);
+    expect((await screen.findAllByText("当前费率（收支）")).length).toBeGreaterThanOrEqual(1);
     expect(screen.getAllByText("溢价指数 · 15m变化").length).toBeGreaterThanOrEqual(1);
     expect(screen.queryByText("较现货溢价 · 15m变化")).toBeNull();
+    expect(screen.getByTestId("triage-cur-rate-buy").textContent).toBe("-0.622%");
+    expect(screen.getByTestId("triage-cur-rate-sell").textContent).toBe("-0.233%");
 
     const buyProj = screen.getByTestId("triage-proj-cell-buy");
     const buyMainNum = within(buyProj).getByText("+1.000%");
@@ -2575,7 +2577,9 @@ describe("TriagePage & AstroDraftDrawer (Phase 2)", () => {
     expect(await screen.findByText("现货（无资费）")).toBeTruthy();
     expect(screen.queryByTestId("triage-proj-cell-buy")).toBeNull();
     const flatSellProj = screen.getByTestId("triage-proj-cell-sell");
-    const flatNum = within(flatSellProj).getByText("+0.002%");
+    expect(within(flatSellProj).getByTestId("triage-cur-rate-sell").textContent).toBe("+0.002%");
+    const flatNum = within(flatSellProj).getByTestId("triage-proj-cf-sell");
+    expect(flatNum.textContent).toBe("+0.002%");
     expect(flatNum.style.color).toBe("");
     expect(within(flatSellProj).getByText("平息")).toBeTruthy();
     expect(within(flatSellProj).getByText("费率 +0.002%")).toBeTruthy();
@@ -3853,5 +3857,397 @@ describe("TriagePage & AstroDraftDrawer (Phase 2)", () => {
     await waitFor(() => {
       expect(screen.getByTestId("sentinel-radar-card").textContent).toContain("已关闭");
     });
+  });
+
+  it("renders hero funding/cycle/premium summary table at top, deduplicates regime+rule warnings into collapsible review bar, and toggles caps details drawer", async () => {
+    const heroDossier = makeDossier({
+      route: {
+        ...makeDossier().route,
+        symbol: "INITUSDT",
+        buy_exchange: "hyperliquid",
+        buy_market_type: "future",
+        buy_hl_dex: "main",
+        buy_ask: 0.19378,
+        sell_exchange: "bybit",
+        sell_market_type: "future",
+        sell_bid: 0.20612,
+        open_spread_pct: 6.17,
+        close_spread_pct: 6.28
+      },
+      verdict: {
+        ...makeDossier().verdict,
+        level: "AMBER_CAUTION",
+        label: "需人工复核提醒项",
+        hard_flags: [],
+        soft_warnings: [
+          {
+            code: "HL_DEEP_PREMIUM",
+            severity: "warning",
+            title: "买腿 hyperliquid 深溢价易触发动态风控(-1.4%)",
+            detail: "买腿溢价已深跌至 -1.36%"
+          },
+          {
+            code: "FUNDING_RULE_CHANGE_NOTICE",
+            severity: "warning",
+            title: "资费周期/费率上限切换窗口",
+            detail: "Bybit 近期存在结算周期调整公告"
+          },
+          {
+            code: "HIGH_P50",
+            severity: "warning",
+            title: "高 P50 结构性贴水（24h 中位 +3.66%）",
+            detail: "24h 中位贴水偏高"
+          }
+        ]
+      },
+      regime_analysis: {
+        code: "FUNDING_INTERVAL_CHANGE",
+        label: "资费周期/上限切换",
+        direction_advice: "WATCH_RULE_CHANGE",
+        confidence: "medium",
+        headline: "资费规则切换窗口：近期有结算周期或费率上限变化，均衡价差易阶跃重定价，请人工重点盯盘",
+        reasons: [],
+        rule_change_active: true,
+        funding_rule_changes: [],
+        buy_leg: {
+          exchange: "hyperliquid",
+          market_type: "future",
+          premium_pct: -1.36,
+          raw_premium_pct: -1.42,
+          premium_source: "exchange_premium",
+          premium_peak_60m_pct: -1.5,
+          premium_delta_15m_pct: 0.4,
+          premium_delta_span_min: 15,
+          raw_funding_rate_pct: -0.165,
+          effective_funding_rate_pct: -0.164,
+          interval_hours: 1,
+          minutes_to_settlement: 57,
+          cap_pct: 4.0,
+          floor_pct: -4.0,
+          is_capped: false,
+          cap_source: "exchange",
+          reset_suspected: false,
+          index_price: 0.1965
+        },
+        sell_leg: {
+          exchange: "bybit",
+          market_type: "future",
+          premium_pct: -2.23,
+          raw_premium_pct: null,
+          premium_source: "exchange_premium",
+          premium_peak_60m_pct: -2.5,
+          premium_delta_15m_pct: 0.6,
+          premium_delta_span_min: 15,
+          raw_funding_rate_pct: -0.282,
+          effective_funding_rate_pct: -0.273,
+          interval_hours: 1,
+          minutes_to_settlement: 57,
+          cap_pct: 2.0,
+          floor_pct: -2.0,
+          is_capped: false,
+          cap_source: "exchange",
+          reset_suspected: false,
+          index_price: 0.2116,
+          interval_transition: {
+            exchange: "bybit",
+            symbol: "INITUSDT",
+            raw_symbol: "INITUSDT",
+            current_interval_hours: 1,
+            phase: "REVERTING",
+            urgency: "watch",
+            confidence: "medium",
+            rule_family: "bybit_16h_025_direct",
+            target_interval_hours: 4,
+            settled_streak: 0,
+            required_streak: 16,
+            earliest_switch_cst: "04:00",
+            badge_text: "待回4h · 0/16h (本期超0.025%)",
+            badge_tone: "orange",
+            detail_text: "连续 16h 费率 ≤ 0.025% 后切回 4h"
+          }
+        },
+        premium_gap_pct: -0.87,
+        premium_trend: "normal",
+        spot_spread_pct: null,
+        futures_minus_spot_basis_pct: null,
+        interval_mismatch: null,
+        hourly_net_funding_pct: -0.12,
+        expected_1h_net_funding_pct: -0.12,
+        expected_4h_net_funding_pct: -0.66,
+        expected_8h_net_funding_pct: -1.32,
+        ladder_funding_override_pct: null,
+        ladder_funding_label: "",
+        below_baseline_p50: false,
+        structural_high_p50: true
+      },
+      equilibrium_analysis: {
+        status: "ok",
+        target_rr: 2.0,
+        live_open_spread_pct: 6.17,
+        buy_leg_funding: {
+          exchange: "hyperliquid",
+          market_type: "future",
+          side: "long",
+          interval_hours: 1,
+          next_settlement_ms: NOW_MS + 57 * 60_000,
+          minutes_to_settlement: 57,
+          progress_ratio: 0.05,
+          reported_rate_pct: -0.165,
+          projected_current_rate_pct: -0.164,
+          steady_rate_pct: -0.164,
+          premium_index_pct: -1.36,
+          premium_source: "exchange_premium",
+          cap_pct: 4.0,
+          floor_pct: -4.0,
+          cap_source: "exchange",
+          formula_family: "hl",
+          current_locked: false,
+          twap_ramping_warning: false,
+          offhours_half_premium: false,
+          near_cap_squeeze: false,
+          interval_rebound_warning: false,
+          notional_weight: 1.0,
+          index_price: 0.1965
+        },
+        sell_leg_funding: {
+          exchange: "bybit",
+          market_type: "future",
+          side: "short",
+          interval_hours: 1,
+          next_settlement_ms: NOW_MS + 57 * 60_000,
+          minutes_to_settlement: 57,
+          progress_ratio: 0.05,
+          reported_rate_pct: -0.282,
+          projected_current_rate_pct: -0.273,
+          steady_rate_pct: -0.273,
+          premium_index_pct: -2.23,
+          premium_source: "exchange_premium",
+          cap_pct: 2.0,
+          floor_pct: -2.0,
+          cap_source: "exchange",
+          formula_family: "bybit",
+          current_locked: false,
+          twap_ramping_warning: false,
+          offhours_half_premium: false,
+          near_cap_squeeze: false,
+          interval_rebound_warning: false,
+          notional_weight: 1.0,
+          index_price: 0.2116
+        },
+        funding_timeline: [
+          {
+            offset_minutes: 57,
+            at_ms: NOW_MS + 57 * 60_000,
+            buy_leg_settled: true,
+            sell_leg_settled: true,
+            buy_leg_rate_pct: -0.164,
+            sell_leg_rate_pct: -0.273,
+            buy_leg_cf_pct: 0.164,
+            sell_leg_cf_pct: -0.273,
+            net_cf_pct: -0.12,
+            cumulative_net_cf_pct: -0.12
+          },
+          {
+            offset_minutes: 237,
+            at_ms: NOW_MS + 237 * 60_000,
+            buy_leg_settled: true,
+            sell_leg_settled: true,
+            buy_leg_rate_pct: -0.164,
+            sell_leg_rate_pct: -0.273,
+            buy_leg_cf_pct: 0.164,
+            sell_leg_cf_pct: -0.273,
+            net_cf_pct: -0.18,
+            cumulative_net_cf_pct: -0.66
+          }
+        ]
+      }
+    });
+    const ethDossier = makeDossier({
+      signal_id: "sig-eth-2",
+      route: {
+        ...makeDossier().route,
+        symbol: "ETHUSDT",
+        buy_exchange: "okx",
+        sell_exchange: "bybit"
+      }
+    });
+    vi.mocked(getTriageDossier)
+      .mockResolvedValueOnce(heroDossier)
+      .mockResolvedValueOnce(ethDossier);
+
+    render(<TriagePage />);
+
+    // 1) 首屏顶部直接展示当前费率主数字、变周期时机胶囊（含最快切换时间补全）、溢价指数与净资费/溢价差 KPI
+    const heroTable = await screen.findByTestId("triage-hero-funding-table");
+    expect(within(heroTable).getByTestId("triage-cur-rate-buy").textContent).toBe("-0.165%");
+    expect(within(heroTable).getByTestId("triage-cur-rate-sell").textContent).toBe("-0.282%");
+    expect(within(heroTable).getByTestId("triage-interval-capsule-sell").textContent).toContain("待回4h · 0/16h (本期超0.025%)");
+    expect(within(heroTable).getByTestId("triage-interval-capsule-sell").textContent).toContain("最快 04:00");
+    expect(within(heroTable).getByTestId("triage-prem-cell-buy").textContent).toContain("-1.36%");
+    expect(within(heroTable).getByTestId("triage-prem-cell-sell").textContent).toContain("-2.23%");
+    expect(screen.getByTestId("triage-topbar-net-funding-kpi").textContent).toContain("-0.12%");
+    expect(screen.getByTestId("triage-topbar-net-funding-kpi").textContent).toContain("4h 累计 -0.66%");
+    expect(screen.getByTestId("triage-topbar-prem-diff-kpi").textContent).toContain("-0.87%");
+
+    // 2) FUNDING_INTERVAL_CHANGE 与 FUNDING_RULE_CHANGE_NOTICE 合并去重：3 条 soft + 1 条 regime 合并为 3 项复核，默认收起
+    expect(screen.getByTestId("triage-hero-review-pill").textContent).toContain("3 项复核");
+    expect(screen.queryByTestId("triage-review-list")).toBeNull();
+    fireEvent.click(screen.getByTestId("triage-hero-review-pill"));
+    const reviewList = await screen.findByTestId("triage-review-list");
+    expect(reviewList.textContent).toContain("Bybit 近期存在结算周期调整公告");
+    expect(reviewList.textContent).toContain("买腿 hyperliquid 深溢价易触发动态风控(-1.4%)");
+    expect(reviewList.textContent).toContain("高 P50 结构性贴水");
+
+    // 3) 下方明细卡的「资费上下限与预计明细」默认收起，点击展开展示 ±4.00% / ±2.00%
+    const capsToggle = screen.getByTestId("triage-funding-caps-toggle");
+    expect(capsToggle.textContent).toContain("±4.00% / ±2.00%");
+    fireEvent.click(capsToggle);
+    expect(await screen.findByText("±4.00%")).toBeTruthy();
+    expect(screen.getByText("±2.00%")).toBeTruthy();
+
+    // 4) 切换其他标的时自动重置展开态，避免跨标的残留
+    fireEvent.click(screen.getByRole("button", { name: /ETHUSDT/ }));
+    expect(await screen.findByRole("heading", { name: "ETHUSDT" })).toBeTruthy();
+    expect(screen.queryByTestId("triage-review-list")).toBeNull();
+  });
+
+  it("redteam fixes: keeps route venues/prices visible when funding degrades, preserves multi-venue delist alerts, and prioritizes danger tone over amber warning count", async () => {
+    const degradedFundingDossier = makeDossier({
+      route: {
+        ...makeDossier().route,
+        symbol: "INITUSDT",
+        buy_exchange: "hyperliquid",
+        buy_market_type: "future",
+        buy_hl_dex: "xyz",
+        buy_ask: 0.19378,
+        sell_exchange: "bybit",
+        sell_market_type: "future",
+        sell_bid: 0.20612
+      },
+      verdict: {
+        ...makeDossier().verdict,
+        level: "AMBER_CAUTION",
+        label: "高溢价错配僵局",
+        hard_flags: [
+          {
+            code: "DELISTING_ANNOUNCED",
+            severity: "hard",
+            title: "下架币：Gate(合约 12-25 16:00)",
+            detail: "Gate 下架公告详情"
+          }
+        ],
+        soft_warnings: [
+          {
+            code: "DELISTING_ANNOUNCED",
+            severity: "warning",
+            title: "下架币：Bybit(合约 12-26 16:00)",
+            detail: "Bybit 下架公告详情"
+          },
+          {
+            code: "HIGH_P50",
+            severity: "warning",
+            title: "高 P50 结构性贴水",
+            detail: "24h 中位贴水偏高"
+          }
+        ]
+      },
+      funding_and_events: {
+        ...makeDossier().funding_and_events,
+        buy_funding_rate_pct: null,
+        sell_funding_rate_pct: null,
+        current_cycle_edge_pct: null,
+        immediate_settlement: {
+          ok: false,
+          next_settlement_time: null,
+          minutes_to_settlement: null,
+          immediate_net_cashflow_pct: -9.99,
+          long_settles_next: false,
+          short_settles_next: false,
+          conservative_expected_pnl_pct: null,
+          reason: "unavailable"
+        }
+      },
+      regime_analysis: {
+        code: "PRICED_IN_FUNDING_TRAP",
+        label: "高溢价错配僵局",
+        direction_advice: "AVOID_BOTH",
+        confidence: "high",
+        headline: "正反皆不宜：高溢价已被价差折现",
+        reasons: [],
+        rule_change_active: false,
+        funding_rule_changes: [],
+        buy_leg: {
+          exchange: "hyperliquid",
+          market_type: "future",
+          premium_pct: null,
+          premium_source: "unavailable",
+          premium_peak_60m_pct: null,
+          raw_funding_rate_pct: null,
+          effective_funding_rate_pct: null,
+          interval_hours: null,
+          minutes_to_settlement: null,
+          cap_pct: null,
+          floor_pct: null,
+          is_capped: false,
+          cap_source: "none",
+          reset_suspected: false
+        },
+        sell_leg: {
+          exchange: "bybit",
+          market_type: "future",
+          premium_pct: null,
+          premium_source: "unavailable",
+          premium_peak_60m_pct: null,
+          raw_funding_rate_pct: null,
+          effective_funding_rate_pct: null,
+          interval_hours: null,
+          minutes_to_settlement: null,
+          cap_pct: null,
+          floor_pct: null,
+          is_capped: false,
+          cap_source: "none",
+          reset_suspected: false
+        },
+        premium_gap_pct: null,
+        premium_trend: "normal",
+        spot_spread_pct: null,
+        futures_minus_spot_basis_pct: null,
+        interval_mismatch: null,
+        hourly_net_funding_pct: null,
+        expected_1h_net_funding_pct: null,
+        expected_4h_net_funding_pct: null,
+        expected_8h_net_funding_pct: null,
+        ladder_funding_override_pct: null,
+        ladder_funding_label: "",
+        below_baseline_p50: false,
+        structural_high_p50: false
+      },
+      equilibrium_analysis: {
+        status: "unavailable",
+        target_rr: 2.0,
+        error: "双腿快照缺失"
+      }
+    });
+    vi.mocked(getTriageDossier).mockResolvedValueOnce(degradedFundingDossier);
+
+    render(<TriagePage />);
+    const heroTable = await screen.findByTestId("triage-hero-funding-table");
+    // 1) 资费/溢价缺失时仍保留双腿交易所、Hyperliquid DEX 与买卖价
+    expect(heroTable.textContent).toContain("hyperliquid");
+    expect(heroTable.textContent).toContain("xyz");
+    expect(heroTable.textContent).toContain("@ 0.19378");
+    expect(heroTable.textContent).toContain("bybit");
+    expect(heroTable.textContent).toContain("@ 0.20612");
+
+    // 2) immediate_settlement.ok=false 时不得把失效值 -9.99% 泄露进净资费 KPI
+    expect(screen.getByTestId("triage-topbar-net-funding-kpi").textContent).not.toContain("-9.99%");
+
+    // 3) 多所下架公告全部独立展示，不被单条 find() 丢弃
+    expect(screen.getByText(/⚠️ 下架币：Gate\(合约 12-25 16:00\)/)).toBeTruthy();
+    expect(screen.getByText(/⚠️ 下架币：Bybit\(合约 12-26 16:00\)/)).toBeTruthy();
+
+    // 4) PRICED_IN_FUNDING_TRAP (error 态势) 优先呈现红色 is-danger，不被 soft warning 盖成黄色 is-warn
+    expect(screen.getByTestId("triage-review-box").className).toContain("is-danger");
+    expect(screen.getByTestId("triage-hero-review-pill").className).toContain("is-danger");
   });
 });
