@@ -9,6 +9,7 @@ import {
   LineChartOutlined,
   PlusOutlined,
   PushpinOutlined,
+  RadarChartOutlined,
   ReloadOutlined,
   RightOutlined,
   SaveOutlined,
@@ -76,6 +77,7 @@ import type {
   TradeAvailabilityResult,
   TradeAvailabilityWatch
 } from "../api/types";
+import { navigateToTriage, type TriageDossierQuery } from "../api/triage";
 import { resolveHistoryIntervalSeconds } from "../constants/queryLimits";
 import { addFloatingWatchSymbol } from "../utils/floatingWatch";
 
@@ -527,6 +529,38 @@ function directionalOpportunityType(
   if (buyMarketType === "spot" && sellMarketType === "spot") return "SS";
   if (buyMarketType === "spot" && sellMarketType === "future") return "SF";
   return null;
+}
+
+/** 构造从标的查询跨所价差行跳往一屏研判台（TriagePage）的完整路线参数。 */
+export function buildInstrumentSpreadTriageQuery(
+  symbol: string,
+  spread: InstrumentSpreadComparison,
+  result?: InstrumentLookupResult | null
+): TriageDossierQuery {
+  const exactBuy = result
+    ? exactSpreadMarket(result, spread.buy_exchange, spread.buy_market_type, spread.buy_raw_symbol, spread.buy_dex)
+    : null;
+  const exactSell = result
+    ? exactSpreadMarket(result, spread.sell_exchange, spread.sell_market_type, spread.sell_raw_symbol, spread.sell_dex)
+    : null;
+  const fallbackBuy = exactBuy ?? (result && !spread.buy_raw_symbol ? instrumentMarket(result, spread.buy_exchange, spread.buy_market_type) : null);
+  const fallbackSell = exactSell ?? (result && !spread.sell_raw_symbol ? instrumentMarket(result, spread.sell_exchange, spread.sell_market_type) : null);
+  const pairType = spread.opportunity_type
+    ?? directionalOpportunityType(spread.buy_market_type, spread.sell_market_type)
+    ?? "SF";
+  return {
+    symbol,
+    pair_type: pairType,
+    buy_exchange: spread.buy_exchange,
+    buy_market_type: spread.buy_market_type,
+    sell_exchange: spread.sell_exchange,
+    sell_market_type: spread.sell_market_type,
+    buy_raw_symbol: spread.buy_raw_symbol || fallbackBuy?.raw_symbol || undefined,
+    sell_raw_symbol: spread.sell_raw_symbol || fallbackSell?.raw_symbol || undefined,
+    buy_hl_dex: spread.buy_dex ?? (fallbackBuy ? marketDex(fallbackBuy) : null),
+    sell_hl_dex: spread.sell_dex ?? (fallbackSell ? marketDex(fallbackSell) : null),
+    strategy_type: "SPREAD_REVERSION"
+  };
 }
 
 function reverseInstrumentSpread(
@@ -1752,6 +1786,11 @@ export function InstrumentLookupPage() {
     window.open(url.toString(), "_blank", "noopener,noreferrer");
   };
 
+  const openTriage = (spread: InstrumentSpreadComparison) => {
+    if (!result || switchingInstrument) return;
+    navigateToTriage(buildInstrumentSpreadTriageQuery(result.symbol, spread, result));
+  };
+
   useEffect(() => {
     if (!astroSpread) return;
     let active = true;
@@ -2089,6 +2128,19 @@ export function InstrumentLookupPage() {
                 onClick={() => void openAstroPreview(spread)}
               >
                 建卡
+              </Button>
+            </Tooltip>
+            <Tooltip title={spread.quoteUnavailable ? "行情暂不可用，等待刷新" : "跳到半自动一屏研判台评估盘口、防雷并生成暂停态 Astro 草案"}>
+              <Button
+                className="instrument-spread-action-triage"
+                size="small"
+                icon={<RadarChartOutlined />}
+                aria-label={`一屏研判 ${result?.symbol ?? ""} ${spread.id}`}
+                data-testid={`instrument-spread-triage-${spread.id}`}
+                disabled={!result || spread.quoteUnavailable || switchingInstrument}
+                onClick={() => openTriage(spread)}
+              >
+                研判台
               </Button>
             </Tooltip>
             <div className="instrument-spread-action-sub">

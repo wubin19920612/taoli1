@@ -2523,6 +2523,10 @@ body {
   font-weight: 600;
 }
 
+.instrument-spread-action-triage {
+  width: 100%;
+}
+
 .instrument-spread-action-sub {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
@@ -2535,6 +2539,7 @@ body {
 }
 
 @media (max-width: 1120px) {
+  .instrument-spread-action-triage,
   .instrument-spread-action-sub .ant-btn {
     padding-inline: 3px;
     font-size: 11px;
