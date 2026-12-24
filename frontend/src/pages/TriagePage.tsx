@@ -95,7 +95,15 @@ import type {
 } from "../api/astroCards";
 import { AstroCardDetailDrawer } from "../components/astro/AstroCardDetailDrawer";
 import { AstroCardEditModal } from "../components/astro/AstroCardEditModal";
-import { cardConflictBucket } from "../components/astro/AstroCardFormatters";
+import {
+  cardConflictBucket,
+  formatAstroFunding,
+  formatAstroFundingCapDetail,
+  formatAstroFundingCapInline,
+  formatAstroPremium,
+  formatFundingIntervalLabel,
+  isNearFundingCap
+} from "../components/astro/AstroCardFormatters";
 import { AstroCardsTable } from "../components/astro/AstroCardsTable";
 import { AstroDraftDrawer } from "../components/triage/AstroDraftDrawer";
 import {
@@ -550,6 +558,85 @@ function exchangeSymbolMuteVenue(item: TriageMuteItem): string {
 function fmtSignedPct(v: number | null | undefined, digits = 2): string {
   if (!isFiniteNum(v)) return "—";
   return `${v >= 0 ? "+" : ""}${v.toFixed(digits)}%`;
+}
+
+const QUEUE_EXCHANGE_SHORT: Record<string, string> = {
+  binance: "BN",
+  okx: "OKX",
+  bybit: "Bybit",
+  bitget: "BG",
+  gate: "Gate",
+  hyperliquid: "HL",
+  aster: "Aster",
+  lighter: "Lighter"
+};
+
+function formatQueueVenueBadge(
+  exchange: string,
+  marketType: string,
+  hlDex: string | null | undefined,
+  showPerpSuffix: boolean
+): string {
+  const exLow = (exchange || "").trim().toLowerCase();
+  const base = QUEUE_EXCHANGE_SHORT[exLow] ?? (exchange || "").trim().toUpperCase();
+  const dexLow = (hlDex || "").trim().toLowerCase();
+  const dexTag = exLow === "hyperliquid" && dexLow && dexLow !== "main" ? `:${dexLow}` : "";
+  const isSpot = (marketType || "").trim().toLowerCase() === "spot";
+  const mtSuffix = isSpot ? "现" : showPerpSuffix ? "永" : "";
+  return `${base}${dexTag}${mtSuffix}`;
+}
+
+function fmtCompactQueueUsd(v: number | null | undefined): string {
+  if (!isFiniteNum(v)) return "—";
+  if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(1)}M`;
+  if (v >= 1000) return `${(v / 1000).toFixed(1)}k`;
+  return `${v.toFixed(0)}`;
+}
+
+function fmtCompactPremDiff(v: number | null | undefined): string {
+  if (!isFiniteNum(v)) return "--";
+  if (Math.abs(v) < 0.005) return "0";
+  return `${v > 0 ? "+" : ""}${v.toFixed(2)}`;
+}
+
+function formatQueueFundingLeg(
+  rate: number | null,
+  iv: number | null,
+  cap: number | null,
+  floor: number | null,
+  isSpot: boolean,
+  stealth: boolean
+) {
+  if (isSpot) {
+    return <span className="triage-2a-muted">--</span>;
+  }
+  const ivLabel = formatFundingIntervalLabel(iv);
+  const ivNum = iv !== null && Number.isFinite(iv) ? Math.round(iv) : null;
+  const ivCls = stealth
+    ? ivNum === 1
+      ? "triage-2a-stealth-mark"
+      : "triage-2a-stealth-strong"
+    : ivNum === 1
+      ? "triage-2a-iv-1h"
+      : ivNum === 4
+        ? "triage-2a-iv-4h"
+        : "triage-2a-iv-8h";
+  const capInline = formatAstroFundingCapInline(rate, cap, floor, false);
+  const nearCap = isNearFundingCap(rate, cap, floor, false);
+  const capCls = nearCap
+    ? stealth
+      ? "triage-2a-stealth-mark"
+      : "triage-2a-cap-hit"
+    : "triage-2a-muted";
+  return (
+    <>
+      <span>{formatAstroFunding(rate)}</span>
+      <span className="triage-2a-sep">/</span>
+      <span className={ivCls}>{ivLabel}</span>
+      <span className="triage-2a-sep">/</span>
+      <span className={capCls}>{capInline}</span>
+    </>
+  );
 }
 
 function fmtUsd(v: number | null | undefined): string {
@@ -2947,116 +3034,171 @@ export function TriagePage() {
             ) : (
               filteredSignals.map((sig) => {
                 const selected = activeQuery?.signal_id === sig.signal_id;
-                const execOpen = readNumMetric(sig.metrics, "executable_open_pct") ?? readNumMetric(sig.metrics, "open_spread_pct");
+                const liveOpen = readNumMetric(sig.metrics, "open_spread_pct") ?? readNumMetric(sig.metrics, "executable_open_pct");
+                const liveClose = readNumMetric(sig.metrics, "close_spread_pct");
                 const netEdge = readNumMetric(sig.metrics, "conservative_net_edge_pct") ?? readNumMetric(sig.metrics, "net_edge_pct");
                 const capUsdt = readNumMetric(sig.metrics, "max_positive_edge_usdt") ?? readNumMetric(sig.metrics, "depth_usdt");
                 const volUsdt = readNumMetric(sig.metrics, "volume_24h_usdt");
+                const buyIsSpot = String(sig.route.buy_market_type || "future").toLowerCase() === "spot";
+                const sellIsSpot = String(sig.route.sell_market_type || "future").toLowerCase() === "spot";
+                const mixedMarket = buyIsSpot !== sellIsSpot;
+                const buyPrem = buyIsSpot ? null : readNumMetric(sig.metrics, "buy_premium_pct");
+                const sellPrem = sellIsSpot ? null : readNumMetric(sig.metrics, "sell_premium_pct");
+                const premDiff =
+                  buyIsSpot || sellIsSpot
+                    ? null
+                    : readNumMetric(sig.metrics, "premium_diff_pct") ??
+                      (buyPrem !== null && sellPrem !== null ? sellPrem - buyPrem : null);
+                const buyRate = buyIsSpot ? null : readNumMetric(sig.metrics, "buy_funding_rate_pct");
+                const sellRate = sellIsSpot ? null : readNumMetric(sig.metrics, "sell_funding_rate_pct");
+                const buyIv = buyIsSpot ? null : readNumMetric(sig.metrics, "buy_funding_interval_hours");
+                const sellIv = sellIsSpot ? null : readNumMetric(sig.metrics, "sell_funding_interval_hours");
+                const buyCap = buyIsSpot ? null : readNumMetric(sig.metrics, "buy_funding_cap_pct");
+                const buyFloor = buyIsSpot ? null : readNumMetric(sig.metrics, "buy_funding_floor_pct");
+                const sellCap = sellIsSpot ? null : readNumMetric(sig.metrics, "sell_funding_cap_pct");
+                const sellFloor = sellIsSpot ? null : readNumMetric(sig.metrics, "sell_funding_floor_pct");
+                const fundingDiff =
+                  readNumMetric(sig.metrics, "funding_diff_pct") ??
+                  ((buyIsSpot || buyRate !== null) && (sellIsSpot || sellRate !== null)
+                    ? (sellIsSpot ? 0 : sellRate!) - (buyIsSpot ? 0 : buyRate!)
+                    : null);
                 const altRoutes = readAltRoutes(sig.metrics);
                 const remainSec = sig.expires_at_ms > 0 ? Math.max(0, Math.ceil((sig.expires_at_ms - queueNowMs) / 1000)) : null;
                 const delistFlag = sig.red_flags.find((f) => f.code === "DELISTING_ANNOUNCED");
                 const hasHard = sig.red_flags.some((f) => f.severity === "hard");
                 const sigTriggerMode = readStrMetric(sig.metrics, "trigger_mode");
                 const sigBadge = resolveSignalBadge(sig.strategy_type, sigTriggerMode);
-                const transitionLabel = readStrMetric(sig.metrics, "transition_event_label");
+                const shortSym = formatStealthSymbol(sig.symbol);
+                const badgeToneClass = stealthMode
+                  ? "is-stealth"
+                  : sigBadge.color === "cyan" || sigBadge.color === "green"
+                    ? "is-cyan"
+                    : sigBadge.color === "blue" || sigBadge.color === "purple"
+                      ? "is-blue"
+                      : "is-amber";
+                const fundingDiffTitle = `买腿 ${sig.route.buy_exchange}: ${formatAstroFundingCapDetail(buyCap, buyFloor, buyIsSpot)} ｜ 卖腿 ${sig.route.sell_exchange}: ${formatAstroFundingCapDetail(sellCap, sellFloor, sellIsSpot)}`;
+                const netSignCls = stealthMode
+                  ? "triage-2a-stealth-strong"
+                  : (netEdge ?? 0) > 0
+                    ? "triage-2a-pos"
+                    : (netEdge ?? 0) < 0
+                      ? "triage-2a-neg"
+                      : "";
+                const fundingDiffCls = stealthMode
+                  ? "triage-2a-stealth-strong"
+                  : fundingDiff === null
+                    ? "triage-2a-muted"
+                    : fundingDiff > 0
+                      ? "triage-2a-pos"
+                      : fundingDiff < 0
+                        ? "triage-2a-neg"
+                        : "";
                 return (
                   <div key={sig.signal_id} className="triage-signal-card-wrap">
                     <button
                       type="button"
-                      className={`triage-signal-item${selected ? " is-selected" : ""}${stealthMode ? " is-stealth" : ""}`}
+                      className={`triage-signal-item triage-signal-2a${selected ? " is-selected" : ""}${stealthMode ? " is-stealth" : ""}`}
                       onClick={() => selectSignal(sig)}
                     >
-                      {stealthMode ? (
-                        <>
-                          <div className="triage-stealth-row">
-                            <div className="triage-stealth-left">
-                              <span className="triage-stealth-sym">{formatStealthSymbol(sig.symbol)}</span>
-                              <span className="triage-stealth-route">
-                                {sig.route.buy_exchange}→{sig.route.sell_exchange}
-                              </span>
-                            </div>
-                            <span className="triage-stealth-score">
-                              {hasHard || delistFlag ? "! " : ""}
-                              {sig.score.toFixed(0)}
-                            </span>
-                          </div>
-                          <div className="triage-stealth-row triage-stealth-sub">
-                            <span className="triage-stealth-metrics">
-                              Δ {fmtSignedPct(execOpen)} · 净 {fmtSignedPct(netEdge)}
-                              {capUsdt !== null ? ` · ${fmtUsd(capUsdt)}` : ""}
-                            </span>
-                            {remainSec !== null ? (
-                              <span className="triage-stealth-age">{remainSec > 0 ? `${remainSec}s` : "exp"}</span>
-                            ) : null}
-                          </div>
-                        </>
-                      ) : (
-                        <>
-                          <div className="triage-signal-head">
-                            <Space size={4} wrap>
-                              <strong>{sig.symbol}</strong>
-                              {delistFlag ? <Tag color="red">下架币</Tag> : null}
-                              <Tag color={sigBadge.color}>
-                                {sigBadge.label}
-                              </Tag>
-                            </Space>
-                            <Space size={4}>
-                              {remainSec !== null ? (
-                                <Typography.Text
-                                  type={remainSec <= 30 ? "danger" : "secondary"}
-                                  style={{ fontSize: 11 }}
-                                  className="triage-mono"
-                                >
-                                  {remainSec > 0 ? `${remainSec}s` : "到期"}
-                                </Typography.Text>
-                              ) : null}
-                              <Tag>{sig.score.toFixed(0)}分</Tag>
-                            </Space>
-                          </div>
-                          <div className="triage-signal-route">
-                            买 {sig.route.buy_exchange}({sig.route.buy_market_type}) → 卖 {sig.route.sell_exchange}({sig.route.sell_market_type})
-                          </div>
-                          {transitionLabel ? (
-                            <Typography.Text type="secondary" style={{ fontSize: 11, display: "block", marginBottom: 4 }}>
-                              {transitionLabel}
-                            </Typography.Text>
+                      <div className="triage-2a-head">
+                        <div className="triage-2a-head-left">
+                          <span
+                            className={`triage-2a-sym${stealthMode ? " triage-stealth-sym" : ""}`}
+                            title={sig.symbol}
+                          >
+                            {shortSym}
+                          </span>
+                          {shortSym !== sig.symbol ? (
+                            <span className="triage-sr-only">{sig.symbol}</span>
                           ) : null}
-                          {delistFlag ? (
-                            <Tooltip title={delistFlag.detail}>
-                              <div
-                                style={{
-                                  color: "#dc2626",
-                                  fontSize: 12,
-                                  fontWeight: 600,
-                                  lineHeight: 1.35,
-                                  marginBottom: 4
-                                }}
-                              >
-                                ⚠️ {delistFlag.title}
-                              </div>
-                            </Tooltip>
+                          <span className={`triage-2a-badge ${badgeToneClass}`}>
+                            {sigBadge.label}
+                          </span>
+                          {!stealthMode && delistFlag ? (
+                            <span className="triage-2a-badge is-danger">下架币</span>
                           ) : null}
-                          <div className="triage-signal-metrics">
-                            <span>开 <strong>{fmtSignedPct(execOpen)}</strong></span>
-                            <span>
-                              净 <strong style={{ color: (netEdge ?? 0) > 0 ? "#10b981" : "#ef4444" }}>{fmtSignedPct(netEdge)}</strong>
+                          {!stealthMode && hasHard ? (
+                            <span className="triage-2a-badge is-danger">红灯</span>
+                          ) : null}
+                        </div>
+                        <div className="triage-2a-head-right">
+                          {remainSec !== null ? (
+                            <span
+                              className={`triage-2a-remain triage-mono${!stealthMode && remainSec <= 30 ? " is-urgent" : ""}`}
+                            >
+                              {remainSec > 0 ? `${remainSec}s` : stealthMode ? "exp" : "到期"}
                             </span>
-                            {capUsdt !== null ? <span>容 <strong>{fmtUsd(capUsdt)}</strong></span> : null}
-                            {hasHard ? <Tag color="red">红灯</Tag> : null}
-                          </div>
-                          {(volUsdt !== null || altRoutes.length > 0) ? (
-                            <div className="triage-signal-foot">
-                              <Typography.Text type="secondary" style={{ fontSize: 11 }} className="triage-mono">
-                                {volUsdt !== null ? `24h ${fmtUsd(volUsdt)}` : ""}
-                              </Typography.Text>
-                              {altRoutes.length > 0 ? (
-                                <Tag color="geekblue" style={{ marginInlineEnd: 0, fontSize: 11 }}>
-                                  +{altRoutes.length} 备选路线
-                                </Tag>
-                              ) : null}
-                            </div>
                           ) : null}
-                        </>
-                      )}
+                          <span className="triage-2a-score triage-mono">
+                            {stealthMode && (hasHard || delistFlag) ? "! " : ""}
+                            {stealthMode ? sig.score.toFixed(0) : `${sig.score.toFixed(0)}分`}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="triage-2a-route-row">
+                        <div className="triage-2a-route-chips">
+                          <span className={`triage-2a-ex${stealthMode ? " is-stealth" : buyIsSpot ? " is-spot" : ""}`}>
+                            {formatQueueVenueBadge(sig.route.buy_exchange, String(sig.route.buy_market_type || "future"), sig.route.buy_hl_dex, mixedMarket)}
+                          </span>
+                          <span className="triage-2a-muted">→</span>
+                          <span className={`triage-2a-ex${stealthMode ? " is-stealth" : sellIsSpot ? " is-spot" : ""}`}>
+                            {formatQueueVenueBadge(sig.route.sell_exchange, String(sig.route.sell_market_type || "future"), sig.route.sell_hl_dex, mixedMarket)}
+                          </span>
+                        </div>
+                        <div className="triage-2a-spread triage-mono">
+                          {fmtSignedPct(liveOpen)} <span className="triage-2a-muted">/</span> {fmtSignedPct(liveClose)}
+                        </div>
+                      </div>
+
+                      <div className="triage-queue-grid-2a">
+                        <span className="triage-2a-muted">溢价</span>
+                        <span className="triage-2a-muted triage-mono triage-2a-nowrap" title="两腿溢价差 (卖-买)">
+                          {fmtCompactPremDiff(premDiff)}
+                        </span>
+                        <span className="triage-2a-cell-r triage-mono triage-2a-nowrap">
+                          {buyIsSpot ? <span className="triage-2a-muted">--</span> : formatAstroPremium(buyPrem)}
+                        </span>
+                        <span className="triage-2a-pipe">|</span>
+                        <span className="triage-2a-cell-r triage-mono triage-2a-nowrap">
+                          {sellIsSpot ? <span className="triage-2a-muted">--</span> : formatAstroPremium(sellPrem)}
+                        </span>
+
+                        <span className="triage-2a-muted">费率</span>
+                        <span className={`triage-mono triage-2a-nowrap ${fundingDiffCls}`} title={fundingDiffTitle}>
+                          {formatAstroFunding(fundingDiff, true)}
+                        </span>
+                        <span className="triage-2a-cell-r triage-mono triage-2a-nowrap" title={`买腿 ${sig.route.buy_exchange}: ${formatAstroFundingCapDetail(buyCap, buyFloor, buyIsSpot)}`}>
+                          {formatQueueFundingLeg(buyRate, buyIv, buyCap, buyFloor, buyIsSpot, stealthMode)}
+                        </span>
+                        <span className="triage-2a-pipe">|</span>
+                        <span className="triage-2a-cell-r triage-mono triage-2a-nowrap" title={`卖腿 ${sig.route.sell_exchange}: ${formatAstroFundingCapDetail(sellCap, sellFloor, sellIsSpot)}`}>
+                          {formatQueueFundingLeg(sellRate, sellIv, sellCap, sellFloor, sellIsSpot, stealthMode)}
+                        </span>
+                      </div>
+
+                      <div className="triage-2a-foot triage-mono">
+                        <span className="triage-2a-foot-main">
+                          净 <span className={netSignCls}>{fmtSignedPct(netEdge)}</span>
+                          {capUsdt !== null ? ` · 容 ${fmtCompactQueueUsd(capUsdt)}` : ""}
+                          {volUsdt !== null ? ` · 额 ${fmtCompactQueueUsd(volUsdt)}` : ""}
+                        </span>
+                        {altRoutes.length > 0 && !stealthMode ? (
+                          <span className="triage-2a-alt-count">+{altRoutes.length} 备选路线</span>
+                        ) : delistFlag ? (
+                          <span
+                            className={`triage-2a-delist${stealthMode ? " is-stealth" : ""}`}
+                            title={delistFlag.detail}
+                          >
+                            {stealthMode ? "! 下架" : `⚠️ ${delistFlag.title}`}
+                          </span>
+                        ) : null}
+                      </div>
+                      {!stealthMode && delistFlag && altRoutes.length > 0 ? (
+                        <div className="triage-2a-delist is-wrap" title={delistFlag.detail}>
+                          ⚠️ {delistFlag.title}
+                        </div>
+                      ) : null}
                     </button>
                     {detailHidden && !queueOnlyMode ? (
                       <button

@@ -637,6 +637,11 @@
   min-width: 0;
 }
 
+.astro-funding-merged-val {
+  font-size: calc(var(--ac-font-base) - 0.5px);
+  letter-spacing: -0.02em;
+}
+
 .astro-prem-denoised-sup {
   font-size: 9.5px;
   line-height: 1;

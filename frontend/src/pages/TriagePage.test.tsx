@@ -4451,6 +4451,119 @@ describe("TriagePage & AstroDraftDrawer (Phase 2)", () => {
     }
   });
 
+  it("renders 2A compact shared-grid queue cards in colored and stealth modes with spot -- and near-cap highlights (#T024)", async () => {
+    window.history.replaceState({}, "", "/?page=triage&mode=queue");
+    localStorage.setItem("taoli1:triage-stealth-mode.v1", "0");
+    const baseResp = makeSignalsResp();
+    const now = Date.now();
+    vi.mocked(listTriageSignals).mockResolvedValue({
+      ...baseResp,
+      actionable: [
+        {
+          ...baseResp.actionable[0],
+          signal_id: "sig-init-2a",
+          symbol: "INITUSDT",
+          score: 86,
+          expires_at_ms: now + 174_000,
+          route: {
+            symbol: "INITUSDT",
+            pair_type: "FF",
+            buy_exchange: "binance",
+            buy_market_type: "future",
+            sell_exchange: "okx",
+            sell_market_type: "future",
+          },
+          metrics: {
+            open_spread_pct: 24.46,
+            close_spread_pct: 24.48,
+            executable_open_pct: 10.0,
+            buy_premium_pct: 0,
+            sell_premium_pct: -11.6699,
+            premium_diff_pct: -11.6699,
+            buy_funding_rate_pct: 0.005,
+            sell_funding_rate_pct: -1,
+            funding_diff_pct: -1.005,
+            buy_funding_interval_hours: 4,
+            sell_funding_interval_hours: 1,
+            buy_funding_cap_pct: 0.005,
+            buy_funding_floor_pct: -0.005,
+            sell_funding_cap_pct: 1,
+            sell_funding_floor_pct: -1,
+            conservative_net_edge_pct: 8.53,
+            max_positive_edge_usdt: 13200,
+            volume_24h_usdt: 13900000,
+          },
+          red_flags: [],
+        },
+        {
+          ...baseResp.actionable[0],
+          signal_id: "sig-sf-2a",
+          symbol: "ETHUSDT",
+          score: 72,
+          expires_at_ms: now + 90_000,
+          route: {
+            symbol: "ETHUSDT",
+            pair_type: "SF",
+            buy_exchange: "bybit",
+            buy_market_type: "spot",
+            sell_exchange: "bybit",
+            sell_market_type: "future",
+          },
+          metrics: {
+            open_spread_pct: 0.85,
+            close_spread_pct: 0.9,
+            sell_premium_pct: 0.25,
+            sell_funding_rate_pct: 0.05,
+            sell_funding_interval_hours: 8,
+            sell_funding_cap_pct: 0.75,
+            sell_funding_floor_pct: -0.5,
+            conservative_net_edge_pct: 0.2,
+          },
+          red_flags: [],
+        },
+      ],
+      watch: [],
+    });
+
+    try {
+      render(<TriagePage />);
+      const cards = await waitFor(() => {
+        const els = document.querySelectorAll(".triage-signal-2a");
+        expect(els.length).toBe(2);
+        return els;
+      });
+      const initCard = cards[0];
+      expect(initCard.textContent).toContain("INIT");
+      expect(initCard.textContent).toContain("+24.46% / +24.48%");
+      expect(initCard.textContent).toContain("-11.67");
+      expect(initCard.textContent).toContain("-11.6699");
+      expect(initCard.textContent).toContain("-1.005");
+      expect(initCard.textContent).toContain("0.005/4h/0.005");
+      expect(initCard.textContent).toContain("-1/1h/1");
+      expect(initCard.textContent).toContain("净 +8.53% · 容 13.2k · 额 13.9M");
+      expect(initCard.querySelector(".triage-2a-iv-4h")?.textContent).toBe("4h");
+      expect(initCard.querySelector(".triage-2a-iv-1h")?.textContent).toBe("1h");
+      expect(initCard.querySelectorAll(".triage-2a-cap-hit").length).toBe(2);
+
+      // 现货腿显 Bybit现 → Bybit永 与 --
+      const sfCard = cards[1];
+      expect(sfCard.textContent).toContain("Bybit现");
+      expect(sfCard.textContent).toContain("Bybit永");
+      expect(sfCard.textContent).toContain("+0.05");
+      expect(sfCard.textContent).toContain("0.05/8h/0.75");
+
+      // 素色低调模式保留全部 2A 数字，以点下划线区分 1h 与逼近上限
+      fireEvent.click(screen.getByTestId("triage-stealth-toggle"));
+      expect(document.querySelector(".triage-page.is-stealth")).toBeTruthy();
+      expect(initCard.textContent).toContain("0.005/4h/0.005");
+      expect(initCard.textContent).toContain("-1/1h/1");
+      expect(initCard.querySelector(".triage-2a-iv-1h")).toBeNull();
+      expect(initCard.querySelectorAll(".triage-2a-stealth-mark").length).toBeGreaterThanOrEqual(3);
+    } finally {
+      localStorage.removeItem("taoli1:triage-stealth-mode.v1");
+    }
+  });
+
   it("supports scoped Arb Sentinel launch in Block 3, live 0% constituent chips, draft poll isolation and atomic scope save", async () => {
     window.history.replaceState({}, "", "/?page=triage");
     localStorage.removeItem("taoli1:triage-detail-hidden.v1");

@@ -318,6 +318,39 @@ export function formatAstroFundingCap(
   return `-${formatCompactCapMag(floor!)}%`;
 }
 
+/** 单腿费率上限内联紧凑格式（去 % / ±，用于 `费率/周期/上限` 合并行；不对称按当前费率符号取触发侧） */
+export function formatAstroFundingCapInline(
+  ratePct: number | null | undefined,
+  capPct: number | null | undefined,
+  floorPct?: number | null | undefined,
+  isSpot = false
+): string {
+  if (isSpot) return "--";
+  const cap = capPct !== null && capPct !== undefined && Number.isFinite(capPct) && capPct > 0 ? capPct : null;
+  const floor =
+    floorPct !== null && floorPct !== undefined && Number.isFinite(floorPct) && floorPct < 0 ? floorPct : null;
+  if (cap === null && floor === null) return "--";
+  const effCap = cap ?? Math.abs(floor!);
+  const effFloor = floor ?? -cap!;
+  if (Math.abs(effCap + effFloor) < 1e-4) {
+    return formatCompactCapMag(effCap);
+  }
+  if (ratePct !== null && ratePct !== undefined && Number.isFinite(ratePct)) {
+    if (ratePct < 0) return formatCompactCapMag(effFloor);
+    if (ratePct > 0) return formatCompactCapMag(effCap);
+  }
+  return `${formatCompactCapMag(effFloor)}~${formatCompactCapMag(effCap)}`;
+}
+
+/** 格式化紧凑结算周期（仅保留数值+h，缺省显 --） */
+export function formatFundingIntervalLabel(intervalHours: number | null | undefined): string {
+  if (intervalHours === null || intervalHours === undefined || !Number.isFinite(intervalHours) || intervalHours <= 0) {
+    return "--";
+  }
+  const clean = Math.abs(intervalHours - Math.round(intervalHours)) < 1e-6 ? Math.round(intervalHours) : Number(intervalHours.toFixed(1));
+  return `${clean}h`;
+}
+
 /** 详情/Tooltip 费率上限完整说明 */
 export function formatAstroFundingCapDetail(
   capPct: number | null | undefined,
@@ -346,15 +379,14 @@ export function isNearFundingCap(
   isSpot = false
 ): boolean {
   if (isSpot || ratePct === null || ratePct === undefined || !Number.isFinite(ratePct)) return false;
-  const cap = capPct !== null && capPct !== undefined && Number.isFinite(capPct) && capPct > 0 ? capPct : null;
-  const floor =
-    floorPct !== null && floorPct !== undefined && Number.isFinite(floorPct) && floorPct < 0
-      ? floorPct
-      : cap !== null
-        ? -cap
-        : null;
-  if (cap !== null && ratePct >= cap * 0.92) return true;
-  if (floor !== null && ratePct <= floor * 0.92) return true;
+  const rawCap = capPct !== null && capPct !== undefined && Number.isFinite(capPct) && capPct > 0 ? capPct : null;
+  const rawFloor =
+    floorPct !== null && floorPct !== undefined && Number.isFinite(floorPct) && floorPct < 0 ? floorPct : null;
+  if (rawCap === null && rawFloor === null) return false;
+  const effCap = rawCap ?? Math.abs(rawFloor!);
+  const effFloor = rawFloor ?? -rawCap!;
+  if (ratePct >= effCap * 0.92) return true;
+  if (ratePct <= effFloor * 0.92) return true;
   return false;
 }
 

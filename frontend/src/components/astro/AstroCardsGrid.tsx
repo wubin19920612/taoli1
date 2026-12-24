@@ -39,8 +39,8 @@ import {
   computeRealOpenSpreadPct,
   formatAstroAmount,
   formatAstroFunding,
-  formatAstroFundingCap,
   formatAstroFundingCapDetail,
+  formatAstroFundingCapInline,
   formatAstroIntervalTransitionCompact,
   formatAstroIntervalTransitionTooltip,
   formatAstroPremium,
@@ -49,6 +49,7 @@ import {
   formatAstroRationalityCompact,
   formatAstroRationalityTooltip,
   formatCardDisplayTitle,
+  formatFundingIntervalLabel,
   formatLocalTimeCached,
   formatPct,
   formatUsdt,
@@ -436,8 +437,8 @@ export const AstroCardItem = memo(function AstroCardItem({
   const fallbackSecA = allowFallbackA && fallbackTargetMsA === null ? card.next_settlement_in_s : null;
   const fallbackSecB = allowFallbackB && fallbackTargetMsB === null ? card.next_settlement_in_s : null;
 
-  const fundingCapTextA = formatAstroFundingCap(card.funding_cap_pct_a, card.funding_floor_pct_a, isSpotA);
-  const fundingCapTextB = formatAstroFundingCap(card.funding_cap_pct_b, card.funding_floor_pct_b, isSpotB);
+  const fundingCapInlineA = formatAstroFundingCapInline(card.funding_rate_a, card.funding_cap_pct_a, card.funding_floor_pct_a, isSpotA);
+  const fundingCapInlineB = formatAstroFundingCapInline(card.funding_rate_b, card.funding_cap_pct_b, card.funding_floor_pct_b, isSpotB);
   const nearCapA = isNearFundingCap(card.funding_rate_a, card.funding_cap_pct_a, card.funding_floor_pct_a, isSpotA);
   const nearCapB = isNearFundingCap(card.funding_rate_b, card.funding_cap_pct_b, card.funding_floor_pct_b, isSpotB);
 
@@ -478,9 +479,10 @@ export const AstroCardItem = memo(function AstroCardItem({
   const premTipB = denoisedB
     ? `腿B：2m去噪中位 ${formatPct(card.premium_pct_b, 2, true)}（瞬时 ${formatPct(card.premium_raw_pct_b, 2, true)}）`
     : `腿B：${premiumSourceLabel(card.premium_source_b)}`;
+  const fundingCapDetailTip = `买腿（${card.venue_a || card.buy_ex}）：${formatAstroFundingCapDetail(card.funding_cap_pct_a, card.funding_floor_pct_a, isSpotA)}${nearCapA ? " [逼近上限]" : ""} ｜ 卖腿（${card.venue_b || card.sell_ex}）：${formatAstroFundingCapDetail(card.funding_cap_pct_b, card.funding_floor_pct_b, isSpotB)}${nearCapB ? " [逼近上限]" : ""}`;
   const fundingTip = card.rationality?.funding_drift_warning
-    ? `实时费率差 ${formatPct(card.funding_diff_pct, 4, true)} ｜ 净小时费率 ${formatPct(card.net_funding_hourly_pct, 4, true)}/h ｜ ⚠️ 稳态净资费 ${formatPct(card.rationality.steady_net_hourly_pct, 3, true)}/h 与实时费率存在显著偏差/变脸`
-    : `实时费率差 ${formatPct(card.funding_diff_pct, 4, true)} ｜ 净小时费率 ${formatPct(card.net_funding_hourly_pct, 4, true)}/h`;
+    ? `实时费率差 ${formatPct(card.funding_diff_pct, 4, true)} ｜ 净小时费率 ${formatPct(card.net_funding_hourly_pct, 4, true)}/h ｜ ${fundingCapDetailTip} ｜ ⚠️ 稳态净资费 ${formatPct(card.rationality.steady_net_hourly_pct, 3, true)}/h 与实时费率存在显著偏差/变脸`
+    : `实时费率差 ${formatPct(card.funding_diff_pct, 4, true)} ｜ 净小时费率 ${formatPct(card.net_funding_hourly_pct, 4, true)}/h ｜ ${fundingCapDetailTip}`;
 
   const cardClasses = [
     "astro-native-card",
@@ -1043,16 +1045,16 @@ export const AstroCardItem = memo(function AstroCardItem({
           </div>
         </div>
 
-        {/* 10. 实时费率：左净费率差(绿+/红-) + 腿A/周期 | 腿B/周期（1h 标红高亮） */}
+        {/* 10. 实时费率（合并原「费率上限」行）：左净费率差 + 费率/周期/上限 | 费率/周期/上限（1h 红粗、4h 蓝粗、逼近上限 ≥92% 标红） */}
         <div className="astro-card-row">
           <div className="astro-card-row-main">
             <span className="astro-row-label">实时费率:</span>
-            <span className="astro-row-value" title={fundingTip}>
+            <span className="astro-row-value astro-funding-merged-val" title={fundingTip}>
               {card.funding_diff_pct !== null ? (
                 <span
                   style={{
                     fontWeight: 600,
-                    marginRight: 5,
+                    marginRight: 4,
                     color:
                       card.funding_diff_pct > 0
                         ? colors.colorSuccess
@@ -1064,33 +1066,59 @@ export const AstroCardItem = memo(function AstroCardItem({
                   {formatAstroFunding(card.funding_diff_pct, true)}
                 </span>
               ) : null}
-              <span>{formatAstroFunding(card.funding_rate_a)}</span>
-              {card.funding_interval_h_a ? (
+              {isSpotA ? (
+                <span data-testid="funding-cap-a" style={{ color: colors.colorTextSecondary }}>--</span>
+              ) : (
                 <>
-                  /
+                  <span>{formatAstroFunding(card.funding_rate_a)}</span>
+                  <span style={{ color: colors.colorTextQuaternary }}>/</span>
                   <span
                     style={
-                      card.funding_interval_h_a === 1 ? { color: colors.colorError, fontWeight: 600 } : undefined
+                      card.funding_interval_h_a === 1
+                        ? { color: colors.colorError, fontWeight: 700 }
+                        : card.funding_interval_h_a === 4
+                          ? { color: colors.colorPrimary, fontWeight: 700 }
+                          : undefined
                     }
                   >
-                    {card.funding_interval_h_a}h
+                    {formatFundingIntervalLabel(card.funding_interval_h_a)}
+                  </span>
+                  <span style={{ color: colors.colorTextQuaternary }}>/</span>
+                  <span
+                    data-testid="funding-cap-a"
+                    style={nearCapA ? { color: colors.colorError, fontWeight: 600 } : undefined}
+                  >
+                    {fundingCapInlineA}
                   </span>
                 </>
-              ) : null}
-              <span style={{ margin: "0 4px", color: colors.colorTextQuaternary }}>|</span>
-              <span>{formatAstroFunding(card.funding_rate_b)}</span>
-              {card.funding_interval_h_b ? (
+              )}
+              <span style={{ margin: "0 3px", color: colors.colorTextQuaternary }}>|</span>
+              {isSpotB ? (
+                <span data-testid="funding-cap-b" style={{ color: colors.colorTextSecondary }}>--</span>
+              ) : (
                 <>
-                  /
+                  <span>{formatAstroFunding(card.funding_rate_b)}</span>
+                  <span style={{ color: colors.colorTextQuaternary }}>/</span>
                   <span
                     style={
-                      card.funding_interval_h_b === 1 ? { color: colors.colorError, fontWeight: 600 } : undefined
+                      card.funding_interval_h_b === 1
+                        ? { color: colors.colorError, fontWeight: 700 }
+                        : card.funding_interval_h_b === 4
+                          ? { color: colors.colorPrimary, fontWeight: 700 }
+                          : undefined
                     }
                   >
-                    {card.funding_interval_h_b}h
+                    {formatFundingIntervalLabel(card.funding_interval_h_b)}
+                  </span>
+                  <span style={{ color: colors.colorTextQuaternary }}>/</span>
+                  <span
+                    data-testid="funding-cap-b"
+                    style={nearCapB ? { color: colors.colorError, fontWeight: 600 } : undefined}
+                  >
+                    {fundingCapInlineB}
                   </span>
                 </>
-              ) : null}
+              )}
             </span>
           </div>
         </div>
@@ -1123,31 +1151,6 @@ export const AstroCardItem = memo(function AstroCardItem({
               style={ratCompact ? { color: ratColor, fontWeight: 600 } : undefined}
             >
               {ratCompact ? ratCompact.text : "--"}
-            </span>
-          </div>
-        </div>
-
-        {/* 10.5 费率上限：双腿 ±上限% | ±上限%（现货/缺失显 --，实时费率逼近 ≥92% 标红警示） */}
-        <div className="astro-card-row">
-          <div className="astro-card-row-main">
-            <span className="astro-row-label">费率上限:</span>
-            <span
-              className="astro-row-value"
-              title={`买腿（${card.venue_a || card.buy_ex}）：${formatAstroFundingCapDetail(card.funding_cap_pct_a, card.funding_floor_pct_a, isSpotA)}${nearCapA ? " [逼近上限]" : ""} ｜ 卖腿（${card.venue_b || card.sell_ex}）：${formatAstroFundingCapDetail(card.funding_cap_pct_b, card.funding_floor_pct_b, isSpotB)}${nearCapB ? " [逼近上限]" : ""}`}
-            >
-              <span
-                data-testid="funding-cap-a"
-                style={nearCapA ? { color: colors.colorError, fontWeight: 600 } : undefined}
-              >
-                {fundingCapTextA}
-              </span>
-              <span style={{ margin: "0 4px", color: colors.colorTextQuaternary }}>|</span>
-              <span
-                data-testid="funding-cap-b"
-                style={nearCapB ? { color: colors.colorError, fontWeight: 600 } : undefined}
-              >
-                {fundingCapTextB}
-              </span>
             </span>
           </div>
         </div>

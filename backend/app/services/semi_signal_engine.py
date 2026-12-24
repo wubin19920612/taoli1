@@ -3016,6 +3016,54 @@ def _book_width_from_spreads(open_pct: Any, close_pct: Any) -> float | None:
     return round(max(0.0, cl - op), 4)
 
 
+def _normalize_funding_bounds_pair(
+    cap_raw: Any,
+    floor_raw: Any,
+    *,
+    is_spot: bool,
+) -> tuple[float | None, float | None]:
+    """规范化单腿费率上下限（与 astro_card_projection._funding_bounds 100% 同口径）。"""
+    if is_spot:
+        return None, None
+    cap_val = _finite_float(cap_raw)
+    floor_val = _finite_float(floor_raw)
+    cap = round(cap_val, 4) if (cap_val is not None and cap_val > 0) else None
+    floor = round(floor_val, 4) if (floor_val is not None and floor_val < 0) else None
+    if cap is not None and floor is None:
+        floor = -cap
+    elif floor is not None and cap is None:
+        cap = abs(floor)
+    return cap, floor
+
+
+def _populate_funding_bounds_and_diff(
+    metrics: dict[str, Any],
+    *,
+    buy_is_spot: bool,
+    sell_is_spot: bool,
+    buy_rate: Any,
+    sell_rate: Any,
+    buy_cap: Any,
+    buy_floor: Any,
+    sell_cap: Any,
+    sell_floor: Any,
+) -> None:
+    """补透传双腿费率上下限与实时费率差（卖 - 买，现货腿按 0.0 计）。"""
+    b_cap, b_floor = _normalize_funding_bounds_pair(buy_cap, buy_floor, is_spot=buy_is_spot)
+    s_cap, s_floor = _normalize_funding_bounds_pair(sell_cap, sell_floor, is_spot=sell_is_spot)
+    metrics["buy_funding_cap_pct"] = b_cap
+    metrics["buy_funding_floor_pct"] = b_floor
+    metrics["sell_funding_cap_pct"] = s_cap
+    metrics["sell_funding_floor_pct"] = s_floor
+    cost_a = 0.0 if buy_is_spot else _finite_float(buy_rate)
+    income_b = 0.0 if sell_is_spot else _finite_float(sell_rate)
+    metrics["funding_diff_pct"] = (
+        round(income_b - cost_a, 5)
+        if (cost_a is not None and income_b is not None)
+        else None
+    )
+
+
 def _extract_route_leg_premium_pct(
     *,
     is_spot: bool,
@@ -6298,6 +6346,33 @@ class SemiSignalEngine:
             "direction_advice": fc_regime.direction_advice,
             "rule_change_active": fc_regime.rule_change_active,
         }
+        _populate_funding_bounds_and_diff(
+            fc_metrics,
+            buy_is_spot=fc_buy_is_spot,
+            sell_is_spot=fc_sell_is_spot,
+            buy_rate=fc_buy_rate,
+            sell_rate=fc_sell_rate,
+            buy_cap=(
+                buy_market.funding_cap_pct
+                if (buy_market is not None and _finite_float(buy_market.funding_cap_pct) is not None)
+                else fc_regime.buy_leg.cap_pct
+            ),
+            buy_floor=(
+                buy_market.funding_floor_pct
+                if (buy_market is not None and _finite_float(buy_market.funding_floor_pct) is not None)
+                else fc_regime.buy_leg.floor_pct
+            ),
+            sell_cap=(
+                sell_market.funding_cap_pct
+                if (sell_market is not None and _finite_float(sell_market.funding_cap_pct) is not None)
+                else fc_regime.sell_leg.cap_pct
+            ),
+            sell_floor=(
+                sell_market.funding_floor_pct
+                if (sell_market is not None and _finite_float(sell_market.funding_floor_pct) is not None)
+                else fc_regime.sell_leg.floor_pct
+            ),
+        )
         unset_keys: list[str] = []
         if fc_hourly is not None and isfinite(fc_hourly):
             fc_metrics["hourly_net_funding_pct"] = round(float(fc_hourly), 4)
@@ -6889,6 +6964,17 @@ class SemiSignalEngine:
                 "eval_track": eval_track,
                 "eval_track_reason": eval_track_reason,
             }
+            _populate_funding_bounds_and_diff(
+                metrics,
+                buy_is_spot=opp.buy_market_type == MarketType.SPOT,
+                sell_is_spot=opp.sell_market_type == MarketType.SPOT,
+                buy_rate=buy_rate,
+                sell_rate=sell_rate,
+                buy_cap=regime.buy_leg.cap_pct,
+                buy_floor=regime.buy_leg.floor_pct,
+                sell_cap=regime.sell_leg.cap_pct,
+                sell_floor=regime.sell_leg.floor_pct,
+            )
             if would_be_actionable:
                 metrics["confluence_would_be_actionable"] = True
             sig_id = (
@@ -8364,6 +8450,33 @@ class SemiSignalEngine:
                 "recommended_leverage": 2,
                 "opportunity_id": opp.id,
             }
+            _populate_funding_bounds_and_diff(
+                metrics,
+                buy_is_spot=opp.buy_market_type == MarketType.SPOT,
+                sell_is_spot=opp.sell_market_type == MarketType.SPOT,
+                buy_rate=buy_rate,
+                sell_rate=sell_rate,
+                buy_cap=(
+                    buy_mkt.funding_cap_pct
+                    if _finite_float(buy_mkt.funding_cap_pct) is not None
+                    else regime.buy_leg.cap_pct
+                ),
+                buy_floor=(
+                    buy_mkt.funding_floor_pct
+                    if _finite_float(buy_mkt.funding_floor_pct) is not None
+                    else regime.buy_leg.floor_pct
+                ),
+                sell_cap=(
+                    sell_mkt.funding_cap_pct
+                    if _finite_float(sell_mkt.funding_cap_pct) is not None
+                    else regime.sell_leg.cap_pct
+                ),
+                sell_floor=(
+                    sell_mkt.funding_floor_pct
+                    if _finite_float(sell_mkt.funding_floor_pct) is not None
+                    else regime.sell_leg.floor_pct
+                ),
+            )
             if would_be_actionable:
                 metrics["interval_would_be_actionable"] = True
             sig_id = (
@@ -11455,6 +11568,17 @@ class SemiSignalEngine:
                 metrics["buy_funding_reset_suspected"] = True
             if regime.sell_leg.reset_suspected:
                 metrics["sell_funding_reset_suspected"] = True
+        _populate_funding_bounds_and_diff(
+            metrics,
+            buy_is_spot=buy_is_spot,
+            sell_is_spot=sell_is_spot,
+            buy_rate=buy_rate,
+            sell_rate=sell_rate,
+            buy_cap=regime.buy_leg.cap_pct if regime is not None else None,
+            buy_floor=regime.buy_leg.floor_pct if regime is not None else None,
+            sell_cap=regime.sell_leg.cap_pct if regime is not None else None,
+            sell_floor=regime.sell_leg.floor_pct if regime is not None else None,
+        )
         sig_id = (
             watch_signal_id(
                 sig_key,

@@ -3,28 +3,38 @@ from __future__ import annotations
 
 import asyncio
 from datetime import UTC, datetime, timedelta
+import logging
+from math import isfinite
 import re
 import time
-from typing import Literal
+from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field, ValidationError
 
+from app.api.routes_instruments import _market_age_seconds
 from app.models.arb_sentinel import (
     ArbSentinelRadarSettingsRequest,
     ArbSentinelUpsertRequest,
     MAX_ARB_SENTINEL_SYMBOLS,
     normalize_sentinel_symbol,
 )
-from app.models.market import MarketType
+from app.models.market import MarketSnapshot, MarketType
 from app.models.settings import BigSpreadMute, BigSpreadMuteRoute, normalize_mute_symbol
 from app.services.arb_sentinel import ArbSentinelService
+from app.services.astro_card_projection import (
+    _funding_bounds,
+    _premium_metric_with_denoise,
+    apply_live_bbo_overlay,
+)
 from app.services.delisting_context import DELISTING_FLAG_CODE, DelistingContextIndex
 from app.services.event_intel_context import EventIntelContextReader
+from app.services.mobile_summary import difference, executable_price, spread_pct
 from app.services.semi_signal_engine import RollingSpreadBaseline, SemiSignalEngine, SemiSignalRepository
 from app.services.triage_dossier import DossierRouteSpec, TriageDossierService
 
 router = APIRouter(prefix="/triage")
+_logger = logging.getLogger(__name__)
 
 
 def _triage_service(request: Request) -> TriageDossierService:
@@ -464,6 +474,275 @@ def _enrich_signal_delisting_flag(
     return {**sig, "red_flags": merged_flags}
 
 
+def _finite_metric_float(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    return num if isfinite(num) else None
+
+
+def _format_interval_metric(raw_hours: float) -> int | float:
+    return int(round(raw_hours)) if abs(raw_hours - round(raw_hours)) < 1e-6 else round(raw_hours, 2)
+
+
+def _utc_timestamp_key(ts: datetime | None) -> datetime:
+    if not isinstance(ts, datetime):
+        return datetime.min.replace(tzinfo=UTC)
+    return ts.replace(tzinfo=UTC) if ts.tzinfo is None else ts.astimezone(UTC)
+
+
+def _lookup_live_leg_market(
+    store: Any,
+    *,
+    symbol: str,
+    exchange: str,
+    market_type: str,
+    raw_symbol: Any,
+    hl_dex: Any,
+) -> MarketSnapshot | None:
+    """按路线 O(1) 零 I/O 查找实时内存快照；Hyperliquid 严格锁定具体 DEX 与 raw_symbol。"""
+    ex_low = exchange.strip().lower()
+    mt_low = market_type.strip().lower()
+    if not ex_low or not mt_low:
+        return None
+    if raw_symbol is not None and not isinstance(raw_symbol, str):
+        return None
+    if hl_dex is not None and not isinstance(hl_dex, str):
+        return None
+    raw = raw_symbol.strip() if isinstance(raw_symbol, str) else ""
+    dex_raw = hl_dex.strip().lower() if isinstance(hl_dex, str) else ""
+    find_fn = getattr(store, "find_market", None)
+    if raw and callable(find_fn):
+        if ex_low == "hyperliquid":
+            if dex_raw:
+                hit = find_fn(ex_low, mt_low, raw, dex=dex_raw)
+                if hit is None and dex_raw == "main":
+                    hit = find_fn(ex_low, mt_low, raw, dex="")
+                return hit
+            return find_fn(ex_low, mt_low, raw, dex="main") or find_fn(ex_low, mt_low, raw, dex="")
+        return find_fn(ex_low, mt_low, raw, dex=(dex_raw if dex_raw else None))
+    if raw:
+        return None
+    # 仅兼容历史信号缺少 raw_symbol 的情况，避免误配 1000x 异名合约或跨 HL DEX 串线
+    idx_fn = getattr(store, "get_instrument_symbol_index", None)
+    rows = idx_fn().get(symbol.strip().upper(), ()) if callable(idx_fn) else ()
+    if not rows:
+        return None
+    matches = [
+        m
+        for m in rows
+        if m.exchange.lower() == ex_low
+        and (
+            m.market_type.value.lower()
+            if isinstance(m.market_type, MarketType)
+            else str(m.market_type).lower()
+        )
+        == mt_low
+        and (
+            ex_low != "hyperliquid"
+            or ((m.dex or "main").lower() == (dex_raw if dex_raw else "main"))
+        )
+    ]
+    return max(matches, key=lambda m: _utc_timestamp_key(m.timestamp), default=None)
+
+
+def _enrich_signal_live_metrics(
+    sig: dict,
+    *,
+    app_state: Any,
+    store: Any,
+    pf_mem: Any,
+    now_dt: datetime,
+    stale_after: float,
+) -> dict:
+    """零 I/O 内存快照实时覆盖队列 metrics（Web 与 App 共享入口，双腿齐鲜才覆盖，异常 fail-open 回退）。"""
+    try:
+        orig_metrics = sig.get("metrics") if isinstance(sig.get("metrics"), dict) else {}
+        route = sig.get("route") if isinstance(sig.get("route"), dict) else {}
+        symbol = str(route.get("symbol") or sig.get("symbol") or "")
+        buy_ex = str(route.get("buy_exchange") or "")
+        sell_ex = str(route.get("sell_exchange") or "")
+        buy_mt = str(route.get("buy_market_type") or "future").strip().lower()
+        sell_mt = str(route.get("sell_market_type") or "future").strip().lower()
+        buy_is_spot = buy_mt == "spot"
+        sell_is_spot = sell_mt == "spot"
+
+        buy_mkt: MarketSnapshot | None = None
+        sell_mkt: MarketSnapshot | None = None
+        if store is not None:
+            raw_buy = _lookup_live_leg_market(
+                store,
+                symbol=symbol,
+                exchange=buy_ex,
+                market_type=buy_mt,
+                raw_symbol=route.get("buy_raw_symbol"),
+                hl_dex=route.get("buy_hl_dex"),
+            )
+            if raw_buy is not None and _market_age_seconds(raw_buy, now_dt) <= stale_after:
+                buy_mkt = apply_live_bbo_overlay(raw_buy, app_state=app_state, now=now_dt, stale_after=stale_after)
+            raw_sell = _lookup_live_leg_market(
+                store,
+                symbol=symbol,
+                exchange=sell_ex,
+                market_type=sell_mt,
+                raw_symbol=route.get("sell_raw_symbol"),
+                hl_dex=route.get("sell_hl_dex"),
+            )
+            if raw_sell is not None and _market_age_seconds(raw_sell, now_dt) <= stale_after:
+                sell_mkt = apply_live_bbo_overlay(raw_sell, app_state=app_state, now=now_dt, stale_after=stale_after)
+
+        patch: dict[str, Any] = {}
+        both_live = buy_mkt is not None and sell_mkt is not None
+
+        if both_live:
+            assert buy_mkt is not None and sell_mkt is not None
+            buy_open = executable_price(buy_mkt, "ask")
+            sell_open = executable_price(sell_mkt, "bid")
+            buy_close = executable_price(buy_mkt, "bid")
+            sell_close = executable_price(sell_mkt, "ask")
+            if (
+                buy_open is not None
+                and sell_open is not None
+                and max(buy_open, sell_open) / min(buy_open, sell_open) <= 5.0
+            ):
+                patch["open_spread_pct"] = round(spread_pct(buy_open, sell_open), 4)
+            if (
+                buy_close is not None
+                and sell_close is not None
+                and max(buy_close, sell_close) / min(buy_close, sell_close) <= 5.0
+            ):
+                patch["close_spread_pct"] = round(spread_pct(buy_close, sell_close), 4)
+
+            # 仅双腿均命中且新鲜时才覆盖溢价/费率与差值，杜绝单腿实时值与旧腿跨时刻相减
+            if buy_is_spot:
+                patch["buy_premium_pct"] = None
+            else:
+                prem_b, _raw_b, src_b, _den_b = _premium_metric_with_denoise(buy_mkt, memory=pf_mem, now=now_dt)
+                if src_b != "missing" and prem_b is not None and isfinite(prem_b):
+                    patch["buy_premium_pct"] = round(float(prem_b), 4)
+
+            if sell_is_spot:
+                patch["sell_premium_pct"] = None
+            else:
+                prem_s, _raw_s, src_s, _den_s = _premium_metric_with_denoise(sell_mkt, memory=pf_mem, now=now_dt)
+                if src_s != "missing" and prem_s is not None and isfinite(prem_s):
+                    patch["sell_premium_pct"] = round(float(prem_s), 4)
+
+            if buy_is_spot:
+                patch["buy_funding_rate_pct"] = None
+                patch["buy_funding_interval_hours"] = None
+                patch["buy_funding_cap_pct"] = None
+                patch["buy_funding_floor_pct"] = None
+            else:
+                b_rate = _finite_metric_float(buy_mkt.funding_rate_pct)
+                if b_rate is not None:
+                    patch["buy_funding_rate_pct"] = round(b_rate, 4)
+                b_iv = _finite_metric_float(buy_mkt.funding_interval_hours)
+                if b_iv is not None and b_iv > 0:
+                    patch["buy_funding_interval_hours"] = _format_interval_metric(b_iv)
+                b_cap, b_floor = _funding_bounds(buy_mkt)
+                if b_cap is not None or b_floor is not None:
+                    patch["buy_funding_cap_pct"] = b_cap
+                    patch["buy_funding_floor_pct"] = b_floor
+
+            if sell_is_spot:
+                patch["sell_funding_rate_pct"] = None
+                patch["sell_funding_interval_hours"] = None
+                patch["sell_funding_cap_pct"] = None
+                patch["sell_funding_floor_pct"] = None
+            else:
+                s_rate = _finite_metric_float(sell_mkt.funding_rate_pct)
+                if s_rate is not None:
+                    patch["sell_funding_rate_pct"] = round(s_rate, 4)
+                s_iv = _finite_metric_float(sell_mkt.funding_interval_hours)
+                if s_iv is not None and s_iv > 0:
+                    patch["sell_funding_interval_hours"] = _format_interval_metric(s_iv)
+                s_cap, s_floor = _funding_bounds(sell_mkt)
+                if s_cap is not None or s_floor is not None:
+                    patch["sell_funding_cap_pct"] = s_cap
+                    patch["sell_funding_floor_pct"] = s_floor
+
+            live_pair_prem_ready = (
+                not buy_is_spot
+                and not sell_is_spot
+                and "buy_premium_pct" in patch
+                and "sell_premium_pct" in patch
+            )
+            if buy_is_spot or sell_is_spot:
+                patch["premium_diff_pct"] = None
+            elif live_pair_prem_ready:
+                patch["premium_diff_pct"] = round(
+                    float(patch["sell_premium_pct"]) - float(patch["buy_premium_pct"]),
+                    4,
+                )
+            elif "premium_diff_pct" not in orig_metrics:
+                fb_bp = _finite_metric_float(orig_metrics.get("buy_premium_pct"))
+                fb_sp = _finite_metric_float(orig_metrics.get("sell_premium_pct"))
+                patch["premium_diff_pct"] = round(fb_sp - fb_bp, 4) if (fb_bp is not None and fb_sp is not None) else None
+
+            live_pair_rate_ready = (
+                (buy_is_spot or "buy_funding_rate_pct" in patch)
+                and (sell_is_spot or "sell_funding_rate_pct" in patch)
+            )
+            if live_pair_rate_ready:
+                eff_buy_rate = 0.0 if buy_is_spot else _finite_metric_float(patch.get("buy_funding_rate_pct"))
+                eff_sell_rate = 0.0 if sell_is_spot else _finite_metric_float(patch.get("sell_funding_rate_pct"))
+                funding_diff = difference(eff_sell_rate, eff_buy_rate)
+                if funding_diff is not None and isfinite(funding_diff):
+                    patch["funding_diff_pct"] = round(float(funding_diff), 5)
+            elif "funding_diff_pct" not in orig_metrics:
+                fb_br = 0.0 if buy_is_spot else _finite_metric_float(orig_metrics.get("buy_funding_rate_pct"))
+                fb_sr = 0.0 if sell_is_spot else _finite_metric_float(orig_metrics.get("sell_funding_rate_pct"))
+                fb_diff = difference(fb_sr, fb_br)
+                patch["funding_diff_pct"] = round(float(fb_diff), 5) if (fb_diff is not None and isfinite(fb_diff)) else None
+        else:
+            # 回退路径：保持原同刻快照不变，仅清洗现货腿并补齐同刻缺失差值
+            if buy_is_spot:
+                if orig_metrics.get("buy_premium_pct") is not None:
+                    patch["buy_premium_pct"] = None
+                if orig_metrics.get("buy_funding_rate_pct") is not None:
+                    patch["buy_funding_rate_pct"] = None
+                if orig_metrics.get("buy_funding_interval_hours") is not None:
+                    patch["buy_funding_interval_hours"] = None
+                if orig_metrics.get("buy_funding_cap_pct") is not None:
+                    patch["buy_funding_cap_pct"] = None
+                if orig_metrics.get("buy_funding_floor_pct") is not None:
+                    patch["buy_funding_floor_pct"] = None
+            if sell_is_spot:
+                if orig_metrics.get("sell_premium_pct") is not None:
+                    patch["sell_premium_pct"] = None
+                if orig_metrics.get("sell_funding_rate_pct") is not None:
+                    patch["sell_funding_rate_pct"] = None
+                if orig_metrics.get("sell_funding_interval_hours") is not None:
+                    patch["sell_funding_interval_hours"] = None
+                if orig_metrics.get("sell_funding_cap_pct") is not None:
+                    patch["sell_funding_cap_pct"] = None
+                if orig_metrics.get("sell_funding_floor_pct") is not None:
+                    patch["sell_funding_floor_pct"] = None
+            if buy_is_spot or sell_is_spot:
+                if orig_metrics.get("premium_diff_pct") is not None or "premium_diff_pct" not in orig_metrics:
+                    patch["premium_diff_pct"] = None
+            elif "premium_diff_pct" not in orig_metrics:
+                fb_bp = _finite_metric_float(orig_metrics.get("buy_premium_pct"))
+                fb_sp = _finite_metric_float(orig_metrics.get("sell_premium_pct"))
+                patch["premium_diff_pct"] = round(fb_sp - fb_bp, 4) if (fb_bp is not None and fb_sp is not None) else None
+            if "funding_diff_pct" not in orig_metrics:
+                fb_br = 0.0 if buy_is_spot else _finite_metric_float(orig_metrics.get("buy_funding_rate_pct"))
+                fb_sr = 0.0 if sell_is_spot else _finite_metric_float(orig_metrics.get("sell_funding_rate_pct"))
+                fb_diff = difference(fb_sr, fb_br)
+                patch["funding_diff_pct"] = round(float(fb_diff), 5) if (fb_diff is not None and isfinite(fb_diff)) else None
+
+        if not patch:
+            return sig
+        return {**sig, "metrics": {**orig_metrics, **patch}}
+    except Exception:  # noqa: BLE001 - 单条信号实时补齐异常不得拖挂整个队列接口
+        _logger.warning("队列信号实时快照补齐降级 signal_id=%s", sig.get("signal_id"), exc_info=True)
+        return sig
+
+
 @router.get("/signals")
 async def list_triage_signals(
     request: Request,
@@ -478,6 +757,11 @@ async def list_triage_signals(
     intel: EventIntelContextReader | None = getattr(request.app.state, "event_intel_context", None)
     delisting: DelistingContextIndex | None = getattr(request.app.state, "delisting_context", None)
     ann_repo = getattr(request.app.state, "announcement_repo", None)
+    store = getattr(request.app.state, "snapshot_store", None)
+    pf_mem = getattr(request.app.state, "premium_funding_memory", None)
+    settings_repo = getattr(request.app.state, "settings_repo", None)
+    cached_risk = getattr(settings_repo, "_cached_risk_settings", None)
+    stale_after = float(getattr(cached_risk, "stale_after_seconds", 120.0) or 120.0)
     if delisting is not None and ann_repo is not None:
         try:
             await asyncio.wait_for(delisting.refresh_if_stale(ann_repo, now=now_dt), timeout=0.5)
@@ -489,6 +773,28 @@ async def list_triage_signals(
     if delisting is not None:
         actionable = [_enrich_signal_delisting_flag(item, delisting, now_dt) for item in actionable]
         watch = [_enrich_signal_delisting_flag(item, delisting, now_dt) for item in watch]
+    actionable = [
+        _enrich_signal_live_metrics(
+            item,
+            app_state=request.app.state,
+            store=store,
+            pf_mem=pf_mem,
+            now_dt=now_dt,
+            stale_after=stale_after,
+        )
+        for item in actionable
+    ]
+    watch = [
+        _enrich_signal_live_metrics(
+            item,
+            app_state=request.app.state,
+            store=store,
+            pf_mem=pf_mem,
+            now_dt=now_dt,
+            stale_after=stale_after,
+        )
+        for item in watch
+    ]
     return {
         "generated_at_ms": now_ms,
         "event_intel_health": intel.health(now_ms=now_ms) if intel is not None else {"configured": False, "stale": False},
