@@ -29,6 +29,7 @@ from app.models.arb_sentinel import (
     MAX_ARB_SENTINEL_SYMBOLS,
     RadarP0Mode,
     extract_multiplier_base,
+    normalize_constituent_source_key,
     normalize_sentinel_symbol,
 )
 from app.models.index_component import IndexComponent
@@ -335,6 +336,8 @@ class SymbolSentinelState:
 
     # 6 路状态机内存基线
     comp_ref: dict[str, dict[str, float]] = field(default_factory=dict)
+    comp_ref_index: dict[str, float] = field(default_factory=dict)
+    comp_ref_index_gap: dict[str, float] = field(default_factory=dict)
     comp_pending_diff: dict[str, tuple[frozenset[str], int, float]] = field(default_factory=dict)  # ex -> (debounce_sig, streak, first_seen_ts)
     latest_constituents: dict[str, dict[str, float]] = field(default_factory=dict)
     latest_constituents_mono: dict[str, float] = field(default_factory=dict)
@@ -875,10 +878,14 @@ class ArbSentinelService:
                     # S1：由关转开清空陈旧成分基线；已开时仅清新增所陈旧基线，若放宽 watch_constituents 则对已覆盖所同步 latest -> comp_ref 防爆旧账
                     if s1_turned_on:
                         st.comp_ref.clear()
+                        st.comp_ref_index.clear()
+                        st.comp_ref_index_gap.clear()
                         st.latest_constituents.clear()
                     else:
                         for ex in added_ex:
                             st.comp_ref.pop(ex, None)
+                            st.comp_ref_index.pop(ex, None)
+                            st.comp_ref_index_gap.pop(ex, None)
                             st.latest_constituents.pop(ex, None)
                         constituents_widened = prev_c is not None and (
                             next_c is None or not next_c.issubset(prev_c)
@@ -886,6 +893,8 @@ class ArbSentinelService:
                         if constituents_widened:
                             for ex, latest_w in st.latest_constituents.items():
                                 st.comp_ref[ex] = dict(latest_w)
+                                st.comp_ref_index.pop(ex, None)
+                                st.comp_ref_index_gap.pop(ex, None)
 
                     # S2 / S3 / S5：对由关转开或新纳入监控的交易所清陈旧基线，避免首拍对比历史旧账误爆 P0
                     for ex in (next_ex if s2_turned_on else added_ex):
@@ -1284,9 +1293,77 @@ class ArbSentinelService:
         prev = state.last_fired.get(key)
         return prev is None or (now - prev) >= cooldown_sec
 
+    @staticmethod
+    def _short_leg_toxicity(q: SentinelPerpQuote | None) -> tuple[bool, list[str], bool]:
+        """判定空腿是否仍处于深负溢价（<=-1.5%）或小时化高负费（<=-0.15%/h，缺失周期按 Fail-Closed）。
+
+        返回 (is_toxic, reasons, has_deep_neg_prem)。
+        """
+        if q is None:
+            return False, [], False
+        reasons: list[str] = []
+        has_deep_prem = False
+        eff_prem: float | None = None
+        prem_est = False
+        if q.prem_pct is not None and isfinite(q.prem_pct):
+            eff_prem = q.prem_pct
+        elif q.index is not None and isfinite(q.index) and q.index > 0 and isfinite(q.mid) and q.mid > 0:
+            eff_prem = (q.mid - q.index) / q.index * 100.0
+            prem_est = True
+        if eff_prem is not None and eff_prem <= -1.5:
+            has_deep_prem = True
+            tag = "估" if prem_est else "实"
+            reasons.append(f"深负溢价（{_fmt_pct(eff_prem)}，{tag}）")
+
+        fr_h = q.fr_per_hour_pct
+        if fr_h is not None and isfinite(fr_h):
+            if fr_h <= -0.15:
+                iv_txt = f"{q.interval_h:g}h" if q.interval_h else "周期未知"
+                reasons.append(f"高负费（{q.fr_pct:+.2f}%/{iv_txt}，折 {fr_h:+.3f}%/h）")
+        elif q.fr_pct is not None and isfinite(q.fr_pct) and q.fr_pct <= -0.15:
+            # 周期尚未同步就绪时对高负费 Fail-Closed 熔断，严禁盲喊立刻点启
+            reasons.append(f"高负费（{q.fr_pct:+.2f}%/周期未知）")
+        return bool(reasons), reasons, has_deep_prem
+
+    @staticmethod
+    def _constituent_source_to_exchange(raw_key: str) -> str:
+        norm = normalize_constituent_source_key(raw_key)
+        return norm[:-7] if norm.endswith("_future") else norm
+
+    @staticmethod
+    def _calc_index_gap_vs_low_peer(view: SentinelMarketView, ex: str) -> tuple[float | None, float | None]:
+        """计算目标所指数相对最低有效同行指数的溢价百分比，返回 (gap_pct, min_peer_index)。"""
+        q = view.perps.get(ex)
+        if q is None or q.index is None or not isfinite(q.index) or q.index <= 0:
+            return None, None
+        peer_indices: list[float] = []
+        for peer in view.perps.values():
+            if peer.exchange == ex or peer.index is None or not isfinite(peer.index) or peer.index <= 0:
+                continue
+            ratio = max(q.index, peer.index) / min(q.index, peer.index)
+            if ratio >= 3.0:
+                continue
+            peer_indices.append(peer.index)
+        if not peer_indices:
+            return None, None
+        min_peer = min(peer_indices)
+        return (q.index - min_peer) / min_peer * 100.0, min_peer
+
     def _recommend_action_for_short(self, view: SentinelMarketView, short_ex: str) -> str:
-        best = view.best_pair_for_short(short_ex)
         s_name = _ex_label(short_ex)
+        short_q = view.perps.get(short_ex)
+        is_toxic, toxic_reasons, has_deep_prem = self._short_leg_toxicity(short_q)
+        if is_toxic:
+            if has_deep_prem:
+                return (
+                    f"⚠️ 空腿 {s_name} 仍处{' / '.join(toxic_reasons)}，"
+                    f"指数尚未实质回归，暂勿点启空 {s_name}（观望等低价基准恢复权重或溢价收敛）！"
+                )
+            return (
+                f"⚠️ 空腿 {s_name} 仍处{' / '.join(toxic_reasons)}"
+                f"（若指数刚回归可能属 TWAP 滞后，否则注意持续付息成本），暂勿盲目点启空 {s_name}（核对溢价与盘口）！"
+            )
+        best = view.best_pair_for_short(short_ex)
         if not best:
             return f"立即切盘面核对 {s_name} 回归方向与深度！"
         l_name = _ex_label(best[0])
@@ -1404,9 +1481,22 @@ class ArbSentinelService:
         eff_ex = item.config.effective_exchanges()
         eff_sigs = item.config.effective_signals()
         for ex, q in view.perps.items():
-            # P1-5：保留 [转固定] 从自动热池继承的旧成分基线，绝不用首拍新拉结果覆写
+            # P1-5：保留 [转固定] 从自动热池继承的旧成分基线，绝不用首拍新拉结果覆写；
+            # 仅当新拉成分与旧基线无差异时才回填缺失的指数/同行差基线，严防把已变盘当拍的新指数错绑给旧成分！
             if q.constituents and ex not in state.comp_ref:
                 state.comp_ref[ex] = dict(q.constituents)
+                if q.index is not None and isfinite(q.index) and q.index > 0:
+                    state.comp_ref_index[ex] = q.index
+                gap, _ = self._calc_index_gap_vs_low_peer(view, ex)
+                if gap is not None:
+                    state.comp_ref_index_gap[ex] = gap
+            elif ex in state.comp_ref and q.constituents and q.constituents == state.comp_ref[ex]:
+                if ex not in state.comp_ref_index and q.index is not None and isfinite(q.index) and q.index > 0:
+                    state.comp_ref_index[ex] = q.index
+                if ex not in state.comp_ref_index_gap:
+                    gap, _ = self._calc_index_gap_vs_low_peer(view, ex)
+                    if gap is not None:
+                        state.comp_ref_index_gap[ex] = gap
             if q.prem_pct is not None:
                 state.prem_hist.setdefault(ex, deque(maxlen=45)).append((now, q.prem_pct))
                 if abs(q.prem_pct) >= 15.0:
@@ -1545,6 +1635,16 @@ class ArbSentinelService:
             if not is_fresh:
                 return None
             state.comp_ref[ex] = dict(curr_map)
+            q_init = view.perps.get(ex)
+            if q_init is not None and q_init.index is not None and isfinite(q_init.index) and q_init.index > 0:
+                state.comp_ref_index[ex] = q_init.index
+            else:
+                state.comp_ref_index.pop(ex, None)
+            gap_init, _ = self._calc_index_gap_vs_low_peer(view, ex)
+            if gap_init is not None:
+                state.comp_ref_index_gap[ex] = gap_init
+            else:
+                state.comp_ref_index_gap.pop(ex, None)
             state.comp_pending_diff.pop(ex, None)
             return None
 
@@ -1560,6 +1660,14 @@ class ArbSentinelService:
         if not diffs:
             if is_fresh:
                 state.comp_pending_diff.pop(ex, None)
+                if ex not in state.comp_ref_index or ex not in state.comp_ref_index_gap:
+                    q_ok = view.perps.get(ex)
+                    if ex not in state.comp_ref_index and q_ok is not None and q_ok.index is not None and isfinite(q_ok.index) and q_ok.index > 0:
+                        state.comp_ref_index[ex] = q_ok.index
+                    if ex not in state.comp_ref_index_gap:
+                        gap_ok, _ = self._calc_index_gap_vs_low_peer(view, ex)
+                        if gap_ok is not None:
+                            state.comp_ref_index_gap[ex] = gap_ok
             return None
 
         pending = state.comp_pending_diff.get(ex)
@@ -1596,36 +1704,185 @@ class ArbSentinelService:
             if streak < S1_COMP_CONFIRM_POLLS:
                 return None
 
-        cooldown_key = f"S1_comp_{ex}"
-        if not self._can_fire(state, cooldown_key, now, 45.0):
-            # 冷却期内严禁静默覆写 comp_ref 吞告警，保留待确认态待冷却后复核
-            return None
-
         sym = view.symbol
         ex_name = _ex_label(ex)
         q = view.perps[ex]
+        curr_gap, min_peer_idx = self._calc_index_gap_vs_low_peer(view, ex)
+        prev_gap = state.comp_ref_index_gap.get(ex)
+        prev_idx = state.comp_ref_index.get(ex)
+        gap_narrowed = (prev_gap - curr_gap) if (prev_gap is not None and curr_gap is not None) else None
+        ref_idx = prev_idx if (prev_idx is not None and isfinite(prev_idx) and prev_idx > 0) else q.index
+
+        low_source_restored = False
+        low_source_removed = False
+        high_source_removed = False
+        deriv_source_added = False
+        all_src_keys = set(prev_map) | set(curr_map)
+        for src_k in all_src_keys:
+            old_w = float(prev_map.get(src_k, 0.0))
+            new_w = float(curr_map.get(src_k, 0.0))
+            norm_src = normalize_constituent_source_key(src_k)
+            if old_w <= 0.0 and new_w > 0.0 and norm_src.endswith("_future"):
+                deriv_source_added = True
+            src_ex = norm_src[:-7] if norm_src.endswith("_future") else norm_src
+            if src_ex == ex:
+                continue
+            src_q = view.perps.get(src_ex)
+            src_idx = (
+                src_q.index
+                if (src_q is not None and src_q.index is not None and isfinite(src_q.index) and src_q.index > 0)
+                else None
+            )
+            if src_idx is None:
+                continue
+            if ref_idx is not None and ref_idx > 0 and max(src_idx, ref_idx) / min(src_idx, ref_idx) >= 3.0:
+                continue
+            is_low_source = bool(ref_idx is not None and ref_idx > 0 and src_idx <= ref_idx * 0.99)
+            is_high_source = bool(min_peer_idx is not None and min_peer_idx > 0 and src_idx >= min_peer_idx * 1.015)
+            if old_w <= 0.0 and new_w > 0.0 and is_low_source:
+                low_source_restored = True
+            elif old_w > 0.0 and new_w <= 0.0:
+                if is_low_source:
+                    low_source_removed = True
+                elif is_high_source:
+                    high_source_removed = True
+
+        short_toxic, _, _ = self._short_leg_toxicity(q)
+
+        # 三档方向与实效分类（仅在具备同行指数差时降噪/判反向；单所孤立样本保持原 P0 兼容）：
+        # ③ 反向断锚恶化：低价基准被踢出且指数差扩大 / 无基线时新混入合约源且指数差 >=1.5% / 无低价源恢复且指数差扩大 >=1.0%
+        is_adverse = curr_gap is not None and (
+            (
+                low_source_removed
+                and (
+                    (gap_narrowed is not None and gap_narrowed <= -0.3)
+                    or (prev_gap is None and curr_gap >= 1.5)
+                )
+            )
+            or (prev_gap is None and deriv_source_added and curr_gap >= 1.5)
+            or ((not low_source_restored) and gap_narrowed is not None and gap_narrowed <= -1.0)
+        )
+        # ① 真回归拐点：解耦 short_toxic（TWAP 费率在回归后头几分钟必滞后为高负费，绝不能把真回归降 P1 吞进 300s 冷却），
+        # 仅由 _recommend_action_for_short 对毒费率/深负溢价硬熔断「立刻点启」；
+        # 凡同行指数差实质收窄 >=1.0% 且非反向（含剔除自源/外部现货源或非零大幅调权）一律维持 P0！
+        idx_dropped_from_ref = bool(
+            prev_idx is not None and isfinite(prev_idx) and prev_idx > 0
+            and q.index is not None and isfinite(q.index) and q.index > 0
+            and q.index <= prev_idx * 0.99
+        )
+        is_true_regression = (
+            curr_gap is None
+            or (
+                not is_adverse
+                and (
+                    (gap_narrowed is not None and gap_narrowed >= 1.0)
+                    or (
+                        prev_gap is None
+                        and (low_source_restored or high_source_removed or idx_dropped_from_ref or curr_gap < 1.0)
+                    )
+                    or ((low_source_restored or high_source_removed) and curr_gap < 1.0)
+                )
+            )
+        )
+
+        if is_adverse:
+            cooldown_key = f"S1_comp_{ex}"
+            cooldown_sec = 45.0
+            code = f"S1_COMP_ADVERSE_{ex.upper()}"
+            title = f"⚠️【成分反向偏离】[{sym}] {ex_name} 指数成分异动（利空空头/断锚加剧）：{'; '.join(diffs[:3])}"
+            priority = "high"
+            kind = "arb_sentinel"
+            level = "urgent"
+            gap_note = (
+                f"相对低价同行指数差 {prev_gap:+.2f}%→{curr_gap:+.2f}%（扩大 {abs(gap_narrowed):.2f}%）"
+                if (prev_gap is not None and curr_gap is not None and gap_narrowed is not None)
+                else (f"相对低价同行指数差 {curr_gap:+.2f}%" if curr_gap is not None else "指数差扩大")
+            )
+            action = (
+                f"⚠️ 成分反向偏离（利空空头/断锚加剧）：{ex_name} {gap_note}，"
+                f"严禁按回归思路追空 {ex_name}（持空单者注意核查风控与溢价）！"
+            )
+        elif is_true_regression:
+            cooldown_key = f"S1_comp_{ex}"
+            cooldown_sec = 45.0
+            code = f"S1_COMP_{ex.upper()}"
+            title = f"🚨【P0 变盘】[{sym}] {ex_name} 指数成分异动：{'; '.join(diffs[:3])}"
+            priority = "critical"
+            kind = "arb_sentinel"
+            level = "urgent"
+            action = self._recommend_action_for_short(view, ex)
+        else:
+            # ② 高价池边缘抖动 / 无实质回归：使用独立 P1 冷却键（300s），避免吞掉随后真回归 P0
+            cooldown_key = f"S1_comp_p1_{ex}"
+            cooldown_sec = 300.0
+            code = f"S1_COMP_JITTER_{ex.upper()}"
+            title = f"ℹ️【P1 成分抖动】[{sym}] {ex_name} 指数成分变动：{'; '.join(diffs[:3])}"
+            priority = "high"
+            kind = "price_watch"
+            level = "normal"
+            if short_toxic:
+                action = self._recommend_action_for_short(view, ex)
+            else:
+                narrow_txt = (
+                    f"指数差仅收窄 {gap_narrowed:+.2f}%（当前 {curr_gap:+.2f}%）"
+                    if (gap_narrowed is not None and curr_gap is not None)
+                    else (f"当前相对低价同行指数差 {curr_gap:+.2f}%" if curr_gap is not None else "未见实质收窄")
+                )
+                action = f"未确认低价基准实质回归（{narrow_txt}），已降级 P1 抖动记录，暂勿追空 {ex_name}。"
+
+        if not self._can_fire(state, cooldown_key, now, cooldown_sec):
+            if code.startswith("S1_COMP_JITTER_"):
+                # P1 冷却抑制时静默推进基线并清 pending，杜绝借壳破防抖、90s 循环快轮询及过期陈旧补发
+                state.comp_ref[ex] = dict(curr_map)
+                if q.index is not None and isfinite(q.index) and q.index > 0:
+                    state.comp_ref_index[ex] = q.index
+                else:
+                    state.comp_ref_index.pop(ex, None)
+                if curr_gap is not None and isfinite(curr_gap):
+                    state.comp_ref_index_gap[ex] = curr_gap
+                else:
+                    state.comp_ref_index_gap.pop(ex, None)
+                state.comp_pending_diff.pop(ex, None)
+            # P0 / 反向偏离冷却期内严禁静默覆写 comp_ref 吞告警，保留待确认态待冷却后复核
+            return None
+
+        gap_detail = ""
+        if prev_gap is not None and curr_gap is not None:
+            gap_detail = f"，同行指数差 {prev_gap:+.2f}%→{curr_gap:+.2f}%"
+        elif curr_gap is not None:
+            gap_detail = f"，同行指数差 {curr_gap:+.2f}%"
 
         def _commit_s1(
             _ex: str = ex,
             _cm: dict[str, float] = dict(curr_map),
             _ck: str = cooldown_key,
             _t: float = now,
+            _idx: float | None = q.index,
+            _gap: float | None = curr_gap,
         ) -> None:
             state.comp_ref[_ex] = dict(_cm)
+            if _idx is not None and isfinite(_idx) and _idx > 0:
+                state.comp_ref_index[_ex] = _idx
+            else:
+                state.comp_ref_index.pop(_ex, None)
+            if _gap is not None and isfinite(_gap):
+                state.comp_ref_index_gap[_ex] = _gap
+            else:
+                state.comp_ref_index_gap.pop(_ex, None)
             state.last_fired[_ck] = _t
             state.comp_pending_diff.pop(_ex, None)
 
         return SentinelAlertEvent(
-            code=f"S1_COMP_{ex.upper()}",
-            title=f"🚨【P0 变盘】[{sym}] {ex_name} 指数成分异动：{'; '.join(diffs[:3])}",
-            priority="critical",
+            code=code,
+            title=title,
+            priority=priority,
             detail=(
                 f"{ex_name} 指数成分变化：{', '.join(diffs)}"
-                f"（现指数 {_fmt_px(q.index)}，溢价 {_fmt_pct(q.prem_pct)}）。"
+                f"（现指数 {_fmt_px(q.index)}，溢价 {_fmt_pct(q.prem_pct)}{gap_detail}）。"
             ),
-            action=self._recommend_action_for_short(view, ex),
-            kind="arb_sentinel",
-            level="urgent",
+            action=action,
+            kind=kind,
+            level=level,
             commit=_commit_s1,
         )
 
@@ -2690,11 +2947,28 @@ class ArbSentinelService:
                     _ex: str,
                     _weights: dict[str, float],
                     _ts: float = now_ts,
+                    _snap: Any = snap,
                 ) -> None:
                     st_ref = self._states.get(_sym)
                     if st_ref is not None:
                         st_ref.comp_ref[_ex] = dict(_weights)
                         st_ref.latest_constituents[_ex] = dict(_weights)
+                        sq = _snap.perps.get(_ex) if _snap is not None else None
+                        if sq is not None and sq.index is not None and isfinite(sq.index) and sq.index > 0:
+                            st_ref.comp_ref_index[_ex] = sq.index
+                            peers = [
+                                p.index for p in _snap.perps.values()
+                                if p.exchange != _ex and p.index is not None and isfinite(p.index) and p.index > 0
+                                and max(sq.index, p.index) / min(sq.index, p.index) < 3.0
+                            ]
+                            if peers:
+                                mp = min(peers)
+                                st_ref.comp_ref_index_gap[_ex] = (sq.index - mp) / mp * 100.0
+                            else:
+                                st_ref.comp_ref_index_gap.pop(_ex, None)
+                        else:
+                            st_ref.comp_ref_index.pop(_ex, None)
+                            st_ref.comp_ref_index_gap.pop(_ex, None)
                         st_ref.last_fired[f"S1_comp_{_ex}"] = _ts
                         st_ref.comp_pending_diff.pop(_ex, None)
 

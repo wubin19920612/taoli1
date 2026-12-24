@@ -683,6 +683,91 @@ export async function reconcileWebAstroOp(opId: string): Promise<WebAstroCardRec
   return parseJsonOrThrow<WebAstroCardReconcileResponse>(res);
 }
 
+export type AstroTradeRoundStatus = "OPEN" | "CLOSED" | "CLOSED_DISAPPEARED";
+export type AstroTradeOpenSource = "LIVE_OPEN" | "RECOVERED_ON_STARTUP";
+export type AstroTradeFillEventType =
+  | "OPEN"
+  | "ADD"
+  | "REDUCE"
+  | "CLOSE"
+  | "REBALANCE"
+  | "RECOVERED_OPEN"
+  | "CLOSE_DISAPPEARED";
+
+export interface AstroTradeFillEventItem {
+  event_id: string;
+  round_id: string;
+  card_id: string;
+  event_type: AstroTradeFillEventType | string;
+  observed_at_ms: number;
+  qty_a_before: number;
+  qty_b_before: number;
+  qty_a_after: number;
+  qty_b_after: number;
+  delta_a: number;
+  delta_b: number;
+  avg_open_a: number | null;
+  avg_open_b: number | null;
+  notional_after: number;
+  unrealized_usdt: number | null;
+  open_spread_pct: number | null;
+  close_spread_pct: number | null;
+  leg_imbalance: boolean;
+  card_state: string;
+  snapshot: Record<string, unknown>;
+}
+
+export interface AstroTradeRoundItem {
+  round_id: string;
+  card_id: string;
+  card_name: string;
+  pair_type: string;
+  buy_ex: string;
+  sell_ex: string;
+  symbol_a: string | null;
+  symbol_b: string | null;
+  status: AstroTradeRoundStatus | string;
+  open_source: AstroTradeOpenSource | string;
+  opened_at_ms: number;
+  closed_at_ms: number | null;
+  close_reason: string | null;
+  duration_s: number | null;
+  fill_count: number;
+  add_count: number;
+  reduce_count: number;
+  open_signal_id: string | null;
+  open_signal_strategy: string | null;
+  open_signal_trigger_mode: string | null;
+  open_avg_a: number | null;
+  open_avg_b: number | null;
+  peak_notional_usdt: number;
+  last_qty_a: number;
+  last_qty_b: number;
+  last_avg_open_a: number | null;
+  last_avg_open_b: number | null;
+  last_notional_usdt: number;
+  last_unrealized_usdt: number | null;
+  max_unrealized_usdt: number | null;
+  min_unrealized_usdt: number | null;
+  open_spread_pct: number | null;
+  close_spread_pct: number | null;
+  close_realized_profit: number | null;
+  est_pnl_usdt: number | null;
+  est_spread_capture_pct: number | null;
+  open_snapshot: Record<string, unknown>;
+  close_snapshot: Record<string, unknown> | null;
+  updated_at_ms: number;
+  events: AstroTradeFillEventItem[];
+}
+
+export interface AstroTradeJournalResponse {
+  total: number;
+  open_count: number;
+  closed_count: number;
+  disappeared_count: number;
+  items: AstroTradeRoundItem[];
+}
+
 export async function fetchWebAstroOps(params?: {
   limit?: number;
   card_id?: string;
@@ -695,6 +780,32 @@ export async function fetchWebAstroOps(params?: {
   const qs = sp.toString();
   const res = await sessionFetch(`${API_BASE}/ops${qs ? `?${qs}` : ""}`);
   return parseJsonOrThrow<WebAstroCardOpsResponse>(res);
+}
+
+export async function fetchWebAstroTradeJournal(params?: {
+  status?: "ALL" | AstroTradeRoundStatus;
+  card_id?: string;
+  round_id?: string;
+  symbol?: string;
+  strategy?: string;
+  limit?: number;
+  offset?: number;
+  include_events?: boolean;
+}): Promise<AstroTradeJournalResponse> {
+  const sp = new URLSearchParams();
+  if (params?.status && params.status !== "ALL") sp.set("status", params.status);
+  if (params?.card_id) sp.set("card_id", params.card_id);
+  if (params?.round_id) sp.set("round_id", params.round_id);
+  if (params?.symbol) sp.set("symbol", params.symbol.trim());
+  if (params?.strategy) sp.set("strategy", params.strategy);
+  if (typeof params?.limit === "number") sp.set("limit", String(params.limit));
+  if (typeof params?.offset === "number") sp.set("offset", String(params.offset));
+  if (typeof params?.include_events === "boolean") {
+    sp.set("include_events", params.include_events ? "true" : "false");
+  }
+  const qs = sp.toString();
+  const res = await sessionFetch(`${API_BASE}/journal${qs ? `?${qs}` : ""}`);
+  return parseJsonOrThrow<AstroTradeJournalResponse>(res);
 }
 
 export async function fetchWebAstroSwitch(): Promise<WebAstroSwitchStatus> {

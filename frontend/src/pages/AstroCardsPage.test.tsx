@@ -8,6 +8,7 @@ import {
   fetchWebAstroCardGuardian,
   fetchWebAstroCards,
   fetchWebAstroOps,
+  fetchWebAstroTradeJournal,
   previewWebAstroCard,
   reconcileWebAstroOp,
   updateWebAstroPreferences,
@@ -77,6 +78,7 @@ vi.mock("../api/astroCards", async () => {
     commitWebAstroCard: vi.fn(),
     reconcileWebAstroOp: vi.fn(),
     fetchWebAstroOps: vi.fn(),
+    fetchWebAstroTradeJournal: vi.fn(),
     fetchWebAstroSwitch: vi.fn(),
     updateWebAstroSwitch: vi.fn(),
     updateWebAstroPreferences: vi.fn(),
@@ -3278,5 +3280,207 @@ describe("AstroCardsStore & AstroCardsPage", () => {
     fireEvent.click(screen.getByTestId("astro-confirm-submit-btn"));
     expect(await screen.findByRole("button", { name: "立即只读同步对账" })).toBeTruthy();
     expect(onUnknownOp).toHaveBeenCalledWith("c-sc", "op_sc_unk_99");
+  });
+
+  it("mounts AstroTradeJournalDrawer only when opened, filters by status/symbol/strategy, and expands events on demand (#T015)", async () => {
+    vi.mocked(fetchWebAstroCards).mockResolvedValue({
+      cards: [makeCard({ id: "c-j1", name: "INIT" })],
+      total_count: 1,
+      filtered_count: 1,
+      fetched_at_ms: Date.now(),
+      cache_age_ms: 100,
+      switch: makeSwitch(),
+      unknown_card_ids: [],
+    });
+    vi.mocked(fetchLiqRiskOverview).mockResolvedValue({
+      is_muted: false,
+      muted_until_ms: null,
+      accounts: [],
+      summary: {
+        account_count: 0,
+        stale_count: 0,
+        highest_level: "safe",
+        gc_account: null,
+        worst_other_account: null,
+        spot_exit_risk_count: 0,
+      },
+    } as unknown as LiqRiskOverviewResponse);
+
+    const openMs = Date.UTC(2026, 11, 24, 2, 0, 0);
+    const closeMs = Date.UTC(2026, 11, 24, 3, 30, 0);
+    const roundRow = {
+      round_id: "r-init-1",
+      card_id: "c-j1",
+      card_name: "INIT",
+      pair_type: "FF",
+      buy_ex: "binance",
+      sell_ex: "gate",
+      symbol_a: "INITUSDT",
+      symbol_b: "INIT_USDT",
+      status: "CLOSED",
+      open_source: "LIVE_OPEN",
+      opened_at_ms: openMs,
+      closed_at_ms: closeMs,
+      close_reason: "FLAT",
+      duration_s: 5400,
+      fill_count: 2,
+      add_count: 0,
+      reduce_count: 0,
+      open_signal_id: "sig-1",
+      open_signal_strategy: "SPREAD_REVERSION",
+      open_signal_trigger_mode: "track_1_standard",
+      open_avg_a: 0.171,
+      open_avg_b: 0.185,
+      peak_notional_usdt: 200,
+      last_qty_a: 0,
+      last_qty_b: 0,
+      last_avg_open_a: 0.171,
+      last_avg_open_b: 0.185,
+      last_notional_usdt: 0,
+      last_unrealized_usdt: 0,
+      max_unrealized_usdt: 12.5,
+      min_unrealized_usdt: -1.2,
+      open_spread_pct: 8.18,
+      close_spread_pct: 1.05,
+      close_realized_profit: 11.4,
+      est_pnl_usdt: 11.4,
+      est_spread_capture_pct: 7.13,
+      open_snapshot: {
+        pair_metrics: { index_diff_pct: 8.69, book_width_pct: 0.25, net_funding_hourly_pct: -0.22 },
+        leg_a: { exchange: "binance", premium_pct: -0.2, premium_source: "native", funding_rate_pct: -0.02, funding_interval_hours: 4 },
+        leg_b: { exchange: "gate", premium_pct: -2.6, premium_source: "native", funding_rate_pct: -1.01, funding_interval_hours: 4 },
+      },
+      close_snapshot: {
+        pair_metrics: { index_diff_pct: 0.42 },
+        leg_a: { exchange: "binance", premium_pct: -0.1, premium_source: "native", funding_rate_pct: -0.01, funding_interval_hours: 4 },
+        leg_b: { exchange: "gate", premium_pct: -0.3, premium_source: "native", funding_rate_pct: -0.05, funding_interval_hours: 4 },
+      },
+      updated_at_ms: closeMs,
+      events: [],
+    };
+    const roundEvents = [
+      {
+        event_id: "ev-1",
+        round_id: "r-init-1",
+        card_id: "c-j1",
+        event_type: "OPEN",
+        observed_at_ms: openMs,
+        qty_a_before: 0,
+        qty_b_before: 0,
+        qty_a_after: 1000,
+        qty_b_after: 1000,
+        delta_a: 1000,
+        delta_b: 1000,
+        avg_open_a: 0.171,
+        avg_open_b: 0.185,
+        notional_after: 171,
+        unrealized_usdt: 0,
+        open_spread_pct: 8.18,
+        close_spread_pct: null,
+        leg_imbalance: false,
+        card_state: "running",
+        snapshot: roundRow.open_snapshot,
+      },
+      {
+        event_id: "ev-2",
+        round_id: "r-init-1",
+        card_id: "c-j1",
+        event_type: "CLOSE",
+        observed_at_ms: closeMs,
+        qty_a_before: 1000,
+        qty_b_before: 1000,
+        qty_a_after: 0,
+        qty_b_after: 0,
+        delta_a: -1000,
+        delta_b: -1000,
+        avg_open_a: 0.171,
+        avg_open_b: 0.185,
+        notional_after: 0,
+        unrealized_usdt: 11.4,
+        open_spread_pct: null,
+        close_spread_pct: 1.05,
+        leg_imbalance: false,
+        card_state: "paused",
+        snapshot: roundRow.close_snapshot,
+      },
+    ];
+
+    vi.mocked(fetchWebAstroTradeJournal).mockImplementation(async (params) => {
+      if (params?.include_events) {
+        return {
+          total: 1,
+          open_count: 1,
+          closed_count: 2,
+          disappeared_count: 0,
+          items: [{ ...roundRow, events: roundEvents }],
+        };
+      }
+      if (params?.symbol === "NONE") {
+        return { total: 0, open_count: 1, closed_count: 2, disappeared_count: 0, items: [] };
+      }
+      const openRow = {
+        ...roundRow,
+        round_id: "r-init-open",
+        status: "OPEN",
+        closed_at_ms: null,
+        close_reason: null,
+        close_spread_pct: null,
+        close_realized_profit: null,
+        est_pnl_usdt: null,
+        last_unrealized_usdt: 3.45,
+        close_snapshot: null,
+      };
+      return { total: 2, open_count: 1, closed_count: 1, disappeared_count: 0, items: [openRow, roundRow] };
+    });
+
+    render(<AstroCardsPage />);
+    await screen.findByText("Astro 卡片管控");
+    // 1) 守住 65 卡性能红线：抽屉关闭态条件不挂载、零请求
+    expect(fetchWebAstroTradeJournal).not.toHaveBeenCalled();
+
+    // 2) 点击顶栏「实盘留档」按需打开并拉取，验证 LIVE_OPEN 无误标且 OPEN 轮次展示 last_unrealized_usdt
+    fireEvent.click(screen.getByRole("button", { name: /实盘留档/ }));
+    expect(await screen.findByText("Astro 实盘留档（只读）")).toBeTruthy();
+    expect(await screen.findByText("在途 1")).toBeTruthy();
+    expect(screen.getByText("已平 1")).toBeTruthy();
+    expect(screen.getByText("realized 差值")).toBeTruthy();
+    expect(screen.getByText("+3.45 U")).toBeTruthy();
+    expect(screen.getByText("实时 unrealized")).toBeTruthy();
+    expect(screen.queryByText("断档恢复")).toBeNull();
+    expect(screen.queryByText("启动恢复")).toBeNull();
+    expect(fetchWebAstroTradeJournal).toHaveBeenCalledWith(
+      expect.objectContaining({ status: "ALL", limit: 50, offset: 0, include_events: false })
+    );
+
+    // 3) 展开第 2 行（CLOSED 轮次）按需请求 include_events=true 并渲染快照与 fill_events 时间轴
+    const expandBtns = document.querySelectorAll(".ant-table-row-expand-icon");
+    expect(expandBtns.length).toBeGreaterThanOrEqual(2);
+    fireEvent.click(expandBtns[1] as HTMLElement);
+    await waitFor(() =>
+      expect(fetchWebAstroTradeJournal).toHaveBeenCalledWith(
+        expect.objectContaining({ round_id: "r-init-1", limit: 1, offset: 0, include_events: true })
+      )
+    );
+    expect(await screen.findByText("开仓快照")).toBeTruthy();
+    expect(screen.getByText("平仓快照")).toBeTruthy();
+    expect(screen.getByText("开仓")).toBeTruthy();
+    expect(screen.getByText("平仓")).toBeTruthy();
+
+    // 4) 状态切换与币种空态筛选传参（限定在留档状态 Segmented 内避免与表格行内 Tag「在途」重名）
+    const statusSeg = document.querySelector('[aria-label="留档状态筛选"]') as HTMLElement;
+    expect(statusSeg).toBeTruthy();
+    fireEvent.click(within(statusSeg).getByText("在途"));
+    await waitFor(() =>
+      expect(fetchWebAstroTradeJournal).toHaveBeenCalledWith(
+        expect.objectContaining({ status: "OPEN", offset: 0, include_events: false })
+      )
+    );
+    const searchInput = screen.getByLabelText("留档币种搜索");
+    fireEvent.change(searchInput, { target: { value: "NONE" } });
+    fireEvent.keyDown(searchInput, { key: "Enter", code: "Enter", keyCode: 13 });
+    expect(await screen.findByText("暂无符合条件的实盘留档记录")).toBeTruthy();
+    expect(fetchWebAstroTradeJournal).toHaveBeenCalledWith(
+      expect.objectContaining({ status: "OPEN", symbol: "NONE", offset: 0, include_events: false })
+    );
   });
 });

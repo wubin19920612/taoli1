@@ -2004,3 +2004,112 @@
   font-size: 12px;
   line-height: 1.45;
 }
+
+/* #T018 独立队列小窗标题与最近更新时间心跳 */
+.triage-queue-title-wrap {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.triage-queue-heartbeat {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 10.5px;
+  font-weight: 400;
+  color: var(--triage-muted);
+  opacity: 0.72;
+  letter-spacing: 0.02em;
+  font-variant-numeric: tabular-nums;
+}
+
+/* #T017 草案 Tab 已完结/已过期默认折叠与安全清空条 */
+.triage-draft-empty-hint {
+  padding: 6px 8px;
+  font-size: 11.5px;
+  color: var(--triage-muted);
+  text-align: center;
+  border: 1px dashed var(--triage-border);
+  border-radius: 6px;
+  background: var(--triage-subtle);
+}
+
+.triage-draft-finished-wrap {
+  display: grid;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.triage-draft-finished-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 6px;
+  border: 1px solid var(--triage-border);
+  border-radius: 6px;
+  background: var(--triage-subtle);
+  min-width: 0;
+}
+
+.triage-draft-finished-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--triage-muted);
+  font-size: 11.5px;
+  line-height: 1.4;
+  text-align: left;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.triage-draft-finished-toggle:hover {
+  color: var(--triage-text);
+}
+
+.triage-draft-clear-btn {
+  flex-shrink: 0;
+  height: 20px;
+  padding: 0 7px;
+  border: 1px solid var(--triage-border);
+  border-radius: 4px;
+  background: var(--triage-surface);
+  color: var(--triage-muted);
+  font-size: 11px;
+  line-height: 1;
+  cursor: pointer;
+  transition: border-color 0.15s ease, color 0.15s ease;
+}
+
+.triage-draft-clear-btn:hover:not(:disabled) {
+  border-color: var(--triage-accent);
+  color: var(--triage-text);
+}
+
+.triage-draft-clear-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.triage-draft-finished-list {
+  display: grid;
+  gap: 6px;
+}
+
+.triage-signal-item.is-finished {
+  opacity: 0.72;
+}
+
+.triage-stealth-score.is-muted {
+  opacity: 0.72;
+  font-weight: 500;
+}

@@ -52,6 +52,7 @@ import {
   listIndexComponentWatchlist
 } from "../api/client";
 import {
+  clearFinishedAstroDrafts,
   deleteTriageSentinel,
   getAstroDraft,
   getTriageDossier,
@@ -147,6 +148,35 @@ function writeBoolStorage(key: string, value: boolean): void {
 function formatStealthSymbol(symbol: string): string {
   const cleaned = symbol.trim().toUpperCase().replace(/[-_/]?(USDT|USDC|USD)$/, "");
   return cleaned || symbol.trim();
+}
+
+function formatClockHms(ms: number): string {
+  const d = new Date(ms);
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  const ss = String(d.getSeconds()).padStart(2, "0");
+  return `${hh}:${mm}:${ss}`;
+}
+
+function isDraftActive(draft: AstroDraftRecord, nowMs: number): boolean {
+  if (draft.status === "submitting" || draft.status === "unknown") return true;
+  if (draft.status !== "pending") return false;
+  if (draft.expired) return false;
+  return !(typeof draft.expires_at_ms === "number" && draft.expires_at_ms > 0 && draft.expires_at_ms <= nowMs);
+}
+
+function getEffectiveDraftStatus(draft: AstroDraftRecord, nowMs: number): string {
+  if (draft.status === "pending" && !isDraftActive(draft, nowMs)) return "expired";
+  return draft.status;
+}
+
+function getDraftStatusTagColor(status: string): string {
+  if (status === "confirmed") return "green";
+  if (status === "unknown") return "red";
+  if (status === "submitting") return "processing";
+  if (status === "failed") return "orange";
+  if (status === "expired") return "default";
+  return "blue";
 }
 
 function buildFullTriageUrlForQuery(q: TriageDossierQuery | null): string {
@@ -784,6 +814,8 @@ export function TriagePage() {
   const [actionable, setActionable] = useState<TriageSignalItem[]>([]);
   const [watchQueue, setWatchQueue] = useState<TriageSignalItem[]>([]);
   const [recentDrafts, setRecentDrafts] = useState<AstroDraftRecord[]>([]);
+  const [finishedDraftsExpanded, setFinishedDraftsExpanded] = useState(false);
+  const [clearingDrafts, setClearingDrafts] = useState(false);
 
   const [activeQuery, setActiveQuery] = useState<TriageDossierQuery | null>(() => readTriageQueryFromUrl());
   const [dossier, setDossier] = useState<TriageDossierResponse | null>(null);
@@ -801,6 +833,7 @@ export function TriagePage() {
   const [quickExSymSymbol, setQuickExSymSymbol] = useState<string>("");
   const [lastConfirmedCardId, setLastConfirmedCardId] = useState<string | null>(null);
   const [queueNowMs, setQueueNowMs] = useState(() => Date.now());
+  const [queueLastUpdatedMs, setQueueLastUpdatedMs] = useState<number | null>(null);
 
   // 5 大所指数成分一键订阅 + 成分快照/近期变动
   const [indexWatchlist, setIndexWatchlist] = useState<IndexComponentWatchItem[]>([]);
@@ -870,21 +903,25 @@ export function TriagePage() {
     try {
       const [sigResp, draftsResp, mutesResp] = await Promise.all([
         listTriageSignals({ active_only: true, include_watch: true, limit: 60 }, controller.signal),
-        listAstroDrafts(25, controller.signal).catch(() => [] as AstroDraftRecord[]),
+        listAstroDrafts(50, controller.signal).catch(() => null),
         opts.skipMutes || queueOnlyMode ? Promise.resolve(null) : listTriageMutes(controller.signal).catch(() => null)
       ]);
       if (seq !== signalsSeqRef.current) return;
       setIntelHealth(sigResp.event_intel_health);
       setActionable(sigResp.actionable);
       setWatchQueue(sigResp.watch);
-      setRecentDrafts(draftsResp);
+      if (draftsResp !== null) {
+        setRecentDrafts(draftsResp);
+      }
       if (mutesResp && Array.isArray(mutesResp.items)) {
         setMutes(mutesResp.items);
         if (Array.isArray(mutesResp.default_excluded_exchanges)) {
           setDefaultExcludedExchanges(mutesResp.default_excluded_exchanges);
         }
       }
-      setQueueNowMs(Date.now());
+      const syncedNowMs = Date.now();
+      setQueueNowMs(syncedNowMs);
+      setQueueLastUpdatedMs(syncedNowMs);
       setSignalsError(null);
 
       // 首次打开且 URL 未指定标的时，自动选中队列首条高分信号并附带路线参数防 404
@@ -1377,21 +1414,24 @@ export function TriagePage() {
     };
   }, []);
 
-  // 三档可见性自适应轮询左侧机会队列（hidden 零唤醒，blurred 20s，active 5s）
+  // 三档可见性自适应轮询左侧机会队列（完整页 hidden 0 / blurred 20s / active 5s；独立小窗失焦亦保持 3s，hidden 仍 0）
   useEffect(() => {
     void loadSignals();
+    const pollOptions = queueOnlyMode
+      ? { activeMs: 3_000, blurredMs: 3_000, refreshOnVisible: true }
+      : { activeMs: 5_000, blurredMs: 20_000, refreshOnVisible: true };
     const stop = startAdaptivePoll(
       () => {
         void loadSignals({ silent: true, skipIfInFlight: true });
       },
-      { activeMs: 5_000, blurredMs: 20_000, refreshOnVisible: true }
+      pollOptions
     );
     return () => {
       stop();
       signalsInFlightSinceRef.current = 0;
       signalsAbortRef.current?.abort();
     };
-  }, [loadSignals]);
+  }, [loadSignals, queueOnlyMode]);
 
   // 选中路由或时间窗变化时加载研判单（隐藏右侧详情或纯队列小窗时暂停重型 dossier 请求）
   useEffect(() => {
@@ -1515,6 +1555,50 @@ export function TriagePage() {
       writeBoolStorage(TRIAGE_DETAIL_HIDDEN_STORAGE_KEY, false);
     }
     window.history.replaceState({}, "", destination);
+  };
+
+  const { activeDrafts, finishedDrafts } = useMemo(() => {
+    const active: AstroDraftRecord[] = [];
+    const finished: AstroDraftRecord[] = [];
+    for (const d of recentDrafts) {
+      if (isDraftActive(d, queueNowMs)) {
+        active.push(d);
+      } else {
+        finished.push(d);
+      }
+    }
+    return { activeDrafts: active, finishedDrafts: finished };
+  }, [recentDrafts, queueNowMs]);
+
+  const handleClearFinishedDrafts = async () => {
+    if (clearingDrafts) return;
+    setClearingDrafts(true);
+    try {
+      const res = await clearFinishedAstroDrafts();
+      const nowMs = Date.now();
+      const stillActiveIds = new Set(
+        recentDrafts.filter((d) => isDraftActive(d, nowMs)).map((d) => d.draft_id)
+      );
+      setRecentDrafts((prev) => prev.filter((d) => isDraftActive(d, nowMs)));
+      setFinishedDraftsExpanded(false);
+      if (activeQuery?.draft_id && !stillActiveIds.has(activeQuery.draft_id)) {
+        lastQueryIdRef.current = "";
+        setActiveQuery(null);
+        setSelectedDraft(null);
+        setDossier(null);
+        setDossierError(null);
+        setDrawerOpen(false);
+        const nextUrl = new URL(window.location.href);
+        nextUrl.searchParams.delete("draft_id");
+        window.history.replaceState({}, "", `${nextUrl.pathname}${nextUrl.search}`);
+      }
+      message.success(`已清空 ${res.deleted} 条已完结/已过期草案`);
+      await loadSignals({ silent: true, skipMutes: true });
+    } catch (err: unknown) {
+      message.error(err instanceof Error ? err.message : "清空草案失败");
+    } finally {
+      setClearingDrafts(false);
+    }
   };
 
   const manualIndexWatchItem = useMemo(() => {
@@ -2541,9 +2625,22 @@ export function TriagePage() {
           className="triage-queue-card"
           size="small"
           title={
-            queueOnlyMode
-              ? (stealthMode ? "Monitor Queue" : "机会队列")
-              : (stealthMode ? "Monitor Queue" : "机会与草案队列")
+            queueOnlyMode ? (
+              <span className="triage-queue-title-wrap">
+                <span>{stealthMode ? "Monitor Queue" : "机会队列"}</span>
+                {queueLastUpdatedMs !== null ? (
+                  <span
+                    className="triage-queue-heartbeat"
+                    data-testid="triage-queue-heartbeat"
+                    title="每 3s 自动刷新（最小化时暂停）"
+                  >
+                    {formatClockHms(queueLastUpdatedMs)}
+                  </span>
+                ) : null}
+              </span>
+            ) : (
+              stealthMode ? "Monitor Queue" : "机会与草案队列"
+            )
           }
           extra={
             <div className="triage-queue-actions">
@@ -2566,7 +2663,7 @@ export function TriagePage() {
                     aria-label="刷新队列"
                     onClick={() => void loadSignals()}
                   >
-                    <ReloadOutlined />
+                    <ReloadOutlined spin={signalsLoading} />
                   </button>
                   <button
                     type="button"
@@ -2631,7 +2728,7 @@ export function TriagePage() {
                 label: (
                   <Space size={4}>
                     <span>草案</span>
-                    <Badge count={recentDrafts.length} size="small" color={stealthMode ? "#64748b" : "#3b82f6"} showZero />
+                    <Badge count={activeDrafts.length} size="small" color={stealthMode ? "#64748b" : "#3b82f6"} showZero />
                   </Space>
                 ),
                 value: "drafts"
@@ -2668,71 +2765,175 @@ export function TriagePage() {
               recentDrafts.length === 0 ? (
                 <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无近期 Astro 暂停卡草案" />
               ) : (
-                recentDrafts.map((d) => {
-                  const selected = activeQuery?.draft_id === d.draft_id;
-                  return (
-                    <div key={d.draft_id} className="triage-signal-card-wrap">
-                      <button
-                        type="button"
-                        className={`triage-signal-item${selected ? " is-selected" : ""}${stealthMode ? " is-stealth" : ""}`}
-                        onClick={() => selectDraft(d)}
-                      >
-                        {stealthMode ? (
-                          <>
-                            <div className="triage-stealth-row">
-                              <div className="triage-stealth-left">
-                                <span className="triage-stealth-sym">{formatStealthSymbol(d.pair_name)}</span>
-                                <span className="triage-stealth-route">
-                                  {String(d.authoritative_pair.buyEx ?? "")}→{String(d.authoritative_pair.sellEx ?? "")}
-                                </span>
-                              </div>
-                              <span className="triage-stealth-score">{d.status}</span>
-                            </div>
-                            <div className="triage-stealth-row triage-stealth-sub">
-                              <span>开 {d.open_spread_pct}% · 平 {d.close_spread_pct}%</span>
-                              <span className="triage-stealth-age">{d.pair_type}</span>
-                            </div>
-                          </>
-                        ) : (
-                          <>
-                            <div className="triage-signal-head">
-                              <Space size={4}>
-                                <strong>{d.pair_name}</strong>
-                                <Tag>{d.pair_type}</Tag>
-                              </Space>
-                              <Tag color={d.status === "confirmed" ? "green" : d.status === "unknown" ? "red" : "blue"}>
-                                {d.status}
-                              </Tag>
-                            </div>
-                            <div className="triage-signal-route">
-                              {String(d.authoritative_pair.buyEx ?? "")} → {String(d.authoritative_pair.sellEx ?? "")} ·{" "}
-                              {d.expected_action === "UPDATE_PAUSED_EMPTY" ? "原地更新" : "新建暂停"}
-                            </div>
-                            <div className="triage-signal-foot">
-                              <Typography.Text type="secondary" style={{ fontSize: 11 }}>
-                                开 {d.open_spread_pct}% / 平 {d.close_spread_pct}%
-                              </Typography.Text>
-                              <Typography.Text type="secondary" style={{ fontSize: 11 }}>
-                                {d.source}
-                              </Typography.Text>
-                            </div>
-                          </>
-                        )}
-                      </button>
-                      {detailHidden && !queueOnlyMode ? (
+                <>
+                  {activeDrafts.length === 0 ? (
+                    <div className="triage-draft-empty-hint">
+                      当前暂无待处理草案
+                    </div>
+                  ) : (
+                    activeDrafts.map((d) => {
+                      const selected = activeQuery?.draft_id === d.draft_id;
+                      const effStatus = getEffectiveDraftStatus(d, queueNowMs);
+                      return (
+                        <div key={d.draft_id} className="triage-signal-card-wrap">
+                          <button
+                            type="button"
+                            className={`triage-signal-item${selected ? " is-selected" : ""}${stealthMode ? " is-stealth" : ""}`}
+                            onClick={() => selectDraft(d)}
+                          >
+                            {stealthMode ? (
+                              <>
+                                <div className="triage-stealth-row">
+                                  <div className="triage-stealth-left">
+                                    <span className="triage-stealth-sym">{formatStealthSymbol(d.pair_name)}</span>
+                                    <span className="triage-stealth-route">
+                                      {String(d.authoritative_pair.buyEx ?? "")}→{String(d.authoritative_pair.sellEx ?? "")}
+                                    </span>
+                                  </div>
+                                  <span className="triage-stealth-score">{effStatus}</span>
+                                </div>
+                                <div className="triage-stealth-row triage-stealth-sub">
+                                  <span>开 {d.open_spread_pct}% · 平 {d.close_spread_pct}%</span>
+                                  <span className="triage-stealth-age">{d.pair_type}</span>
+                                </div>
+                              </>
+                            ) : (
+                              <>
+                                <div className="triage-signal-head">
+                                  <Space size={4}>
+                                    <strong>{d.pair_name}</strong>
+                                    <Tag>{d.pair_type}</Tag>
+                                  </Space>
+                                  <Tag color={getDraftStatusTagColor(effStatus)}>
+                                    {effStatus}
+                                  </Tag>
+                                </div>
+                                <div className="triage-signal-route">
+                                  {String(d.authoritative_pair.buyEx ?? "")} → {String(d.authoritative_pair.sellEx ?? "")} ·{" "}
+                                  {d.expected_action === "UPDATE_PAUSED_EMPTY" ? "原地更新" : "新建暂停"}
+                                </div>
+                                <div className="triage-signal-foot">
+                                  <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                                    开 {d.open_spread_pct}% / 平 {d.close_spread_pct}%
+                                  </Typography.Text>
+                                  <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                                    {d.source}
+                                  </Typography.Text>
+                                </div>
+                              </>
+                            )}
+                          </button>
+                          {detailHidden && !queueOnlyMode ? (
+                            <button
+                              type="button"
+                              className="triage-queue-peek-btn"
+                              title="展开右侧详情查看此草案"
+                              aria-label={`展开查看 ${d.pair_name}`}
+                              onClick={() => selectDraft(d, { revealDetail: true })}
+                            >
+                              ↗
+                            </button>
+                          ) : null}
+                        </div>
+                      );
+                    })
+                  )}
+                  {finishedDrafts.length > 0 ? (
+                    <div className="triage-draft-finished-wrap">
+                      <div className="triage-draft-finished-bar">
                         <button
                           type="button"
-                          className="triage-queue-peek-btn"
-                          title="展开右侧详情查看此草案"
-                          aria-label={`展开查看 ${d.pair_name}`}
-                          onClick={() => selectDraft(d, { revealDetail: true })}
+                          className="triage-draft-finished-toggle"
+                          data-testid="triage-drafts-finished-toggle"
+                          aria-expanded={finishedDraftsExpanded}
+                          onClick={() => setFinishedDraftsExpanded((prev) => !prev)}
                         >
-                          ↗
+                          <span>{finishedDraftsExpanded ? "▾" : "▸"}</span>
+                          <span>已完结 / 已过期 · {finishedDrafts.length} 条</span>
                         </button>
+                        <button
+                          type="button"
+                          className="triage-draft-clear-btn"
+                          data-testid="triage-drafts-clear-btn"
+                          disabled={clearingDrafts}
+                          onClick={() => void handleClearFinishedDrafts()}
+                        >
+                          {clearingDrafts ? "清空中…" : "清空"}
+                        </button>
+                      </div>
+                      {finishedDraftsExpanded ? (
+                        <div className="triage-draft-finished-list">
+                          {finishedDrafts.map((d) => {
+                            const selected = activeQuery?.draft_id === d.draft_id;
+                            const effStatus = getEffectiveDraftStatus(d, queueNowMs);
+                            return (
+                              <div key={d.draft_id} className="triage-signal-card-wrap">
+                                <button
+                                  type="button"
+                                  className={`triage-signal-item is-finished${selected ? " is-selected" : ""}${stealthMode ? " is-stealth" : ""}`}
+                                  onClick={() => selectDraft(d)}
+                                >
+                                  {stealthMode ? (
+                                    <>
+                                      <div className="triage-stealth-row">
+                                        <div className="triage-stealth-left">
+                                          <span className="triage-stealth-sym">{formatStealthSymbol(d.pair_name)}</span>
+                                          <span className="triage-stealth-route">
+                                            {String(d.authoritative_pair.buyEx ?? "")}→{String(d.authoritative_pair.sellEx ?? "")}
+                                          </span>
+                                        </div>
+                                        <span className="triage-stealth-score is-muted">{effStatus}</span>
+                                      </div>
+                                      <div className="triage-stealth-row triage-stealth-sub">
+                                        <span>开 {d.open_spread_pct}% · 平 {d.close_spread_pct}%</span>
+                                        <span className="triage-stealth-age">{d.pair_type}</span>
+                                      </div>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <div className="triage-signal-head">
+                                        <Space size={4}>
+                                          <strong>{d.pair_name}</strong>
+                                          <Tag>{d.pair_type}</Tag>
+                                        </Space>
+                                        <Tag color={getDraftStatusTagColor(effStatus)}>
+                                          {effStatus}
+                                        </Tag>
+                                      </div>
+                                      <div className="triage-signal-route">
+                                        {String(d.authoritative_pair.buyEx ?? "")} → {String(d.authoritative_pair.sellEx ?? "")} ·{" "}
+                                        {d.expected_action === "UPDATE_PAUSED_EMPTY" ? "原地更新" : "新建暂停"}
+                                      </div>
+                                      <div className="triage-signal-foot">
+                                        <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                                          开 {d.open_spread_pct}% / 平 {d.close_spread_pct}%
+                                        </Typography.Text>
+                                        <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                                          {d.source}
+                                        </Typography.Text>
+                                      </div>
+                                    </>
+                                  )}
+                                </button>
+                                {detailHidden && !queueOnlyMode ? (
+                                  <button
+                                    type="button"
+                                    className="triage-queue-peek-btn"
+                                    title="展开右侧详情查看此草案"
+                                    aria-label={`展开查看 ${d.pair_name}`}
+                                    onClick={() => selectDraft(d, { revealDetail: true })}
+                                  >
+                                    ↗
+                                  </button>
+                                ) : null}
+                              </div>
+                            );
+                          })}
+                        </div>
                       ) : null}
                     </div>
-                  );
-                })
+                  ) : null}
+                </>
               )
             ) : filteredSignals.length === 0 ? (
               <Empty

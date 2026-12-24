@@ -1430,11 +1430,24 @@ export function updateTriageSentinelRadarSettings(
   });
 }
 
+export interface AstroDraftClearFinishedResponse {
+  ok: boolean;
+  deleted: number;
+  remaining: number;
+}
+
 export function listAstroDrafts(limit = 30, signal?: AbortSignal): Promise<AstroDraftRecord[]> {
   return requestJson<AstroDraftRecord[]>("/astro/drafts", {
     params: { limit },
     signal,
     timeoutMs: DEFAULT_TRIAGE_LIST_TIMEOUT_MS
+  });
+}
+
+export function clearFinishedAstroDrafts(): Promise<AstroDraftClearFinishedResponse> {
+  return requestJson<AstroDraftClearFinishedResponse>("/astro/drafts/clear-finished", {
+    method: "POST",
+    body: {}
   });
 }
 

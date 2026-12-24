@@ -3,6 +3,7 @@ import {
   AuditOutlined,
   ControlOutlined,
   ExclamationCircleOutlined,
+  HistoryOutlined,
   LockOutlined,
   ReloadOutlined,
   SafetyOutlined,
@@ -52,6 +53,7 @@ import { AstroCardDetailDrawer } from "../components/astro/AstroCardDetailDrawer
 import { AstroCardEditModal } from "../components/astro/AstroCardEditModal";
 import { formatCardDisplayTitle } from "../components/astro/AstroCardFormatters";
 import { AstroCardOpsDrawer } from "../components/astro/AstroCardOpsDrawer";
+import { AstroTradeJournalDrawer } from "../components/astro/AstroTradeJournalDrawer";
 import { LiqRiskDrawer } from "../components/astro/LiqRiskDrawer";
 import {
   AstroCardsGrid,
@@ -217,6 +219,7 @@ export function AstroCardsPage() {
   const [toggleBusy, setToggleBusy] = useState(false);
   const toggleBusyRef = useRef(false);
   const [opsOpen, setOpsOpen] = useState(false);
+  const [journalOpen, setJournalOpen] = useState(false);
   const [liqDrawerOpen, setLiqDrawerOpen] = useState(false);
   const [liqOverview, setLiqOverview] = useState<LiqRiskOverviewResponse | null>(null);
   const [liqLoading, setLiqLoading] = useState(false);
@@ -1028,6 +1031,9 @@ export function AstroCardsPage() {
                 审计与对账
               </Button>
             </Badge>
+            <Button size="small" icon={<HistoryOutlined />} onClick={() => setJournalOpen(true)}>
+              实盘留档
+            </Button>
             <Tooltip title="前台价差轮询频率（失焦自动降频至 5s，后台标签页暂停；不增加 Astro 上游 10s 缓存请求）">
               <span style={{ display: "inline-flex" }}>
                 <Segmented
@@ -1405,6 +1411,13 @@ export function AstroCardsPage() {
           onClose={() => setOpsOpen(false)}
           onCardSynced={(card) => astroCardsStore.replaceCard(card)}
           onCardDeleted={handleCardDeleted}
+        />
+      ) : null}
+
+      {journalOpen ? (
+        <AstroTradeJournalDrawer
+          open
+          onClose={() => setJournalOpen(false)}
         />
       ) : null}
 

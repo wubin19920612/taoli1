@@ -1374,13 +1374,31 @@ async def test_scope_filter_watch_exchanges_and_signals_rest_slim_and_startup() 
 
         store = SnapshotStore()
 
-        def _refresh_markets(ts_dt: datetime) -> None:
+        def _refresh_markets(
+            ts_dt: datetime,
+            *,
+            gate_index: float = 0.218,
+            gate_fr: float = -0.5,
+            gate_iv: int = 1,
+        ) -> None:
             store.set_all_markets([
                 _mk_market("binance", symbol="INITUSDT", base="INIT", bid=0.200, ask=0.201, mark_price=0.2005, index_price=0.200, timestamp=ts_dt),
                 _mk_market("bybit", symbol="INITUSDT", base="INIT", bid=0.202, ask=0.203, mark_price=0.2025, index_price=0.201, timestamp=ts_dt),
                 _mk_market("okx", symbol="INITUSDT", base="INIT", raw_symbol="INIT-USDT-SWAP", bid=0.203, ask=0.204, mark_price=0.2035, index_price=0.202, timestamp=ts_dt),
                 _mk_market("bitget", symbol="INITUSDT", base="INIT", bid=0.204, ask=0.205, mark_price=0.2045, index_price=0.203, timestamp=ts_dt),
-                _mk_market("gate", symbol="INITUSDT", base="INIT", raw_symbol="INIT_USDT", bid=0.220, ask=0.221, mark_price=0.2205, index_price=0.218, timestamp=ts_dt),
+                _mk_market(
+                    "gate",
+                    symbol="INITUSDT",
+                    base="INIT",
+                    raw_symbol="INIT_USDT",
+                    bid=0.220,
+                    ask=0.221,
+                    mark_price=0.2205,
+                    index_price=gate_index,
+                    funding_rate_pct=gate_fr,
+                    funding_interval_hours=gate_iv,
+                    timestamp=ts_dt,
+                ),
             ])
 
         _refresh_markets(now_dt)
@@ -1504,20 +1522,20 @@ async def test_scope_filter_watch_exchanges_and_signals_rest_slim_and_startup() 
         assert st.comp_pending_diff == {}
         assert st.next_comp_poll_at == pytest.approx(now_m[0] + 25.0)
 
-        # 拍 3：26s 后 BinanceFutures 0% -> 20%（第 1 拍挂待确认，重调度至 8s 快速复核）
+        # 拍 3：26s 后 BinanceFutures 0% -> 20% 且 Gate 指数实质回归收窄（保持默认 -0.5%/1h 滞后高负费，仍必须直通 P0 但熔断立刻点启）
         now_m[0] += 26.0
         now_dt = now_dt + timedelta(seconds=26)
-        _refresh_markets(now_dt)
+        _refresh_markets(now_dt, gate_index=0.202)
         await svc.run_once(run_manual=True, run_radar=False)
         assert len(sent_msgs) == 1
         assert "gate" in st.comp_pending_diff
         assert st.comp_pending_diff["gate"][1] == 1
         assert st.next_comp_poll_at == pytest.approx(now_m[0] + 8.0)
 
-        # 拍 4：9s 后连续第 2 拍实锤 -> 立推 P0 critical，且保留全市场价差与完整 Gate 成分（含 0%）
+        # 拍 4：9s 后连续第 2 拍实锤 -> 立推 P0 critical，且保留全市场价差、完整 Gate 成分（含 0%）并熔断立刻点启
         now_m[0] += 9.0
         now_dt = now_dt + timedelta(seconds=9)
-        _refresh_markets(now_dt)
+        _refresh_markets(now_dt, gate_index=0.202)
         await svc.run_once(run_manual=True, run_radar=False)
         assert polled_comp_exchanges == ["gate", "gate", "gate", "gate"]
         assert len(sent_msgs) == 2
@@ -1527,6 +1545,8 @@ async def test_scope_filter_watch_exchanges_and_signals_rest_slim_and_startup() 
         assert "多BN/空Gate +9.45%" in sent_msgs[1]["text"]
         assert "bitget_future:0%" in sent_msgs[1]["text"]
         assert "okx_future:40%" in sent_msgs[1]["text"]
+        assert "立刻点启" not in sent_msgs[1]["text"]
+        assert "高负费" in sent_msgs[1]["text"]
     finally:
         await db.close()
 
@@ -1919,4 +1939,216 @@ async def test_scope_filter_routes_422_precise_errors_and_roundtrip(tmp_path) ->
         assert cfg_cleared["watch_exchanges"] == []
         assert cfg_cleared["watch_signals"] == []
         assert cfg_cleared["watch_constituents"] == []
+
+
+# ---------------------------------------------------------------------------
+# #T016：手动哨兵 S1 边缘抖动降噪 + 反向偏离标识 + 空腿深负溢价/毒费率硬熔断
+# ---------------------------------------------------------------------------
+
+
+def test_t016_recommend_action_for_short_blocks_toxic_premium_and_funding() -> None:
+    svc = ArbSentinelService(store=SnapshotStore(), settings_repo=SimpleNamespace())  # type: ignore[arg-type]
+
+    # 1) 仅深负溢价 (-1.5%) -> 严禁「立刻点启」
+    v_prem = _mk_view(
+        "INIT",
+        perps={
+            "binance": SentinelPerpQuote("binance", "INITUSDT", bid=0.170, ask=0.171, index=0.171, prem_pct=-0.1, fr_pct=-0.02, interval_h=4.0),
+            "gate": SentinelPerpQuote("gate", "INIT_USDT", bid=0.186, ask=0.187, index=0.186, prem_pct=-1.5, fr_pct=-0.05, interval_h=4.0),
+        },
+    )
+    act_prem = svc._recommend_action_for_short(v_prem, "gate")
+    assert "立刻点启" not in act_prem
+    assert "深负溢价" in act_prem
+
+    # 2) 按 4h 周期折算 -0.60%/4h = -0.15%/h -> 严禁「立刻点启」
+    v_fr4h = _mk_view(
+        "INIT",
+        perps={
+            "binance": SentinelPerpQuote("binance", "INITUSDT", bid=0.170, ask=0.171, index=0.171, prem_pct=-0.1, fr_pct=-0.02, interval_h=4.0),
+            "gate": SentinelPerpQuote("gate", "INIT_USDT", bid=0.186, ask=0.187, index=0.186, prem_pct=-0.5, fr_pct=-0.60, interval_h=4.0),
+        },
+    )
+    act_fr4h = svc._recommend_action_for_short(v_fr4h, "gate")
+    assert "立刻点启" not in act_fr4h
+    assert "高负费" in act_fr4h
+
+    # 3) 按 1h 周期折算 -0.15%/1h = -0.15%/h -> 严禁「立刻点启」
+    v_fr1h = _mk_view(
+        "INIT",
+        perps={
+            "binance": SentinelPerpQuote("binance", "INITUSDT", bid=0.170, ask=0.171, index=0.171, prem_pct=-0.1, fr_pct=-0.02, interval_h=4.0),
+            "gate": SentinelPerpQuote("gate", "INIT_USDT", bid=0.186, ask=0.187, index=0.186, prem_pct=-0.5, fr_pct=-0.15, interval_h=1.0),
+        },
+    )
+    act_fr1h = svc._recommend_action_for_short(v_fr1h, "gate")
+    assert "立刻点启" not in act_fr1h
+    assert "高负费" in act_fr1h
+
+    # 4) 临界安全值 (-1.4% 溢价、-0.14%/1h) -> 允许正常「立刻点启」
+    v_safe = _mk_view(
+        "INIT",
+        perps={
+            "binance": SentinelPerpQuote("binance", "INITUSDT", bid=0.170, ask=0.171, index=0.171, prem_pct=-0.1, fr_pct=-0.02, interval_h=4.0),
+            "gate": SentinelPerpQuote("gate", "INIT_USDT", bid=0.186, ask=0.187, index=0.186, prem_pct=-1.4, fr_pct=-0.14, interval_h=1.0),
+        },
+    )
+    act_safe = svc._recommend_action_for_short(v_safe, "gate")
+    assert "立刻点启【多 Binance / 空 Gate】" in act_safe
+
+    # 5) interval_h 缺失但 fr_pct <= -0.15 -> Fail-Closed 熔断
+    v_no_iv = _mk_view(
+        "INIT",
+        perps={
+            "binance": SentinelPerpQuote("binance", "INITUSDT", bid=0.170, ask=0.171, index=0.171, prem_pct=-0.1, fr_pct=-0.02, interval_h=4.0),
+            "gate": SentinelPerpQuote("gate", "INIT_USDT", bid=0.186, ask=0.187, index=0.186, prem_pct=-0.2, fr_pct=-0.60, interval_h=None),
+        },
+    )
+    act_no_iv = svc._recommend_action_for_short(v_no_iv, "gate")
+    assert "立刻点启" not in act_no_iv and "周期未知" in act_no_iv
+
+    # 6) prem_pct 缺失但 (mid - index)/index <= -1.5% -> 兜底熔断
+    v_no_prem = _mk_view(
+        "INIT",
+        perps={
+            "binance": SentinelPerpQuote("binance", "INITUSDT", bid=0.170, ask=0.171, index=0.171, prem_pct=-0.1, fr_pct=-0.02, interval_h=4.0),
+            "gate": SentinelPerpQuote("gate", "INIT_USDT", bid=0.182, ask=0.183, index=0.186, prem_pct=None, fr_pct=-0.02, interval_h=4.0),
+        },
+    )
+    act_no_prem = svc._recommend_action_for_short(v_no_prem, "gate")
+    assert "立刻点启" not in act_no_prem and "深负溢价" in act_no_prem
+
+    # 7) 仅余滞后高负费、无深负溢价 -> 文案区分 TWAP 滞后而非固定写「指数尚未实质回归」
+    v_lag_fr = _mk_view(
+        "INIT",
+        perps={
+            "binance": SentinelPerpQuote("binance", "INITUSDT", bid=0.170, ask=0.171, index=0.171, prem_pct=-0.1, fr_pct=-0.02, interval_h=4.0),
+            "gate": SentinelPerpQuote("gate", "INIT_USDT", bid=0.186, ask=0.187, index=0.172, prem_pct=-0.2, fr_pct=-0.80, interval_h=4.0),
+        },
+    )
+    act_lag_fr = svc._recommend_action_for_short(v_lag_fr, "gate")
+    assert "立刻点启" not in act_lag_fr and "TWAP 滞后" in act_lag_fr and "指数尚未实质回归" not in act_lag_fr
+
+
+def test_t016_s1_init_1301_edge_jitter_downgrades_p1_and_does_not_block_p0_regression() -> None:
+    """复现 2026-12-24 13:01 INIT 实盘误报：HL 25%→0% 边缘抖动自动降 P1 且 300s 冷却，不吞随后真回归 P0。"""
+    svc = ArbSentinelService(store=SnapshotStore(), settings_repo=SimpleNamespace())  # type: ignore[arg-type]
+    item = ArbSentinelWatchItem(symbol="INIT", config=ArbSentinelConfig(weight_drop_pct=5.0))
+    st = SymbolSentinelState(symbol="INIT")
+
+    base_comp = {
+        "bybit_future": 25.0,
+        "gate_future": 25.0,
+        "hyperliquid_future": 25.0,
+        "okx_future": 25.0,
+        "binance_future": 0.0,
+        "bitget_future": 0.0,
+    }
+    jitter_comp = {
+        "bybit_future": 33.3,
+        "gate_future": 33.3,
+        "hyperliquid_future": 0.0,
+        "okx_future": 33.3,
+        "binance_future": 0.0,
+        "bitget_future": 0.0,
+    }
+
+    def _view(ts: float, gate_idx: float, gate_prem: float, gate_fr: float, gate_comp: dict[str, float]) -> SentinelMarketView:
+        return _mk_view(
+            "INIT",
+            ts=ts,
+            perps={
+                "binance": SentinelPerpQuote("binance", "INITUSDT", bid=0.1700, ask=0.1702, mark=0.1701, index=0.1710, prem_pct=-0.2, fr_pct=-0.02, interval_h=4.0),
+                "hyperliquid": SentinelPerpQuote("hyperliquid", "INIT", bid=0.1850, ask=0.1855, mark=0.1852, index=0.1856, prem_pct=-0.3, fr_pct=-0.05, interval_h=1.0),
+                "gate": SentinelPerpQuote("gate", "INIT_USDT", bid=0.1858, ask=0.1860, mark=0.1859, index=gate_idx, prem_pct=gate_prem, fr_pct=gate_fr, interval_h=4.0, constituents=gate_comp),
+            },
+        )
+
+    # 首拍建线
+    svc.evaluate_symbol(st, _view(1000.0, 0.18586, -2.60, -1.01, base_comp), item)
+    assert st.comp_ref_index_gap["gate"] > 8.0
+
+    # 连续 2 拍确认 HL 25% -> 0%，但 BN/BG 仍 0%、Gate 指数未收窄、溢价 -2.60%、FR -1.01%/4h
+    assert svc.evaluate_symbol(st, _view(1025.0, 0.18586, -2.60, -1.01, jitter_comp), item, fresh_comp_exchanges={"gate"})[0] == []
+    evs_jit, _, _ = svc.evaluate_symbol(st, _view(1033.0, 0.18586, -2.60, -1.01, jitter_comp), item, fresh_comp_exchanges={"gate"})
+    assert len(evs_jit) == 1
+    ev = evs_jit[0]
+    assert ev.kind == "price_watch" and ev.level == "normal"
+    assert "ℹ️【P1 成分抖动】" in ev.title
+    assert "立刻点启" not in ev.action
+    assert "深负溢价" in ev.action and "高负费" in ev.action
+    assert ev.commit is not None
+    ev.commit()
+    assert "S1_comp_p1_gate" in st.last_fired
+    assert "S1_comp_gate" not in st.last_fired
+
+    # 100s 内（< 300s 冷却）再次高价池边缘抖动（HL 恢复 25%）-> 被 P1 冷却抑制且静默推进基线、清 pending
+    assert svc.evaluate_symbol(st, _view(1120.0, 0.18586, -2.60, -1.01, base_comp), item, fresh_comp_exchanges={"gate"})[0] == []
+    assert svc.evaluate_symbol(st, _view(1128.0, 0.18586, -2.60, -1.01, base_comp), item, fresh_comp_exchanges={"gate"})[0] == []
+    assert st.comp_ref["gate"] == base_comp
+    assert "gate" not in st.comp_pending_diff
+
+    # 120s 后真回归到来（BN 0% -> 25% 恢复权重、指数骤缩、TWAP 费率仍滞后 -0.80%/4h）-> 不被 P1 冷却吞掉，直通 P0 但熔断立刻点启！
+    real_comp = {
+        "bybit_future": 25.0,
+        "gate_future": 25.0,
+        "okx_future": 25.0,
+        "binance_future": 25.0,
+        "hyperliquid_future": 0.0,
+        "bitget_future": 0.0,
+    }
+    assert svc.evaluate_symbol(st, _view(1150.0, 0.1720, -0.30, -0.80, real_comp), item, fresh_comp_exchanges={"gate"})[0] == []
+    evs_p0, _, _ = svc.evaluate_symbol(st, _view(1158.0, 0.1720, -0.30, -0.80, real_comp), item, fresh_comp_exchanges={"gate"})
+    assert len(evs_p0) == 1
+    assert evs_p0[0].code == "S1_COMP_GATE"
+    assert evs_p0[0].priority == "critical" and evs_p0[0].kind == "arb_sentinel" and evs_p0[0].level == "urgent"
+    assert "立刻点启" not in evs_p0[0].action and "TWAP 滞后" in evs_p0[0].action
+
+
+def test_t016_s1_true_regression_and_adverse_deanchor_samples() -> None:
+    """真回归样本维持 P0 并输出立刻点启；反向断锚恶化样本标注 ⚠️ 成分反向偏离 且严禁喊立刻点启。"""
+    svc = ArbSentinelService(store=SnapshotStore(), settings_repo=SimpleNamespace())  # type: ignore[arg-type]
+    item = ArbSentinelWatchItem(symbol="INIT", config=ArbSentinelConfig(weight_drop_pct=5.0))
+
+    # 1) 真回归样本
+    st_reg = SymbolSentinelState(symbol="INIT")
+    base_reg = {"bybit_future": 33.3, "okx_future": 33.3, "gate_future": 33.4, "binance_future": 0.0}
+    next_reg = {"bybit_future": 25.0, "okx_future": 25.0, "gate_future": 25.0, "binance_future": 25.0}
+    v_r0 = _mk_view("INIT", ts=100.0, perps={
+        "binance": SentinelPerpQuote("binance", "INITUSDT", bid=0.170, ask=0.171, mark=0.1705, index=0.171, prem_pct=-0.1, fr_pct=-0.02, interval_h=4.0),
+        "gate": SentinelPerpQuote("gate", "INIT_USDT", bid=0.188, ask=0.189, mark=0.188, index=0.186, prem_pct=-2.2, fr_pct=-0.80, interval_h=4.0, constituents=base_reg),
+    })
+    v_r1 = _mk_view("INIT", ts=125.0, perps={
+        "binance": SentinelPerpQuote("binance", "INITUSDT", bid=0.170, ask=0.171, mark=0.1705, index=0.171, prem_pct=-0.1, fr_pct=-0.02, interval_h=4.0),
+        "gate": SentinelPerpQuote("gate", "INIT_USDT", bid=0.188, ask=0.189, mark=0.172, index=0.172, prem_pct=-0.3, fr_pct=-0.05, interval_h=4.0, constituents=next_reg),
+    })
+    v_r2 = _mk_view("INIT", ts=133.0, perps=v_r1.perps)
+    svc.evaluate_symbol(st_reg, v_r0, item)
+    assert svc.evaluate_symbol(st_reg, v_r1, item, fresh_comp_exchanges={"gate"})[0] == []
+    evs_reg, _, _ = svc.evaluate_symbol(st_reg, v_r2, item, fresh_comp_exchanges={"gate"})
+    assert len(evs_reg) == 1
+    assert evs_reg[0].code == "S1_COMP_GATE" and evs_reg[0].priority == "critical"
+    assert "立刻点启【多 Binance / 空 Gate】" in evs_reg[0].action
+
+    # 2) 反向恶化样本：BN 16.7% -> 0% 被踢出，Gate 指数由 0.180 扩升至 0.188（同行差 +5.26% -> +9.94%）
+    st_adv = SymbolSentinelState(symbol="INIT")
+    base_adv = {"binance_future": 16.7, "okx_future": 33.3, "bybit_future": 25.0, "gate_future": 25.0}
+    next_adv = {"binance_future": 0.0, "okx_future": 40.0, "bybit_future": 30.0, "gate_future": 30.0}
+    v_a0 = _mk_view("INIT", ts=200.0, perps={
+        "binance": SentinelPerpQuote("binance", "INITUSDT", bid=0.170, ask=0.171, mark=0.1705, index=0.171, prem_pct=-0.1, fr_pct=-0.02, interval_h=4.0),
+        "gate": SentinelPerpQuote("gate", "INIT_USDT", bid=0.178, ask=0.179, mark=0.178, index=0.180, prem_pct=-0.8, fr_pct=-0.10, interval_h=4.0, constituents=base_adv),
+    })
+    v_a1 = _mk_view("INIT", ts=225.0, perps={
+        "binance": SentinelPerpQuote("binance", "INITUSDT", bid=0.170, ask=0.171, mark=0.1705, index=0.171, prem_pct=-0.1, fr_pct=-0.02, interval_h=4.0),
+        "gate": SentinelPerpQuote("gate", "INIT_USDT", bid=0.184, ask=0.185, mark=0.184, index=0.188, prem_pct=-1.1, fr_pct=-0.12, interval_h=4.0, constituents=next_adv),
+    })
+    v_a2 = _mk_view("INIT", ts=233.0, perps=v_a1.perps)
+    svc.evaluate_symbol(st_adv, v_a0, item)
+    assert svc.evaluate_symbol(st_adv, v_a1, item, fresh_comp_exchanges={"gate"})[0] == []
+    evs_adv, _, _ = svc.evaluate_symbol(st_adv, v_a2, item, fresh_comp_exchanges={"gate"})
+    assert len(evs_adv) == 1
+    assert evs_adv[0].code == "S1_COMP_ADVERSE_GATE"
+    assert "⚠️" in evs_adv[0].title and "成分反向偏离" in evs_adv[0].title
+    assert "立刻点启" not in evs_adv[0].action
+    assert "反向偏离" in evs_adv[0].action
 

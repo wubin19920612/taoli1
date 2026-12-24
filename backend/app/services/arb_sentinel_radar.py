@@ -872,28 +872,39 @@ def extract_comp_debounce_signature(
     weight_drop_pct: float = RADAR_WEIGHT_DIFF_THRESHOLD_PCT,
     pair_sig_changed: bool = False,
 ) -> frozenset[str]:
-    """提取成分变更防抖核心签名，剔除单源增删导致的 100% 归一化被动漂移并区分权重增减方向。"""
+    """提取成分变更防抖核心签名，剔除单源增删（含 0% 显式占位键）导致的归一化被动漂移并区分权重增减方向。"""
     prev_keys = set(prev_map)
     curr_keys = set(curr_map)
+    prev_active = {k for k, v in prev_map.items() if v > 0.0}
+    curr_active = {k for k, v in curr_map.items() if v > 0.0}
     sig: set[str] = set()
     for k in curr_keys - prev_keys:
         sig.add(f"+:{k}")
     for k in prev_keys - curr_keys:
         sig.add(f"-:{k}")
 
-    common = prev_keys & curr_keys
-    if common:
-        if prev_keys != curr_keys:
-            prev_common_sum = sum(prev_map[k] for k in common)
-            curr_common_sum = sum(curr_map[k] for k in common)
+    # 显式 0% -> >0% 与 >0% -> 0% 视为主动启用/剔除，不受被动缩放影响
+    for k in (prev_keys & curr_keys):
+        old_w = prev_map[k]
+        new_w = curr_map[k]
+        if old_w <= 0.0 and new_w > 0.0:
+            sig.add(f"w+:{k}")
+        elif old_w > 0.0 and new_w <= 0.0:
+            sig.add(f"w-:{k}")
+
+    common_active = prev_active & curr_active
+    if common_active:
+        if prev_active != curr_active:
+            prev_common_sum = sum(prev_map[k] for k in common_active)
+            curr_common_sum = sum(curr_map[k] for k in common_active)
             if prev_common_sum > 0 and curr_common_sum > 0:
-                for k in common:
+                for k in common_active:
                     old_rel = prev_map[k] / prev_common_sum * 100.0
                     new_rel = curr_map[k] / curr_common_sum * 100.0
                     if abs(new_rel - old_rel) >= weight_drop_pct:
                         sig.add(f"w+:{k}" if new_rel > old_rel else f"w-:{k}")
         else:
-            for k in common:
+            for k in common_active:
                 old_w = prev_map[k]
                 new_w = curr_map[k]
                 if abs(new_w - old_w) >= weight_drop_pct:

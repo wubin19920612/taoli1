@@ -2273,6 +2273,15 @@ async def list_astro_drafts(
     return _draft_store(request).list_recent(limit=limit)
 
 
+@router.post("/drafts/clear-finished")
+async def clear_finished_astro_drafts(request: Request) -> dict:
+    """安全清空已完结或已过期 Astro 草案（严格保留未过期 pending、submitting、unknown）。"""
+    await require_authentication(request, allow_development_bypass=False, use_initial_session=True)
+    _admit_draft_rate(request, "web_clear_drafts", limit=15)
+    result = await _draft_store(request).clear_finished()
+    return {"ok": True, **result}
+
+
 @router.get("/drafts/{draft_id}")
 async def get_astro_draft(
     draft_id: str,

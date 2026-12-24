@@ -336,3 +336,116 @@ def test_draft_confirm_fails_closed_without_attempts_and_rate_limits_ingest() ->
         assert resp.status_code == 200
     resp_31 = c_rl.post("/api/astro/drafts", headers={"X-Draft-Token": "draft-only-token"}, json={"plan": plan})
     assert resp_31.status_code == 429
+
+
+def test_t017_clear_finished_drafts_protects_active_submitting_unknown_and_attempts() -> None:
+    import asyncio
+    import aiosqlite
+    from app.services.astro_drafts import AstroDraftRecord, AstroDraftStore
+
+    now_ms = int(time.time() * 1000)
+
+    async def _run_db_checks() -> None:
+        db = await aiosqlite.connect(":memory:")
+        db.row_factory = aiosqlite.Row
+        try:
+            await db.execute(
+                """
+                CREATE TABLE astro_drafts (
+                    draft_id TEXT PRIMARY KEY,
+                    source TEXT NOT NULL,
+                    route_key TEXT NOT NULL,
+                    pair_name TEXT NOT NULL,
+                    pair_type TEXT NOT NULL,
+                    expected_action TEXT NOT NULL,
+                    expected_card_id TEXT,
+                    expected_state_fingerprint TEXT,
+                    plan_json TEXT NOT NULL,
+                    authoritative_pair_json TEXT NOT NULL,
+                    diff_json TEXT NOT NULL,
+                    warnings_json TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    result_message TEXT NOT NULL,
+                    created_at_ms INTEGER NOT NULL,
+                    expires_at_ms INTEGER NOT NULL,
+                    confirmed_at_ms INTEGER,
+                    updated_at_ms INTEGER NOT NULL
+                )
+                """
+            )
+            await db.execute("CREATE TABLE astro_card_attempts (route_key TEXT PRIMARY KEY, state TEXT NOT NULL)")
+            await db.execute("INSERT INTO astro_card_attempts VALUES ('rk-keep', 'confirmed')")
+            await db.commit()
+
+            store = AstroDraftStore(db=db)
+
+            def _mk(did: str, status: str, expires_delta_ms: int, in_flight: int = 0) -> AstroDraftRecord:
+                return AstroDraftRecord(
+                    draft_id=did,
+                    plan={"pair_type": "FR", "open_spread_pct": "1.0", "close_spread_pct": "0.2"},
+                    authoritative_pair={"name": f"{did}-T", "type": "FR", "buyEx": "okx", "sellEx": "bybit"},
+                    created_at_ms=now_ms - 60_000,
+                    expires_at_ms=now_ms + expires_delta_ms,
+                    source="web_session",
+                    status=status,
+                    in_flight_refs=in_flight,
+                )
+
+            recs = [
+                _mk("d_confirmed", "confirmed", 60_000),
+                _mk("d_failed", "failed", 60_000),
+                _mk("d_expired_status", "expired", 60_000),
+                _mk("d_pending_expired", "pending", -1_000),
+                _mk("d_pending_active", "pending", 120_000),
+                _mk("d_submitting", "submitting", -1_000),
+                _mk("d_unknown", "unknown", -1_000),
+                _mk("d_inflight", "pending", -1_000, in_flight=1),
+            ]
+            for r in recs:
+                store._items[r.draft_id] = r
+                await store.persist(r, now_ms=now_ms)
+
+            # 并发调用两次 clear_finished 验证锁安全与幂等
+            res1, res2 = await asyncio.gather(
+                store.clear_finished(now_ms=now_ms),
+                store.clear_finished(now_ms=now_ms),
+            )
+            assert res1["deleted"] + res2["deleted"] == 4
+            remaining_ids = set(store._items.keys())
+            assert remaining_ids == {"d_pending_active", "d_submitting", "d_unknown", "d_inflight"}
+
+            async with db.execute("SELECT draft_id FROM astro_drafts") as cur:
+                db_ids = {row[0] for row in await cur.fetchall()}
+            assert db_ids == {"d_pending_active", "d_submitting", "d_unknown", "d_inflight"}
+
+            async with db.execute("SELECT COUNT(*) FROM astro_card_attempts") as cur:
+                att_cnt = (await cur.fetchone())[0]
+            assert att_cnt == 1
+        finally:
+            await db.close()
+
+    asyncio.run(_run_db_checks())
+
+    # 路由级鉴权校验：未登录 401；管理员 token 200 且仅清空已完成/已过期记录
+    client, _ = _build_client(dry_run_only=True)
+    assert client.post("/api/astro/drafts/clear-finished", json={}).status_code == 401
+    store = client.app.state.astro_draft_store = routes_astro._draft_store(  # type: ignore[attr-defined]
+        type("Req", (), {"app": client.app})()
+    )
+    rec_done, _ = store.create(_make_plan(ttl_ms=120_000))
+    assert rec_done is not None
+    rec_done.status = "confirmed"
+    rec_active, _ = store.create(_make_plan(ttl_ms=120_000))
+    assert rec_active is not None
+    rec_active.status = "pending"
+
+    r_clear = client.post(
+        "/api/astro/drafts/clear-finished",
+        headers={"x-api-token": _VALID_API_TOKEN},
+        json={},
+    )
+    assert r_clear.status_code == 200, r_clear.text
+    body = r_clear.json()
+    assert body["ok"] is True and body["deleted"] == 1 and body["remaining"] == 1
+    assert store.get(rec_done.draft_id) is None
+    assert store.get(rec_active.draft_id) is not None

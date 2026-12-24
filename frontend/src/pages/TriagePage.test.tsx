@@ -2,6 +2,7 @@ import { fireEvent, render, screen, waitFor, within } from "@testing-library/rea
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   TriageApiError,
+  clearFinishedAstroDrafts,
   confirmWebAstroDraft,
   deleteTriageSentinel,
   getAstroDraft,
@@ -54,6 +55,7 @@ vi.mock("../api/triage", async () => {
     muteTriageRoute: vi.fn(),
     removeTriageMute: vi.fn(),
     listAstroDrafts: vi.fn(),
+    clearFinishedAstroDrafts: vi.fn(),
     getAstroDraft: vi.fn(),
     previewWebAstroDraft: vi.fn(),
     confirmWebAstroDraft: vi.fn()
@@ -4673,5 +4675,149 @@ describe("TriagePage & AstroDraftDrawer (Phase 2)", () => {
         watch_constituents: []
       });
     });
+  });
+
+  it("folds finished/expired drafts, counts only active in badge, and clears finished safely (#T017)", async () => {
+    window.history.replaceState({}, "", "/?page=triage&mode=queue");
+    localStorage.removeItem("taoli1:triage-stealth-mode.v1");
+
+    const now = Date.now();
+    const mkDraft = (id: string, status: string, expiresOffsetMs: number, expired = false): AstroDraftRecord => ({
+      draft_id: id,
+      source: "web_session",
+      pair_name: `${id.toUpperCase()}-TEST`,
+      pair_type: "FR",
+      expected_action: "CREATE_PAUSED",
+      open_spread_pct: "1.2",
+      close_spread_pct: "0.3",
+      authoritative_pair: { buyEx: "okx", sellEx: "bybit" },
+      diff: [],
+      warnings: [],
+      created_at_ms: now - 10_000,
+      expires_at_ms: now + expiresOffsetMs,
+      remaining_sec: Math.max(0, Math.floor(expiresOffsetMs / 1000)),
+      expired,
+      status,
+      result_message: "",
+      confirmed_at_ms: status === "confirmed" ? now - 5_000 : null
+    });
+
+    const finishedOnly: AstroDraftRecord[] = Array.from({ length: 15 }, (_, i) =>
+      mkDraft(`d${i}`, i % 2 === 0 ? "confirmed" : "expired", -5_000, i % 2 === 1)
+    );
+    vi.mocked(listTriageSignals).mockResolvedValue(makeSignalsResp());
+    vi.mocked(listAstroDrafts).mockResolvedValue(finishedOnly);
+    vi.mocked(clearFinishedAstroDrafts).mockResolvedValue({ ok: true, deleted: 15, remaining: 0 });
+
+    const { unmount } = render(<TriagePage />);
+    // 15 条已完结/已过期草案下「草案」角标必须为 0
+    await waitFor(() => {
+      const draftsOption = screen.getByText("草案").closest(".ant-segmented-item") as HTMLElement;
+      expect(draftsOption?.textContent).toContain("0");
+    });
+
+    fireEvent.click(screen.getByText("草案"));
+    const toggle = await screen.findByTestId("triage-drafts-finished-toggle");
+    expect(toggle.textContent).toContain("已完结 / 已过期 · 15 条");
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.getByText("当前暂无待处理草案")).toBeTruthy();
+    expect(screen.queryByText("D0-TEST")).toBeNull();
+
+    // 点击展开：mode=queue 默认素色低调态，expired 以弱化 is-muted 展示
+    fireEvent.click(toggle);
+    expect(await screen.findByText("D0-TEST")).toBeTruthy();
+    expect(document.querySelector(".triage-page.is-stealth")).toBeTruthy();
+    const mutedExpired = screen.getAllByText("expired")[0];
+    expect(mutedExpired.className).toContain("is-muted");
+
+    // 切换至彩标态：expired 使用灰态 default Tag（非蓝标 ant-tag-blue）
+    fireEvent.click(screen.getByTestId("triage-stealth-toggle"));
+    expect(document.querySelector(".triage-page.is-stealth")).toBeNull();
+    const expiredBadge = screen.getAllByText("expired").find((el) => el.closest(".ant-tag") || el.classList.contains("ant-tag"));
+    expect(expiredBadge).toBeTruthy();
+    const expiredTag = (expiredBadge?.closest(".ant-tag") ?? expiredBadge) as HTMLElement;
+    expect(expiredTag.className).not.toContain("ant-tag-blue");
+
+    vi.mocked(listAstroDrafts).mockResolvedValueOnce([]);
+    fireEvent.click(screen.getByTestId("triage-drafts-clear-btn"));
+    await waitFor(() => expect(clearFinishedAstroDrafts).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(screen.getByText("暂无近期 Astro 暂停卡草案")).toBeTruthy());
+    unmount();
+
+    // 验证活跃待处理草案（pending 未过期 + unknown）置顶并准确计入角标
+    vi.mocked(listAstroDrafts).mockResolvedValue([
+      mkDraft("act_p", "pending", 120_000, false),
+      mkDraft("act_u", "unknown", -5_000, true),
+      mkDraft("old_f", "failed", -5_000, true)
+    ]);
+    render(<TriagePage />);
+    await waitFor(() => {
+      const draftsOption = screen.getByText("草案").closest(".ant-segmented-item") as HTMLElement;
+      expect(draftsOption?.textContent).toContain("2");
+    });
+    localStorage.removeItem("taoli1:triage-stealth-mode.v1");
+  });
+
+  it("polls queue-only mode every 3s even when blurred, pauses when hidden, and renders heartbeat clock (#T018)", async () => {
+    vi.useFakeTimers();
+    const origHidden = Object.getOwnPropertyDescriptor(document, "visibilityState");
+    const origHasFocus = document.hasFocus;
+    let visState: DocumentVisibilityState = "visible";
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => visState
+    });
+    document.hasFocus = () => false; // 贴边失焦态
+
+    window.history.replaceState({}, "", "/?page=triage&mode=queue");
+    vi.mocked(listTriageSignals).mockClear();
+    vi.mocked(listTriageSignals).mockResolvedValue(makeSignalsResp());
+    vi.mocked(listAstroDrafts).mockResolvedValue([]);
+
+    try {
+      render(<TriagePage />);
+      await vi.waitFor(() => {
+        expect(listTriageSignals).toHaveBeenCalledTimes(1);
+      });
+      const heartbeat = await vi.waitFor(() => screen.getByTestId("triage-queue-heartbeat"));
+      expect(heartbeat.textContent).toMatch(/^\d{2}:\d{2}:\d{2}$/);
+      expect(heartbeat.getAttribute("title")).toContain("3s");
+
+      // 失焦态推进 3s -> 自动触发第 2 次刷新
+      await vi.advanceTimersByTimeAsync(3_050);
+      await vi.waitFor(() => {
+        expect(listTriageSignals).toHaveBeenCalledTimes(2);
+      });
+
+      // 模拟最小化 hidden -> 推进 10s 零唤醒
+      visState = "hidden";
+      document.dispatchEvent(new Event("visibilitychange"));
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(listTriageSignals).toHaveBeenCalledTimes(2);
+
+      // 恢复 visible -> 立即补拉并等待第 3 拍成功心跳 flush
+      visState = "visible";
+      document.dispatchEvent(new Event("visibilitychange"));
+      await vi.waitFor(() => {
+        expect(listTriageSignals).toHaveBeenCalledTimes(3);
+      });
+      await vi.advanceTimersByTimeAsync(50);
+
+      // 请求失败时绝不假更新心跳时钟（再推进一个 3s，验证第 4 拍失败后心跳保持第 3 拍值不变）
+      const prevHeartbeat = screen.getByTestId("triage-queue-heartbeat").textContent;
+      vi.mocked(listTriageSignals).mockRejectedValueOnce(new Error("network boom"));
+      await vi.advanceTimersByTimeAsync(3_050);
+      await vi.waitFor(() => {
+        expect(listTriageSignals).toHaveBeenCalledTimes(4);
+      });
+      await vi.advanceTimersByTimeAsync(50);
+      expect(screen.getByTestId("triage-queue-heartbeat").textContent).toBe(prevHeartbeat);
+    } finally {
+      document.hasFocus = origHasFocus;
+      if (origHidden) {
+        Object.defineProperty(document, "visibilityState", origHidden);
+      }
+      vi.useRealTimers();
+    }
   });
 });

@@ -872,3 +872,43 @@ class AstroDraftStore:
         ts = now_ms if now_ms is not None else int(time.time() * 1000)
         ordered = sorted(self._items.values(), key=lambda r: r.created_at_ms, reverse=True)
         return [r.to_public_dict(now_ms=ts) for r in ordered[: max(1, min(limit, 200))]]
+
+    async def clear_finished(self, *, now_ms: int | None = None) -> dict[str, int]:
+        """安全清空已完结或已过期草案，严格保护未过期 pending、submitting、unknown 及在途请求。"""
+        ts = now_ms if now_ms is not None else int(time.time() * 1000)
+        deleted_db = 0
+        async with self._db_lock:
+            protected_ids = [did for did, rec in self._items.items() if rec.is_protected]
+            if self._db is not None:
+                try:
+                    sql = (
+                        "DELETE FROM astro_drafts "
+                        "WHERE status NOT IN ('submitting', 'unknown') "
+                        "AND (status IN ('confirmed', 'failed', 'expired') "
+                        "OR (status = 'pending' AND expires_at_ms <= ?))"
+                    )
+                    params: list[Any] = [ts]
+                    if protected_ids:
+                        placeholders = ",".join("?" for _ in protected_ids)
+                        sql += f" AND draft_id NOT IN ({placeholders})"
+                        params.extend(protected_ids)
+                    cur = await self._db.execute(sql, tuple(params))
+                    deleted_db = int(cur.rowcount or 0)
+                    await self._db.commit()
+                except BaseException:
+                    await self._db.rollback()
+                    raise
+
+            removable_mem = [
+                did
+                for did, rec in self._items.items()
+                if (not rec.is_protected)
+                and (
+                    rec.status in ("confirmed", "failed", "expired")
+                    or (rec.status == "pending" and rec.expires_at_ms <= ts)
+                )
+            ]
+            for did in removable_mem:
+                self._items.pop(did, None)
+            kept_mem = len(self._items)
+        return {"deleted": max(deleted_db, len(removable_mem)), "remaining": kept_mem}
