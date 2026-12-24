@@ -1482,6 +1482,35 @@ class SemiSignalRepository:
             rows = await cur.fetchall()
         return [self._row_to_dict(r) for r in rows]
 
+    async def list_active_nonblocking(
+        self,
+        *,
+        limit: int = 100,
+        lock_timeout_s: float = 0.2,
+        now_ms: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """短等待抢锁只读活跃信号：仅对抢锁设超时，拿锁后完整跑完 SQL 严禁中途取消 aiosqlite 游标。"""
+        try:
+            await asyncio.wait_for(self._lock.acquire(), timeout=max(0.01, float(lock_timeout_s)))
+        except TimeoutError:
+            return []
+        try:
+            ts = now_ms if now_ms is not None else int(time.time() * 1000)
+            safe_limit = max(1, min(int(limit), 200))
+            async with self.db.execute(
+                """
+                SELECT * FROM semi_signals
+                WHERE status = 'ACTIVE' AND expires_at_ms > ?
+                ORDER BY score DESC, updated_at_ms DESC
+                LIMIT ?
+                """,
+                (ts, safe_limit),
+            ) as cur:
+                rows = await cur.fetchall()
+            return [self._row_to_dict(r) for r in rows]
+        finally:
+            self._lock.release()
+
     async def list_status_active(self, *, limit: int = 500) -> list[dict[str, Any]]:
         """专供巡检器使用：严格按 status='ACTIVE' 查询，绝不被历史高分过期记录挤出 LIMIT。"""
         capped = max(1, min(int(limit), MAX_STORED_SEMI_SIGNALS))

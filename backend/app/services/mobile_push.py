@@ -166,11 +166,12 @@ def _events(card, before, after, threshold, kinds):
 
 
 class MobilePushService:
-    def __init__(self, repo, fcm, load_summary, clock=monotonic):
+    def __init__(self, repo, fcm, load_summary, clock=monotonic, *, trade_journal=None):
         self.repo = repo
         self.fcm = fcm
         self.load_summary = load_summary
         self.clock = clock
+        self.trade_journal = trade_journal
         self.previous = None
         self.cooldowns = {}
         self.test_after = {}
@@ -405,7 +406,9 @@ class MobilePushService:
         self.test_after = {k: t for k, t in self.test_after.items() if t > now}
         self.cooldowns = {k: t for k, t in self.cooldowns.items() if t > now}
         devices = await self.repo.scan()
-        if not devices or not self.fcm.enabled:
+        fcm_active = bool(devices and self.fcm.enabled)
+        journal_active = self.trade_journal is not None and self.trade_journal.should_scan()
+        if not fcm_active:
             self.previous = None
             self.big_spreads.clear()
             self._pending_spreads.clear()
@@ -413,11 +416,20 @@ class MobilePushService:
             self.stale_since = None
             self.stale_announced = False
             self.stale_recipients.clear()
-            return
+            if not journal_active:
+                return
 
-        self._scan_feishu(devices, now)
+        if fcm_active:
+            self._scan_feishu(devices, now)
 
         summary = await self.load_summary()
+        if self.trade_journal is not None:
+            try:
+                await self.trade_journal.observe_summary(summary)
+            except Exception:  # noqa: BLE001 - isolate journal failures without blocking push.
+                logger.warning("Astro 实盘留档处理失败", exc_info=True)
+        if not fcm_active:
+            return
         cards = {card.id: card for card in summary.cards if card.id}
         before = self.previous
         self.previous = {key: CardSnapshot.read(card) for key, card in cards.items()}

@@ -499,3 +499,90 @@ class WebAstroPreferencesUpdateRequest(BaseModel):
         if self.confirm_delete is None and self.confirm_toggle is None:
             raise ValueError("至少需要提供 confirm_delete 或 confirm_toggle 中的一项")
         return self
+
+
+AstroTradeRoundStatus = Literal["OPEN", "CLOSED", "CLOSED_DISAPPEARED"]
+AstroTradeOpenSource = Literal["LIVE_OPEN", "RECOVERED_ON_STARTUP"]
+AstroTradeFillEventType = Literal[
+    "OPEN",
+    "ADD",
+    "REDUCE",
+    "CLOSE",
+    "REBALANCE",
+    "RECOVERED_OPEN",
+    "CLOSE_DISAPPEARED",
+]
+
+
+class AstroTradeFillEventItem(BaseModel):
+    event_id: str
+    round_id: str
+    card_id: str
+    event_type: AstroTradeFillEventType
+    observed_at_ms: int
+    qty_a_before: float
+    qty_b_before: float
+    qty_a_after: float
+    qty_b_after: float
+    delta_a: float
+    delta_b: float
+    avg_open_a: float | None = None
+    avg_open_b: float | None = None
+    notional_after: float
+    unrealized_usdt: float | None = None
+    open_spread_pct: float | None = None
+    close_spread_pct: float | None = None
+    leg_imbalance: bool = False
+    card_state: str = ""
+    snapshot: dict = Field(default_factory=dict)
+
+
+class AstroTradeRoundItem(BaseModel):
+    round_id: str
+    card_id: str
+    card_name: str
+    pair_type: str
+    buy_ex: str
+    sell_ex: str
+    symbol_a: str | None = None
+    symbol_b: str | None = None
+    status: AstroTradeRoundStatus
+    open_source: AstroTradeOpenSource
+    opened_at_ms: int
+    closed_at_ms: int | None = None
+    close_reason: str | None = None
+    duration_s: float | None = None
+    fill_count: int
+    add_count: int
+    reduce_count: int
+    open_signal_id: str | None = None
+    open_signal_strategy: str | None = None
+    open_signal_trigger_mode: str | None = None
+    open_avg_a: float | None = None
+    open_avg_b: float | None = None
+    peak_notional_usdt: float
+    last_qty_a: float
+    last_qty_b: float
+    last_avg_open_a: float | None = None
+    last_avg_open_b: float | None = None
+    last_notional_usdt: float
+    last_unrealized_usdt: float | None = None
+    max_unrealized_usdt: float | None = None
+    min_unrealized_usdt: float | None = None
+    open_spread_pct: float | None = None
+    close_spread_pct: float | None = None
+    close_realized_profit: float | None = None
+    est_pnl_usdt: float | None = None
+    est_spread_capture_pct: float | None = None
+    open_snapshot: dict = Field(default_factory=dict)
+    close_snapshot: dict | None = None
+    updated_at_ms: int
+    events: list[AstroTradeFillEventItem] = Field(default_factory=list)
+
+
+class AstroTradeJournalResponse(BaseModel):
+    total: int
+    open_count: int
+    closed_count: int
+    disappeared_count: int
+    items: list[AstroTradeRoundItem] = Field(default_factory=list)

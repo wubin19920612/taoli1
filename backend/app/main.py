@@ -144,6 +144,10 @@ from app.services.semi_signal_engine import (
 from app.services.triage_dossier import TriageDossierService
 from app.services.astro_planner import AstroPairPlanner, AstroPlannerConfig
 from app.services.astro_preadd import AstroPreaddService
+from app.services.astro_trade_journal import (
+    AstroTradeJournalRepository,
+    AstroTradeJournalService,
+)
 from app.services.collector import MarketCollector, default_exchange_adapters, run_collector_loop
 from app.services.data_filters import filter_opportunities
 from app.services.feishu import FeishuConfig, FeishuNotifier
@@ -1515,19 +1519,54 @@ def create_app(
         async def load_push_summary():
             request = Request({"type": "http", "app": app})
             client = app.state.astro_client
+            fetch_ok = False
             try:
-                pairs = await client.list_pairs_cached()
+                use_readonly = (
+                    callable(getattr(client, "list_pairs_cached_readonly", None))
+                    and not (
+                        getattr(client, "_pairs_readonly_cache", None) is None
+                        and getattr(client, "_pairs_cache", None) is not None
+                    )
+                )
+                pairs = await (
+                    client.list_pairs_cached_readonly()
+                    if use_readonly
+                    else client.list_pairs_cached()
+                )
+                fetch_ok = True
             except AstroClientError:
                 # Preserve the last positions on an Astro outage. Summary computes
                 # staleness using the original publication time and collector quotes.
-                pairs = client._pairs_cache
+                pairs = getattr(client, "_pairs_readonly_cache", None)
+                if pairs is None:
+                    pairs = getattr(client, "_pairs_cache", None)
                 if pairs is None:
                     missing = await build_mobile_summary(request, [])
                     missing.stale = True
+                    missing._astro_fetch_ok = False
                     return missing
-            return await build_mobile_summary(request, pairs)
+            summary_obj = await build_mobile_summary(request, pairs)
+            summary_obj._astro_fetch_ok = fetch_ok
+            return summary_obj
 
-        app.state.mobile_push = MobilePushService(app.state.mobile_push_repo, app.state.fcm, load_push_summary)
+        def _is_astro_configured() -> bool:
+            client = getattr(app.state, "astro_client", None)
+            cfg = getattr(client, "config", None)
+            return bool(getattr(cfg, "configured", False))
+
+        app.state.astro_trade_journal_repo = AstroTradeJournalRepository(mobile_db)
+        app.state.astro_trade_journal = AstroTradeJournalService(
+            app.state.astro_trade_journal_repo,
+            app.state,
+            is_astro_configured=_is_astro_configured,
+            wait_for_collector=start_collector,
+        )
+        app.state.mobile_push = MobilePushService(
+            app.state.mobile_push_repo,
+            app.state.fcm,
+            load_push_summary,
+            trade_journal=app.state.astro_trade_journal,
+        )
         app.state.mobile_card_control = MobileCardControl(MobileOpsRepository(mobile_db), app.state)
         app.state.feishu_notifier.mobile_push = app.state.mobile_push
 
@@ -1537,6 +1576,10 @@ def create_app(
                 await app.state.mobile_alert_repo.prune(now)
             except Exception:
                 logger.warning("Failed to prune mobile alert history")
+            try:
+                await app.state.astro_trade_journal_repo.prune(now)
+            except Exception:
+                logger.warning("Failed to prune astro trade journal history")
             cutoff = now - timedelta(days=60)
             for repo_attr, label in (
                 ("alert_event_repo", "alert event history"),
@@ -2309,6 +2352,12 @@ def create_app(
                     app.state.options_monitor_repo = None
                     app.state.options_radar_monitor = None
                 await price_watch_db.close()
+                journal = getattr(app.state, "astro_trade_journal", None)
+                if journal is not None:
+                    try:
+                        await journal.flush_open_frames()
+                    except Exception:  # noqa: BLE001
+                        logger.warning("Failed to flush astro trade journal on shutdown", exc_info=True)
                 if mobile_db is not db:
                     await mobile_db.close()
                 await inbox_db.close()
@@ -2369,6 +2418,8 @@ def create_app(
     app.state.position_liq_monitor = None
     app.state.astro_card_live_bbo = AstroCardLiveBboService()
     app.state.web_astro_card_service = None
+    app.state.astro_trade_journal_repo = None
+    app.state.astro_trade_journal = None
     app.state.service_controller = DockerServiceController(
         ServiceControlConfig(
             enabled=app_settings.service_control_enabled,

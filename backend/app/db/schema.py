@@ -1169,6 +1169,267 @@ async def initialize_schema(db: aiosqlite.Connection) -> None:
           singleton, confirm_delete, confirm_toggle, updated_at, updated_by
         ) VALUES (1, 1, 1, 0, 'init');
 
+        CREATE TABLE IF NOT EXISTS astro_trade_rounds (
+          round_id TEXT PRIMARY KEY,
+          card_id TEXT NOT NULL,
+          card_name TEXT NOT NULL,
+          pair_type TEXT NOT NULL,
+          buy_ex TEXT NOT NULL,
+          sell_ex TEXT NOT NULL,
+          symbol_a TEXT,
+          symbol_b TEXT,
+          status TEXT NOT NULL CHECK(status IN ('OPEN','CLOSED','CLOSED_DISAPPEARED')),
+          open_source TEXT NOT NULL DEFAULT 'LIVE_OPEN' CHECK(open_source IN ('LIVE_OPEN','RECOVERED_ON_STARTUP')),
+          opened_at_ms INTEGER NOT NULL,
+          closed_at_ms INTEGER,
+          close_reason TEXT,
+          fill_count INTEGER NOT NULL DEFAULT 1,
+          add_count INTEGER NOT NULL DEFAULT 0,
+          reduce_count INTEGER NOT NULL DEFAULT 0,
+          open_signal_id TEXT,
+          open_signal_strategy TEXT,
+          open_signal_trigger_mode TEXT,
+          open_avg_a REAL,
+          open_avg_b REAL,
+          peak_notional_usdt REAL NOT NULL DEFAULT 0,
+          last_qty_a REAL NOT NULL DEFAULT 0,
+          last_qty_b REAL NOT NULL DEFAULT 0,
+          last_avg_open_a REAL,
+          last_avg_open_b REAL,
+          last_notional_usdt REAL NOT NULL DEFAULT 0,
+          last_unrealized_usdt REAL,
+          max_unrealized_usdt REAL,
+          min_unrealized_usdt REAL,
+          open_spread_pct REAL,
+          close_spread_pct REAL,
+          close_realized_profit REAL,
+          est_pnl_usdt REAL,
+          est_spread_capture_pct REAL,
+          open_snapshot_json TEXT NOT NULL DEFAULT '{}',
+          close_snapshot_json TEXT,
+          updated_at_ms INTEGER NOT NULL
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_astro_trade_rounds_card_open
+          ON astro_trade_rounds(card_id) WHERE status = 'OPEN';
+        CREATE INDEX IF NOT EXISTS idx_astro_trade_rounds_opened
+          ON astro_trade_rounds(opened_at_ms DESC);
+        CREATE INDEX IF NOT EXISTS idx_astro_trade_rounds_status_updated
+          ON astro_trade_rounds(status, updated_at_ms DESC);
+        CREATE INDEX IF NOT EXISTS idx_astro_trade_rounds_card_opened
+          ON astro_trade_rounds(card_id, opened_at_ms DESC);
+
+        CREATE TABLE IF NOT EXISTS astro_fill_events (
+          event_id TEXT PRIMARY KEY,
+          round_id TEXT NOT NULL,
+          card_id TEXT NOT NULL,
+          event_type TEXT NOT NULL CHECK(event_type IN ('OPEN','ADD','REDUCE','CLOSE','REBALANCE','RECOVERED_OPEN','CLOSE_DISAPPEARED')),
+          observed_at_ms INTEGER NOT NULL,
+          qty_a_before REAL NOT NULL DEFAULT 0,
+          qty_b_before REAL NOT NULL DEFAULT 0,
+          qty_a_after REAL NOT NULL DEFAULT 0,
+          qty_b_after REAL NOT NULL DEFAULT 0,
+          delta_a REAL NOT NULL DEFAULT 0,
+          delta_b REAL NOT NULL DEFAULT 0,
+          avg_open_a REAL,
+          avg_open_b REAL,
+          notional_after REAL NOT NULL DEFAULT 0,
+          unrealized_usdt REAL,
+          open_spread_pct REAL,
+          close_spread_pct REAL,
+          leg_imbalance INTEGER NOT NULL DEFAULT 0,
+          card_state TEXT NOT NULL DEFAULT '',
+          snapshot_json TEXT NOT NULL DEFAULT '{}'
+        );
+        CREATE INDEX IF NOT EXISTS idx_astro_fill_events_round_time
+          ON astro_fill_events(round_id, observed_at_ms ASC);
+        CREATE INDEX IF NOT EXISTS idx_astro_fill_events_time
+          ON astro_fill_events(observed_at_ms DESC);
+
+        -- 复用 mobile_db autocommit 连接：用单语句 INSTEAD OF INSERT 视图触发器保证双表原子提交与行级幂等，
+        -- 避免跨 await 的 SAVEPOINT 被兄弟仓库并发 commit() 击穿或取消残留事务。
+        CREATE VIEW IF NOT EXISTS astro_trade_round_open_tx AS
+          SELECT
+            NULL AS round_id, NULL AS card_id, NULL AS card_name, NULL AS pair_type,
+            NULL AS buy_ex, NULL AS sell_ex, NULL AS symbol_a, NULL AS symbol_b,
+            NULL AS open_source, NULL AS opened_at_ms,
+            NULL AS open_signal_id, NULL AS open_signal_strategy, NULL AS open_signal_trigger_mode,
+            NULL AS open_avg_a, NULL AS open_avg_b, NULL AS peak_notional_usdt,
+            NULL AS last_qty_a, NULL AS last_qty_b, NULL AS last_avg_open_a, NULL AS last_avg_open_b,
+            NULL AS last_notional_usdt, NULL AS last_unrealized_usdt,
+            NULL AS max_unrealized_usdt, NULL AS min_unrealized_usdt,
+            NULL AS open_spread_pct, NULL AS open_snapshot_json, NULL AS updated_at_ms,
+            NULL AS event_id, NULL AS event_type, NULL AS close_spread_pct,
+            NULL AS leg_imbalance, NULL AS card_state;
+
+        CREATE TRIGGER IF NOT EXISTS apply_astro_trade_round_open_tx
+        INSTEAD OF INSERT ON astro_trade_round_open_tx BEGIN
+          INSERT OR IGNORE INTO astro_trade_rounds (
+            round_id, card_id, card_name, pair_type, buy_ex, sell_ex,
+            symbol_a, symbol_b, status, open_source, opened_at_ms,
+            fill_count, add_count, reduce_count,
+            open_signal_id, open_signal_strategy, open_signal_trigger_mode,
+            open_avg_a, open_avg_b, peak_notional_usdt,
+            last_qty_a, last_qty_b, last_avg_open_a, last_avg_open_b,
+            last_notional_usdt, last_unrealized_usdt,
+            max_unrealized_usdt, min_unrealized_usdt,
+            open_spread_pct, open_snapshot_json, updated_at_ms
+          ) VALUES (
+            NEW.round_id, NEW.card_id, NEW.card_name, NEW.pair_type, NEW.buy_ex, NEW.sell_ex,
+            NEW.symbol_a, NEW.symbol_b, 'OPEN', NEW.open_source, NEW.opened_at_ms,
+            1, 0, 0,
+            NEW.open_signal_id, NEW.open_signal_strategy, NEW.open_signal_trigger_mode,
+            NEW.open_avg_a, NEW.open_avg_b, NEW.peak_notional_usdt,
+            NEW.last_qty_a, NEW.last_qty_b, NEW.last_avg_open_a, NEW.last_avg_open_b,
+            NEW.last_notional_usdt, NEW.last_unrealized_usdt,
+            NEW.max_unrealized_usdt, NEW.min_unrealized_usdt,
+            NEW.open_spread_pct, NEW.open_snapshot_json, NEW.updated_at_ms
+          );
+          INSERT INTO astro_fill_events (
+            event_id, round_id, card_id, event_type, observed_at_ms,
+            qty_a_before, qty_b_before, qty_a_after, qty_b_after,
+            delta_a, delta_b, avg_open_a, avg_open_b,
+            notional_after, unrealized_usdt,
+            open_spread_pct, close_spread_pct,
+            leg_imbalance, card_state, snapshot_json
+          )
+          SELECT
+            NEW.event_id, NEW.round_id, NEW.card_id, NEW.event_type, NEW.opened_at_ms,
+            0.0, 0.0, NEW.last_qty_a, NEW.last_qty_b,
+            NEW.last_qty_a, NEW.last_qty_b, NEW.last_avg_open_a, NEW.last_avg_open_b,
+            NEW.last_notional_usdt, NEW.last_unrealized_usdt,
+            NEW.open_spread_pct, NEW.close_spread_pct,
+            NEW.leg_imbalance, NEW.card_state, NEW.open_snapshot_json
+          WHERE EXISTS (
+            SELECT 1 FROM astro_trade_rounds
+            WHERE round_id = NEW.round_id AND status = 'OPEN'
+          );
+        END;
+
+        CREATE VIEW IF NOT EXISTS astro_trade_round_mid_tx AS
+          SELECT
+            NULL AS round_id, NULL AS card_id, NULL AS card_name,
+            NULL AS add_inc, NULL AS reduce_inc,
+            NULL AS qty_a_before, NULL AS qty_b_before,
+            NULL AS qty_a_after, NULL AS qty_b_after,
+            NULL AS delta_a, NULL AS delta_b,
+            NULL AS avg_open_a, NULL AS avg_open_b,
+            NULL AS notional_after, NULL AS peak_notional_usdt,
+            NULL AS last_unrealized_usdt, NULL AS max_unrealized_usdt, NULL AS min_unrealized_usdt,
+            NULL AS updated_at_ms,
+            NULL AS event_id, NULL AS event_type,
+            NULL AS open_spread_pct, NULL AS close_spread_pct,
+            NULL AS leg_imbalance, NULL AS card_state, NULL AS snapshot_json;
+
+        CREATE TRIGGER IF NOT EXISTS apply_astro_trade_round_mid_tx
+        INSTEAD OF INSERT ON astro_trade_round_mid_tx BEGIN
+          INSERT INTO astro_fill_events (
+            event_id, round_id, card_id, event_type, observed_at_ms,
+            qty_a_before, qty_b_before, qty_a_after, qty_b_after,
+            delta_a, delta_b, avg_open_a, avg_open_b,
+            notional_after, unrealized_usdt,
+            open_spread_pct, close_spread_pct,
+            leg_imbalance, card_state, snapshot_json
+          )
+          SELECT
+            NEW.event_id, NEW.round_id, NEW.card_id, NEW.event_type, NEW.updated_at_ms,
+            NEW.qty_a_before, NEW.qty_b_before, NEW.qty_a_after, NEW.qty_b_after,
+            NEW.delta_a, NEW.delta_b, NEW.avg_open_a, NEW.avg_open_b,
+            NEW.notional_after, NEW.last_unrealized_usdt,
+            NEW.open_spread_pct, NEW.close_spread_pct,
+            NEW.leg_imbalance, NEW.card_state, NEW.snapshot_json
+          WHERE EXISTS (
+            SELECT 1 FROM astro_trade_rounds
+            WHERE round_id = NEW.round_id AND status = 'OPEN'
+          );
+          UPDATE astro_trade_rounds
+          SET card_name = NEW.card_name,
+              fill_count = fill_count + 1,
+              add_count = add_count + NEW.add_inc,
+              reduce_count = reduce_count + NEW.reduce_inc,
+              open_avg_a = COALESCE(open_avg_a, NEW.avg_open_a),
+              open_avg_b = COALESCE(open_avg_b, NEW.avg_open_b),
+              peak_notional_usdt = MAX(peak_notional_usdt, NEW.peak_notional_usdt),
+              last_qty_a = NEW.qty_a_after,
+              last_qty_b = NEW.qty_b_after,
+              last_avg_open_a = COALESCE(NEW.avg_open_a, last_avg_open_a),
+              last_avg_open_b = COALESCE(NEW.avg_open_b, last_avg_open_b),
+              last_notional_usdt = NEW.notional_after,
+              last_unrealized_usdt = COALESCE(NEW.last_unrealized_usdt, last_unrealized_usdt),
+              max_unrealized_usdt = CASE
+                WHEN NEW.max_unrealized_usdt IS NULL THEN max_unrealized_usdt
+                WHEN max_unrealized_usdt IS NULL THEN NEW.max_unrealized_usdt
+                ELSE MAX(max_unrealized_usdt, NEW.max_unrealized_usdt)
+              END,
+              min_unrealized_usdt = CASE
+                WHEN NEW.min_unrealized_usdt IS NULL THEN min_unrealized_usdt
+                WHEN min_unrealized_usdt IS NULL THEN NEW.min_unrealized_usdt
+                ELSE MIN(min_unrealized_usdt, NEW.min_unrealized_usdt)
+              END,
+              updated_at_ms = NEW.updated_at_ms
+          WHERE round_id = NEW.round_id AND status = 'OPEN';
+        END;
+
+        CREATE VIEW IF NOT EXISTS astro_trade_round_close_tx AS
+          SELECT
+            NULL AS round_id, NULL AS card_id, NULL AS status,
+            NULL AS closed_at_ms, NULL AS close_reason,
+            NULL AS peak_notional_usdt, NULL AS last_unrealized_usdt,
+            NULL AS max_unrealized_usdt, NULL AS min_unrealized_usdt,
+            NULL AS close_spread_pct, NULL AS close_realized_profit,
+            NULL AS est_pnl_usdt, NULL AS est_spread_capture_pct,
+            NULL AS close_snapshot_json,
+            NULL AS event_id, NULL AS event_type,
+            NULL AS qty_a_before, NULL AS qty_b_before,
+            NULL AS avg_open_a, NULL AS avg_open_b,
+            NULL AS open_spread_pct, NULL AS card_state;
+
+        CREATE TRIGGER IF NOT EXISTS apply_astro_trade_round_close_tx
+        INSTEAD OF INSERT ON astro_trade_round_close_tx BEGIN
+          INSERT INTO astro_fill_events (
+            event_id, round_id, card_id, event_type, observed_at_ms,
+            qty_a_before, qty_b_before, qty_a_after, qty_b_after,
+            delta_a, delta_b, avg_open_a, avg_open_b,
+            notional_after, unrealized_usdt,
+            open_spread_pct, close_spread_pct,
+            leg_imbalance, card_state, snapshot_json
+          )
+          SELECT
+            NEW.event_id, NEW.round_id, NEW.card_id, NEW.event_type, NEW.closed_at_ms,
+            NEW.qty_a_before, NEW.qty_b_before, 0.0, 0.0,
+            -NEW.qty_a_before, -NEW.qty_b_before, NEW.avg_open_a, NEW.avg_open_b,
+            0.0, NEW.last_unrealized_usdt,
+            NEW.open_spread_pct, NEW.close_spread_pct,
+            0, NEW.card_state, NEW.close_snapshot_json
+          WHERE EXISTS (
+            SELECT 1 FROM astro_trade_rounds
+            WHERE round_id = NEW.round_id AND status = 'OPEN'
+          );
+          UPDATE astro_trade_rounds
+          SET status = NEW.status,
+              closed_at_ms = NEW.closed_at_ms,
+              close_reason = NEW.close_reason,
+              fill_count = fill_count + 1,
+              peak_notional_usdt = MAX(peak_notional_usdt, NEW.peak_notional_usdt),
+              last_unrealized_usdt = COALESCE(NEW.last_unrealized_usdt, last_unrealized_usdt),
+              max_unrealized_usdt = CASE
+                WHEN NEW.max_unrealized_usdt IS NULL THEN max_unrealized_usdt
+                WHEN max_unrealized_usdt IS NULL THEN NEW.max_unrealized_usdt
+                ELSE MAX(max_unrealized_usdt, NEW.max_unrealized_usdt)
+              END,
+              min_unrealized_usdt = CASE
+                WHEN NEW.min_unrealized_usdt IS NULL THEN min_unrealized_usdt
+                WHEN min_unrealized_usdt IS NULL THEN NEW.min_unrealized_usdt
+                ELSE MIN(min_unrealized_usdt, NEW.min_unrealized_usdt)
+              END,
+              close_spread_pct = NEW.close_spread_pct,
+              close_realized_profit = NEW.close_realized_profit,
+              est_pnl_usdt = NEW.est_pnl_usdt,
+              est_spread_capture_pct = NEW.est_spread_capture_pct,
+              close_snapshot_json = NEW.close_snapshot_json,
+              updated_at_ms = NEW.closed_at_ms
+          WHERE round_id = NEW.round_id AND status = 'OPEN';
+        END;
+
         """
         + _astro_card_ops_ddl("astro_card_ops")
         + """

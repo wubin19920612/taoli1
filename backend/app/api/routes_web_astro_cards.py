@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+from typing import Literal
 from urllib.parse import urlparse
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -13,6 +14,7 @@ from fastapi.responses import JSONResponse
 
 from app.core.security import client_ip, require_authentication
 from app.models.web_astro_cards import (
+    AstroTradeJournalResponse,
     WebAstroCardCommitRequest,
     WebAstroCardCommitResponse,
     WebAstroCardDetailResponse,
@@ -204,6 +206,36 @@ async def reconcile_web_astro_op(
         return await _service(request).reconcile_op(op_id, session_hash=session_hash)
     except WebAstroConflictError as exc:
         return _conflict_response(exc)
+
+
+@router.get("/journal", response_model=AstroTradeJournalResponse)
+async def list_astro_trade_journal(
+    request: Request,
+    status: Literal["ALL", "OPEN", "CLOSED", "CLOSED_DISAPPEARED"] = Query(default="ALL"),
+    card_id: str | None = Query(default=None, max_length=128),
+    round_id: str | None = Query(default=None, max_length=64),
+    symbol: str | None = Query(default=None, max_length=40),
+    strategy: str | None = Query(default=None, max_length=48),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0, le=10_000),
+    include_events: bool = Query(default=False),
+):
+    journal = getattr(request.app.state, "astro_trade_journal", None)
+    repo = getattr(journal, "repo", None) or getattr(
+        request.app.state, "astro_trade_journal_repo", None
+    )
+    if repo is None:
+        raise HTTPException(503, "Astro 实盘留档服务未初始化")
+    return await repo.query_journal(
+        status=status,
+        card_id=card_id,
+        round_id=round_id,
+        symbol=symbol,
+        strategy=strategy,
+        limit=limit,
+        offset=offset,
+        include_events=include_events,
+    )
 
 
 @router.get("/{card_id}", response_model=WebAstroCardDetailResponse)

@@ -8,6 +8,7 @@ from pydantic import (
     ConfigDict,
     Field,
     FiniteFloat,
+    PrivateAttr,
     SecretStr,
     StringConstraints,
     field_validator,
@@ -638,6 +639,7 @@ class MobileSummary(BaseModel):
     astro_cache_age_s: float | None
     stale: bool
     cards: list[MobileCard]
+    _astro_fetch_ok: bool = PrivateAttr(default=False)
 
 
 class HistoryPoint(BaseModel):
