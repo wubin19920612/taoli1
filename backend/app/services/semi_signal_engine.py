@@ -1171,10 +1171,16 @@ class SemiAutoSignalCandidate:
 class SemiSignalRepository:
     """仅持久化 ACTIONABLE 信号至 SQLite semi_signals（上限 1000 条），驱动深链回查与 dismiss 重试。"""
 
-    def __init__(self, db: aiosqlite.Connection, *, max_rows: int = MAX_STORED_SEMI_SIGNALS) -> None:
+    def __init__(
+        self,
+        db: aiosqlite.Connection,
+        *,
+        max_rows: int = MAX_STORED_SEMI_SIGNALS,
+        db_lock: asyncio.Lock | None = None,
+    ) -> None:
         self.db = db
         self.max_rows = max(64, max_rows)
-        self._lock = asyncio.Lock()
+        self._lock = db_lock if db_lock is not None else asyncio.Lock()
 
     @staticmethod
     def _row_to_dict(row: Any) -> dict[str, Any]:
@@ -1295,19 +1301,49 @@ class SemiSignalRepository:
                                 raw_metrics[k] = v
                 except Exception:  # noqa: BLE001
                     pass
-                # 若切到新 signal_key，先挪开同 signal_key 的旧非活跃行防止 UNIQUE 冲突
+                # 若切到新 signal_key，安全挪开同 signal_key 的冲突行防 UNIQUE 冲突（旧 ACTIVE 行先置撤旧再改名防孤卡）
                 if candidate.signal_key != old_sig_key:
                     await self.db.execute(
                         """
                         UPDATE semi_signals
+                        SET status = 'INVALIDATED',
+                            delivery_state = CASE
+                                WHEN delivery_state = 'active_pushed' THEN 'pending_dismiss'
+                                ELSE 'dismissed'
+                            END,
+                            source_version = source_version + 1,
+                            dismiss_reason = COALESCE(NULLIF(dismiss_reason, ''), '新波次接管归档'),
+                            signal_key = signal_key || ':arch:' || signal_id,
+                            updated_at_ms = ?
+                        WHERE signal_key = ? AND signal_id != ? AND status = 'ACTIVE'
+                        """,
+                        (ts, candidate.signal_key, sig_id),
+                    )
+                    await self.db.execute(
+                        """
+                        UPDATE semi_signals
                         SET signal_key = signal_key || ':arch:' || signal_id
-                        WHERE signal_key = ? AND signal_id != ?
+                        WHERE signal_key = ? AND signal_id != ? AND status != 'ACTIVE'
                         """,
                         (candidate.signal_key, sig_id),
                     )
-                next_ver = (old_ver + 1) if (should_increment_ver or push_action in {"PUSH_NEW", "UPDATE_IN_PLACE"}) else old_ver
+                next_ver = (
+                    (old_ver + 1)
+                    if (should_increment_ver or push_action in {"PUSH_NEW", "UPDATE_IN_PLACE", "SILENT_DISMISS"})
+                    else old_ver
+                )
                 if push_action in {"PUSH_NEW", "UPDATE_IN_PLACE"}:
                     next_delivery = "pending_push"
+                elif push_action == "SILENT_DISMISS":
+                    # S→J 降层静默灰显：仅对曾推过卡的行发 pending_dismiss（或保留在途 pending_dismiss），Web 队列保持 ACTIVE 可见
+                    next_delivery = (
+                        "pending_dismiss"
+                        if old_delivery in {"active_pushed", "pending_dismiss"}
+                        else "dismissed"
+                    )
+                elif old_delivery == "pending_dismiss":
+                    # 严禁静默更新吞掉在途撤卡指令，待 dispatcher 消费后再流转
+                    next_delivery = "pending_dismiss"
                 else:
                     # 静默更新/切路线：严禁转为 pending_dismiss，同时保留尚未被 dispatcher 消费的 pending_push
                     next_delivery = (
@@ -1357,12 +1393,28 @@ class SemiSignalRepository:
                     row = await cur.fetchone()
                 return self._row_to_dict(row) if row is not None else candidate.to_dict()
 
-            # 新波次入库：如表内存在同 signal_key 的旧行，先归档其 key 防冲突
+            # 新波次入库：对同 signal_key 的旧 ACTIVE 行先置撤旧再改名（凭其恒定 group_key 撤旧无孤卡），非 ACTIVE 行直接归档
+            await self.db.execute(
+                """
+                UPDATE semi_signals
+                SET status = 'INVALIDATED',
+                    delivery_state = CASE
+                        WHEN delivery_state = 'active_pushed' THEN 'pending_dismiss'
+                        ELSE 'dismissed'
+                    END,
+                    source_version = source_version + 1,
+                    dismiss_reason = COALESCE(NULLIF(dismiss_reason, ''), '新波次接管归档'),
+                    signal_key = signal_key || ':arch:' || signal_id,
+                    updated_at_ms = ?
+                WHERE signal_key = ? AND status = 'ACTIVE'
+                """,
+                (ts, candidate.signal_key),
+            )
             await self.db.execute(
                 """
                 UPDATE semi_signals
                 SET signal_key = signal_key || ':arch:' || signal_id
-                WHERE signal_key = ?
+                WHERE signal_key = ? AND status != 'ACTIVE'
                 """,
                 (candidate.signal_key,),
             )
@@ -3668,7 +3720,11 @@ def _build_semi_card_v3(
 
 
 def _pingdeck_message_key(sig: dict[str, Any], first_info: dict[str, Any] | None) -> str:
-    """按波次隔离 PingDeck message_key：同波活跃期内复用更新/撤旧，跨波新机会开新时间线。"""
+    """按波次隔离 PingDeck message_key：P0-b 统一波次锁定恒定 group_key，切路线原地覆盖与撤旧绝不漂移或留孤卡。"""
+    metrics = sig.get("metrics") if isinstance(sig.get("metrics"), dict) else {}
+    group_key = str(sig.get("group_key") or metrics.get("group_key") or "").strip()
+    if group_key:
+        return f"semi:{group_key}"
     base_key = str(sig["signal_key"])
     if first_info is not None:
         wave_ms = _valid_epoch_ms(first_info.get("first_triggered_at_ms"))
@@ -10545,6 +10601,8 @@ class SemiSignalEngine:
                 await self.repo.mark_pending_dismiss(
                     sig_id, status="INVALIDATED", reason=f"触发防雷硬红灯：{titles}", now_ms=now_ms
                 )
+                if sig.get("group_key"):
+                    self.thesis_fsm._groups.pop(str(sig["symbol"]).upper(), None)
                 dismissed += 1
                 continue
 
@@ -10621,6 +10679,8 @@ class SemiSignalEngine:
                         now_ms=now_ms,
                         blocked_legs=[[ex, mt] for ex, mt in gate_live.blocked_legs],
                     )
+                    if sig.get("group_key"):
+                        self.thesis_fsm._groups.pop(str(sig["symbol"]).upper(), None)
                     dismissed += 1
                     continue
                 if gate_live is not None and gate_live.is_price_limit_blocked:
@@ -12423,8 +12483,9 @@ class SemiSignalEngine:
         # 第一阶段：前置黑名单剔除 + 粗算多视界 V*、8 条硬垃圾、软瑕疵（零 continue 误杀 NVDUSDT 类好肉）
         pre_entries: list[tuple[FrontierRouteEntry, Opportunity, BaselineStats, VenueAnchorReport, list[dict[str, Any]], ArbitrageRegimeReport, MarketSnapshot | None, MarketSnapshot | None]] = []
         seen_symbols_this_tick: set[str] = set()
-        hard_rejected_by_sym: dict[str, str] = {}
-        bad_tick_by_sym: set[str] = set()
+        symbol_wide_hard_reject: dict[str, str] = {}
+        hard_rejected_by_route: dict[str, str] = {}
+        bad_tick_by_route: set[str] = set()
 
         def _is_leg_funding_unstable(mkt: MarketSnapshot | None) -> bool:
             if mkt is None or mkt.market_type == MarketType.SPOT:
@@ -12445,19 +12506,45 @@ class SemiSignalEngine:
             b_ex = opp.buy_exchange.strip().lower()
             s_ex = opp.sell_exchange.strip().lower()
             seen_symbols_this_tick.add(sym_u)
-            # 硬垃圾 ⑧ 前置剔除省 depth20 配额
+            opp_route_keys = (
+                signal_key_for_route(
+                    "SPREAD_REVERSION",
+                    opp.type.value,
+                    opp.symbol,
+                    opp.buy_exchange,
+                    opp.buy_market_type.value,
+                    opp.sell_exchange,
+                    opp.sell_market_type.value,
+                    buy_hl_dex=opp.buy_dex,
+                    sell_hl_dex=opp.sell_dex,
+                ),
+                signal_key_for_route(
+                    "FUNDING_CARRY",
+                    opp.type.value,
+                    opp.symbol,
+                    opp.buy_exchange,
+                    opp.buy_market_type.value,
+                    opp.sell_exchange,
+                    opp.sell_market_type.value,
+                    buy_hl_dex=opp.buy_dex,
+                    sell_hl_dex=opp.sell_dex,
+                ),
+            )
+            # 硬垃圾 ⑧ 前置剔除省 depth20 配额（整币拉黑按 sym 记；所级/路线级屏蔽按 route_key 精确记，绝不误杀同币健康波次）
             if sym_u in blacklisted_symbols or symbol_is_excluded(opp.symbol, risk_settings):
-                hard_rejected_by_sym.setdefault(sym_u, "USER_BLACKLIST")
+                symbol_wide_hard_reject.setdefault(sym_u, "USER_BLACKLIST")
                 if self.feedback_store is not None:
                     self.feedback_store.record_reject_reason("USER_BLACKLIST")
                 continue
             if {b_ex, s_ex} & effective_excluded:
-                hard_rejected_by_sym.setdefault(sym_u, "USER_BLACKLIST")
+                for rk_i in opp_route_keys:
+                    hard_rejected_by_route.setdefault(rk_i, "USER_BLACKLIST")
                 if self.feedback_store is not None:
                     self.feedback_store.record_reject_reason("USER_BLACKLIST")
                 continue
             if big_spread_is_muted(opp, risk_settings, current):
-                hard_rejected_by_sym.setdefault(sym_u, "USER_MUTED")
+                for rk_i in opp_route_keys:
+                    hard_rejected_by_route.setdefault(rk_i, "USER_MUTED")
                 continue
             if not is_opportunity_tradable(opp, current):
                 continue
@@ -12468,7 +12555,8 @@ class SemiSignalEngine:
             ):
                 continue
             if self._is_frozen_leg(opp, fake_scorer):
-                hard_rejected_by_sym.setdefault(sym_u, "LEG_HARD_BLOCKED")
+                for rk_i in opp_route_keys:
+                    hard_rejected_by_route.setdefault(rk_i, "LEG_HARD_BLOCKED")
                 if self.feedback_store is not None:
                     self.feedback_store.record_reject_reason("LEG_HARD_BLOCKED")
                 continue
@@ -12703,9 +12791,11 @@ class SemiSignalEngine:
             )
             if hard_rej is not None:
                 if bad_tick and hard_rej == "STALE_OR_BAD_TICK":
-                    bad_tick_by_sym.add(sym_u)
+                    for rk_i in opp_route_keys:
+                        bad_tick_by_route.add(rk_i)
                 else:
-                    hard_rejected_by_sym.setdefault(sym_u, hard_rej)
+                    for rk_i in opp_route_keys:
+                        hard_rejected_by_route.setdefault(rk_i, hard_rej)
                 if self.feedback_store is not None:
                     self.feedback_store.record_reject_reason(hard_rej)
                     # 20% 探索负样本抽样（日 <= 40 条）
@@ -12856,7 +12946,7 @@ class SemiSignalEngine:
                         )
                         if not depth_ok:
                             # 硬垃圾 ③：已验深且 < 500U 直接踢除！
-                            hard_rejected_by_sym.setdefault(sym_u, "DEPTH_BELOW_500U")
+                            hard_rejected_by_route.setdefault(fe.route_key, "DEPTH_BELOW_500U")
                             if self.feedback_store is not None:
                                 self.feedback_store.record_reject_reason("DEPTH_BELOW_500U")
                             continue
@@ -12938,7 +13028,7 @@ class SemiSignalEngine:
                             now=current,
                         )
                         if post_rej is not None:
-                            hard_rejected_by_sym.setdefault(sym_u, post_rej)
+                            hard_rejected_by_route.setdefault(fe.route_key, post_rej)
                             if self.feedback_store is not None:
                                 self.feedback_store.record_reject_reason(post_rej)
                             continue
@@ -13114,13 +13204,19 @@ class SemiSignalEngine:
                 )
             )
 
-        # 处理本拍全路线被硬垃圾/坏 tick 拦截的已有活跃波次（硬垃圾 1 拍 CLOSED；坏 tick 进 GAP 冻结抗抖）
+        # 处理本拍未产出存活路线的已有活跃波次：
+        # 仅当整币级黑名单/静音或 incumbent primary_route_key 本身命中硬拒才 1 拍 CLOSED；同币其他次路线被拒绝不误杀在途主波次！
         survived_syms = {b["wave"].symbol for _, _, _, b in sym_group_evals}
         for sym_u, existing_w in list(self.thesis_fsm._groups.items()):
             if sym_u in survived_syms or sym_u not in seen_symbols_this_tick:
                 continue
-            is_bad = sym_u in bad_tick_by_sym
-            hard_reason = None if is_bad else hard_rejected_by_sym.get(sym_u)
+            inc_rk = existing_w.primary_route_key
+            is_bad = inc_rk in bad_tick_by_route
+            hard_reason = (
+                None
+                if is_bad
+                else (symbol_wide_hard_reject.get(sym_u) or hard_rejected_by_route.get(inc_rk))
+            )
             tr_drop = self.thesis_fsm.advance_wave(
                 existing_w,
                 proposed_tier="DROPPED",
@@ -13129,7 +13225,7 @@ class SemiSignalEngine:
                 candidate_h_star=existing_w.h_star,
                 family=existing_w.family,
                 open_spread_pct=None,
-                new_primary_route_key=existing_w.primary_route_key,
+                new_primary_route_key=inc_rk,
                 challenger_depth_verified=False,
                 incumbent_still_valid=False,
                 incumbent_v_star=None,
@@ -13151,30 +13247,36 @@ class SemiSignalEngine:
                     watched_symbols=watched_symbols,
                     now_ms=now_ms,
                 )
-                if self.repo is not None:
-                    await self.repo.close_unified_wave_signal(
-                        existing_w.group_key,
-                        status="INVALIDATED",
-                        reason=tr_drop.reason or "硬垃圾/失格收口",
-                        push_action=push_dec_d.action,
-                        now_ms=now_ms,
-                    )
+                try:
+                    if self.repo is not None:
+                        await self.repo.close_unified_wave_signal(
+                            existing_w.group_key,
+                            status="INVALIDATED",
+                            reason=tr_drop.reason or "硬垃圾/失格收口",
+                            push_action=push_dec_d.action,
+                            now_ms=now_ms,
+                        )
+                except Exception:  # noqa: BLE001 - 单组落库异常不打断整拍其余标的
+                    logger.warning("unified_queue close_unified_wave_signal failed sym=%s", sym_u, exc_info=True)
                 if self.feedback_store is not None:
-                    await self.feedback_store.write_snapshot_sync(
-                        event="CLOSE",
-                        group_key=existing_w.group_key,
-                        wave_id=existing_w.wave_id,
-                        signal_id=existing_w.signal_id,
-                        symbol=sym_u,
-                        tier="DROPPED",
-                        family=existing_w.family,
-                        h_star=existing_w.h_star,
-                        v_star=existing_w.v_star,
-                        score=0.0,
-                        primary_route_key=existing_w.primary_route_key,
-                        features={"close_reason": tr_drop.reason},
-                        ts_ms=now_ms,
-                    )
+                    try:
+                        await self.feedback_store.write_snapshot_sync(
+                            event="CLOSE",
+                            group_key=existing_w.group_key,
+                            wave_id=existing_w.wave_id,
+                            signal_id=existing_w.signal_id,
+                            symbol=sym_u,
+                            tier="DROPPED",
+                            family=existing_w.family,
+                            h_star=existing_w.h_star,
+                            v_star=existing_w.v_star,
+                            score=0.0,
+                            primary_route_key=inc_rk,
+                            features={"close_reason": tr_drop.reason},
+                            ts_ms=now_ms,
+                        )
+                    except Exception:  # noqa: BLE001
+                        logger.warning("unified_queue close snapshot failed sym=%s", sym_u, exc_info=True)
 
         # 第三阶段：S + J 共享固定 15 席容量（S 永不溢出，尾部 J 溢出到纯内存 O 层）
         s_bundles, j_bundles, o_bundles = apply_sj_capacity_cap(sym_group_evals, sj_cap=SJ_SHARED_CAPACITY)
@@ -13264,6 +13366,7 @@ class SemiSignalEngine:
                 created_at_ms=wave.entered_at_ms,
             )
 
+        _tier_rank = {"DROPPED": 0, "NEW": 0, "CLOSED": 0, "O": 1, "J": 2, "S": 3}
         for eff_tier, bundles in (("S", s_bundles), ("J", j_bundles)):
             for b in bundles:
                 wave = b["wave"]
@@ -13273,14 +13376,22 @@ class SemiSignalEngine:
                 cand = _build_unified_candidate(b, eff_tier)
                 out[eff_tier].append(cand)
 
-                # 独立推送策略器决策（无事件或仅跨结算 SETTLE 时绝对静默，绝不每 5s 重复触发推送）
+                # 独立推送策略器决策：
+                # - 首次进 S/J（含 O 层爬坡升至 S/J）走 NEW_STRONG，彻底避免 O→S 被误判为 DOWNGRADE 导致静默不推
+                # - 其余 TIER_CHANGE 严格按层级序判定 UPGRADE / DOWNGRADE
+                # - 先 commit=False 预演，待 repo 落库成功后再 commit_decision 扣配额和冷却
+                first_enter_sj = (tr.prev_tier in {"NEW", "CLOSED", "O"}) and (eff_tier in {"S", "J"})
                 ev_kind: str | None = None
                 if tr.primary_switched:
                     ev_kind = "ROUTE_SWITCH"
-                elif "ENTER" in tr.events:
+                elif "ENTER" in tr.events or first_enter_sj:
                     ev_kind = "NEW_STRONG"
                 elif "TIER_CHANGE" in tr.events:
-                    ev_kind = "UPGRADE" if (tr.prev_tier == "J" and eff_tier == "S") else "DOWNGRADE"
+                    ev_kind = (
+                        "UPGRADE"
+                        if _tier_rank.get(eff_tier, 0) > _tier_rank.get(tr.prev_tier, 0)
+                        else "DOWNGRADE"
+                    )
                 elif "MATERIAL" in tr.events:
                     ev_kind = "MATERIAL_IMPROVE"
 
@@ -13296,25 +13407,44 @@ class SemiSignalEngine:
                         card_id=wave.signal_id,
                         watched_symbols=watched_symbols,
                         revived=tr.revived,
+                        commit=False,
                         now_ms=now_ms,
                     )
+
+                db_ok = True
                 if self.repo is not None:
-                    await self.repo.upsert_unified_wave_signal(
-                        cand,
-                        group_key=wave.group_key,
-                        wave_id=wave.wave_id,
-                        queue_tier=eff_tier,
-                        family=wave.family,
-                        h_star=wave.h_star,
+                    try:
+                        await self.repo.upsert_unified_wave_signal(
+                            cand,
+                            group_key=wave.group_key,
+                            wave_id=wave.wave_id,
+                            queue_tier=eff_tier,
+                            family=wave.family,
+                            h_star=wave.h_star,
+                            v_star=primary.valuation.v_star,
+                            defects=[d.to_dict() for d in primary.defects],
+                            frontier_shadow=[e.to_frontier_dict() for e in full_shadow],
+                            primary_since_ts=wave.primary_since_ms,
+                            push_action=push_dec.action,
+                            should_increment_ver=tr.should_increment_ver,
+                            now_ms=now_ms,
+                        )
+                    except Exception:  # noqa: BLE001 - 单组落库异常绝不拖垮整拍其余币种，且不消费推送冷却配额
+                        db_ok = False
+                        logger.warning("unified_queue upsert_unified_wave_signal failed sym=%s", primary.symbol, exc_info=True)
+                if db_ok and ev_kind is not None:
+                    self.push_policy.commit_decision(
+                        push_dec,
                         v_star=primary.valuation.v_star,
-                        defects=[d.to_dict() for d in primary.defects],
-                        frontier_shadow=[e.to_frontier_dict() for e in full_shadow],
-                        primary_since_ts=wave.primary_since_ms,
-                        push_action=push_dec.action,
-                        should_increment_ver=tr.should_increment_ver,
                         now_ms=now_ms,
                     )
-                if self.feedback_store is not None and tr.events:
+
+                # 不可变快照与 MFE/MAE 后验注册：O→S/J 首次晋升同样补发 ENTER 快照并注册 outcome_tracker
+                events_to_log: list[str] = list(tr.events)
+                if first_enter_sj and "ENTER" not in events_to_log:
+                    events_to_log.insert(0, "ENTER")
+
+                if self.feedback_store is not None and events_to_log:
                     snap_features = {
                         "open_exec_pct": primary.valuation.open_exec_pct,
                         "anchor_pct": primary.valuation.anchor_pct,
@@ -13326,58 +13456,60 @@ class SemiSignalEngine:
                         "frontier": [e.to_frontier_dict() for e in full_shadow],
                         "push_action": push_dec.action,
                     }
-                    for ev_name in tr.events:
-                        if ev_name in {"ENTER", "TIER_CHANGE", "PRIMARY_SWITCH"}:
-                            await self.feedback_store.write_snapshot_sync(
-                                event=ev_name,
-                                group_key=wave.group_key,
-                                wave_id=wave.wave_id,
-                                signal_id=wave.signal_id,
-                                symbol=primary.symbol,
-                                tier=eff_tier,
-                                family=wave.family,
-                                h_star=wave.h_star,
-                                v_star=primary.valuation.v_star,
-                                score=primary.score,
-                                primary_route_key=primary.route_key,
-                                features=snap_features,
-                                register_outcome=(ev_name == "ENTER"),
-                                ts_ms=now_ms,
-                            )
-                        elif ev_name == "SETTLE":
-                            snap_id = await self.feedback_store.write_snapshot_sync(
-                                event="SETTLE",
-                                group_key=wave.group_key,
-                                wave_id=wave.wave_id,
-                                signal_id=wave.signal_id,
-                                symbol=primary.symbol,
-                                tier=eff_tier,
-                                family=wave.family,
-                                h_star=wave.h_star,
-                                v_star=primary.valuation.v_star,
-                                score=primary.score,
-                                primary_route_key=primary.route_key,
-                                features=snap_features,
-                                register_outcome=True,
-                                ts_ms=now_ms,
-                            )
-                            _ = snap_id
-                        elif ev_name == "MATERIAL":
-                            self.feedback_store.enqueue_buffered_snapshot(
-                                event="MATERIAL",
-                                group_key=wave.group_key,
-                                wave_id=wave.wave_id,
-                                signal_id=wave.signal_id,
-                                symbol=primary.symbol,
-                                tier=eff_tier,
-                                family=wave.family,
-                                h_star=wave.h_star,
-                                v_star=primary.valuation.v_star,
-                                score=primary.score,
-                                primary_route_key=primary.route_key,
-                                features=snap_features,
-                                ts_ms=now_ms,
-                            )
+                    try:
+                        for ev_name in events_to_log:
+                            if ev_name in {"ENTER", "TIER_CHANGE", "PRIMARY_SWITCH"}:
+                                await self.feedback_store.write_snapshot_sync(
+                                    event=ev_name,
+                                    group_key=wave.group_key,
+                                    wave_id=wave.wave_id,
+                                    signal_id=wave.signal_id,
+                                    symbol=primary.symbol,
+                                    tier=eff_tier,
+                                    family=wave.family,
+                                    h_star=wave.h_star,
+                                    v_star=primary.valuation.v_star,
+                                    score=primary.score,
+                                    primary_route_key=primary.route_key,
+                                    features=snap_features,
+                                    register_outcome=(ev_name == "ENTER"),
+                                    ts_ms=now_ms,
+                                )
+                            elif ev_name == "SETTLE":
+                                await self.feedback_store.write_snapshot_sync(
+                                    event="SETTLE",
+                                    group_key=wave.group_key,
+                                    wave_id=wave.wave_id,
+                                    signal_id=wave.signal_id,
+                                    symbol=primary.symbol,
+                                    tier=eff_tier,
+                                    family=wave.family,
+                                    h_star=wave.h_star,
+                                    v_star=primary.valuation.v_star,
+                                    score=primary.score,
+                                    primary_route_key=primary.route_key,
+                                    features=snap_features,
+                                    register_outcome=True,
+                                    ts_ms=now_ms,
+                                )
+                            elif ev_name == "MATERIAL":
+                                self.feedback_store.enqueue_buffered_snapshot(
+                                    event="MATERIAL",
+                                    group_key=wave.group_key,
+                                    wave_id=wave.wave_id,
+                                    signal_id=wave.signal_id,
+                                    symbol=primary.symbol,
+                                    tier=eff_tier,
+                                    family=wave.family,
+                                    h_star=wave.h_star,
+                                    v_star=primary.valuation.v_star,
+                                    score=primary.score,
+                                    primary_route_key=primary.route_key,
+                                    features=snap_features,
+                                    ts_ms=now_ms,
+                                )
+                    except Exception:  # noqa: BLE001 - 单组快照异常绝不阻断其余标的
+                        logger.warning("unified_queue feedback snapshot failed sym=%s", primary.symbol, exc_info=True)
 
         # O 层纯内存（含 15 席溢出 J），边界样本按 80% 配额抽样写 NEG_SAMPLE
         for b in o_bundles[:O_MEMORY_CAPACITY]:

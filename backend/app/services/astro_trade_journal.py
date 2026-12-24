@@ -1586,9 +1586,9 @@ class AstroTradeJournalService:
             round_payload=round_payload,
             event_payload=event_payload,
         )
-        # P0-b：建卡/开仓自动关联 semi_snapshots.id 并写入 semi_labels(source='journal', label='JOURNAL_OPEN')
+        # P0-b：仅本次新开轮次（persisted.round_id == proposed_round_id）才写入 JOURNAL_OPEN 标签并关联快照，防重复打标
         feedback_store = getattr(self.app_state, "semi_feedback_store", None)
-        if feedback_store is not None:
+        if feedback_store is not None and str(persisted["round_id"]) == str(proposed_round_id):
             try:
                 sig_id_str = str(top_sig["signal_id"]) if top_sig else None
                 sig_sym = _canonical_base(card.symbol_a or card.name)
@@ -1642,6 +1642,7 @@ class AstroTradeJournalService:
                     label="JOURNAL_OPEN",
                     weight=1.0,
                     journal_id=str(persisted["round_id"]),
+                    client_event_id=f"jopen:{proposed_round_id}",
                     ts_ms=now_ms,
                 )
                 if snap_id > 0:

@@ -56,8 +56,19 @@ VALID_LABELS: frozenset[str] = frozenset(
 )
 
 
+def _sanitize_json_val(obj: Any) -> Any:
+    """递归将非有限 float（NaN/±Inf）清洗为 None，避免 json.dumps(allow_nan=False) 抛错打断主循环。"""
+    if isinstance(obj, float):
+        return obj if isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: _sanitize_json_val(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json_val(v) for v in obj]
+    return obj
+
+
 def _safe_json(obj: Any) -> str:
-    return json.dumps(obj, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    return json.dumps(_sanitize_json_val(obj), ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 
 
 def _utc_day(ts_ms: int) -> str:
@@ -104,6 +115,9 @@ class OutcomeTrackerItem:
     settled_n: int = 0
     last_buy_next_ms: int | None = None
     last_sell_next_ms: int | None = None
+    # 越过结算点前缓存的当期费率（避免跨期后误用新一期预测费率错期入账）
+    last_buy_rate_pct: float | None = None
+    last_sell_rate_pct: float | None = None
     # 全程极值（相对于建仓时刻含资费与平仓成本的实时净收益）
     mfe_pct: float | None = None
     mfe_ts: int | None = None
@@ -118,11 +132,17 @@ class OutcomeTrackerItem:
 class SemiOutcomeTracker:
     """P0 同步上线的纯内存 MFE/MAE 后验追踪器（上限 2,000 条，零额外网络请求，支持重启恢复）。"""
 
-    def __init__(self, db: aiosqlite.Connection, *, max_items: int = MAX_OUTCOME_TRACKERS) -> None:
+    def __init__(
+        self,
+        db: aiosqlite.Connection,
+        *,
+        max_items: int = MAX_OUTCOME_TRACKERS,
+        db_lock: asyncio.Lock | None = None,
+    ) -> None:
         self.db = db
         self.max_items = max(16, int(max_items))
         self._items: OrderedDict[int, OutcomeTrackerItem] = OrderedDict()
-        self._lock = asyncio.Lock()
+        self._lock = db_lock if db_lock is not None else asyncio.Lock()
 
     @property
     def tracked_count(self) -> int:
@@ -299,22 +319,32 @@ class SemiOutcomeTracker:
                 raw_symbol=item.sell_raw_symbol,
                 hl_dex=item.sell_hl_dex,
             )
-            # 跨结算检测：若 funding_next_time 向后推进，说明刚过一次真实结算点
+            # 跨结算检测：若 funding_next_time 向后推进，说明刚过一次真实结算点；优先用跨期前缓存的当期费率防错期
             for is_buy, mkt in ((True, b_mkt), (False, s_mkt)):
                 if mkt is None or mkt.market_type != MarketType.FUTURE or mkt.funding_next_time is None:
                     continue
                 nt_dt = mkt.funding_next_time
                 nt_utc = nt_dt.replace(tzinfo=UTC) if nt_dt.tzinfo is None else nt_dt.astimezone(UTC)
                 nt_ms = int(nt_utc.timestamp() * 1000)
+                cur_rate = (
+                    float(mkt.funding_rate_pct)
+                    if (mkt.funding_rate_pct is not None and isfinite(mkt.funding_rate_pct))
+                    else None
+                )
                 prev_nt = item.last_buy_next_ms if is_buy else item.last_sell_next_ms
+                prev_rate = item.last_buy_rate_pct if is_buy else item.last_sell_rate_pct
                 if prev_nt is not None and nt_ms > prev_nt + 60_000 and ts >= prev_nt - 30_000:
-                    rate = float(mkt.funding_rate_pct) if (mkt.funding_rate_pct is not None and isfinite(mkt.funding_rate_pct)) else 0.0
-                    item.funding_realized += (-rate if is_buy else rate)
+                    settled_rate = prev_rate if prev_rate is not None else (cur_rate if cur_rate is not None else 0.0)
+                    item.funding_realized += (-settled_rate if is_buy else settled_rate)
                     item.settled_n += 1
                 if is_buy:
                     item.last_buy_next_ms = nt_ms
+                    if cur_rate is not None:
+                        item.last_buy_rate_pct = cur_rate
                 else:
                     item.last_sell_next_ms = nt_ms
+                    if cur_rate is not None:
+                        item.last_sell_rate_pct = cur_rate
 
             if (
                 b_mkt is not None
@@ -404,9 +434,9 @@ class SemiOutcomeTracker:
 class SemiFeedbackStore:
     """不可变三表存储仓库：同步关键快照 + 10s/500 行批量缓冲 + 单语句原子打标 + 负样本抽样 + 冷归档。"""
 
-    def __init__(self, db: aiosqlite.Connection) -> None:
+    def __init__(self, db: aiosqlite.Connection, *, db_lock: asyncio.Lock | None = None) -> None:
         self.db = db
-        self._write_lock = asyncio.Lock()
+        self._write_lock = db_lock if db_lock is not None else asyncio.Lock()
         self._buffer: deque[_BufferedSnapshot] = deque(maxlen=MAX_BATCH_BUFFER_ROWS)
         self._last_flush_mono: float = time.monotonic()
         # 每日负样本修偏配额计数器：day_str -> [boundary_count, explore_count]
@@ -415,7 +445,7 @@ class SemiFeedbackStore:
         self._reject_counters: OrderedDict[str, int] = OrderedDict()
         # group_key -> 最新落库 snapshot_id（便于交易日志与快速回溯）
         self._latest_snapshot_by_group: OrderedDict[str, int] = OrderedDict()
-        self.outcome_tracker = SemiOutcomeTracker(db)
+        self.outcome_tracker = SemiOutcomeTracker(db, db_lock=self._write_lock)
 
     def record_reject_reason(self, code: str) -> None:
         if not code:
@@ -597,17 +627,25 @@ class SemiFeedbackStore:
             )
             for b in batch
         ]
-        async with self._write_lock:
-            await self.db.executemany(
-                """
-                INSERT INTO semi_snapshots (
-                  ts_ms, event, group_key, wave_id, signal_id, symbol, tier, family,
-                  h_star, v_star, score, primary_route_key, params_hash, features_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                rows,
-            )
-            await self.db.commit()
+        try:
+            async with self._write_lock:
+                await self.db.executemany(
+                    """
+                    INSERT INTO semi_snapshots (
+                      ts_ms, event, group_key, wave_id, signal_id, symbol, tier, family,
+                      h_star, v_star, score, primary_route_key, params_hash, features_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    rows,
+                )
+                await self.db.commit()
+        except Exception:  # noqa: BLE001 - 失败批次原序放回 buffer 队首防静默丢数
+            for item in reversed(batch):
+                if len(self._buffer) >= MAX_BATCH_BUFFER_ROWS:
+                    break
+                self._buffer.appendleft(item)
+            logger.warning("semi_feedback_store flush_buffer_if_due failed, re-queued %d rows", len(batch), exc_info=True)
+            return 0
         self._last_flush_mono = now_m
         return len(rows)
 
@@ -633,10 +671,11 @@ class SemiFeedbackStore:
         preferred_over: Sequence[str] | None = None,
         journal_id: str | None = None,
         label_lag_s: float | None = None,
+        client_event_id: str | None = None,
         params_hash: str = PARAMS_HASH,
         ts_ms: int | None = None,
     ) -> tuple[int, int]:
-        """单语句原子事务写入 USER_ACTION 快照 + semi_labels（彻底防外键断裂、零 rollback），并注册 MFE/MAE 追踪。"""
+        """单语句原子事务写入 USER_ACTION 快照 + semi_labels（彻底防外键断裂、零 rollback），支持 client_event_id 幂等去重并注册 MFE/MAE 追踪。"""
         label_u = label.strip().upper()
         if label_u not in VALID_LABELS:
             raise ValueError(f"Unsupported label: {label!r}")
@@ -645,11 +684,26 @@ class SemiFeedbackStore:
             raise ValueError(f"Unsupported reject reason: {reason!r}")
         tier_norm = tier if tier in {"S", "J", "O", "DROPPED"} else "J"
         ts = ts_ms if ts_ms is not None else int(time.time() * 1000)
-        client_ev_id = uuid4().hex
+        client_ev_id = (client_event_id or "").strip() or uuid4().hex
         feat_str = _safe_json(features)
         pref_over_str = _safe_json(list(preferred_over)) if preferred_over else None
 
         async with self._write_lock:
+            if client_event_id and client_event_id.strip():
+                async with self.db.execute(
+                    """
+                    SELECT s.id AS snapshot_id, l.id AS label_id
+                    FROM semi_snapshots s
+                    JOIN semi_labels l ON l.snapshot_id = s.id
+                    WHERE s.client_event_id = ?
+                    ORDER BY l.id DESC
+                    LIMIT 1
+                    """,
+                    (client_ev_id,),
+                ) as cur_dup:
+                    dup_row = await cur_dup.fetchone()
+                if dup_row is not None:
+                    return int(dup_row["snapshot_id"]), int(dup_row["label_id"])
             await self.db.execute(
                 """
                 INSERT INTO semi_user_label_tx (

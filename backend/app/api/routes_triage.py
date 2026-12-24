@@ -397,6 +397,7 @@ class TriageFeedbackLabelRequest(BaseModel):
     ] = ""
     preferred_route_key: str | None = Field(default=None, max_length=200)
     preferred_over: list[str] | None = Field(default=None, max_length=16)
+    client_event_id: str | None = Field(default=None, max_length=64)
     source: Literal["web", "app"] = "web"
 
 
@@ -1095,8 +1096,54 @@ async def mute_triage_route(payload: TriageMuteRequest, request: Request) -> dic
             sell_exchange=new_mute.sell_exchange,
             both_directions=new_mute.both_directions,
         )
-        # 静音同步收口该币在途统一波次，防僵尸驻留
-        engine.thesis_fsm._groups.pop(new_mute.symbol.strip().upper(), None)
+        # 仅当静音规则覆盖该币当前主推路线（或整币屏蔽）时才收口在途统一波次，防单向次路线静音误杀整币主波次
+        sym_u = new_mute.symbol.strip().upper()
+        active_w = engine.thesis_fsm.get_active(sym_u)
+        if active_w is not None:
+            mute_hits_primary = (new_mute.buy_exchange == "*" and new_mute.sell_exchange == "*")
+            if not mute_hits_primary and repo is not None:
+                try:
+                    w_sig = await repo.get(active_w.signal_id)
+                    w_route = (w_sig.get("route") if isinstance(w_sig, dict) else None) or {}
+                    wb = str(w_route.get("buy_exchange") or "").lower()
+                    ws = str(w_route.get("sell_exchange") or "").lower()
+                    b_pat = new_mute.buy_exchange
+                    s_pat = new_mute.sell_exchange
+                    direct = (b_pat in {"*", wb}) and (s_pat in {"*", ws})
+                    reverse = new_mute.both_directions and (b_pat in {"*", ws}) and (s_pat in {"*", wb})
+                    mute_hits_primary = bool(wb and ws and (direct or reverse))
+                except Exception:  # noqa: BLE001
+                    mute_hits_primary = False
+            if mute_hits_primary:
+                engine.thesis_fsm._close_wave(active_w, now_ms=now_ms, reason=dismiss_label)
+                if repo is not None:
+                    await repo.close_unified_wave_signal(
+                        active_w.group_key,
+                        status="DISMISSED",
+                        reason=dismiss_label,
+                        push_action="SILENT_DISMISS",
+                        now_ms=now_ms,
+                    )
+                fb_ref = getattr(request.app.state, "semi_feedback_store", None)
+                if fb_ref is not None:
+                    try:
+                        await fb_ref.write_snapshot_sync(
+                            event="CLOSE",
+                            group_key=active_w.group_key,
+                            wave_id=active_w.wave_id,
+                            signal_id=active_w.signal_id,
+                            symbol=sym_u,
+                            tier="DROPPED",
+                            family=active_w.family,
+                            h_star=active_w.h_star,
+                            v_star=active_w.v_star,
+                            score=0.0,
+                            primary_route_key=active_w.primary_route_key,
+                            features={"close_reason": dismiss_label},
+                            ts_ms=now_ms,
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
     # 自动馈入反馈闭环弱负样本（0.6 权重，异常降级绝不阻断静音）
     fb_store = getattr(request.app.state, "semi_feedback_store", None)
     if fb_store is not None:
@@ -1356,6 +1403,7 @@ async def submit_triage_feedback_label(
             preferred_route_key=payload.preferred_route_key,
             preferred_over=preferred_over,
             label_lag_s=label_lag_s,
+            client_event_id=payload.client_event_id,
             ts_ms=now_ms,
         )
     except ValueError as exc:
@@ -1387,7 +1435,7 @@ async def toggle_triage_watchlist_symbol(
     try:
         saved_risk, _ = await settings_repo.mutate_triage_watched_symbols_atomic(sym, add=bool(payload.watched))
     except ValidationError as exc:
-        raise HTTPException(status_code=422, detail="关注标的列表已达上限（最多 200 个）") from exc
+        raise HTTPException(status_code=422, detail="关注标的列表已达上限（最多 128 个）") from exc
     return {
         "ok": True,
         "symbol": sym,

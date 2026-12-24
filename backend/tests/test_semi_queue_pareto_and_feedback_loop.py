@@ -98,7 +98,7 @@ def _mk_market(
         index_price=index_price if index_price is not None else mid,
         volume_24h_usdt=volume_24h_usdt,
         funding_rate_pct=funding_rate_pct,
-        next_funding_time=next_funding_time or (ts + timedelta(hours=2)),
+        funding_next_time=next_funding_time or (ts + timedelta(hours=2)),
         funding_interval_hours=funding_interval_hours,
         funding_cap_pct=funding_cap_pct,
         funding_floor_pct=funding_floor_pct,
@@ -1216,5 +1216,170 @@ async def test_10_replay_24h_production_gates_and_sqlite_growth(tmp_path: Path) 
         assert push_new_count <= 56, f"24h 推送量超限: {push_new_count} > 56"
         assert db_size_mb <= 3.0, f"24h SQLite 体积超标: {db_size_mb:.3f} MB > 3.0 MB"
         assert PARAMS_HASH and len(PARAMS_HASH) == 12
+    finally:
+        await db.close()
+
+
+# ---------------------------------------------------------------------------
+# 11. 红队审计 P0 / P1 / P2 专项防回归门禁
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_11_redteam_p0_p1_p2_regression_guards() -> None:
+    from app.services.semi_feedback_store import _safe_json
+    from app.services.semi_signal_engine import _pingdeck_message_key
+
+    db_lock = asyncio.Lock()
+    db = await _open_mem_db()
+    try:
+        repo = SemiSignalRepository(db, db_lock=db_lock)
+        fb = SemiFeedbackStore(db, db_lock=db_lock)
+        validator = _StubOrderbookValidator(default_capacity_usdt=4_000.0)
+        engine = _mk_engine(repo, fb, orderbook_validator=validator)
+        t0 = datetime(2026, 12, 24, 12, 0, tzinfo=UTC)
+        risk = RiskSettings()
+        fee = FeeSettings()
+
+        rk = baseline_route_key("FF", "CLIMBUSDT", "binance", "future", "okx", "future")
+        for k in range(30):
+            engine.baseline.observe(rk, 0.05, int((t0 - timedelta(hours=3) + timedelta(minutes=k * 5)).timestamp()))
+
+        # [P0] 波次在 O 层出生（V* ~ 0.30%），随后爬坡连续 2 拍晋升 S 层：必须触发 pending_push + ENTER 快照 + outcome_tracker
+        m_o1 = _mk_market(exchange="binance", symbol="CLIMBUSDT", bid=100.0, ask=100.02, now=t0)
+        m_o2 = _mk_market(exchange="okx", symbol="CLIMBUSDT", bid=100.68, ask=100.70, now=t0)
+        opp_o = _mk_opp(symbol="CLIMBUSDT", buy_ex="binance", sell_ex="okx", buy_ask=m_o1.ask, sell_bid=m_o2.bid, now=t0)
+        res_o = await engine.evaluate_unified_queue([opp_o], [m_o1, m_o2], risk, fee_settings=fee, now=t0)
+        assert len(res_o["O"]) == 1 and len(res_o["S"]) == 0
+        assert engine.thesis_fsm.get_active("CLIMBUSDT").tier == "O"
+
+        # 价差拉升至 +1.55%，连续 2 拍满足升层确认 O -> S
+        res_s = None
+        for step in (1, 2):
+            ts_s = t0 + timedelta(seconds=step * 5)
+            m_s1 = _mk_market(exchange="binance", symbol="CLIMBUSDT", bid=100.0, ask=100.02, now=ts_s)
+            m_s2 = _mk_market(exchange="okx", symbol="CLIMBUSDT", bid=101.58, ask=101.60, now=ts_s)
+            opp_s = _mk_opp(symbol="CLIMBUSDT", buy_ex="binance", sell_ex="okx", buy_ask=m_s1.ask, sell_bid=m_s2.bid, now=ts_s)
+            res_s = await engine.evaluate_unified_queue([opp_s], [m_s1, m_s2], risk, fee_settings=fee, now=ts_s)
+        assert res_s is not None and len(res_s["S"]) == 1
+        rows = await repo.list_recent(active_only=True, now_ms=int((t0 + timedelta(seconds=10)).timestamp() * 1000))
+        assert len(rows) == 1
+        assert rows[0]["delivery_state"] == "pending_push"
+        assert fb.outcome_tracker.tracked_count >= 1
+        async with db.execute(
+            "SELECT COUNT(*) AS cnt FROM semi_snapshots WHERE symbol='CLIMBUSDT' AND event='ENTER' AND tier='S'"
+        ) as cur:
+            assert int((await cur.fetchone())["cnt"]) >= 1
+
+        # [P1-1] _pingdeck_message_key 锁定 group_key，切 signal_key 不漂移
+        sig_a = {"signal_key": "k_old", "group_key": "CLIMBUSDT:w1", "metrics": {}}
+        sig_b = {"signal_key": "k_new", "group_key": "CLIMBUSDT:w1", "metrics": {}}
+        assert _pingdeck_message_key(sig_a, None) == "semi:CLIMBUSDT:w1"
+        assert _pingdeck_message_key(sig_b, None) == "semi:CLIMBUSDT:w1"
+
+        # [P1-2] S->J 降层 SILENT_DISMISS 置 pending_dismiss，后续静默更新绝不吞掉 pending_dismiss
+        sig_id = rows[0]["signal_id"]
+        await db.execute("UPDATE semi_signals SET delivery_state='active_pushed' WHERE signal_id=?", (sig_id,))
+        await db.commit()
+        cand_s = res_s["S"][0]
+        r_downgrade = await repo.upsert_unified_wave_signal(
+            cand_s,
+            group_key=rows[0]["group_key"],
+            wave_id=rows[0]["wave_id"],
+            queue_tier="J",
+            family="PULSE",
+            h_star="1h",
+            v_star=0.60,
+            defects=[],
+            frontier_shadow=[],
+            primary_since_ts=int(t0.timestamp() * 1000),
+            push_action="SILENT_DISMISS",
+            should_increment_ver=True,
+            now_ms=int((t0 + timedelta(seconds=15)).timestamp() * 1000),
+        )
+        assert r_downgrade["delivery_state"] == "pending_dismiss"
+        r_silent = await repo.upsert_unified_wave_signal(
+            cand_s,
+            group_key=rows[0]["group_key"],
+            wave_id=rows[0]["wave_id"],
+            queue_tier="J",
+            family="PULSE",
+            h_star="1h",
+            v_star=0.61,
+            defects=[],
+            frontier_shadow=[],
+            primary_since_ts=int(t0.timestamp() * 1000),
+            push_action="SILENT",
+            should_increment_ver=False,
+            now_ms=int((t0 + timedelta(seconds=20)).timestamp() * 1000),
+        )
+        assert r_silent["delivery_state"] == "pending_dismiss"
+
+        # [P1-3] 同币次路线命中硬垃圾（成交额 < 20 万 U）绝不 1 拍误杀在途主波次
+        t_alt = t0 + timedelta(seconds=25)
+        m_junk1 = _mk_market(exchange="gate", symbol="CLIMBUSDT", bid=100.0, ask=100.05, volume_24h_usdt=50_000, now=t_alt)
+        m_junk2 = _mk_market(exchange="bitget", symbol="CLIMBUSDT", bid=101.0, ask=101.05, volume_24h_usdt=50_000, now=t_alt)
+        opp_junk = _mk_opp(
+            symbol="CLIMBUSDT", buy_ex="gate", sell_ex="bitget",
+            buy_ask=m_junk1.ask, sell_bid=m_junk2.bid, buy_vol=50_000, sell_vol=50_000, now=t_alt,
+        )
+        await engine.evaluate_unified_queue([opp_junk], [m_junk1, m_junk2], risk, fee_settings=fee, now=t_alt)
+        # 在途波次必须仍存活（进入 WEAK 防抖而非 1 拍 CLOSED）
+        w_after_junk = engine.thesis_fsm.get_active("CLIMBUSDT")
+        assert w_after_junk is not None and w_after_junk.state == "WEAK"
+
+        # [P1-4] NaN / Inf JSON 清洗不抛异常
+        cleaned = json.loads(_safe_json({"v": float("nan"), "inf": float("inf"), "ok": 1.25}))
+        assert cleaned == {"v": None, "inf": None, "ok": 1.25}
+
+        # [P2-4] client_event_id 幂等去重
+        s1, l1 = await fb.record_user_label_atomic(
+            group_key="CLIMBUSDT:w1", wave_id="w1", signal_id=sig_id, symbol="CLIMBUSDT",
+            tier="S", family="PULSE", h_star="1h", v_star=1.2, score=60.0,
+            primary_route_key="rk1", features={}, source="web", label="APPROVE",
+            client_event_id="idem-test-001", ts_ms=int(t0.timestamp() * 1000),
+        )
+        s2, l2 = await fb.record_user_label_atomic(
+            group_key="CLIMBUSDT:w1", wave_id="w1", signal_id=sig_id, symbol="CLIMBUSDT",
+            tier="S", family="PULSE", h_star="1h", v_star=1.2, score=60.0,
+            primary_route_key="rk1", features={}, source="web", label="APPROVE",
+            client_event_id="idem-test-001", ts_ms=int(t0.timestamp() * 1000) + 500,
+        )
+        assert (s1, l1) == (s2, l2)
+
+        # [P2-2] OutcomeTracker 跨结算点使用结算前缓存费率而非跨期后的新一期预测费率
+        settle_t = t0 + timedelta(minutes=10)
+        snap_settle = await fb.write_snapshot_sync(
+            event="ENTER", group_key="SETUSDT:w1", wave_id="w1", signal_id="sig-set",
+            symbol="SETUSDT", tier="S", family="CARRY", h_star="8h", v_star=1.0, score=65.0,
+            primary_route_key="rk-set",
+            features={
+                "open_exec_pct": 0.80,
+                "cost_pct": 0.12,
+                "route": {
+                    "buy_exchange": "binance", "buy_market_type": "future", "buy_raw_symbol": "SETUSDT",
+                    "sell_exchange": "okx", "sell_market_type": "future", "sell_raw_symbol": "SETUSDT",
+                },
+            },
+            register_outcome=True,
+            ts_ms=int(t0.timestamp() * 1000),
+        )
+        # 结算前 1 分钟：买腿 -0.10%、卖腿 +0.25%（应实结 +0.35%）
+        await fb.outcome_tracker.on_markets_tick(
+            [
+                _mk_market(exchange="binance", symbol="SETUSDT", bid=100.0, ask=100.02, funding_rate_pct=-0.10, next_funding_time=settle_t, now=settle_t - timedelta(minutes=1)),
+                _mk_market(exchange="okx", symbol="SETUSDT", bid=100.80, ask=100.82, funding_rate_pct=0.25, next_funding_time=settle_t, now=settle_t - timedelta(minutes=1)),
+            ],
+            now_ms=int((settle_t - timedelta(minutes=1)).timestamp() * 1000),
+        )
+        # 越过结算点后：新一期预测费率翻转为买 +0.05%、卖 -0.05%（绝不得误记 -0.10%）
+        await fb.outcome_tracker.on_markets_tick(
+            [
+                _mk_market(exchange="binance", symbol="SETUSDT", bid=100.0, ask=100.02, funding_rate_pct=0.05, next_funding_time=settle_t + timedelta(hours=8), now=settle_t + timedelta(minutes=1)),
+                _mk_market(exchange="okx", symbol="SETUSDT", bid=100.80, ask=100.82, funding_rate_pct=-0.05, next_funding_time=settle_t + timedelta(hours=8), now=settle_t + timedelta(minutes=1)),
+            ],
+            now_ms=int((settle_t + timedelta(minutes=1)).timestamp() * 1000),
+        )
+        tracked = fb.outcome_tracker._items[snap_settle]
+        assert tracked.settled_n == 2
+        assert tracked.funding_realized == pytest.approx(0.35, abs=1e-4)
     finally:
         await db.close()

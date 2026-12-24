@@ -1451,8 +1451,9 @@ def create_app(
         semi_db = (
             db if db_path == ":memory:" else await connect_database(db_path, cache_size_kib=1024)
         )
-        app.state.semi_signal_repo = SemiSignalRepository(semi_db)
-        app.state.semi_feedback_store = SemiFeedbackStore(semi_db)
+        semi_db_lock = asyncio.Lock()
+        app.state.semi_signal_repo = SemiSignalRepository(semi_db, db_lock=semi_db_lock)
+        app.state.semi_feedback_store = SemiFeedbackStore(semi_db, db_lock=semi_db_lock)
         try:
             await app.state.semi_feedback_store.outcome_tracker.restore_pending_from_db()
         except Exception:  # noqa: BLE001 - 后验重启恢复降级绝不阻断服务启动

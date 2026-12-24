@@ -716,6 +716,31 @@ class SemiPushPolicyDecider:
             while len(self._daily_push_counts) > 14:
                 self._daily_push_counts.popitem(last=False)
 
+    def commit_decision(
+        self,
+        decision: PushDecision,
+        *,
+        v_star: float,
+        now_ms: int,
+    ) -> None:
+        """在 DB 落库成功后再提交推送冷却与配额计数，杜绝落库失败导致的静默空耗配额。"""
+        if decision.action == "PUSH_NEW":
+            self._record_push(
+                decision.group_key,
+                v_star=v_star,
+                card_id=decision.card_id,
+                now_ms=now_ms,
+                count_against_quota=True,
+            )
+        elif decision.action == "UPDATE_IN_PLACE":
+            self._record_push(
+                decision.group_key,
+                v_star=v_star,
+                card_id=decision.card_id,
+                now_ms=now_ms,
+                count_against_quota=False,
+            )
+
     def decide(
         self,
         *,
@@ -727,6 +752,7 @@ class SemiPushPolicyDecider:
         card_id: str,
         watched_symbols: frozenset[str] = frozenset(),
         revived: bool = False,
+        commit: bool = True,
         now_ms: int,
     ) -> PushDecision:
         """严格按冻结规则决定推送动作：切路线永不推不撤，J 默认零推（⭐关注享 S 级），O 永不推。"""
@@ -769,13 +795,15 @@ class SemiPushPolicyDecider:
             rel_ok = v_star >= last_v * (1.0 + PUSH_MATERIAL_REL_RATIO)
             abs_ok = (v_star - last_v) >= PUSH_MATERIAL_ABS_DELTA_PCT
             if rel_ok and abs_ok:
-                self._record_push(group_key, v_star=v_star, card_id=prev_card_id, now_ms=now_ms, count_against_quota=False)
-                return PushDecision(
+                dec = PushDecision(
                     action="UPDATE_IN_PLACE",
                     reason="V* 实质抬升同卡原地静默覆盖",
                     group_key=group_key,
                     card_id=prev_card_id,
                 )
+                if commit:
+                    self.commit_decision(dec, v_star=v_star, now_ms=now_ms)
+                return dec
             return PushDecision(action="SILENT", reason="未达原地覆盖增幅门槛", group_key=group_key, card_id=prev_card_id)
 
         # 7) NEW_STRONG / UPGRADE(J→S)：同组 30m 冷却 + 全局 10m/日 配额
@@ -783,18 +811,22 @@ class SemiPushPolicyDecider:
             if prev is not None and (now_ms - prev[0]) < int(PUSH_GROUP_COOLDOWN_SECONDS * 1000):
                 # 同组冷却期内如 V* 实质暴涨（>=+40% 且 >=+0.30%），走原地覆盖而不新弹
                 if v_star >= prev[1] * (1.0 + PUSH_MATERIAL_REL_RATIO) and (v_star - prev[1]) >= PUSH_MATERIAL_ABS_DELTA_PCT:
-                    self._record_push(group_key, v_star=v_star, card_id=prev[2], now_ms=now_ms, count_against_quota=False)
-                    return PushDecision(
+                    dec = PushDecision(
                         action="UPDATE_IN_PLACE",
                         reason="冷却期内 V* 暴涨原地覆盖",
                         group_key=group_key,
                         card_id=prev[2],
                     )
+                    if commit:
+                        self.commit_decision(dec, v_star=v_star, now_ms=now_ms)
+                    return dec
                 return PushDecision(action="SILENT", reason="同组 30m 冷却中", group_key=group_key, card_id=prev[2])
             ok_quota, quota_reason = self._quota_available(now_ms)
             if not ok_quota:
                 return PushDecision(action="SILENT", reason=quota_reason, group_key=group_key, card_id=card_id)
-            self._record_push(group_key, v_star=v_star, card_id=card_id, now_ms=now_ms, count_against_quota=True)
-            return PushDecision(action="PUSH_NEW", reason=event_kind, group_key=group_key, card_id=card_id)
+            dec = PushDecision(action="PUSH_NEW", reason=event_kind, group_key=group_key, card_id=card_id)
+            if commit:
+                self.commit_decision(dec, v_star=v_star, now_ms=now_ms)
+            return dec
 
         return PushDecision(action="SILENT", reason=f"未知事件 {event_kind}", group_key=group_key, card_id=card_id)
