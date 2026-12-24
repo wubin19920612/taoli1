@@ -87,6 +87,27 @@ from app.services.orderbook_validator import (
     OrderBookDepthValidator,
 )
 from app.services.risk_labels import known_volume_24h_usdt
+from app.services.semi_feedback_store import SemiFeedbackStore
+from app.services.semi_queue_valuator import (
+    FrontierRouteEntry,
+    O_ENTER_V_STAR_PCT,
+    O_MEMORY_CAPACITY,
+    PARAMS_HASH,
+    SJ_SHARED_CAPACITY,
+    apply_sj_capacity_cap,
+    check_hard_garbage,
+    classify_queue_tier,
+    collect_soft_defects,
+    compute_group_rank_key,
+    evaluate_route_multivalue,
+    prune_epsilon_frontier,
+)
+from app.services.semi_thesis_fsm import (
+    PushDecision,
+    SemiPushPolicyDecider,
+    SemiThesisStateMachine,
+    WaveThesisState,
+)
 from app.services.spread_engine import _has_executable_book, _market_observed_at, build_directional_opportunity
 
 logger = logging.getLogger(__name__)
@@ -1174,7 +1195,20 @@ class SemiSignalRepository:
             if isinstance(raw_metrics, dict)
             else None
         )
-        return {
+        row_keys = set(row.keys()) if hasattr(row, "keys") else set()
+        defects_val = None
+        if "defects_json" in row_keys and row["defects_json"]:
+            try:
+                defects_val = json.loads(row["defects_json"])
+            except Exception:  # noqa: BLE001
+                defects_val = None
+        frontier_val = None
+        if "frontier_json" in row_keys and row["frontier_json"]:
+            try:
+                frontier_val = json.loads(row["frontier_json"])
+            except Exception:  # noqa: BLE001
+                frontier_val = None
+        out: dict[str, Any] = {
             "signal_id": row["signal_id"],
             "signal_key": row["signal_key"],
             "strategy_type": row["strategy_type"],
@@ -1196,6 +1230,226 @@ class SemiSignalRepository:
             "trigger_open_spread_pct": trigger_open_spread,
             "updated_at_ms": int(row["updated_at_ms"]),
         }
+        if "group_key" in row_keys and row["group_key"] is not None:
+            out["group_key"] = row["group_key"]
+        if "wave_id" in row_keys and row["wave_id"] is not None:
+            out["wave_id"] = row["wave_id"]
+        if "tier" in row_keys and row["tier"] is not None:
+            out["queue_tier"] = row["tier"]
+        if "family" in row_keys and row["family"] is not None:
+            out["family"] = row["family"]
+        if "h_star" in row_keys and row["h_star"] is not None:
+            out["h_star"] = row["h_star"]
+        if "v_star" in row_keys and row["v_star"] is not None:
+            out["v_star"] = float(row["v_star"])
+        if defects_val is not None:
+            out["defects"] = defects_val
+        if frontier_val is not None:
+            out["frontier"] = frontier_val
+        if "primary_since_ts" in row_keys and row["primary_since_ts"] is not None:
+            out["primary_since_ts"] = int(row["primary_since_ts"])
+        return out
+
+    async def upsert_unified_wave_signal(
+        self,
+        candidate: SemiAutoSignalCandidate,
+        *,
+        group_key: str,
+        wave_id: str,
+        queue_tier: str,
+        family: str,
+        h_star: str,
+        v_star: float,
+        defects: Sequence[dict[str, Any]],
+        frontier_shadow: Sequence[dict[str, Any]],
+        primary_since_ts: int,
+        push_action: str,  # PUSH_NEW | UPDATE_IN_PLACE | SILENT
+        should_increment_ver: bool,
+        now_ms: int | None = None,
+    ) -> dict[str, Any]:
+        """P0-b 统一波次原地写入：按 group_key 唯一维护活跃记录，切路线原地覆盖不撤旧卡、不弹推，仅实质变更才升 ver。"""
+        ts = now_ms if now_ms is not None else int(time.time() * 1000)
+        defects_str = json.dumps(list(defects), ensure_ascii=False)
+        frontier_str = json.dumps(list(frontier_shadow), ensure_ascii=False)
+        route_str = json.dumps(candidate.route, ensure_ascii=False)
+        flags_str = json.dumps(list(candidate.red_flags), ensure_ascii=False)
+
+        async with self._lock:
+            async with self.db.execute(
+                "SELECT * FROM semi_signals WHERE group_key = ? ORDER BY updated_at_ms DESC LIMIT 1",
+                (group_key,),
+            ) as cur:
+                existing = await cur.fetchone()
+
+            if existing is not None:
+                sig_id = str(existing["signal_id"])
+                old_ver = int(existing["source_version"])
+                old_delivery = str(existing["delivery_state"])
+                old_sig_key = str(existing["signal_key"])
+                raw_metrics = dict(candidate.metrics)
+                try:
+                    prev_m = json.loads(existing["metrics_json"]) if existing["metrics_json"] else {}
+                    if isinstance(prev_m, dict):
+                        for k, v in prev_m.items():
+                            if str(k).startswith("_") and k not in raw_metrics:
+                                raw_metrics[k] = v
+                except Exception:  # noqa: BLE001
+                    pass
+                # 若切到新 signal_key，先挪开同 signal_key 的旧非活跃行防止 UNIQUE 冲突
+                if candidate.signal_key != old_sig_key:
+                    await self.db.execute(
+                        """
+                        UPDATE semi_signals
+                        SET signal_key = signal_key || ':arch:' || signal_id
+                        WHERE signal_key = ? AND signal_id != ?
+                        """,
+                        (candidate.signal_key, sig_id),
+                    )
+                next_ver = (old_ver + 1) if (should_increment_ver or push_action in {"PUSH_NEW", "UPDATE_IN_PLACE"}) else old_ver
+                if push_action in {"PUSH_NEW", "UPDATE_IN_PLACE"}:
+                    next_delivery = "pending_push"
+                else:
+                    # 静默更新/切路线：严禁转为 pending_dismiss，同时保留尚未被 dispatcher 消费的 pending_push
+                    next_delivery = (
+                        old_delivery
+                        if old_delivery in {"active_pushed", "pending_push", "dismissed"}
+                        else "dismissed"
+                    )
+                await self.db.execute(
+                    """
+                    UPDATE semi_signals
+                    SET signal_key=?, strategy_type=?, symbol=?, pair_type=?, route_json=?,
+                        metrics_json=?, red_flags_json=?, score=?, status='ACTIVE',
+                        delivery_state=?, source_version=?, expires_at_ms=?, dismiss_reason='',
+                        updated_at_ms=?, group_key=?, wave_id=?, tier=?, family=?, h_star=?,
+                        v_star=?, defects_json=?, frontier_json=?, primary_since_ts=?
+                    WHERE signal_id=?
+                    """,
+                    (
+                        candidate.signal_key,
+                        candidate.strategy_type,
+                        candidate.symbol.upper(),
+                        candidate.pair_type,
+                        route_str,
+                        json.dumps(raw_metrics, ensure_ascii=False),
+                        flags_str,
+                        float(candidate.score),
+                        next_delivery,
+                        next_ver,
+                        int(candidate.expires_at_ms),
+                        ts,
+                        group_key,
+                        wave_id,
+                        queue_tier,
+                        family,
+                        h_star,
+                        round(float(v_star), 4),
+                        defects_str,
+                        frontier_str,
+                        int(primary_since_ts),
+                        sig_id,
+                    ),
+                )
+                await self.db.commit()
+                async with self.db.execute(
+                    "SELECT * FROM semi_signals WHERE signal_id = ?", (sig_id,)
+                ) as cur:
+                    row = await cur.fetchone()
+                return self._row_to_dict(row) if row is not None else candidate.to_dict()
+
+            # 新波次入库：如表内存在同 signal_key 的旧行，先归档其 key 防冲突
+            await self.db.execute(
+                """
+                UPDATE semi_signals
+                SET signal_key = signal_key || ':arch:' || signal_id
+                WHERE signal_key = ?
+                """,
+                (candidate.signal_key,),
+            )
+            init_delivery = "pending_push" if push_action in {"PUSH_NEW", "UPDATE_IN_PLACE"} else "dismissed"
+            init_metrics = dict(candidate.metrics)
+            init_metrics.setdefault("first_triggered_at_ms", ts)
+            init_metrics.setdefault("wave_trigger_count", 1)
+            await self.db.execute(
+                """
+                INSERT INTO semi_signals (
+                  signal_id, signal_key, strategy_type, symbol, pair_type, route_json,
+                  metrics_json, red_flags_json, score, status, delivery_state, source_version,
+                  expires_at_ms, dismiss_reason, retry_after_ms, retry_count,
+                  created_at_ms, updated_at_ms, group_key, wave_id, tier, family, h_star,
+                  v_star, defects_json, frontier_json, primary_since_ts
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, 1, ?, '', 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    candidate.signal_id,
+                    candidate.signal_key,
+                    candidate.strategy_type,
+                    candidate.symbol.upper(),
+                    candidate.pair_type,
+                    route_str,
+                    json.dumps(init_metrics, ensure_ascii=False),
+                    flags_str,
+                    float(candidate.score),
+                    init_delivery,
+                    int(candidate.expires_at_ms),
+                    ts,
+                    ts,
+                    group_key,
+                    wave_id,
+                    queue_tier,
+                    family,
+                    h_star,
+                    round(float(v_star), 4),
+                    defects_str,
+                    frontier_str,
+                    int(primary_since_ts),
+                ),
+            )
+            await self._prune_locked()
+            await self.db.commit()
+            async with self.db.execute(
+                "SELECT * FROM semi_signals WHERE signal_id = ?", (candidate.signal_id,)
+            ) as cur:
+                row = await cur.fetchone()
+            return self._row_to_dict(row) if row is not None else candidate.to_dict()
+
+    async def close_unified_wave_signal(
+        self,
+        group_key: str,
+        *,
+        status: str = "INVALIDATED",
+        reason: str = "",
+        push_action: str = "SILENT",
+        now_ms: int | None = None,
+    ) -> bool:
+        """关闭统一波次记录：仅对曾推过卡且策略要求 SILENT_DISMISS 的记录发 pending_dismiss，其余直接静默归档。"""
+        ts = now_ms if now_ms is not None else int(time.time() * 1000)
+        next_status = status if status in ("EXPIRED", "INVALIDATED", "DISMISSED") else "INVALIDATED"
+        async with self._lock:
+            async with self.db.execute(
+                "SELECT signal_id, delivery_state, source_version FROM semi_signals WHERE group_key = ? AND status = 'ACTIVE'",
+                (group_key,),
+            ) as cur:
+                rows = await cur.fetchall()
+            if not rows:
+                return False
+            for r in rows:
+                old_del = str(r["delivery_state"])
+                next_del = (
+                    "pending_dismiss"
+                    if (push_action == "SILENT_DISMISS" and old_del == "active_pushed")
+                    else "dismissed"
+                )
+                await self.db.execute(
+                    """
+                    UPDATE semi_signals
+                    SET status=?, delivery_state=?, source_version=?, dismiss_reason=?, updated_at_ms=?
+                    WHERE signal_id=?
+                    """,
+                    (next_status, next_del, int(r["source_version"]) + 1, reason[:200], ts, str(r["signal_id"])),
+                )
+            await self.db.commit()
+            return True
 
     async def upsert_actionable(
         self,
@@ -4396,6 +4650,7 @@ class SemiSignalEngine:
         interval_transition_tracker: FundingIntervalTransitionTracker | None = None,
         semi_interval_transition_mode: str = "watch_only",
         semi_relaxed_trial_enabled: bool = True,
+        feedback_store: SemiFeedbackStore | None = None,
     ) -> None:
         self.baseline = baseline
         self.event_intel = event_intel
@@ -4416,6 +4671,10 @@ class SemiSignalEngine:
             raise ValueError(f"Invalid semi_interval_transition_mode: {semi_interval_transition_mode!r}")
         self.semi_interval_transition_mode = iv_mode_norm
         self.semi_relaxed_trial_enabled = bool(semi_relaxed_trial_enabled)
+        self.feedback_store = feedback_store
+        self.thesis_fsm = SemiThesisStateMachine()
+        self.push_policy = SemiPushPolicyDecider()
+        self._o_tier_queue: list[SemiAutoSignalCandidate] = []
         self.excluded_ref_exchanges = frozenset(ex.strip().lower() for ex in excluded_ref_exchanges if ex and ex.strip())
         self.excluded_signal_exchanges = frozenset(
             ex.strip().lower() for ex in excluded_signal_exchanges if ex and ex.strip()
@@ -4478,7 +4737,12 @@ class SemiSignalEngine:
         return False
 
     def _merged_watch_candidates(self) -> list[SemiAutoSignalCandidate]:
-        combined = [*self._spread_watch_queue, *self._funding_watch_queue, *self._interval_watch_queue]
+        combined = [
+            *self._o_tier_queue,
+            *self._spread_watch_queue,
+            *self._funding_watch_queue,
+            *self._interval_watch_queue,
+        ]
         if not combined:
             return []
         combined.sort(key=lambda item: item.score, reverse=True)
@@ -4521,8 +4785,8 @@ class SemiSignalEngine:
                 break
 
     def get_watch_signal(self, signal_id: str) -> dict[str, Any] | None:
-        """零锁内存查找 WATCH 信号（先查当前三队列，再查近期有界缓存），避免阻塞于 SQLite。"""
-        for item in (*self._spread_watch_queue, *self._funding_watch_queue, *self._interval_watch_queue):
+        """零锁内存查找 WATCH / O 层信号（先查当前队列，再查近期有界缓存），避免阻塞于 SQLite。"""
+        for item in (*self._o_tier_queue, *self._spread_watch_queue, *self._funding_watch_queue, *self._interval_watch_queue):
             if item.signal_id == signal_id:
                 return item.to_dict()
         cached = self._recent_watch_by_id.get(signal_id)
@@ -4563,19 +4827,22 @@ class SemiSignalEngine:
                 kept.append(item)
             return kept, removed_cnt
 
+        kept_o, rem_o = _prune_list(self._o_tier_queue)
         kept_spread, rem_spread = _prune_list(self._spread_watch_queue)
         kept_funding, rem_funding = _prune_list(self._funding_watch_queue)
         kept_interval, rem_interval = _prune_list(self._interval_watch_queue)
+        if rem_o:
+            self._o_tier_queue = kept_o
         if rem_spread:
             self._spread_watch_queue = kept_spread
         if rem_funding:
             self._funding_watch_queue = kept_funding
         if rem_interval:
             self._interval_watch_queue = kept_interval
-        return rem_spread + rem_funding + rem_interval
+        return rem_o + rem_spread + rem_funding + rem_interval
 
     def prune_watch_matching_exchange(self, exchange: str) -> int:
-        """交易所加入黑名单后立即从内存三 WATCH 队列剔除涉及该交易所的全部条目。"""
+        """交易所加入黑名单后立即从内存 WATCH / O 层队列剔除涉及该交易所的全部条目。"""
         ex = exchange.strip().lower()
         if not ex:
             return 0
@@ -4592,16 +4859,19 @@ class SemiSignalEngine:
                 kept.append(item)
             return kept, removed_cnt
 
+        kept_o, rem_o = _prune_ex(self._o_tier_queue)
         kept_spread, rem_spread = _prune_ex(self._spread_watch_queue)
         kept_funding, rem_funding = _prune_ex(self._funding_watch_queue)
         kept_interval, rem_interval = _prune_ex(self._interval_watch_queue)
+        if rem_o:
+            self._o_tier_queue = kept_o
         if rem_spread:
             self._spread_watch_queue = kept_spread
         if rem_funding:
             self._funding_watch_queue = kept_funding
         if rem_interval:
             self._interval_watch_queue = kept_interval
-        return rem_spread + rem_funding + rem_interval
+        return rem_o + rem_spread + rem_funding + rem_interval
 
     def _track_breakout(self, route_k: str, is_breaking_out: bool, now_s: int) -> float:
         grace_s = max(0.0, float(self.thresholds.breakout_reset_grace_seconds))
@@ -4973,7 +5243,14 @@ class SemiSignalEngine:
             if not ranked:
                 continue
 
-            existing_actives = active_by_group.get((sym, strategy_type), [])
+            existing_actives = [
+                x for x in active_by_group.get((sym, strategy_type), []) if not x.get("group_key")
+            ]
+            # 若该标的已由 P0-b 统一队列波次接管，旧补充流（如周期跳变）仅下沉观察队列，绝不覆写或撤旧统一波次
+            if self.thesis_fsm.get_active(sym) is not None:
+                if suppressed_out is not None and ranked:
+                    suppressed_out.append(_watch_downgrade(ranked[0]))
+                continue
             existing_primary = existing_actives[0] if existing_actives else None
             best = ranked[0]
             chosen = best
@@ -10368,6 +10645,12 @@ class SemiSignalEngine:
                 else:
                     self._price_limit_block_streaks.pop(sig_id, None)
 
+            if sig.get("group_key"):
+                # P0-b 统一波次已通过上方静音/黑名单/Event-Intel 硬红灯/开仓门禁校验，
+                # 其余存续/GAP 冻结/跨结算延续交由 reconcile_unified_waves + SemiThesisStateMachine 接管，严禁触发旧 180s 机械过期
+                seen_active_ids.add(sig_id)
+                continue
+
             if sig["strategy_type"] == "SPREAD_REVERSION":
                 sig_metrics = sig.get("metrics") or {}
                 is_scalp_sig = bool(sig_metrics.get("short_window_scalp"))
@@ -12097,3 +12380,1144 @@ class SemiSignalEngine:
             expires_at_ms=now_ms + self.thresholds.spread_signal_ttl_seconds * 1000,
             created_at_ms=now_ms,
         )
+
+    async def evaluate_unified_queue(
+        self,
+        opportunities: list[Opportunity],
+        markets: list[MarketSnapshot],
+        risk_settings: RiskSettings,
+        *,
+        fee_settings: FeeSettings | None = None,
+        fake_scorer: FakeOpportunityScorer | None = None,
+        trading_schedule: Any = None,
+        now: datetime | None = None,
+        slot_seconds: float = 5.0,
+    ) -> dict[str, list[SemiAutoSignalCandidate]]:
+        """P0-b 统一机会队列引擎：多视界 V* 准入 + 8 条硬垃圾 + 软瑕疵 + 4 维 ε-前沿 + S/J/O 15 席 + 论点状态机 + 独立推送策略器。"""
+        current = now or datetime.now(UTC)
+        now_s = int(current.timestamp())
+        now_ms = int(current.timestamp() * 1000)
+        f_settings = fee_settings or FeeSettings()
+        ignored = ignored_exchange_set(risk_settings)
+        effective_excluded = self._effective_excluded_exchanges(risk_settings)
+        disfavored_exchanges = frozenset(
+            ex.strip().lower() for ex in getattr(risk_settings, "triage_disfavored_exchanges", ()) if ex and ex.strip()
+        )
+        watched_symbols = frozenset(
+            sym.strip().upper() for sym in getattr(risk_settings, "triage_watched_symbols", ()) if sym and sym.strip()
+        )
+        blacklisted_symbols = frozenset(
+            sym.strip().upper() for sym in getattr(risk_settings, "excluded_symbols", ()) if sym and sym.strip()
+        )
+        anchor_max_age = max(30.0, float(risk_settings.stale_after_seconds))
+        frozen_keys = frozenset(fake_scorer.frozen) if fake_scorer is not None else frozenset()
+        th = self.thresholds
+
+        self.premium_funding_memory.observe_markets(
+            markets, excluded_exchanges=effective_excluded, now=current
+        )
+        markets_by_sym: dict[str, list[MarketSnapshot]] = {}
+        for m in markets:
+            markets_by_sym.setdefault(m.symbol.upper(), []).append(m)
+
+        # 第一阶段：前置黑名单剔除 + 粗算多视界 V*、8 条硬垃圾、软瑕疵（零 continue 误杀 NVDUSDT 类好肉）
+        pre_entries: list[tuple[FrontierRouteEntry, Opportunity, BaselineStats, VenueAnchorReport, list[dict[str, Any]], ArbitrageRegimeReport, MarketSnapshot | None, MarketSnapshot | None]] = []
+        seen_symbols_this_tick: set[str] = set()
+        hard_rejected_by_sym: dict[str, str] = {}
+        bad_tick_by_sym: set[str] = set()
+
+        def _is_leg_funding_unstable(mkt: MarketSnapshot | None) -> bool:
+            if mkt is None or mkt.market_type == MarketType.SPOT:
+                return False
+            pf_k = (
+                mkt.exchange.strip().lower(),
+                mkt.market_type.value,
+                mkt.symbol.strip().upper(),
+                (mkt.raw_symbol or "").strip().upper(),
+                (mkt.dex or ("main" if mkt.exchange.strip().lower() == "hyperliquid" else "")).strip().lower(),
+            )
+            return self.premium_funding_memory.funding_rate_unstable(pf_k, now_s=now_s)
+
+        for opp in opportunities:
+            if opp.type == OpportunityType.SS or self._is_reverse_sf(opp):
+                continue
+            sym_u = opp.symbol.strip().upper()
+            b_ex = opp.buy_exchange.strip().lower()
+            s_ex = opp.sell_exchange.strip().lower()
+            seen_symbols_this_tick.add(sym_u)
+            # 硬垃圾 ⑧ 前置剔除省 depth20 配额
+            if sym_u in blacklisted_symbols or symbol_is_excluded(opp.symbol, risk_settings):
+                hard_rejected_by_sym.setdefault(sym_u, "USER_BLACKLIST")
+                if self.feedback_store is not None:
+                    self.feedback_store.record_reject_reason("USER_BLACKLIST")
+                continue
+            if {b_ex, s_ex} & effective_excluded:
+                hard_rejected_by_sym.setdefault(sym_u, "USER_BLACKLIST")
+                if self.feedback_store is not None:
+                    self.feedback_store.record_reject_reason("USER_BLACKLIST")
+                continue
+            if big_spread_is_muted(opp, risk_settings, current):
+                hard_rejected_by_sym.setdefault(sym_u, "USER_MUTED")
+                continue
+            if not is_opportunity_tradable(opp, current):
+                continue
+            if opp.identity_enforced and (
+                opp.validation is None
+                or not opp.validation.capabilities.strategy_alert
+                or opp.validation.expires_at <= current
+            ):
+                continue
+            if self._is_frozen_leg(opp, fake_scorer):
+                hard_rejected_by_sym.setdefault(sym_u, "LEG_HARD_BLOCKED")
+                if self.feedback_store is not None:
+                    self.feedback_store.record_reject_reason("LEG_HARD_BLOCKED")
+                continue
+            sym_markets = markets_by_sym.get(sym_u, [])
+            b_mkt = self._find_route_market(
+                sym_markets,
+                exchange=opp.buy_exchange,
+                market_type=opp.buy_market_type,
+                raw_symbol=opp.buy_raw_symbol,
+                hl_dex=opp.buy_dex,
+            )
+            s_mkt = self._find_route_market(
+                sym_markets,
+                exchange=opp.sell_exchange,
+                market_type=opp.sell_market_type,
+                raw_symbol=opp.sell_raw_symbol,
+                hl_dex=opp.sell_dex,
+            )
+
+            # 坏 tick 检测（单拍 >30% 且对侧未同向）
+            b_mid = (0.5 * (b_mkt.bid + b_mkt.ask)) if (b_mkt is not None and isfinite(b_mkt.bid) and isfinite(b_mkt.ask)) else None
+            s_mid = (0.5 * (s_mkt.bid + s_mkt.ask)) if (s_mkt is not None and isfinite(s_mkt.bid) and isfinite(s_mkt.ask)) else None
+            bad_tick = self.thesis_fsm.check_and_record_bad_tick(
+                buy_key=(b_ex, opp.buy_market_type.value, opp.buy_raw_symbol or sym_u),
+                buy_mid=b_mid,
+                sell_key=(s_ex, opp.sell_market_type.value, opp.sell_raw_symbol or sym_u),
+                sell_mid=s_mid,
+                now_ms=now_ms,
+            )
+
+            vol = known_volume_24h_usdt(opp)
+            vol_num = float(vol) if (vol is not None and isfinite(vol)) else 0.0
+            route_k = baseline_route_key(
+                opp.type.value,
+                opp.symbol,
+                opp.buy_exchange,
+                opp.buy_market_type.value,
+                opp.sell_exchange,
+                opp.sell_market_type.value,
+            )
+            stats_before = self.baseline.stats(route_k, current_spread_pct=opp.open_spread_pct, now_s=now_s)
+            if vol_num >= min(th.min_volume_24h_usdt, th.baseline_min_volume_24h_usdt):
+                self.baseline.observe(route_k, opp.open_spread_pct, now_s)
+
+            anchor = build_venue_anchor(
+                sym_markets,
+                symbol=opp.symbol,
+                buy_exchange=opp.buy_exchange,
+                buy_market_type=opp.buy_market_type,
+                sell_exchange=opp.sell_exchange,
+                sell_market_type=opp.sell_market_type,
+                buy_raw_symbol=opp.buy_raw_symbol,
+                sell_raw_symbol=opp.sell_raw_symbol,
+                buy_hl_dex=opp.buy_dex,
+                sell_hl_dex=opp.sell_dex,
+                now=current,
+                ignored_exchanges=ignored,
+                excluded_ref_exchanges=self.excluded_ref_exchanges | self.excluded_signal_exchanges,
+                max_age_seconds=anchor_max_age,
+                frozen_market_keys=frozen_keys,
+            )
+            intel_ctx = self.event_intel.get_symbol_context(
+                opp.symbol,
+                exchanges=(opp.buy_exchange, opp.sell_exchange),
+                buy_raw_symbol=opp.buy_raw_symbol,
+                sell_raw_symbol=opp.sell_raw_symbol,
+                buy_hl_dex=opp.buy_dex,
+                sell_hl_dex=opp.sell_dex,
+                now_ms=now_ms,
+            )
+            flags: list[dict[str, Any]] = [f.to_dict() for f in intel_ctx.red_flags]
+            if self.delisting_index is not None:
+                dl = self.delisting_index.build_red_flag(
+                    opp.symbol,
+                    buy_exchange=opp.buy_exchange,
+                    buy_market_type=opp.buy_market_type.value,
+                    sell_exchange=opp.sell_exchange,
+                    sell_market_type=opp.sell_market_type.value,
+                    buy_raw_symbol=opp.buy_raw_symbol,
+                    sell_raw_symbol=opp.sell_raw_symbol,
+                    now=current,
+                )
+                if dl is not None:
+                    flags.insert(0, dl)
+
+            regime = analyze_arb_regime(
+                symbol=opp.symbol,
+                buy_exchange=opp.buy_exchange,
+                buy_market_type=opp.buy_market_type,
+                sell_exchange=opp.sell_exchange,
+                sell_market_type=opp.sell_market_type,
+                markets=sym_markets,
+                opp=opp,
+                buy_market=b_mkt,
+                sell_market=s_mkt,
+                baseline_p50_pct=stats_before.p50,
+                delta_from_p50_pct=stats_before.delta_from_p50_pct,
+                strategy_type="SPREAD_REVERSION",
+                memory=self.premium_funding_memory,
+                funding_rule_index=self.funding_rule_index,
+                excluded_exchanges=effective_excluded,
+                now=current,
+                denoise_instant_premium=True,
+                p50_is_structural=(_structural_p50_weight(stats_before) >= 0.50),
+                trading_schedule=trading_schedule,
+            )
+            if regime.code == TRAP_FLAG_CODE:
+                flags.insert(
+                    0,
+                    EventIntelRedFlag(
+                        code=TRAP_FLAG_CODE,
+                        severity="hard",
+                        title="高溢价错配僵局（正反皆不宜）",
+                        detail=regime.headline,
+                    ).to_dict(),
+                )
+            elif regime.cap_mismatch_risk:
+                flags.append(
+                    EventIntelRedFlag(
+                        code=CAP_MISMATCH_FLAG_CODE,
+                        severity="warning",
+                        title="封顶不对称尾险",
+                        detail=regime.cap_mismatch_detail,
+                    ).to_dict()
+                )
+            gate_pre = self._evaluate_route_open_gate(
+                sym_markets=sym_markets,
+                buy_exchange=opp.buy_exchange,
+                buy_market_type=opp.buy_market_type,
+                buy_raw_symbol=opp.buy_raw_symbol,
+                buy_ask=opp.buy_ask,
+                sell_exchange=opp.sell_exchange,
+                sell_market_type=opp.sell_market_type,
+                sell_raw_symbol=opp.sell_raw_symbol,
+                sell_bid=opp.sell_bid,
+                buy_bid=opp.buy_bid,
+                sell_ask=opp.sell_ask,
+                buy_price_multiplier=opp.buy_price_multiplier,
+                sell_price_multiplier=opp.sell_price_multiplier,
+                buy_dex=opp.buy_dex,
+                sell_dex=opp.sell_dex,
+                regime=regime,
+                now=current,
+            )
+            if gate_pre is not None:
+                gate_flags = [*gate_pre.hard_flags(), *gate_pre.soft_warnings()]
+                if gate_flags:
+                    flags = _insert_open_gate_flags(flags, gate_flags)
+
+            existing_wave = self.thesis_fsm.get_active(sym_u)
+            base_anchor = _effective_structural_p50(stats_before, regime_code=regime.code)
+            eff_anchor = (
+                self.thesis_fsm.effective_drifted_anchor(
+                    existing_wave,
+                    current_spread_pct=float(opp.open_spread_pct),
+                    now_ms=now_ms,
+                )
+                if existing_wave is not None
+                else base_anchor
+            )
+            valuation = evaluate_route_multivalue(
+                buy_exchange=opp.buy_exchange,
+                buy_market_type=opp.buy_market_type,
+                sell_exchange=opp.sell_exchange,
+                sell_market_type=opp.sell_market_type,
+                open_exec_pct=float(opp.open_spread_pct),
+                anchor_pct=eff_anchor,
+                buy_market=b_mkt,
+                sell_market=s_mkt,
+                regime=regime,
+                fee_settings=f_settings,
+                depth_verified=False,
+                prev_h_star=existing_wave.h_star if existing_wave is not None else None,
+                now=current,
+                trading_schedule=trading_schedule,
+            )
+
+            abs_idx_diff = (
+                abs(float(anchor.buy_sell_index_diff_pct))
+                if (anchor.buy_sell_index_diff_pct is not None and isfinite(anchor.buy_sell_index_diff_pct))
+                else None
+            )
+            max_abs_prem = _regime_max_abs_premium_pct(regime)
+            est_drag = min(0.0, float(regime.conservative_funding_drag_pct or 0.0))
+            risk_pen = _compute_structural_risk_penalty(
+                funding_drag_pct=est_drag,
+                max_abs_prem_pct=max_abs_prem,
+                abs_index_diff_pct=abs_idx_diff,
+                cap_asymmetry_excess_4h_pct=regime.cap_asymmetry_excess_4h_pct,
+                symmetric_cap_neutralized=regime.symmetric_cap_neutralized,
+            )
+            # 统一质量分：融合多视界 V* 与流动度/风险扣分，确保好肉 (NVDUSDT) >= 18 分、高危垃圾 < 18 分
+            vol_pts = 15.0 if vol_num >= 2_000_000 else (9.0 if vol_num >= 1_000_000 else (5.0 if vol_num >= 200_000 else 0.0))
+            impulse_pts = 12.0 if (anchor.outlier_leg in {"buy", "sell"}) else 5.0
+            coarse_score = round(
+                min(100.0, max(0.0, _score_reversion_edge_pts(max(0.0, valuation.v_star), max_pts=58.0) + vol_pts + impulse_pts - risk_pen)),
+                2,
+            )
+            sig_key = signal_key_for_route(
+                "FUNDING_CARRY" if valuation.family == "CARRY" else "SPREAD_REVERSION",
+                opp.type.value,
+                opp.symbol,
+                opp.buy_exchange,
+                opp.buy_market_type.value,
+                opp.sell_exchange,
+                opp.sell_market_type.value,
+                buy_hl_dex=opp.buy_dex,
+                sell_hl_dex=opp.sell_dex,
+            )
+            is_incumbent = existing_wave is not None and existing_wave.primary_route_key == sig_key
+
+            hard_rej = check_hard_garbage(
+                symbol=sym_u,
+                buy_exchange=b_ex,
+                sell_exchange=s_ex,
+                valuation=valuation,
+                score=coarse_score,
+                is_incumbent=is_incumbent,
+                regime=regime,
+                red_flags=flags,
+                depth_verified=False,
+                depth_usdt=None,
+                volume_min_usdt=vol_num,
+                buy_market=b_mkt,
+                sell_market=s_mkt,
+                new_listing_no_baseline=stats_before.new_listing_no_baseline,
+                blacklisted_exchanges=effective_excluded,
+                blacklisted_symbols=blacklisted_symbols,
+                is_new_candidate=(existing_wave is None),
+                bad_tick_detected=bad_tick,
+                now=current,
+            )
+            if hard_rej is not None:
+                if bad_tick and hard_rej == "STALE_OR_BAD_TICK":
+                    bad_tick_by_sym.add(sym_u)
+                else:
+                    hard_rejected_by_sym.setdefault(sym_u, hard_rej)
+                if self.feedback_store is not None:
+                    self.feedback_store.record_reject_reason(hard_rej)
+                    # 20% 探索负样本抽样（日 <= 40 条）
+                    if valuation.v_star >= 0.05:
+                        self.feedback_store.enqueue_buffered_snapshot(
+                            event="NEG_SAMPLE",
+                            group_key=f"{sym_u}:neg",
+                            wave_id="neg",
+                            signal_id=None,
+                            symbol=sym_u,
+                            tier="DROPPED",
+                            family=valuation.family,
+                            h_star=valuation.h_star,
+                            v_star=valuation.v_star,
+                            score=coarse_score,
+                            primary_route_key=sig_key,
+                            features={
+                                "reject_reason": hard_rej,
+                                "open_exec_pct": valuation.open_exec_pct,
+                                "cost_pct": valuation.cost_pct,
+                                "route": {
+                                    "buy_exchange": b_ex,
+                                    "buy_market_type": opp.buy_market_type.value,
+                                    "sell_exchange": s_ex,
+                                    "sell_market_type": opp.sell_market_type.value,
+                                },
+                            },
+                            neg_bucket="explore",
+                            ts_ms=now_ms,
+                        )
+                continue
+
+            below_p90 = bool(
+                (not stats_before.new_listing_no_baseline)
+                and stats_before.p90 is not None
+                and float(opp.open_spread_pct) < float(stats_before.p90)
+            )
+            funding_unstable_pair = _is_leg_funding_unstable(b_mkt) or _is_leg_funding_unstable(s_mkt)
+            defects, conf = collect_soft_defects(
+                buy_exchange=b_ex,
+                sell_exchange=s_ex,
+                valuation=valuation,
+                volume_min_usdt=vol_num,
+                depth_verified=False,
+                new_listing_no_baseline=stats_before.new_listing_no_baseline,
+                funding_unstable=funding_unstable_pair,
+                regime=regime,
+                buy_market=b_mkt,
+                sell_market=s_mkt,
+                below_p90=below_p90,
+                disfavored_exchanges=disfavored_exchanges,
+            )
+            prem_soft_pen = (
+                max(0.0, (max_abs_prem - 1.5) * 0.05)
+                if (max_abs_prem is not None and not regime.symmetric_cap_neutralized)
+                else 0.0
+            )
+            entry = FrontierRouteEntry(
+                route_key=sig_key,
+                symbol=sym_u,
+                pair_type=opp.type.value,
+                strategy_type=("FUNDING_CARRY" if valuation.family == "CARRY" else "SPREAD_REVERSION"),
+                buy_exchange=b_ex,
+                buy_market_type=opp.buy_market_type.value,
+                sell_exchange=s_ex,
+                sell_market_type=opp.sell_market_type.value,
+                buy_raw_symbol=opp.buy_raw_symbol or sym_u,
+                sell_raw_symbol=opp.sell_raw_symbol or sym_u,
+                buy_hl_dex=opp.buy_dex,
+                sell_hl_dex=opp.sell_dex,
+                valuation=valuation,
+                score=coarse_score,
+                defects=defects,
+                confidence=conf,
+                volume_min_usdt=vol_num,
+                depth_verified=False,
+                depth_age_s=None,
+                depth_usdt=None,
+                prem_soft_penalty=prem_soft_pen,
+                disfavored=bool({b_ex, s_ex} & disfavored_exchanges),
+                trigger_mode=(CONFLUENCE_TRIGGER_MODE if valuation.family == "CARRY" else None),
+            )
+            pre_entries.append((entry, opp, stats_before, anchor, flags, regime, b_mkt, s_mkt))
+
+        # 第二阶段：同币 4 维 ε-支配剪枝（先剪枝、再对各币主推/待升 S 路线执行每轮 <=5 次 depth20 验深）
+        by_sym_raw: dict[str, list[tuple[Any, ...]]] = {}
+        for row in pre_entries:
+            by_sym_raw.setdefault(row[0].symbol, []).append(row)
+
+        depth_budget = max(0, int(th.max_depth_checks_per_round))
+        depth_used = 0
+        # 按同币最高 V* 降序分配 depth20 预算
+        sym_order = sorted(
+            by_sym_raw.keys(),
+            key=lambda s: max(r[0].valuation.v_star * r[0].confidence for r in by_sym_raw[s]),
+            reverse=True,
+        )
+        sym_group_evals: list[tuple[str, str, float, dict[str, Any]]] = []
+        o_candidates_mem: list[SemiAutoSignalCandidate] = []
+
+        for sym_u in sym_order:
+            rows_for_sym = by_sym_raw[sym_u]
+            existing_wave = self.thesis_fsm.get_active(sym_u)
+            prev_frontier = frozenset(existing_wave.frontier_keys) if existing_wave is not None else frozenset()
+            dom_streaks = self.thesis_fsm.active_frontier_dom_streaks(sym_u)
+
+            entry_map: dict[str, tuple[Any, ...]] = {r[0].route_key: r for r in rows_for_sym}
+            full_shadow, _ = prune_epsilon_frontier(
+                [r[0] for r in rows_for_sym],
+                max_k=None,
+                prev_frontier_keys=prev_frontier,
+                dom_streaks=dom_streaks,
+            )
+
+            # 对前沿 Top-2（单币 <= 2）执行实测 depth20 校验（若配置了 orderbook_validator 且未超每轮 5 次预算）
+            verified_entries: list[FrontierRouteEntry] = []
+            sym_depth_used = 0
+            for idx_f, fe in enumerate(full_shadow):
+                row_tuple = entry_map.get(fe.route_key)
+                if row_tuple is None:
+                    continue
+                _orig_e, opp, stats_before, anchor, flags, regime, b_mkt, s_mkt = row_tuple
+                updated_fe = fe
+                ladder: NotionalLadderResult | None = None
+                if (
+                    self.orderbook_validator is not None
+                    and idx_f < 2
+                    and sym_depth_used < 2
+                    and depth_used < depth_budget
+                    and fe.valuation.v_star >= 0.45
+                ):
+                    depth_used += 1
+                    sym_depth_used += 1
+                    try:
+                        ladder = await self.orderbook_validator.evaluate_notional_ladder(
+                            opp, risk_settings, notionals=DEFAULT_LADDER_NOTIONALS, leg_timeout_seconds=2.0
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        logger.debug("unified_queue depth check skipped symbol=%s err=%s", sym_u, exc)
+                        ladder = None
+                    if ladder is not None:
+                        ref_tier = self._pick_reference_tier(ladder, th.reference_notional_usdt)
+                        depth_ok = bool(
+                            ladder.ok
+                            and ref_tier is not None
+                            and ref_tier.fully_filled
+                            and ladder.max_positive_edge_usdt >= th.min_positive_edge_capacity_usdt
+                        )
+                        if not depth_ok:
+                            # 硬垃圾 ③：已验深且 < 500U 直接踢除！
+                            hard_rejected_by_sym.setdefault(sym_u, "DEPTH_BELOW_500U")
+                            if self.feedback_store is not None:
+                                self.feedback_store.record_reject_reason("DEPTH_BELOW_500U")
+                            continue
+                        exec_open = float(ref_tier.executable_open_pct or opp.open_spread_pct)
+                        slip_pct = float(ref_tier.slippage_loss_pct or 0.0)
+                        val_post = evaluate_route_multivalue(
+                            buy_exchange=opp.buy_exchange,
+                            buy_market_type=opp.buy_market_type,
+                            sell_exchange=opp.sell_exchange,
+                            sell_market_type=opp.sell_market_type,
+                            open_exec_pct=exec_open,
+                            anchor_pct=fe.valuation.anchor_pct,
+                            buy_market=b_mkt,
+                            sell_market=s_mkt,
+                            regime=regime,
+                            fee_settings=f_settings,
+                            depth_slippage_pct=slip_pct,
+                            depth_verified=True,
+                            prev_h_star=existing_wave.h_star if existing_wave is not None else None,
+                            now=current,
+                            trading_schedule=trading_schedule,
+                        )
+                        below_p90 = bool(
+                            (not stats_before.new_listing_no_baseline)
+                            and stats_before.p90 is not None
+                            and exec_open < float(stats_before.p90)
+                        )
+                        defects_post, conf_post = collect_soft_defects(
+                            buy_exchange=fe.buy_exchange,
+                            sell_exchange=fe.sell_exchange,
+                            valuation=val_post,
+                            volume_min_usdt=fe.volume_min_usdt,
+                            depth_verified=True,
+                            new_listing_no_baseline=stats_before.new_listing_no_baseline,
+                            funding_unstable=(_is_leg_funding_unstable(b_mkt) or _is_leg_funding_unstable(s_mkt)),
+                            regime=regime,
+                            buy_market=b_mkt,
+                            sell_market=s_mkt,
+                            below_p90=below_p90,
+                            disfavored_exchanges=disfavored_exchanges,
+                        )
+                        abs_idx_p = (
+                            abs(float(anchor.buy_sell_index_diff_pct))
+                            if (anchor.buy_sell_index_diff_pct is not None and isfinite(anchor.buy_sell_index_diff_pct))
+                            else None
+                        )
+                        post_score = _score_spread_post_depth(
+                            conservative_net_edge_pct=max(0.0, val_post.v_star),
+                            max_positive_edge_usdt=ladder.max_positive_edge_usdt,
+                            volume_24h_usdt=fe.volume_min_usdt,
+                            is_fresh_impulse=(anchor.outlier_leg in {"buy", "sell"}),
+                            delta_from_p50_pct=stats_before.delta_from_p50_pct,
+                            reversion_net_edge_pct=max(0.0, val_post.v_star),
+                            funding_drag_pct=min(0.0, float(regime.conservative_funding_drag_pct or 0.0)),
+                            max_abs_prem_pct=_regime_max_abs_premium_pct(regime),
+                            abs_index_diff_pct=abs_idx_p,
+                            cap_asymmetry_excess_4h_pct=regime.cap_asymmetry_excess_4h_pct,
+                            symmetric_cap_neutralized=regime.symmetric_cap_neutralized,
+                        )
+                        # 硬垃圾 ①：复核后 V* <= 0 或低分拦死
+                        post_rej = check_hard_garbage(
+                            symbol=sym_u,
+                            buy_exchange=fe.buy_exchange,
+                            sell_exchange=fe.sell_exchange,
+                            valuation=val_post,
+                            score=post_score,
+                            is_incumbent=(existing_wave is not None and existing_wave.primary_route_key == fe.route_key),
+                            regime=regime,
+                            red_flags=flags,
+                            depth_verified=True,
+                            depth_usdt=ladder.max_positive_edge_usdt,
+                            volume_min_usdt=fe.volume_min_usdt,
+                            buy_market=b_mkt,
+                            sell_market=s_mkt,
+                            new_listing_no_baseline=stats_before.new_listing_no_baseline,
+                            blacklisted_exchanges=effective_excluded,
+                            blacklisted_symbols=blacklisted_symbols,
+                            is_new_candidate=(existing_wave is None),
+                            now=current,
+                        )
+                        if post_rej is not None:
+                            hard_rejected_by_sym.setdefault(sym_u, post_rej)
+                            if self.feedback_store is not None:
+                                self.feedback_store.record_reject_reason(post_rej)
+                            continue
+                        updated_fe = FrontierRouteEntry(
+                            **{
+                                **fe.__dict__,
+                                "valuation": val_post,
+                                "score": post_score,
+                                "defects": defects_post,
+                                "confidence": conf_post,
+                                "depth_verified": True,
+                                "depth_age_s": 0.0,
+                                "depth_usdt": ladder.max_positive_edge_usdt,
+                                "raw_candidate": ladder,
+                            }
+                        )
+                verified_entries.append(updated_fe)
+
+            if not verified_entries:
+                continue
+
+            # 影子保留完整前沿；P0 展示层最多展示 2 条（主推 + 1 条备选）
+            full_shadow_post, display_pair = prune_epsilon_frontier(
+                verified_entries,
+                max_k=2,
+                prev_frontier_keys=prev_frontier,
+                dom_streaks=dom_streaks,
+            )
+            challenger_primary = display_pair[0]
+            frontier_keys_set = {e.route_key for e in full_shadow_post}
+
+            # 推进论点存续状态机
+            incumbent_entry = (
+                next((e for e in full_shadow_post if e.route_key == existing_wave.primary_route_key), None)
+                if existing_wave is not None
+                else None
+            )
+            # 判定主推（带粘性防乒乓）
+            active_primary = challenger_primary
+            if existing_wave is not None and incumbent_entry is not None and incumbent_entry.route_key != challenger_primary.route_key:
+                # 暂由 advance_wave 决定是否切换，先按原主推算当前 tier
+                pass
+
+            proposed_tier = classify_queue_tier(
+                challenger_primary,
+                prev_tier=(existing_wave.tier if existing_wave is not None else None),
+                is_cool=(existing_wave is not None and existing_wave.state == "COOL"),
+            )
+            if existing_wave is None:
+                if proposed_tier == "DROPPED":
+                    continue
+                next_settle_ms = (
+                    now_ms + int(challenger_primary.valuation.next_settle_hours * 3_600_000)
+                    if challenger_primary.valuation.next_settle_hours is not None
+                    else None
+                )
+                wave, tr = self.thesis_fsm.open_or_revive_wave(
+                    symbol=sym_u,
+                    tier=proposed_tier,
+                    family=challenger_primary.valuation.family,
+                    h_star=challenger_primary.valuation.h_star,
+                    v_star=challenger_primary.valuation.v_star,
+                    primary_route_key=challenger_primary.route_key,
+                    initial_anchor_pct=challenger_primary.valuation.anchor_pct,
+                    open_spread_pct=challenger_primary.valuation.open_exec_pct,
+                    frontier_keys=frontier_keys_set,
+                    next_settle_ms=next_settle_ms,
+                    expected_settle_cf_pct=max(0.0, challenger_primary.valuation.carry_by_horizon.get("8h", 0.0)),
+                    now_ms=now_ms,
+                )
+            else:
+                b_row = entry_map.get(challenger_primary.route_key)
+                b_m_cur = b_row[6] if b_row else None
+                s_m_cur = b_row[7] if b_row else None
+                b_age = (current - _market_observed_at(b_m_cur)).total_seconds() if b_m_cur is not None else None
+                s_age = (current - _market_observed_at(s_m_cur)).total_seconds() if s_m_cur is not None else None
+                gap_hit = self.thesis_fsm.detect_gap_condition(
+                    existing_wave,
+                    buy_age_s=b_age,
+                    sell_age_s=s_age,
+                    slot_seconds=slot_seconds,
+                    live_open_spread_pct=challenger_primary.valuation.open_exec_pct,
+                    bad_tick=False,
+                )
+                both_fresh = (
+                    (b_age is None or b_age <= max(15.0, 2.0 * slot_seconds))
+                    and (s_age is None or s_age <= max(15.0, 2.0 * slot_seconds))
+                )
+                next_settle_ms = (
+                    now_ms + int(challenger_primary.valuation.next_settle_hours * 3_600_000)
+                    if challenger_primary.valuation.next_settle_hours is not None
+                    else None
+                )
+                tr = self.thesis_fsm.advance_wave(
+                    existing_wave,
+                    proposed_tier=proposed_tier,
+                    v_star=challenger_primary.valuation.v_star,
+                    v_by_horizon=challenger_primary.valuation.v_by_horizon,
+                    candidate_h_star=challenger_primary.valuation.h_star,
+                    family=challenger_primary.valuation.family,
+                    open_spread_pct=challenger_primary.valuation.open_exec_pct,
+                    new_primary_route_key=challenger_primary.route_key,
+                    challenger_depth_verified=challenger_primary.depth_verified,
+                    incumbent_still_valid=(incumbent_entry is not None),
+                    incumbent_v_star=(incumbent_entry.valuation.v_star if incumbent_entry is not None else None),
+                    frontier_keys=frontier_keys_set,
+                    hard_rejected_reason=None,
+                    gap_detected=gap_hit,
+                    both_legs_fresh=both_fresh,
+                    slot_seconds=slot_seconds,
+                    next_settle_ms=next_settle_ms,
+                    expected_settle_cf_pct=max(0.0, challenger_primary.valuation.carry_by_horizon.get("8h", 0.0)),
+                    now_ms=now_ms,
+                )
+                wave = existing_wave
+                # 若粘性保留了旧主推，则展示主推仍用 incumbent_entry
+                if (not tr.primary_switched) and incumbent_entry is not None:
+                    active_primary = incumbent_entry
+
+            if tr.new_state == "CLOSED":
+                push_dec = self.push_policy.decide(
+                    event_kind="CLOSE",
+                    group_key=wave.group_key,
+                    symbol=sym_u,
+                    tier="DROPPED",
+                    v_star=wave.v_star,
+                    card_id=wave.signal_id,
+                    watched_symbols=watched_symbols,
+                    now_ms=now_ms,
+                )
+                if self.repo is not None:
+                    await self.repo.close_unified_wave_signal(
+                        wave.group_key,
+                        status="INVALIDATED",
+                        reason=tr.reason or "论点自然收口",
+                        push_action=push_dec.action,
+                        now_ms=now_ms,
+                    )
+                if self.feedback_store is not None:
+                    await self.feedback_store.write_snapshot_sync(
+                        event="CLOSE",
+                        group_key=wave.group_key,
+                        wave_id=wave.wave_id,
+                        signal_id=wave.signal_id,
+                        symbol=sym_u,
+                        tier="DROPPED",
+                        family=wave.family,
+                        h_star=wave.h_star,
+                        v_star=wave.v_star,
+                        score=active_primary.score,
+                        primary_route_key=wave.primary_route_key,
+                        features={"close_reason": tr.reason, "frontier": [e.to_frontier_dict() for e in full_shadow_post]},
+                        ts_ms=now_ms,
+                    )
+                continue
+
+            age_s = max(0.0, (now_ms - wave.entered_at_ms) / 1000.0)
+            rank_key = compute_group_rank_key(active_primary, age_seconds=age_s)
+            alt_entries = [e for e in display_pair if e.route_key != active_primary.route_key][:1]
+            sym_group_evals.append(
+                (
+                    wave.group_key,
+                    wave.tier,
+                    rank_key,
+                    {
+                        "wave": wave,
+                        "transition": tr,
+                        "primary": active_primary,
+                        "alts": alt_entries,
+                        "full_shadow": full_shadow_post,
+                        "entry_map": entry_map,
+                    },
+                )
+            )
+
+        # 处理本拍全路线被硬垃圾/坏 tick 拦截的已有活跃波次（硬垃圾 1 拍 CLOSED；坏 tick 进 GAP 冻结抗抖）
+        survived_syms = {b["wave"].symbol for _, _, _, b in sym_group_evals}
+        for sym_u, existing_w in list(self.thesis_fsm._groups.items()):
+            if sym_u in survived_syms or sym_u not in seen_symbols_this_tick:
+                continue
+            is_bad = sym_u in bad_tick_by_sym
+            hard_reason = None if is_bad else hard_rejected_by_sym.get(sym_u)
+            tr_drop = self.thesis_fsm.advance_wave(
+                existing_w,
+                proposed_tier="DROPPED",
+                v_star=existing_w.v_star,
+                v_by_horizon={existing_w.h_star: existing_w.v_star},
+                candidate_h_star=existing_w.h_star,
+                family=existing_w.family,
+                open_spread_pct=None,
+                new_primary_route_key=existing_w.primary_route_key,
+                challenger_depth_verified=False,
+                incumbent_still_valid=False,
+                incumbent_v_star=None,
+                frontier_keys=set(existing_w.frontier_keys),
+                hard_rejected_reason=hard_reason,
+                gap_detected=is_bad,
+                both_legs_fresh=not is_bad,
+                slot_seconds=slot_seconds,
+                now_ms=now_ms,
+            )
+            if tr_drop.new_state == "CLOSED":
+                push_dec_d = self.push_policy.decide(
+                    event_kind="CLOSE",
+                    group_key=existing_w.group_key,
+                    symbol=sym_u,
+                    tier="DROPPED",
+                    v_star=existing_w.v_star,
+                    card_id=existing_w.signal_id,
+                    watched_symbols=watched_symbols,
+                    now_ms=now_ms,
+                )
+                if self.repo is not None:
+                    await self.repo.close_unified_wave_signal(
+                        existing_w.group_key,
+                        status="INVALIDATED",
+                        reason=tr_drop.reason or "硬垃圾/失格收口",
+                        push_action=push_dec_d.action,
+                        now_ms=now_ms,
+                    )
+                if self.feedback_store is not None:
+                    await self.feedback_store.write_snapshot_sync(
+                        event="CLOSE",
+                        group_key=existing_w.group_key,
+                        wave_id=existing_w.wave_id,
+                        signal_id=existing_w.signal_id,
+                        symbol=sym_u,
+                        tier="DROPPED",
+                        family=existing_w.family,
+                        h_star=existing_w.h_star,
+                        v_star=existing_w.v_star,
+                        score=0.0,
+                        primary_route_key=existing_w.primary_route_key,
+                        features={"close_reason": tr_drop.reason},
+                        ts_ms=now_ms,
+                    )
+
+        # 第三阶段：S + J 共享固定 15 席容量（S 永不溢出，尾部 J 溢出到纯内存 O 层）
+        s_bundles, j_bundles, o_bundles = apply_sj_capacity_cap(sym_group_evals, sj_cap=SJ_SHARED_CAPACITY)
+        out: dict[str, list[SemiAutoSignalCandidate]] = {"S": [], "J": [], "O": []}
+
+        def _build_unified_candidate(bundle: dict[str, Any], effective_tier: str) -> SemiAutoSignalCandidate:
+            wave: WaveThesisState = bundle["wave"]
+            primary: FrontierRouteEntry = bundle["primary"]
+            alts: list[FrontierRouteEntry] = bundle["alts"]
+            full_shadow: list[FrontierRouteEntry] = bundle["full_shadow"]
+            row_tuple = bundle["entry_map"][primary.route_key]
+            _e, opp, stats_before, anchor, flags, regime, _bm, _sm = row_tuple
+            ladder = primary.raw_candidate if isinstance(primary.raw_candidate, NotionalLadderResult) else None
+            base_cand = self._build_spread_candidate(
+                opp,
+                tier=("ACTIONABLE" if effective_tier in {"S", "J"} else "WATCH"),
+                stats=stats_before,
+                anchor=anchor,
+                ladder=ladder,
+                red_flags=flags,
+                score=primary.score,
+                breakout_duration_s=max(0.0, (now_ms - wave.entered_at_ms) / 1000.0),
+                is_fresh_impulse=(anchor.outlier_leg in {"buy", "sell"}),
+                now_ms=now_ms,
+                regime=regime,
+            )
+            # 替换 180s 机械过期：以论点存续状态机驱动，TTL 水位按家族给远期有效窗
+            horizon_ttl_ms = 3_600_000 if wave.family in {"CARRY", "HYBRID"} else 900_000
+            alt_dicts = []
+            for a in alts[:1]:
+                alt_dicts.append(
+                    {
+                        "signal_key": a.route_key,
+                        "symbol": a.symbol,
+                        "pair_type": a.pair_type,
+                        "strategy_type": a.strategy_type,
+                        "trigger_mode": a.trigger_mode,
+                        "buy_exchange": a.buy_exchange,
+                        "buy_market_type": a.buy_market_type,
+                        "buy_raw_symbol": a.buy_raw_symbol,
+                        "buy_hl_dex": a.buy_hl_dex,
+                        "sell_exchange": a.sell_exchange,
+                        "sell_market_type": a.sell_market_type,
+                        "sell_raw_symbol": a.sell_raw_symbol,
+                        "sell_hl_dex": a.sell_hl_dex,
+                        "executable_open_pct": round(a.valuation.open_exec_pct, 4),
+                        "net_edge_pct": round(a.valuation.v_star, 4),
+                        "expected_4h_net_funding_pct": round(a.valuation.carry_by_horizon.get("4h", 0.0), 4),
+                        "v_star": round(a.valuation.v_star, 4),
+                        "score": round(a.score, 2),
+                        "pareto_uncertain": True,
+                        "style_tag": a.style_tag or "风格备选",
+                        "cap_summary": "",
+                    }
+                )
+            merged_metrics = {
+                **base_cand.metrics,
+                "queue_tier": effective_tier,
+                "group_key": wave.group_key,
+                "wave_id": wave.wave_id,
+                "family": wave.family,
+                "h_star": wave.h_star,
+                "v_star": round(primary.valuation.v_star, 4),
+                "carry_8h_pct": round(primary.valuation.carry_8h_pct, 4),
+                "confidence": round(primary.confidence, 4),
+                "defects": [d.to_dict() for d in primary.defects],
+                "frontier_count": len(full_shadow),
+                "params_hash": PARAMS_HASH,
+                "watched": primary.symbol in watched_symbols,
+            }
+            if alt_dicts:
+                merged_metrics["alt_routes"] = alt_dicts
+                merged_metrics["has_pareto_companion"] = True
+                merged_metrics["pareto_style_tag"] = primary.style_tag or "主推"
+            return SemiAutoSignalCandidate(
+                signal_id=wave.signal_id,
+                signal_key=primary.route_key,
+                strategy_type=primary.strategy_type,
+                tier=("ACTIONABLE" if effective_tier in {"S", "J"} else "WATCH"),
+                symbol=primary.symbol,
+                pair_type=primary.pair_type,
+                route=base_cand.route,
+                metrics=merged_metrics,
+                red_flags=base_cand.red_flags,
+                score=primary.score,
+                expires_at_ms=now_ms + horizon_ttl_ms,
+                created_at_ms=wave.entered_at_ms,
+            )
+
+        for eff_tier, bundles in (("S", s_bundles), ("J", j_bundles)):
+            for b in bundles:
+                wave = b["wave"]
+                tr = b["transition"]
+                primary = b["primary"]
+                full_shadow = b["full_shadow"]
+                cand = _build_unified_candidate(b, eff_tier)
+                out[eff_tier].append(cand)
+
+                # 独立推送策略器决策（无事件或仅跨结算 SETTLE 时绝对静默，绝不每 5s 重复触发推送）
+                ev_kind: str | None = None
+                if tr.primary_switched:
+                    ev_kind = "ROUTE_SWITCH"
+                elif "ENTER" in tr.events:
+                    ev_kind = "NEW_STRONG"
+                elif "TIER_CHANGE" in tr.events:
+                    ev_kind = "UPGRADE" if (tr.prev_tier == "J" and eff_tier == "S") else "DOWNGRADE"
+                elif "MATERIAL" in tr.events:
+                    ev_kind = "MATERIAL_IMPROVE"
+
+                if ev_kind is None:
+                    push_dec = PushDecision(action="SILENT", reason="无推送事件，静默刷新", group_key=wave.group_key, card_id=wave.signal_id)
+                else:
+                    push_dec = self.push_policy.decide(
+                        event_kind=ev_kind,
+                        group_key=wave.group_key,
+                        symbol=primary.symbol,
+                        tier=eff_tier,
+                        v_star=primary.valuation.v_star,
+                        card_id=wave.signal_id,
+                        watched_symbols=watched_symbols,
+                        revived=tr.revived,
+                        now_ms=now_ms,
+                    )
+                if self.repo is not None:
+                    await self.repo.upsert_unified_wave_signal(
+                        cand,
+                        group_key=wave.group_key,
+                        wave_id=wave.wave_id,
+                        queue_tier=eff_tier,
+                        family=wave.family,
+                        h_star=wave.h_star,
+                        v_star=primary.valuation.v_star,
+                        defects=[d.to_dict() for d in primary.defects],
+                        frontier_shadow=[e.to_frontier_dict() for e in full_shadow],
+                        primary_since_ts=wave.primary_since_ms,
+                        push_action=push_dec.action,
+                        should_increment_ver=tr.should_increment_ver,
+                        now_ms=now_ms,
+                    )
+                if self.feedback_store is not None and tr.events:
+                    snap_features = {
+                        "open_exec_pct": primary.valuation.open_exec_pct,
+                        "anchor_pct": primary.valuation.anchor_pct,
+                        "cost_pct": primary.valuation.cost_pct,
+                        "carry_8h_pct": primary.valuation.carry_8h_pct,
+                        "v_by_horizon": primary.valuation.v_by_horizon,
+                        "defects": [d.to_dict() for d in primary.defects],
+                        "route": cand.route,
+                        "frontier": [e.to_frontier_dict() for e in full_shadow],
+                        "push_action": push_dec.action,
+                    }
+                    for ev_name in tr.events:
+                        if ev_name in {"ENTER", "TIER_CHANGE", "PRIMARY_SWITCH"}:
+                            await self.feedback_store.write_snapshot_sync(
+                                event=ev_name,
+                                group_key=wave.group_key,
+                                wave_id=wave.wave_id,
+                                signal_id=wave.signal_id,
+                                symbol=primary.symbol,
+                                tier=eff_tier,
+                                family=wave.family,
+                                h_star=wave.h_star,
+                                v_star=primary.valuation.v_star,
+                                score=primary.score,
+                                primary_route_key=primary.route_key,
+                                features=snap_features,
+                                register_outcome=(ev_name == "ENTER"),
+                                ts_ms=now_ms,
+                            )
+                        elif ev_name == "SETTLE":
+                            snap_id = await self.feedback_store.write_snapshot_sync(
+                                event="SETTLE",
+                                group_key=wave.group_key,
+                                wave_id=wave.wave_id,
+                                signal_id=wave.signal_id,
+                                symbol=primary.symbol,
+                                tier=eff_tier,
+                                family=wave.family,
+                                h_star=wave.h_star,
+                                v_star=primary.valuation.v_star,
+                                score=primary.score,
+                                primary_route_key=primary.route_key,
+                                features=snap_features,
+                                register_outcome=True,
+                                ts_ms=now_ms,
+                            )
+                            _ = snap_id
+                        elif ev_name == "MATERIAL":
+                            self.feedback_store.enqueue_buffered_snapshot(
+                                event="MATERIAL",
+                                group_key=wave.group_key,
+                                wave_id=wave.wave_id,
+                                signal_id=wave.signal_id,
+                                symbol=primary.symbol,
+                                tier=eff_tier,
+                                family=wave.family,
+                                h_star=wave.h_star,
+                                v_star=primary.valuation.v_star,
+                                score=primary.score,
+                                primary_route_key=primary.route_key,
+                                features=snap_features,
+                                ts_ms=now_ms,
+                            )
+
+        # O 层纯内存（含 15 席溢出 J），边界样本按 80% 配额抽样写 NEG_SAMPLE
+        for b in o_bundles[:O_MEMORY_CAPACITY]:
+            wave = b["wave"]
+            primary = b["primary"]
+            cand = _build_unified_candidate(b, "O")
+            out["O"].append(cand)
+            o_candidates_mem.append(cand)
+            # 若原波次曾落盘在 S/J 层且因溢出或降层退入 O，静默灰显原库记录
+            if self.repo is not None and wave.tier in {"S", "J"}:
+                wave.tier = "O"
+                push_dec = self.push_policy.decide(
+                    event_kind="DOWNGRADE",
+                    group_key=wave.group_key,
+                    symbol=primary.symbol,
+                    tier="O",
+                    v_star=primary.valuation.v_star,
+                    card_id=wave.signal_id,
+                    watched_symbols=watched_symbols,
+                    now_ms=now_ms,
+                )
+                await self.repo.close_unified_wave_signal(
+                    wave.group_key,
+                    status="INVALIDATED",
+                    reason="降层/溢出至 O 观察层",
+                    push_action=push_dec.action,
+                    now_ms=now_ms,
+                )
+            if self.feedback_store is not None and O_ENTER_V_STAR_PCT <= primary.valuation.v_star < 0.45:
+                self.feedback_store.enqueue_buffered_snapshot(
+                    event="NEG_SAMPLE",
+                    group_key=wave.group_key,
+                    wave_id=wave.wave_id,
+                    signal_id=None,
+                    symbol=primary.symbol,
+                    tier="O",
+                    family=primary.valuation.family,
+                    h_star=primary.valuation.h_star,
+                    v_star=primary.valuation.v_star,
+                    score=primary.score,
+                    primary_route_key=primary.route_key,
+                    features={
+                        "open_exec_pct": primary.valuation.open_exec_pct,
+                        "cost_pct": primary.valuation.cost_pct,
+                        "defects": [d.to_dict() for d in primary.defects],
+                        "route": cand.route,
+                    },
+                    neg_bucket="boundary",
+                    ts_ms=now_ms,
+                )
+
+        self._o_tier_queue = o_candidates_mem[:O_MEMORY_CAPACITY]
+        self._record_recent_watch(self._o_tier_queue)
+        if self.feedback_store is not None:
+            await self.feedback_store.flush_buffer_if_due()
+        return out
+
+    async def reconcile_unified_waves(
+        self,
+        opportunities: list[Opportunity],
+        *,
+        markets: list[MarketSnapshot] | None = None,
+        risk_settings: RiskSettings | None = None,
+        fee_settings: FeeSettings | None = None,
+        trading_schedule: Any = None,
+        now: datetime | None = None,
+        slot_seconds: float = 5.0,
+    ) -> int:
+        """巡检统一波次的缺失瞬断（GAP 冻结 vs 超时收口），并驱动 MFE/MAE 后验追踪器。"""
+        current = now or datetime.now(UTC)
+        now_ms = int(current.timestamp() * 1000)
+        _ = (fee_settings, trading_schedule)
+        closed_cnt = 0
+
+        if self.feedback_store is not None and markets is not None:
+            await self.feedback_store.outcome_tracker.on_markets_tick(markets, now_ms=now_ms)
+
+        present_syms = {opp.symbol.strip().upper() for opp in opportunities}
+        watched_symbols = frozenset(
+            s.strip().upper()
+            for s in (getattr(risk_settings, "triage_watched_symbols", ()) if risk_settings is not None else ())
+            if s and s.strip()
+        )
+        for sym_u, wave in list(self.thesis_fsm._groups.items()):
+            if sym_u in present_syms:
+                continue
+            # 本拍行情瞬断缺失：按 GAP 状态机冻结保护，不直接误撤；仅超 T_gap 才收口
+            tr = self.thesis_fsm.advance_wave(
+                wave,
+                proposed_tier="DROPPED",
+                v_star=wave.v_star,
+                v_by_horizon={wave.h_star: wave.v_star},
+                candidate_h_star=wave.h_star,
+                family=wave.family,
+                open_spread_pct=None,
+                new_primary_route_key=wave.primary_route_key,
+                challenger_depth_verified=False,
+                incumbent_still_valid=True,
+                incumbent_v_star=wave.v_star,
+                frontier_keys=set(wave.frontier_keys),
+                hard_rejected_reason=None,
+                gap_detected=True,
+                both_legs_fresh=False,
+                slot_seconds=slot_seconds,
+                now_ms=now_ms,
+            )
+            if tr.new_state == "CLOSED":
+                closed_cnt += 1
+                push_dec = self.push_policy.decide(
+                    event_kind="CLOSE",
+                    group_key=wave.group_key,
+                    symbol=sym_u,
+                    tier="DROPPED",
+                    v_star=wave.v_star,
+                    card_id=wave.signal_id,
+                    watched_symbols=watched_symbols,
+                    now_ms=now_ms,
+                )
+                if self.repo is not None:
+                    await self.repo.close_unified_wave_signal(
+                        wave.group_key,
+                        status="INVALIDATED",
+                        reason=tr.reason or "行情瞬断超时收口",
+                        push_action=push_dec.action,
+                        now_ms=now_ms,
+                    )
+                if self.feedback_store is not None:
+                    await self.feedback_store.write_snapshot_sync(
+                        event="CLOSE",
+                        group_key=wave.group_key,
+                        wave_id=wave.wave_id,
+                        signal_id=wave.signal_id,
+                        symbol=sym_u,
+                        tier="DROPPED",
+                        family=wave.family,
+                        h_star=wave.h_star,
+                        v_star=wave.v_star,
+                        score=0.0,
+                        primary_route_key=wave.primary_route_key,
+                        features={"close_reason": tr.reason},
+                        ts_ms=now_ms,
+                    )
+        return closed_cnt

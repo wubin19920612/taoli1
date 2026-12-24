@@ -43,6 +43,13 @@ export interface TriageSignalRoute {
   sell_hl_dex?: string | null;
 }
 
+export interface TriageSoftDefect {
+  code: string;
+  severity: "major" | "minor" | string;
+  label: string;
+  detail?: string;
+}
+
 export interface TriageAltRoute {
   signal_key?: string;
   symbol?: string;
@@ -60,6 +67,7 @@ export interface TriageAltRoute {
   executable_open_pct?: number | null;
   net_edge_pct?: number | null;
   expected_4h_net_funding_pct?: number | null;
+  v_star?: number | null;
   max_positive_edge_usdt?: number | null;
   score?: number | null;
   pareto_uncertain?: boolean;
@@ -72,6 +80,15 @@ export interface TriageSignalItem {
   signal_key: string;
   strategy_type: TriageStrategyType | string;
   tier?: "ACTIONABLE" | "WATCH" | string;
+  queue_tier?: "S" | "J" | "O" | string;
+  group_key?: string | null;
+  wave_id?: string | null;
+  family?: string | null;
+  h_star?: string | null;
+  v_star?: number | null;
+  defects?: TriageSoftDefect[];
+  frontier?: Array<Record<string, unknown>>;
+  watched?: boolean;
   symbol: string;
   pair_type: string;
   route: TriageSignalRoute;
@@ -92,6 +109,8 @@ export interface TriageSignalsResponse {
   event_intel_health: EventIntelHealth;
   actionable: TriageSignalItem[];
   watch: TriageSignalItem[];
+  watched_symbols?: string[];
+  disfavored_exchanges?: string[];
 }
 
 export interface TriageDepthTier {
@@ -1388,6 +1407,86 @@ export function muteTriageRoute(payload: TriageMuteRequest): Promise<TriageMuteR
   return requestJson<TriageMuteResponse>("/triage/mute", {
     method: "POST",
     body: payload
+  });
+}
+
+export type TriageFeedbackLabelKind = "APPROVE" | "REJECT" | "PREFER";
+export type TriageRejectReason =
+  | ""
+  | "SLIPPAGE_DEPTH"
+  | "FUNDING_FLIP"
+  | "CAP_RULE_TRAP"
+  | "THIN_EDGE"
+  | "EXCH_RESTRICTED";
+
+export interface TriageFeedbackLabelRequest {
+  signal_id?: string | null;
+  group_key?: string | null;
+  wave_id?: string | null;
+  symbol: string;
+  tier?: "S" | "J" | "O" | "DROPPED";
+  family?: string | null;
+  h_star?: string | null;
+  v_star?: number | null;
+  score?: number | null;
+  primary_route_key?: string | null;
+  label: TriageFeedbackLabelKind;
+  reason?: TriageRejectReason;
+  preferred_route_key?: string | null;
+  preferred_over?: string[] | null;
+  source?: "web" | "app";
+}
+
+export interface TriageFeedbackLabelResponse {
+  ok: boolean;
+  snapshot_id: number;
+  label_id: number;
+  symbol: string;
+  label: TriageFeedbackLabelKind;
+  reason: string;
+  preferred_route_key?: string | null;
+}
+
+export interface TriageWatchlistResponse {
+  ok: boolean;
+  symbol: string;
+  watched: boolean;
+  watched_symbols: string[];
+}
+
+export interface TriageDisfavoredExchangeResponse {
+  ok: boolean;
+  exchange: string;
+  disfavored: boolean;
+  disfavored_exchanges: string[];
+}
+
+export function submitTriageFeedbackLabel(
+  payload: TriageFeedbackLabelRequest
+): Promise<TriageFeedbackLabelResponse> {
+  return requestJson<TriageFeedbackLabelResponse>("/triage/feedback/label", {
+    method: "POST",
+    body: payload
+  });
+}
+
+export function toggleTriageWatchlist(
+  symbol: string,
+  watched: boolean
+): Promise<TriageWatchlistResponse> {
+  return requestJson<TriageWatchlistResponse>("/triage/watchlist", {
+    method: "POST",
+    body: { symbol, watched }
+  });
+}
+
+export function toggleTriageDisfavoredExchange(
+  exchange: string,
+  disfavored: boolean
+): Promise<TriageDisfavoredExchangeResponse> {
+  return requestJson<TriageDisfavoredExchangeResponse>("/triage/disfavored-exchange", {
+    method: "POST",
+    body: { exchange, disfavored }
   });
 }
 

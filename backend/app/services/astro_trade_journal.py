@@ -673,6 +673,17 @@ class AstroTradeJournalRepository:
                         persisted = dict(updated_row)
             return persisted
 
+    async def set_open_snapshot_id(self, round_id: str, snapshot_id: int) -> None:
+        """幂等回填交易轮次关联的 semi_snapshots.id（零 rollback，不干扰开仓触发器）。"""
+        if not round_id or snapshot_id <= 0:
+            return
+        async with self._lock:
+            await self.db.execute(
+                "UPDATE astro_trade_rounds SET open_snapshot_id = ? WHERE round_id = ? AND open_snapshot_id IS NULL",
+                (int(snapshot_id), round_id),
+            )
+            await self._commit_if_needed()
+
     async def record_mid_round_event(
         self,
         *,
@@ -1078,6 +1089,11 @@ class AstroTradeJournalRepository:
                     "add_count": int(row["add_count"]),
                     "reduce_count": int(row["reduce_count"]),
                     "open_signal_id": row["open_signal_id"],
+                    "open_snapshot_id": (
+                        int(row["open_snapshot_id"])
+                        if ("open_snapshot_id" in row.keys() and row["open_snapshot_id"] is not None)
+                        else None
+                    ),
                     "open_signal_strategy": row["open_signal_strategy"],
                     "open_signal_trigger_mode": row["open_signal_trigger_mode"],
                     "open_avg_a": _finite(row["open_avg_a"]),
@@ -1570,6 +1586,68 @@ class AstroTradeJournalService:
             round_payload=round_payload,
             event_payload=event_payload,
         )
+        # P0-b：建卡/开仓自动关联 semi_snapshots.id 并写入 semi_labels(source='journal', label='JOURNAL_OPEN')
+        feedback_store = getattr(self.app_state, "semi_feedback_store", None)
+        if feedback_store is not None:
+            try:
+                sig_id_str = str(top_sig["signal_id"]) if top_sig else None
+                sig_sym = _canonical_base(card.symbol_a or card.name)
+                if sig_sym and not sig_sym.endswith("USDT"):
+                    sig_sym = f"{sig_sym}USDT"
+                engine_ref = getattr(self.app_state, "semi_signal_engine", None)
+                active_wave = (
+                    engine_ref.thesis_fsm.get_active(sig_sym)
+                    if (engine_ref is not None and hasattr(engine_ref, "thesis_fsm") and sig_sym)
+                    else None
+                )
+                grp_key = active_wave.group_key if active_wave is not None else f"{sig_sym or card.name}:journal"
+                wave_id = active_wave.wave_id if active_wave is not None else "journal"
+                tier_val = active_wave.tier if active_wave is not None else "J"
+                fam_val = active_wave.family if active_wave is not None else (
+                    str(top_sig["strategy_type"]) if top_sig else "HYBRID"
+                )
+                h_val = active_wave.h_star if active_wave is not None else "4h"
+                v_val = float(active_wave.v_star) if active_wave is not None else float(open_spread or 0.0)
+                route_key_val = (
+                    active_wave.primary_route_key
+                    if active_wave is not None
+                    else f"{card.type}:{sig_sym}:{_normalize_exchange(card.buy_ex)}:{_normalize_exchange(card.sell_ex)}"
+                )
+                snap_id, _lbl_id = await feedback_store.record_user_label_atomic(
+                    group_key=grp_key,
+                    wave_id=wave_id,
+                    signal_id=sig_id_str,
+                    symbol=sig_sym or card.name,
+                    tier=tier_val,
+                    family=fam_val,
+                    h_star=h_val,
+                    v_star=v_val,
+                    score=float(top_sig.get("score") or 50.0) if isinstance(top_sig, dict) else 50.0,
+                    primary_route_key=route_key_val,
+                    features={
+                        "open_exec_pct": open_spread or 0.0,
+                        "cost_pct": 0.15,
+                        "route": {
+                            "buy_exchange": _normalize_exchange(card.buy_ex),
+                            "buy_market_type": _card_market_types(card.type)[0].value,
+                            "buy_raw_symbol": card.symbol_a,
+                            "sell_exchange": _normalize_exchange(card.sell_ex),
+                            "sell_market_type": _card_market_types(card.type)[1].value,
+                            "sell_raw_symbol": card.symbol_b,
+                        },
+                        "card_id": card_id,
+                        "card_name": card.name,
+                    },
+                    source="journal",
+                    label="JOURNAL_OPEN",
+                    weight=1.0,
+                    journal_id=str(persisted["round_id"]),
+                    ts_ms=now_ms,
+                )
+                if snap_id > 0:
+                    await self.repo.set_open_snapshot_id(str(persisted["round_id"]), snap_id)
+            except Exception:  # noqa: BLE001 - 反馈留档异常绝不阻断实盘交易日志主链路
+                logger.warning("AstroTradeJournal link snapshot failed round_id=%s", persisted.get("round_id"), exc_info=True)
         persisted_open_snap = _safe_json_loads(persisted.get("open_snapshot_json"))
         persisted_baseline_realized = _finite(persisted_open_snap.get("baseline_realized_profit"))
         if persisted_baseline_realized is None and str(persisted["round_id"]) == proposed_round_id:

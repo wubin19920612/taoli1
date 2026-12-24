@@ -247,6 +247,9 @@ class RiskSettings(BaseModel):
     big_spread_phone_new_symbol_days: int = Field(default=7, ge=0, le=90)
     big_spread_alert_mutes: list[BigSpreadMute] = Field(default_factory=list, max_length=500)
     triage_muted_exchanges: list[str] = Field(default_factory=list, max_length=64)
+    triage_disfavored_exchanges: list[str] = Field(default_factory=list, max_length=64)
+    triage_watched_symbols: list[str] = Field(default_factory=list, max_length=128)
+    triage_j_digest_enabled: bool = False
     min_volume_24h_usdt: float = Field(default=1_000_000, ge=0)
     stale_after_seconds: int = Field(default=30, ge=5)
     huge_spread_pct: float = Field(default=10.0, ge=0)

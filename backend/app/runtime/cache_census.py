@@ -319,6 +319,22 @@ SERVICE_PATHS = (
     "shared_constituent_sampler._cache",
     "shared_constituent_sampler._neg_cache",
     "semi_signal_engine._low_score_streaks",
+    "semi_signal_engine._o_tier_queue",
+    "semi_signal_engine.thesis_fsm._groups",
+    "semi_signal_engine.thesis_fsm._recently_closed",
+    "semi_signal_engine.thesis_fsm._prev_leg_mids",
+    "semi_signal_engine.thesis_fsm._h_star_streaks",
+    "semi_signal_engine.thesis_fsm._switch_streaks",
+    "semi_signal_engine.thesis_fsm._upgrade_streaks",
+    "semi_signal_engine.thesis_fsm._frontier_dom_streaks",
+    "semi_signal_engine.push_policy._group_last_push",
+    "semi_signal_engine.push_policy._recent_push_ts",
+    "semi_signal_engine.push_policy._daily_push_counts",
+    "semi_feedback_store._buffer",
+    "semi_feedback_store._neg_sample_counts",
+    "semi_feedback_store._reject_counters",
+    "semi_feedback_store._latest_snapshot_by_group",
+    "semi_feedback_store.outcome_tracker._items",
 )
 
 _QUERY_ATTRIBUTES = (

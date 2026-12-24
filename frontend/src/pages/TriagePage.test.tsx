@@ -14,6 +14,8 @@ import {
   muteTriageRoute,
   previewWebAstroDraft,
   removeTriageMute,
+  submitTriageFeedbackLabel,
+  toggleTriageWatchlist,
   updateTriageSentinelRadarSettings,
   upsertTriageSentinel,
   type ArbSentinelItem,
@@ -54,6 +56,8 @@ vi.mock("../api/triage", async () => {
     getTriageDossier: vi.fn(),
     muteTriageRoute: vi.fn(),
     removeTriageMute: vi.fn(),
+    submitTriageFeedbackLabel: vi.fn(),
+    toggleTriageWatchlist: vi.fn(),
     listAstroDrafts: vi.fn(),
     clearFinishedAstroDrafts: vi.fn(),
     getAstroDraft: vi.fn(),
@@ -4966,6 +4970,105 @@ describe("TriagePage & AstroDraftDrawer (Phase 2)", () => {
     render(<TriagePage />);
     await waitFor(() => {
       expect(screen.getByText(/稳健低息 · gate→binance · 开\+1\.93% · 4h\+0\.00%/)).toBeTruthy();
+    });
+  });
+
+  it("renders S/J tier badges, defect chips, and submits APPROVE / REJECT / PREFER / watchlist actions (P0-b)", async () => {
+    window.history.replaceState({}, "", "/?page=triage");
+    vi.mocked(submitTriageFeedbackLabel).mockResolvedValue({
+      ok: true,
+      snapshot_id: 101,
+      label_id: 201,
+      symbol: "SOLUSDT",
+      label: "APPROVE",
+      reason: ""
+    });
+    vi.mocked(toggleTriageWatchlist).mockResolvedValue({
+      ok: true,
+      symbol: "SOLUSDT",
+      watched: true,
+      watched_symbols: ["SOLUSDT"]
+    });
+    const resp = makeSignalsResp();
+    resp.watched_symbols = [];
+    resp.actionable[0] = {
+      ...resp.actionable[0],
+      queue_tier: "J",
+      v_star: 0.72,
+      defects: [
+        { code: "LOW_VOL", severity: "major", label: "量偏薄" },
+        { code: "THIN_BASIS", severity: "minor", label: "基差薄" }
+      ],
+      metrics: {
+        ...resp.actionable[0].metrics,
+        queue_tier: "J",
+        v_star: 0.72,
+        alt_routes: [
+          {
+            signal_key: "alt-route-key-1",
+            buy_exchange: "gate",
+            buy_market_type: "future",
+            sell_exchange: "bybit",
+            sell_market_type: "future",
+            executable_open_pct: 1.45,
+            net_edge_pct: 1.2,
+            expected_4h_net_funding_pct: 0.1,
+            pareto_uncertain: true,
+            style_tag: "顺息"
+          }
+        ]
+      }
+    };
+    vi.mocked(listTriageSignals).mockResolvedValue(resp);
+    vi.mocked(listAstroDrafts).mockResolvedValue([]);
+
+    render(<TriagePage />);
+    expect(await screen.findByTestId("triage-tier-badge-j")).toBeTruthy();
+    expect(screen.getByText("量偏薄")).toBeTruthy();
+    expect(screen.getByText("基差薄")).toBeTruthy();
+
+    // 1) ✅ 会做
+    fireEvent.click(screen.getAllByRole("button", { name: "✅ 会做" })[0]);
+    await waitFor(() => {
+      expect(submitTriageFeedbackLabel).toHaveBeenCalledWith(
+        expect.objectContaining({
+          signal_id: resp.actionable[0].signal_id,
+          symbol: "SOLUSDT",
+          label: "APPROVE"
+        })
+      );
+    });
+
+    // 2) ❌ 不做 + Popover 5 选 1 拒因
+    fireEvent.click(screen.getAllByRole("button", { name: "❌ 不做" })[0]);
+    fireEvent.click(await screen.findByRole("button", { name: "滑点/深度虚" }));
+    await waitFor(() => {
+      expect(submitTriageFeedbackLabel).toHaveBeenCalledWith(
+        expect.objectContaining({
+          symbol: "SOLUSDT",
+          label: "REJECT",
+          reason: "SLIPPAGE_DEPTH"
+        })
+      );
+    });
+
+    // 3) ⭐ 选这条（备选路线 pairwise PREFER）
+    fireEvent.click(screen.getAllByRole("button", { name: "⭐ 选这条" })[0]);
+    await waitFor(() => {
+      expect(submitTriageFeedbackLabel).toHaveBeenCalledWith(
+        expect.objectContaining({
+          symbol: "SOLUSDT",
+          label: "PREFER",
+          preferred_route_key: "alt-route-key-1",
+          preferred_over: [resp.actionable[0].signal_key]
+        })
+      );
+    });
+
+    // 4) ⭐ 关注单币切换
+    fireEvent.click(screen.getAllByRole("button", { name: "⭐ 关注" })[0]);
+    await waitFor(() => {
+      expect(toggleTriageWatchlist).toHaveBeenCalledWith("SOLUSDT", true);
     });
   });
 });

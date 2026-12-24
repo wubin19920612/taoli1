@@ -375,6 +375,41 @@ class TriageUnmuteRequest(BaseModel):
     sell_exchange: str = Field(default="*", max_length=32)
 
 
+class TriageFeedbackLabelRequest(BaseModel):
+    signal_id: str | None = Field(default=None, max_length=128)
+    group_key: str | None = Field(default=None, max_length=128)
+    wave_id: str | None = Field(default=None, max_length=64)
+    symbol: str = Field(..., min_length=1, max_length=40)
+    tier: Literal["S", "J", "O", "DROPPED"] | None = None
+    family: str | None = Field(default=None, max_length=32)
+    h_star: str | None = Field(default=None, max_length=16)
+    v_star: float | None = None
+    score: float | None = None
+    primary_route_key: str | None = Field(default=None, max_length=200)
+    label: Literal["APPROVE", "REJECT", "PREFER"]
+    reason: Literal[
+        "",
+        "SLIPPAGE_DEPTH",
+        "FUNDING_FLIP",
+        "CAP_RULE_TRAP",
+        "THIN_EDGE",
+        "EXCH_RESTRICTED",
+    ] = ""
+    preferred_route_key: str | None = Field(default=None, max_length=200)
+    preferred_over: list[str] | None = Field(default=None, max_length=16)
+    source: Literal["web", "app"] = "web"
+
+
+class TriageWatchlistRequest(BaseModel):
+    symbol: str = Field(..., min_length=1, max_length=40)
+    watched: bool = True
+
+
+class TriageDisfavoredExchangeRequest(BaseModel):
+    exchange: str = Field(..., min_length=1, max_length=32)
+    disfavored: bool = True
+
+
 def _normalize_valid_exchange(raw: str | None) -> str:
     ex = (raw or "").strip().lower()
     if not ex or not _EXCHANGE_NAME_RE.fullmatch(ex):
@@ -761,7 +796,22 @@ async def list_triage_signals(
     pf_mem = getattr(request.app.state, "premium_funding_memory", None)
     settings_repo = getattr(request.app.state, "settings_repo", None)
     cached_risk = getattr(settings_repo, "_cached_risk_settings", None)
+    if cached_risk is None and settings_repo is not None:
+        try:
+            cached_risk = await settings_repo.get_risk_settings()
+        except Exception:  # noqa: BLE001
+            cached_risk = None
     stale_after = float(getattr(cached_risk, "stale_after_seconds", 120.0) or 120.0)
+    watched_symbols = {
+        str(s).strip().upper()
+        for s in (getattr(cached_risk, "triage_watched_symbols", ()) or ())
+        if str(s).strip()
+    }
+    disfavored_exchanges = [
+        str(ex).strip().lower()
+        for ex in (getattr(cached_risk, "triage_disfavored_exchanges", ()) or ())
+        if str(ex).strip()
+    ]
     if delisting is not None and ann_repo is not None:
         try:
             await asyncio.wait_for(delisting.refresh_if_stale(ann_repo, now=now_dt), timeout=0.5)
@@ -795,11 +845,48 @@ async def list_triage_signals(
         )
         for item in watch
     ]
+
+    def _inject_queue_meta(item: dict) -> dict:
+        sym_u = str(item.get("symbol") or "").strip().upper()
+        m = item.get("metrics") if isinstance(item.get("metrics"), dict) else {}
+        q_tier = item.get("queue_tier") or m.get("queue_tier")
+        is_watched = sym_u in watched_symbols
+        if item.get("watched") == is_watched and (q_tier is None or item.get("queue_tier") == q_tier):
+            return item
+        patched = {**item, "watched": is_watched}
+        if q_tier is not None and not patched.get("queue_tier"):
+            patched["queue_tier"] = str(q_tier)
+        return patched
+
+    actionable = [_inject_queue_meta(item) for item in actionable]
+    watch = [_inject_queue_meta(item) for item in watch]
+
+    # 仅存在 S/J 统一分层信号时启用分层置顶（S 绿卡 > J 黄卡 > 兼容旧记录），无分层时严格保留原序兼容旧客户端/单测
+    has_tiered = any(
+        str(item.get("queue_tier") or (item.get("metrics") or {}).get("queue_tier") or "").upper() in {"S", "J"}
+        for item in actionable
+    )
+    if has_tiered:
+        def _actionable_sort_key(item: dict) -> tuple[int, float, float]:
+            qt = str(item.get("queue_tier") or (item.get("metrics") or {}).get("queue_tier") or "").upper()
+            rank = 0 if qt == "S" else (1 if qt == "J" else 2)
+            if rank == 2:
+                return (2, 0.0, 0.0)
+            v_raw = item.get("v_star")
+            if v_raw is None and isinstance(item.get("metrics"), dict):
+                v_raw = item["metrics"].get("v_star")
+            v_val = float(v_raw) if isinstance(v_raw, (int, float)) and isfinite(float(v_raw)) else -1e9
+            score_val = float(item.get("score") or 0.0)
+            return (rank, -v_val, -score_val)
+
+        actionable.sort(key=_actionable_sort_key)
     return {
         "generated_at_ms": now_ms,
         "event_intel_health": intel.health(now_ms=now_ms) if intel is not None else {"configured": False, "stale": False},
         "actionable": actionable,
         "watch": watch,
+        "watched_symbols": sorted(watched_symbols),
+        "disfavored_exchanges": disfavored_exchanges,
     }
 
 
@@ -1008,6 +1095,38 @@ async def mute_triage_route(payload: TriageMuteRequest, request: Request) -> dic
             sell_exchange=new_mute.sell_exchange,
             both_directions=new_mute.both_directions,
         )
+        # 静音同步收口该币在途统一波次，防僵尸驻留
+        engine.thesis_fsm._groups.pop(new_mute.symbol.strip().upper(), None)
+    # 自动馈入反馈闭环弱负样本（0.6 权重，异常降级绝不阻断静音）
+    fb_store = getattr(request.app.state, "semi_feedback_store", None)
+    if fb_store is not None:
+        try:
+            await fb_store.record_user_label_atomic(
+                group_key=f"{new_mute.symbol}:mute",
+                wave_id="mute",
+                signal_id=None,
+                symbol=new_mute.symbol,
+                tier="J",
+                family="PULSE",
+                h_star="1h",
+                v_star=0.0,
+                score=0.0,
+                primary_route_key=f"MUTE:{new_mute.symbol}:{new_mute.buy_exchange}->{new_mute.sell_exchange}",
+                features={
+                    "mute_scope": _resolve_triage_mute_scope(new_mute),
+                    "permanent": is_permanent,
+                    "reason": reason_text,
+                    "buy_exchange": new_mute.buy_exchange,
+                    "sell_exchange": new_mute.sell_exchange,
+                },
+                source="mute",
+                label="MUTE_WEAK_NEG",
+                weight=0.6,
+                reason="",
+                ts_ms=now_ms,
+            )
+        except Exception:  # noqa: BLE001
+            _logger.warning("mute weak-neg feedback write skipped symbol=%s", new_mute.symbol, exc_info=True)
     latest_risk = await settings_repo.get_risk_settings()
     items = _serialize_active_triage_mutes(
         saved_mutes,
@@ -1111,6 +1230,193 @@ async def remove_triage_mute(payload: TriageUnmuteRequest, request: Request) -> 
         "muted_exchanges": list(latest_risk.triage_muted_exchanges),
         "default_excluded_exchanges": _default_excluded_exchanges(request),
         "items": items,
+    }
+
+
+@router.post("/feedback/label")
+async def submit_triage_feedback_label(
+    payload: TriageFeedbackLabelRequest,
+    request: Request,
+) -> dict:
+    """P0-b 用户显式打标（✅ 会做 / ❌ 不做 + 5 选 1 拒因 / ⭐ 选这条）：单语句原子写入 USER_ACTION 快照 + semi_labels。"""
+    fb_store = getattr(request.app.state, "semi_feedback_store", None)
+    if fb_store is None:
+        raise HTTPException(status_code=503, detail="Semi feedback store is not ready")
+
+    now_ms = int(datetime.now(UTC).timestamp() * 1000)
+    sym_u = payload.symbol.strip().upper()
+    repo: SemiSignalRepository | None = getattr(request.app.state, "semi_signal_repo", None)
+    engine: SemiSignalEngine | None = getattr(request.app.state, "semi_signal_engine", None)
+
+    sig: dict | None = None
+    if payload.signal_id:
+        if engine is not None:
+            sig = engine.get_watch_signal(payload.signal_id)
+        if sig is None and repo is not None:
+            try:
+                sig = await asyncio.wait_for(repo.get(payload.signal_id), timeout=1.5)
+            except TimeoutError:
+                sig = None
+
+    sig_metrics = (sig.get("metrics") if isinstance(sig, dict) and isinstance(sig.get("metrics"), dict) else {})
+    sig_route = (sig.get("route") if isinstance(sig, dict) and isinstance(sig.get("route"), dict) else {})
+
+    tier = (
+        payload.tier
+        or (str(sig.get("queue_tier") or sig_metrics.get("queue_tier") or "").upper() if sig else "")
+        or "J"
+    )
+    if tier not in {"S", "J", "O", "DROPPED"}:
+        tier = "J"
+    family = (
+        (payload.family or "").strip().upper()
+        or (str(sig.get("family") or sig_metrics.get("family") or "").upper() if sig else "")
+        or "PULSE"
+    )
+    h_star = (
+        (payload.h_star or "").strip()
+        or (str(sig.get("h_star") or sig_metrics.get("h_star") or "") if sig else "")
+        or "1h"
+    )
+    v_star = (
+        float(payload.v_star)
+        if payload.v_star is not None and isfinite(payload.v_star)
+        else float(
+            (sig.get("v_star") if sig and sig.get("v_star") is not None else sig_metrics.get("v_star"))
+            or sig_metrics.get("conservative_net_edge_pct")
+            or 0.0
+        )
+    )
+    score = (
+        float(payload.score)
+        if payload.score is not None and isfinite(payload.score)
+        else float((sig.get("score") if sig else 0.0) or 0.0)
+    )
+    wave_id = (
+        (payload.wave_id or "").strip()
+        or (str(sig.get("wave_id") or sig_metrics.get("wave_id") or "") if sig else "")
+        or "manual"
+    )
+    group_key = (
+        (payload.group_key or "").strip()
+        or (str(sig.get("group_key") or sig_metrics.get("group_key") or "") if sig else "")
+        or f"{sym_u}:{wave_id}"
+    )
+    primary_route_key = (
+        (payload.primary_route_key or "").strip()
+        or (str(sig.get("signal_key") or "") if sig else "")
+        or f"MANUAL:{sym_u}"
+    )
+    preferred_over = payload.preferred_over
+    if payload.label == "PREFER" and not preferred_over and isinstance(sig, dict):
+        # 自动把同币前沿其余路线写入 preferred_over 构成 pairwise 偏好数据
+        frontier = sig.get("frontier") if isinstance(sig.get("frontier"), list) else []
+        pref_rk = (payload.preferred_route_key or primary_route_key).strip()
+        others = [
+            str(item.get("route_key") or "")
+            for item in frontier
+            if isinstance(item, dict) and item.get("route_key") and str(item.get("route_key")) != pref_rk
+        ]
+        if not others and sig.get("signal_key") and str(sig["signal_key"]) != pref_rk:
+            others = [str(sig["signal_key"])]
+        preferred_over = others or None
+
+    label_lag_s: float | None = None
+    if isinstance(sig, dict) and sig.get("created_at_ms"):
+        try:
+            label_lag_s = max(0.0, (now_ms - int(sig["created_at_ms"])) / 1000.0)
+        except (TypeError, ValueError):
+            label_lag_s = None
+
+    features: dict[str, Any] = {
+        "route": sig_route,
+        "open_exec_pct": sig_metrics.get("executable_open_pct") or sig_metrics.get("open_spread_pct") or 0.0,
+        "cost_pct": sig_metrics.get("cost_pct") or 0.15,
+        "defects": sig.get("defects") if isinstance(sig, dict) and isinstance(sig.get("defects"), list) else sig_metrics.get("defects", []),
+        "frontier": sig.get("frontier") if isinstance(sig, dict) and isinstance(sig.get("frontier"), list) else [],
+        "alt_routes": sig_metrics.get("alt_routes", []),
+    }
+    try:
+        snap_id, label_id = await fb_store.record_user_label_atomic(
+            group_key=group_key,
+            wave_id=wave_id,
+            signal_id=payload.signal_id,
+            symbol=sym_u,
+            tier=tier,
+            family=family,
+            h_star=h_star,
+            v_star=v_star,
+            score=score,
+            primary_route_key=primary_route_key,
+            features=features,
+            source=payload.source,
+            label=payload.label,
+            weight=1.0,
+            reason=payload.reason,
+            preferred_route_key=payload.preferred_route_key,
+            preferred_over=preferred_over,
+            label_lag_s=label_lag_s,
+            ts_ms=now_ms,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    return {
+        "ok": True,
+        "snapshot_id": snap_id,
+        "label_id": label_id,
+        "symbol": sym_u,
+        "label": payload.label,
+        "reason": payload.reason,
+        "preferred_route_key": payload.preferred_route_key,
+    }
+
+
+@router.post("/watchlist")
+async def toggle_triage_watchlist_symbol(
+    payload: TriageWatchlistRequest,
+    request: Request,
+) -> dict:
+    """切换单币 ⭐ 关注（被关注币进入 J 层时可破例推送，满足主动盯盘需求）。"""
+    settings_repo = getattr(request.app.state, "settings_repo", None)
+    if settings_repo is None:
+        raise HTTPException(status_code=503, detail="Settings repository is not ready")
+    sym = normalize_mute_symbol(payload.symbol)
+    if not sym or sym == "*":
+        raise HTTPException(status_code=422, detail="标的格式无效")
+    try:
+        saved_risk, _ = await settings_repo.mutate_triage_watched_symbols_atomic(sym, add=bool(payload.watched))
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail="关注标的列表已达上限（最多 200 个）") from exc
+    return {
+        "ok": True,
+        "symbol": sym,
+        "watched": sym in saved_risk.triage_watched_symbols,
+        "watched_symbols": list(saved_risk.triage_watched_symbols),
+    }
+
+
+@router.post("/disfavored-exchange")
+async def toggle_triage_disfavored_exchange(
+    payload: TriageDisfavoredExchangeRequest,
+    request: Request,
+) -> dict:
+    """切换交易所二级软偏好 disfavored（扣 1 项重大瑕疵禁止进 S 层，但高肉仍可在 J 层可见）。"""
+    settings_repo = getattr(request.app.state, "settings_repo", None)
+    if settings_repo is None:
+        raise HTTPException(status_code=503, detail="Settings repository is not ready")
+    ex = _normalize_valid_exchange(payload.exchange)
+    try:
+        saved_risk, _ = await settings_repo.mutate_triage_disfavored_exchanges_atomic(
+            ex, add=bool(payload.disfavored)
+        )
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail="不常用交易所数量已达上限（最多 64 个）") from exc
+    return {
+        "ok": True,
+        "exchange": ex,
+        "disfavored": ex in saved_risk.triage_disfavored_exchanges,
+        "disfavored_exchanges": list(saved_risk.triage_disfavored_exchanges),
     }
 
 

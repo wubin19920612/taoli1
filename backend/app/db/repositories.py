@@ -1930,6 +1930,54 @@ class SettingsRepository:
             saved = await self._save_risk_settings_unlocked(updated)
             return saved, changed
 
+    async def mutate_triage_disfavored_exchanges_atomic(
+        self,
+        exchange: str,
+        *,
+        add: bool,
+    ) -> tuple[RiskSettings, bool]:
+        """持锁原子增删半自动研判「不常用交易所 (disfavored)」两级偏好，返回 (最新 RiskSettings, 是否变更)。"""
+        ex = exchange.strip().lower()
+        async with self._risk_settings_lock:
+            settings = await self._get_risk_settings_unlocked()
+            current = list(settings.triage_disfavored_exchanges)
+            existed = ex in current
+            if add:
+                next_list = current if existed else [*current, ex]
+                changed = not existed
+            else:
+                next_list = [item for item in current if item != ex]
+                changed = existed
+            payload = settings.model_dump()
+            payload["triage_disfavored_exchanges"] = next_list
+            updated = RiskSettings.model_validate(payload)
+            saved = await self._save_risk_settings_unlocked(updated)
+            return saved, changed
+
+    async def mutate_triage_watched_symbols_atomic(
+        self,
+        symbol: str,
+        *,
+        add: bool,
+    ) -> tuple[RiskSettings, bool]:
+        """持锁原子增删半自动研判「⭐关注单币」名单（J 层关注币享 S 级推送），返回 (最新 RiskSettings, 是否变更)。"""
+        sym = symbol.strip().upper()
+        async with self._risk_settings_lock:
+            settings = await self._get_risk_settings_unlocked()
+            current = list(settings.triage_watched_symbols)
+            existed = sym in current
+            if add:
+                next_list = current if existed else [*current, sym]
+                changed = not existed
+            else:
+                next_list = [item for item in current if item != sym]
+                changed = existed
+            payload = settings.model_dump()
+            payload["triage_watched_symbols"] = next_list
+            updated = RiskSettings.model_validate(payload)
+            saved = await self._save_risk_settings_unlocked(updated)
+            return saved, changed
+
     async def get_alert_message_template(self) -> AlertMessageTemplateSettings:
         cursor = await self.db.execute(
             "SELECT payload FROM app_settings WHERE key = ?",

@@ -29,6 +29,7 @@ import {
   Dropdown,
   Empty,
   Input,
+  Popover,
   Segmented,
   Select,
   Space,
@@ -62,6 +63,8 @@ import {
   listTriageSignals,
   muteTriageRoute,
   removeTriageMute,
+  submitTriageFeedbackLabel,
+  toggleTriageWatchlist,
   updateTriageSentinelRadarSettings,
   upsertTriageSentinel,
   type ArbSentinelItem,
@@ -76,9 +79,12 @@ import {
   type TriageDossierQuery,
   type TriageDossierResponse,
   type TriageEquilibriumReverseTarget,
+  type TriageFeedbackLabelKind,
   type TriageMuteItem,
   type TriageOpenGateLeg,
+  type TriageRejectReason,
   type TriageSignalItem,
+  type TriageSoftDefect,
   type TriageSpotTransferVenue,
   type VenueAnchorEntry
 } from "../api/triage";
@@ -900,6 +906,10 @@ export function TriagePage() {
   const [intelHealth, setIntelHealth] = useState<EventIntelHealth | null>(null);
   const [actionable, setActionable] = useState<TriageSignalItem[]>([]);
   const [watchQueue, setWatchQueue] = useState<TriageSignalItem[]>([]);
+  const [watchedSymbols, setWatchedSymbols] = useState<string[]>([]);
+  const [feedbackBusyKey, setFeedbackBusyKey] = useState<string | null>(null);
+  const [labeledSignals, setLabeledSignals] = useState<Record<string, string>>({});
+  const [rejectPopoverKey, setRejectPopoverKey] = useState<string | null>(null);
   const [recentDrafts, setRecentDrafts] = useState<AstroDraftRecord[]>([]);
   const [finishedDraftsExpanded, setFinishedDraftsExpanded] = useState(false);
   const [clearingDrafts, setClearingDrafts] = useState(false);
@@ -997,6 +1007,9 @@ export function TriagePage() {
       setIntelHealth(sigResp.event_intel_health);
       setActionable(sigResp.actionable);
       setWatchQueue(sigResp.watch);
+      if (Array.isArray(sigResp.watched_symbols)) {
+        setWatchedSymbols(sigResp.watched_symbols);
+      }
       if (draftsResp !== null) {
         setRecentDrafts(draftsResp);
       }
@@ -1028,6 +1041,73 @@ export function TriagePage() {
       }
     }
   }, [queueOnlyMode]);
+
+  const REJECT_REASON_OPTIONS: Array<{ code: TriageRejectReason; label: string }> = [
+    { code: "SLIPPAGE_DEPTH", label: "滑点/深度虚" },
+    { code: "FUNDING_FLIP", label: "资费将反" },
+    { code: "CAP_RULE_TRAP", label: "封顶/规则坑" },
+    { code: "THIN_EDGE", label: "净利太薄" },
+    { code: "EXCH_RESTRICTED", label: "交易所受限" }
+  ];
+
+  const handleSubmitFeedback = useCallback(
+    async (
+      sig: TriageSignalItem,
+      label: TriageFeedbackLabelKind,
+      opts?: { reason?: TriageRejectReason; preferredRouteKey?: string; preferredOver?: string[] }
+    ) => {
+      const busyKey = `${sig.signal_id}:${label}:${opts?.preferredRouteKey ?? ""}`;
+      setFeedbackBusyKey(busyKey);
+      setRejectPopoverKey(null);
+      try {
+        const rawTier = (sig.queue_tier || readStrMetric(sig.metrics, "queue_tier") || "J").toUpperCase();
+        const tierNorm = rawTier === "S" || rawTier === "J" || rawTier === "O" ? rawTier : "J";
+        const vStar = sig.v_star ?? readNumMetric(sig.metrics, "v_star");
+        await submitTriageFeedbackLabel({
+          signal_id: sig.signal_id,
+          group_key: sig.group_key ?? readStrMetric(sig.metrics, "group_key") ?? undefined,
+          wave_id: sig.wave_id ?? readStrMetric(sig.metrics, "wave_id") ?? undefined,
+          symbol: sig.symbol,
+          tier: tierNorm,
+          family: sig.family ?? readStrMetric(sig.metrics, "family") ?? undefined,
+          h_star: sig.h_star ?? readStrMetric(sig.metrics, "h_star") ?? undefined,
+          v_star: vStar ?? undefined,
+          score: sig.score,
+          primary_route_key: sig.signal_key,
+          label,
+          reason: opts?.reason ?? "",
+          preferred_route_key: opts?.preferredRouteKey,
+          preferred_over: opts?.preferredOver,
+          source: "web"
+        });
+        setLabeledSignals((prev) => ({ ...prev, [sig.signal_id]: label }));
+        const zh = label === "APPROVE" ? "已记「会做」" : label === "PREFER" ? "已记「选这条」" : "已记「不做」";
+        message.success(`${sig.symbol} ${zh}`);
+      } catch (err) {
+        message.error(`打标失败：${err instanceof Error ? err.message : String(err)}`);
+      } finally {
+        setFeedbackBusyKey(null);
+      }
+    },
+    []
+  );
+
+  const handleToggleWatch = useCallback(
+    async (sig: TriageSignalItem, nextWatched: boolean) => {
+      const busyKey = `${sig.signal_id}:watch`;
+      setFeedbackBusyKey(busyKey);
+      try {
+        const resp = await toggleTriageWatchlist(sig.symbol, nextWatched);
+        setWatchedSymbols(resp.watched_symbols);
+        message.success(nextWatched ? `已关注 ${sig.symbol}（J 层破例推送）` : `已取消关注 ${sig.symbol}`);
+      } catch (err) {
+        message.error(`关注更新失败：${err instanceof Error ? err.message : String(err)}`);
+      } finally {
+        setFeedbackBusyKey(null);
+      }
+    },
+    []
+  );
 
   const loadDossier = useCallback(
     async (
@@ -3063,6 +3143,15 @@ export function TriagePage() {
                     ? (sellIsSpot ? 0 : sellRate!) - (buyIsSpot ? 0 : buyRate!)
                     : null);
                 const altRoutes = readAltRoutes(sig.metrics);
+                const queueTier = (sig.queue_tier || readStrMetric(sig.metrics, "queue_tier") || "").toUpperCase();
+                const vStarVal = sig.v_star ?? readNumMetric(sig.metrics, "v_star");
+                const rawDefects = Array.isArray(sig.defects)
+                  ? sig.defects
+                  : Array.isArray(sig.metrics.defects)
+                    ? (sig.metrics.defects as TriageSoftDefect[])
+                    : [];
+                const isWatched = Boolean(sig.watched) || watchedSymbols.includes(sig.symbol.toUpperCase());
+                const markedLabel = labeledSignals[sig.signal_id];
                 const remainSec = sig.expires_at_ms > 0 ? Math.max(0, Math.ceil((sig.expires_at_ms - queueNowMs) / 1000)) : null;
                 const delistFlag = sig.red_flags.find((f) => f.code === "DELISTING_ANNOUNCED");
                 const hasHard = sig.red_flags.some((f) => f.severity === "hard");
@@ -3110,6 +3199,11 @@ export function TriagePage() {
                           </span>
                           {shortSym !== sig.symbol ? (
                             <span className="triage-sr-only">{sig.symbol}</span>
+                          ) : null}
+                          {!stealthMode && queueTier === "S" ? (
+                            <span className="triage-2a-badge is-tier-s" data-testid="triage-tier-badge-s">S 强</span>
+                          ) : !stealthMode && queueTier === "J" ? (
+                            <span className="triage-2a-badge is-tier-j" data-testid="triage-tier-badge-j">J 待判</span>
                           ) : null}
                           <span className={`triage-2a-badge ${badgeToneClass}`}>
                             {sigBadge.label}
@@ -3179,6 +3273,7 @@ export function TriagePage() {
 
                       <div className="triage-2a-foot triage-mono">
                         <span className="triage-2a-foot-main">
+                          {vStarVal !== null ? `V* ${fmtSignedPct(vStarVal)} · ` : ""}
                           净 <span className={netSignCls}>{fmtSignedPct(netEdge)}</span>
                           {capUsdt !== null ? ` · 容 ${fmtCompactQueueUsd(capUsdt)}` : ""}
                           {volUsdt !== null ? ` · 额 ${fmtCompactQueueUsd(volUsdt)}` : ""}
@@ -3194,12 +3289,79 @@ export function TriagePage() {
                           </span>
                         ) : null}
                       </div>
+                      {!stealthMode && rawDefects.length > 0 ? (
+                        <div className="triage-2a-defects-row">
+                          {rawDefects.slice(0, 3).map((d, dIdx) => (
+                            <span
+                              key={`${sig.signal_id}-def-${d.code || dIdx}`}
+                              className={`triage-2a-defect-chip${d.severity === "major" ? " is-major" : ""}`}
+                              title={d.detail || d.label}
+                            >
+                              {d.label || d.code}
+                            </span>
+                          ))}
+                        </div>
+                      ) : null}
                       {!stealthMode && delistFlag && altRoutes.length > 0 ? (
                         <div className="triage-2a-delist is-wrap" title={delistFlag.detail}>
                           ⚠️ {delistFlag.title}
                         </div>
                       ) : null}
                     </button>
+                    {!stealthMode ? (
+                      <div className="triage-2a-feedback-row">
+                        <button
+                          type="button"
+                          className={`triage-2a-fb-btn${markedLabel === "APPROVE" ? " is-marked-ok" : ""}`}
+                          disabled={feedbackBusyKey === `${sig.signal_id}:APPROVE:`}
+                          onClick={() => void handleSubmitFeedback(sig, "APPROVE")}
+                        >
+                          ✅ 会做
+                        </button>
+                        <Popover
+                          trigger="click"
+                          open={rejectPopoverKey === sig.signal_id}
+                          onOpenChange={(open) => setRejectPopoverKey(open ? sig.signal_id : null)}
+                          content={
+                            <div className="triage-reject-reasons">
+                              {REJECT_REASON_OPTIONS.map((opt) => (
+                                <Button
+                                  key={opt.code}
+                                  size="small"
+                                  onClick={() => void handleSubmitFeedback(sig, "REJECT", { reason: opt.code })}
+                                >
+                                  {opt.label}
+                                </Button>
+                              ))}
+                              <Button
+                                size="small"
+                                type="text"
+                                onClick={() => void handleSubmitFeedback(sig, "REJECT", { reason: "" })}
+                              >
+                                直接标不做
+                              </Button>
+                            </div>
+                          }
+                        >
+                          <button
+                            type="button"
+                            className={`triage-2a-fb-btn${markedLabel === "REJECT" ? " is-marked-no" : ""}`}
+                            disabled={feedbackBusyKey?.startsWith(`${sig.signal_id}:REJECT:`) ?? false}
+                          >
+                            ❌ 不做
+                          </button>
+                        </Popover>
+                        <button
+                          type="button"
+                          className={`triage-2a-fb-btn${isWatched ? " is-watched" : ""}`}
+                          disabled={feedbackBusyKey === `${sig.signal_id}:watch`}
+                          title={isWatched ? "取消关注" : "关注该币（进入 J 层时破例推送）"}
+                          onClick={() => void handleToggleWatch(sig, !isWatched)}
+                        >
+                          {isWatched ? "★ 已关注" : "⭐ 关注"}
+                        </button>
+                      </div>
+                    ) : null}
                     {detailHidden && !queueOnlyMode ? (
                       <button
                         type="button"
@@ -3213,27 +3375,47 @@ export function TriagePage() {
                     ) : null}
                     {!stealthMode && altRoutes.length > 0 ? (
                       <div className="triage-alt-routes-row">
-                        {altRoutes.map((alt, idx) => (
-                          <Button
-                            key={`${sig.signal_id}-alt-${idx}`}
-                            size="small"
-                            type="dashed"
-                            title={alt.cap_summary ? `封顶摘要: ${alt.cap_summary}` : undefined}
-                            onClick={() => selectAltRoute(sig, alt)}
-                          >
-                            {alt.pareto_uncertain
-                              ? `${alt.style_tag ? `${alt.style_tag} · ` : ""}${alt.buy_exchange}→${alt.sell_exchange}${
-                                  isFiniteNum(alt.executable_open_pct)
-                                    ? ` · 开${fmtSignedPct(alt.executable_open_pct)}`
-                                    : ""
-                                }${
-                                  isFiniteNum(alt.expected_4h_net_funding_pct)
-                                    ? ` · 4h${fmtSignedPct(alt.expected_4h_net_funding_pct)}`
-                                    : ""
-                                }`
-                              : `切至 ${alt.buy_exchange}→${alt.sell_exchange} (${fmtSignedPct(alt.net_edge_pct)})`}
-                          </Button>
-                        ))}
+                        {altRoutes.map((alt, idx) => {
+                          const altKey =
+                            alt.signal_key ||
+                            `${sig.strategy_type}:${alt.pair_type || sig.pair_type}:${sig.symbol}:${alt.buy_exchange}:${alt.buy_market_type}->${alt.sell_exchange}:${alt.sell_market_type}`;
+                          return (
+                            <span key={`${sig.signal_id}-alt-${idx}`} className="triage-alt-route-item">
+                              <Button
+                                size="small"
+                                type="dashed"
+                                title={alt.cap_summary ? `封顶摘要: ${alt.cap_summary}` : undefined}
+                                onClick={() => selectAltRoute(sig, alt)}
+                              >
+                                {alt.pareto_uncertain
+                                  ? `${alt.style_tag ? `${alt.style_tag} · ` : ""}${alt.buy_exchange}→${alt.sell_exchange}${
+                                      isFiniteNum(alt.executable_open_pct)
+                                        ? ` · 开${fmtSignedPct(alt.executable_open_pct)}`
+                                        : ""
+                                    }${
+                                      isFiniteNum(alt.expected_4h_net_funding_pct)
+                                        ? ` · 4h${fmtSignedPct(alt.expected_4h_net_funding_pct)}`
+                                        : ""
+                                    }`
+                                  : `切至 ${alt.buy_exchange}→${alt.sell_exchange} (${fmtSignedPct(alt.net_edge_pct)})`}
+                              </Button>
+                              <button
+                                type="button"
+                                className="triage-2a-fb-btn"
+                                title="标注更偏好这条备选路线"
+                                disabled={feedbackBusyKey === `${sig.signal_id}:PREFER:${altKey}`}
+                                onClick={() =>
+                                  void handleSubmitFeedback(sig, "PREFER", {
+                                    preferredRouteKey: altKey,
+                                    preferredOver: [sig.signal_key]
+                                  })
+                                }
+                              >
+                                ⭐ 选这条
+                              </button>
+                            </span>
+                          );
+                        })}
                       </div>
                     ) : null}
                   </div>

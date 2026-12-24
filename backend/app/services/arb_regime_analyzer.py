@@ -878,6 +878,38 @@ class RollingPremiumFundingMemory:
             out.append((int(b) * _PF_BUCKET_SECONDS * 1000, p_val, i_val))
         return out
 
+    def funding_rate_unstable(
+        self,
+        key: tuple[str, str, str, str, str],
+        *,
+        now_s: int,
+    ) -> bool:
+        """检测近 60m 内资金费率是否剧烈震荡/翻号（std/|mean| > 1.0 或首尾显著异号），供 FUNDING_UNSTABLE 软瑕疵使用。"""
+        ring = self._lookup_ring(key)
+        if ring is None or not ring.buckets:
+            return False
+        cur_b = now_s // _PF_BUCKET_SECONDS
+        min_b = cur_b - 60
+        vals: list[float] = []
+        for idx in range(len(ring.buckets)):
+            b = ring.buckets[idx]
+            if b < min_b or b > cur_b:
+                continue
+            f_raw = ring.fundings[idx]
+            if not isnan(f_raw) and isfinite(f_raw):
+                vals.append(float(f_raw))
+        if len(vals) < 3:
+            return False
+        # 若采样首尾显著异号直接判不稳定
+        if abs(vals[0]) >= 0.01 and abs(vals[-1]) >= 0.01 and (vals[0] * vals[-1] < 0.0):
+            return True
+        mean_v = sum(vals) / len(vals)
+        var_v = sum((x - mean_v) ** 2 for x in vals) / len(vals)
+        std_v = var_v ** 0.5
+        if std_v < 0.005:
+            return False
+        return (std_v / max(abs(mean_v), 0.005)) > 1.0
+
     def index_amplitude_60m(
         self,
         key: tuple[str, str, str, str, str],

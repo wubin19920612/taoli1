@@ -140,6 +140,7 @@ from app.services.event_intel_context import EventIntelContextReader
 from app.services.exchange_open_gate import ExchangeOpenGateIndex
 from app.services.fake_opportunity import FakeOpportunityScorer
 from app.services.funding_interval_transition import FundingIntervalTransitionTracker
+from app.services.semi_feedback_store import SemiFeedbackStore
 from app.services.semi_signal_engine import (
     RollingSpreadBaseline,
     SemiSignalDispatcher,
@@ -1451,6 +1452,11 @@ def create_app(
             db if db_path == ":memory:" else await connect_database(db_path, cache_size_kib=1024)
         )
         app.state.semi_signal_repo = SemiSignalRepository(semi_db)
+        app.state.semi_feedback_store = SemiFeedbackStore(semi_db)
+        try:
+            await app.state.semi_feedback_store.outcome_tracker.restore_pending_from_db()
+        except Exception:  # noqa: BLE001 - 后验重启恢复降级绝不阻断服务启动
+            logger.exception("semi_feedback_store outcome tracker restore failed")
         app.state.semi_signal_dispatcher = SemiSignalDispatcher(
             app.state.semi_signal_repo,
             base_url=app_settings.pingdeck_base_url,
@@ -1494,6 +1500,7 @@ def create_app(
             interval_transition_tracker=app.state.interval_transition_tracker,
             semi_interval_transition_mode=app_settings.semi_interval_transition_mode,
             semi_relaxed_trial_enabled=app_settings.semi_relaxed_trial_enabled,
+            feedback_store=app.state.semi_feedback_store,
         )
         app.state.alert_rule_repo = AlertRuleRepository(db)
         app.state.alert_event_repo = AlertEventRepository(db)
@@ -1973,6 +1980,7 @@ def create_app(
             if start_background_workers or app_settings.semi_auto_push_enabled:
                 async def _run_semi_signal_loop() -> None:
                     last_funding_scan = 0.0
+                    last_archive_prune = 0.0
                     while not stop_event.is_set():
                         try:
                             now = datetime.now(UTC)
@@ -1994,10 +2002,16 @@ def create_app(
                                 try:
                                     spread_sched_cache = getattr(app.state, "binance_trading_schedule_cache", None)
                                     spread_schedule = spread_sched_cache.get_cached() if spread_sched_cache is not None else None
-                                    await app.state.semi_signal_engine.evaluate_spread_opportunities(
+                                    fee_settings_u = (
+                                        getattr(getattr(app.state, "market_collector", None), "fee_settings", None)
+                                        or FeeSettings()
+                                    )
+                                    # P0-b 统一机会队列接管主评估（PULSE/CARRY/HYBRID 多视界 V* + 4 维 ε-前沿 + 15 席容量 + 独立推送策略）
+                                    await app.state.semi_signal_engine.evaluate_unified_queue(
                                         opps,
                                         markets,
                                         risk,
+                                        fee_settings=fee_settings_u,
                                         fake_scorer=app.state.fake_opportunity_scorer,
                                         trading_schedule=spread_schedule,
                                         now=now,
@@ -2005,7 +2019,7 @@ def create_app(
                                 except asyncio.CancelledError:
                                     raise
                                 except Exception:
-                                    logger.exception("semi-signal-loop spread evaluation failed")
+                                    logger.exception("semi-signal-loop unified queue evaluation failed")
                                 now_m = monotonic()
                                 if now_m - last_funding_scan >= 30.0:
                                     last_funding_scan = now_m
@@ -2015,36 +2029,9 @@ def create_app(
                                     )
                                     sched_cache = getattr(app.state, "binance_trading_schedule_cache", None)
                                     trading_schedule = sched_cache.get_cached() if sched_cache is not None else None
+                                    # 保留周期跳变事件流补充（已做 group_key 隔离，绝不覆写统一队列活跃波次）
                                     try:
                                         risk = await app.state.settings_repo.get_risk_settings()
-                                        f_settings = await app.state.settings_repo.get_funding_arbitrage_settings()
-                                        await app.state.semi_signal_engine.evaluate_funding_opportunities(
-                                            markets,
-                                            risk,
-                                            funding_settings=f_settings,
-                                            fee_settings=fee_settings,
-                                            trading_schedule=trading_schedule,
-                                            now=now,
-                                        )
-                                    except asyncio.CancelledError:
-                                        raise
-                                    except Exception:
-                                        logger.exception("semi-signal-loop funding evaluation failed")
-                                    try:
-                                        await app.state.semi_signal_engine.evaluate_confluence_opportunities(
-                                            opps,
-                                            markets,
-                                            risk,
-                                            fee_settings=fee_settings,
-                                            trading_schedule=trading_schedule,
-                                            fake_scorer=app.state.fake_opportunity_scorer,
-                                            now=now,
-                                        )
-                                    except asyncio.CancelledError:
-                                        raise
-                                    except Exception:
-                                        logger.exception("semi-signal-loop confluence evaluation failed")
-                                    try:
                                         await app.state.semi_signal_engine.evaluate_interval_transition_opportunities(
                                             opps,
                                             markets,
@@ -2058,6 +2045,22 @@ def create_app(
                                         raise
                                     except Exception:
                                         logger.exception("semi-signal-loop interval transition evaluation failed")
+                                if now_m - last_archive_prune >= 21_600.0:
+                                    last_archive_prune = now_m
+                                    try:
+                                        archive_dir = os.path.join(
+                                            os.path.dirname(os.path.abspath(semi_db_path)) if semi_db_path != ":memory:" else ".",
+                                            "semi_snapshots_archive",
+                                        )
+                                        if semi_db_path != ":memory:":
+                                            await app.state.semi_feedback_store.archive_and_prune_old_snapshots(
+                                                archive_dir=Path(archive_dir),
+                                                now_ms=int(now.timestamp() * 1000),
+                                            )
+                                    except asyncio.CancelledError:
+                                        raise
+                                    except Exception:
+                                        logger.exception("semi-signal-loop snapshot archive prune failed")
                                 try:
                                     risk = await app.state.settings_repo.get_risk_settings()
                                     f_settings = await app.state.settings_repo.get_funding_arbitrage_settings()
@@ -2076,6 +2079,15 @@ def create_app(
                                         trading_schedule=reconcile_schedule,
                                         now=now,
                                     )
+                                    await app.state.semi_signal_engine.reconcile_unified_waves(
+                                        opps,
+                                        markets=markets,
+                                        risk_settings=risk,
+                                        fee_settings=fee_settings,
+                                        trading_schedule=reconcile_schedule,
+                                        now=now,
+                                    )
+                                    await app.state.semi_feedback_store.flush_buffer_if_due()
                                 except asyncio.CancelledError:
                                     raise
                                 except Exception:
@@ -2351,6 +2363,12 @@ def create_app(
                         await attempts_db.close()
                     if drafts_db is not db:
                         await drafts_db.close()
+                    fb_store = getattr(app.state, "semi_feedback_store", None)
+                    if fb_store is not None:
+                        try:
+                            await fb_store.flush_buffer_if_due(force=True)
+                        except Exception:
+                            logger.warning("Failed to flush semi_feedback_store buffer on shutdown", exc_info=True)
                     if semi_db is not db:
                         await semi_db.close()
                     if ah_anchor_db is not None and ah_anchor_db is not db:

@@ -736,6 +736,7 @@ export interface AstroTradeRoundItem {
   add_count: number;
   reduce_count: number;
   open_signal_id: string | null;
+  open_snapshot_id?: number | null;
   open_signal_strategy: string | null;
   open_signal_trigger_mode: string | null;
   open_avg_a: number | null;

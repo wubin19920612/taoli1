@@ -445,11 +445,19 @@ export function AstroTradeJournalDrawer({ open, onClose }: AstroTradeJournalDraw
                 {r.open_signal_trigger_mode}
               </Typography.Text>
             ) : null}
+            {typeof r.open_snapshot_id === "number" && r.open_snapshot_id > 0 ? (
+              <Tag style={{ margin: 0, fontSize: 10.5 }}>快照 #{r.open_snapshot_id}</Tag>
+            ) : null}
           </Space>
         ) : (
-          <Typography.Text type="secondary" style={{ fontSize: 11.5 }}>
-            手工 / 未匹配
-          </Typography.Text>
+          <Space direction="vertical" size={2}>
+            <Typography.Text type="secondary" style={{ fontSize: 11.5 }}>
+              手工 / 未匹配
+            </Typography.Text>
+            {typeof r.open_snapshot_id === "number" && r.open_snapshot_id > 0 ? (
+              <Tag style={{ margin: 0, fontSize: 10.5 }}>快照 #{r.open_snapshot_id}</Tag>
+            ) : null}
+          </Space>
         ),
     },
   ];

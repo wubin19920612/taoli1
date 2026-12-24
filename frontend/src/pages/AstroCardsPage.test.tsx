@@ -3341,6 +3341,7 @@ describe("AstroCardsStore & AstroCardsPage", () => {
       add_count: 0,
       reduce_count: 0,
       open_signal_id: "sig-1",
+      open_snapshot_id: 88,
       open_signal_strategy: "SPREAD_REVERSION",
       open_signal_trigger_mode: "track_1_standard",
       open_avg_a: 0.171,
@@ -3435,6 +3436,7 @@ describe("AstroCardsStore & AstroCardsPage", () => {
       const openRow = {
         ...roundRow,
         round_id: "r-init-open",
+        open_snapshot_id: null,
         status: "OPEN",
         closed_at_ms: null,
         close_reason: null,
@@ -3458,6 +3460,7 @@ describe("AstroCardsStore & AstroCardsPage", () => {
     expect(await screen.findByText("在途 1")).toBeTruthy();
     expect(screen.getByText("已平 1")).toBeTruthy();
     expect(screen.getByText("realized 差值")).toBeTruthy();
+    expect(screen.getByText("快照 #88")).toBeTruthy();
     expect(screen.getByText("+3.45 U")).toBeTruthy();
     expect(screen.getByText("实时 unrealized")).toBeTruthy();
     expect(screen.queryByText("断档恢复")).toBeNull();

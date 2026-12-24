@@ -131,6 +131,160 @@ async def _ensure_options_monitor_state_columns(db: aiosqlite.Connection) -> Non
         )
 
 
+async def _ensure_semi_signals_v2_columns(db: aiosqlite.Connection) -> None:
+    """P0-b 无损增量列迁移：semi_signals 全可空新增列，零 rollback、向后兼容 Android 与老测试。"""
+    cursor = await db.execute("PRAGMA table_info(semi_signals)")
+    rows = await cursor.fetchall()
+    existing = {row["name"] for row in rows}
+    columns: dict[str, str] = {
+        "group_key": "TEXT",
+        "wave_id": "TEXT",
+        "tier": "TEXT",
+        "family": "TEXT",
+        "h_star": "TEXT",
+        "v_star": "REAL",
+        "defects_json": "TEXT",
+        "frontier_json": "TEXT",
+        "primary_since_ts": "INTEGER",
+    }
+    for name, ddl in columns.items():
+        if name in existing:
+            continue
+        await db.execute(f"ALTER TABLE semi_signals ADD COLUMN {name} {ddl}")
+    await db.execute(
+        "CREATE INDEX IF NOT EXISTS idx_semi_signals_group_key ON semi_signals(group_key)"
+    )
+
+
+async def _ensure_astro_trade_rounds_snapshot_column(db: aiosqlite.Connection) -> None:
+    """P0-b 交易留档关联 semi_snapshots.id（全可空无损迁移，零 rollback）。"""
+    cursor = await db.execute("PRAGMA table_info(astro_trade_rounds)")
+    rows = await cursor.fetchall()
+    existing = {row["name"] for row in rows}
+    if existing and "open_snapshot_id" not in existing:
+        await db.execute("ALTER TABLE astro_trade_rounds ADD COLUMN open_snapshot_id INTEGER")
+
+
+async def _ensure_semi_feedback_tables(db: aiosqlite.Connection) -> None:
+    """P0-b 不可变三表（semi_snapshots / semi_labels / semi_outcomes）与单语句原子标注视图触发器。"""
+    await db.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS semi_snapshots (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          ts_ms INTEGER NOT NULL,
+          event TEXT NOT NULL CHECK(event IN ('ENTER','TIER_CHANGE','PRIMARY_SWITCH','CLOSE','USER_ACTION','MATERIAL','SETTLE','NEG_SAMPLE')),
+          group_key TEXT NOT NULL,
+          wave_id TEXT NOT NULL,
+          signal_id TEXT,
+          symbol TEXT NOT NULL,
+          tier TEXT NOT NULL CHECK(tier IN ('S','J','O','DROPPED')),
+          family TEXT NOT NULL,
+          h_star TEXT NOT NULL,
+          v_star REAL NOT NULL,
+          score REAL NOT NULL,
+          primary_route_key TEXT NOT NULL,
+          params_hash TEXT NOT NULL,
+          features_json TEXT NOT NULL,
+          client_event_id TEXT
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_semi_snapshots_group_ts
+          ON semi_snapshots(group_key, ts_ms DESC);
+        CREATE INDEX IF NOT EXISTS idx_semi_snapshots_symbol_ts
+          ON semi_snapshots(symbol, ts_ms DESC);
+        CREATE INDEX IF NOT EXISTS idx_semi_snapshots_event_ts
+          ON semi_snapshots(event, ts_ms DESC);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_semi_snapshots_client_event_id
+          ON semi_snapshots(client_event_id) WHERE client_event_id IS NOT NULL;
+
+        CREATE TABLE IF NOT EXISTS semi_labels (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          snapshot_id INTEGER NOT NULL REFERENCES semi_snapshots(id),
+          ts_ms INTEGER NOT NULL,
+          group_key TEXT NOT NULL,
+          symbol TEXT NOT NULL,
+          source TEXT NOT NULL,
+          label TEXT NOT NULL,
+          weight REAL NOT NULL DEFAULT 1.0,
+          reason TEXT NOT NULL DEFAULT '',
+          preferred_route_key TEXT,
+          preferred_over_json TEXT,
+          journal_id TEXT,
+          label_lag_s REAL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_semi_labels_snapshot
+          ON semi_labels(snapshot_id);
+        CREATE INDEX IF NOT EXISTS idx_semi_labels_group_ts
+          ON semi_labels(group_key, ts_ms DESC);
+        CREATE INDEX IF NOT EXISTS idx_semi_labels_journal
+          ON semi_labels(journal_id) WHERE journal_id IS NOT NULL;
+
+        CREATE TABLE IF NOT EXISTS semi_outcomes (
+          snapshot_id INTEGER NOT NULL REFERENCES semi_snapshots(id),
+          horizon_m INTEGER NOT NULL CHECK(horizon_m IN (15, 60, 240, 480)),
+          recorded_at_ms INTEGER NOT NULL,
+          pnl_end REAL,
+          funding_realized REAL NOT NULL DEFAULT 0.0,
+          settled_n INTEGER NOT NULL DEFAULT 0,
+          mfe_pct REAL,
+          mfe_ts INTEGER,
+          mae_pct REAL,
+          mae_ts INTEGER,
+          approx INTEGER NOT NULL DEFAULT 0,
+          late_s REAL NOT NULL DEFAULT 0.0,
+          PRIMARY KEY (snapshot_id, horizon_m)
+        ) WITHOUT ROWID;
+
+        -- 单语句原子视图触发器：打标同步先插 USER_ACTION 快照再用 last_insert_rowid() 插 semi_labels，彻底杜绝外键断裂与跨 await 事务撕裂
+        CREATE VIEW IF NOT EXISTS semi_user_label_tx AS
+          SELECT
+            CAST(NULL AS INTEGER) AS ts_ms,
+            CAST(NULL AS TEXT) AS group_key,
+            CAST(NULL AS TEXT) AS wave_id,
+            CAST(NULL AS TEXT) AS signal_id,
+            CAST(NULL AS TEXT) AS symbol,
+            CAST(NULL AS TEXT) AS tier,
+            CAST(NULL AS TEXT) AS family,
+            CAST(NULL AS TEXT) AS h_star,
+            CAST(NULL AS REAL) AS v_star,
+            CAST(NULL AS REAL) AS score,
+            CAST(NULL AS TEXT) AS primary_route_key,
+            CAST(NULL AS TEXT) AS params_hash,
+            CAST(NULL AS TEXT) AS features_json,
+            CAST(NULL AS TEXT) AS client_event_id,
+            CAST(NULL AS TEXT) AS source,
+            CAST(NULL AS TEXT) AS label,
+            CAST(NULL AS REAL) AS weight,
+            CAST(NULL AS TEXT) AS reason,
+            CAST(NULL AS TEXT) AS preferred_route_key,
+            CAST(NULL AS TEXT) AS preferred_over_json,
+            CAST(NULL AS TEXT) AS journal_id,
+            CAST(NULL AS REAL) AS label_lag_s;
+
+        CREATE TRIGGER IF NOT EXISTS apply_semi_user_label_tx
+        INSTEAD OF INSERT ON semi_user_label_tx BEGIN
+          INSERT INTO semi_snapshots (
+            ts_ms, event, group_key, wave_id, signal_id, symbol, tier, family,
+            h_star, v_star, score, primary_route_key, params_hash, features_json, client_event_id
+          ) VALUES (
+            NEW.ts_ms, 'USER_ACTION', NEW.group_key, NEW.wave_id, NEW.signal_id, NEW.symbol,
+            NEW.tier, NEW.family, NEW.h_star, NEW.v_star, NEW.score, NEW.primary_route_key,
+            NEW.params_hash, NEW.features_json, NEW.client_event_id
+          );
+          INSERT INTO semi_labels (
+            snapshot_id, ts_ms, group_key, symbol, source, label, weight,
+            reason, preferred_route_key, preferred_over_json, journal_id, label_lag_s
+          ) VALUES (
+            last_insert_rowid(), NEW.ts_ms, NEW.group_key, NEW.symbol, NEW.source, NEW.label,
+            COALESCE(NEW.weight, 1.0), COALESCE(NEW.reason, ''),
+            NEW.preferred_route_key, NEW.preferred_over_json, NEW.journal_id, NEW.label_lag_s
+          );
+        END;
+        """
+    )
+
+
 _ASTRO_CARD_OPS_COLS: tuple[str, ...] = (
     "id",
     "idempotency_key",
@@ -1463,6 +1617,9 @@ async def initialize_schema(db: aiosqlite.Connection) -> None:
     await _ensure_oil_news_columns(db)
     await _ensure_mobile_inbox_session_hash(db)
     await _ensure_options_monitor_state_columns(db)
+    await _ensure_semi_signals_v2_columns(db)
+    await _ensure_astro_trade_rounds_snapshot_column(db)
+    await _ensure_semi_feedback_tables(db)
     await _migrate_alert_rule_excluded_labels(db)
     from app.db.retired_squeeze_schema import initialize_squeeze_schema
 
