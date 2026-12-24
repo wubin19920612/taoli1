@@ -185,13 +185,22 @@ function openFullTriageFromQueue(destination: string): void {
 
 function popOutTriageQueueWindow(): void {
   if (typeof window === "undefined") return;
+  const width = 360;
+  const availH = window.screen?.availHeight || 760;
+  const availW = window.screen?.availWidth || 1280;
+  const height = Math.max(460, Math.min(680, availH - 80));
+  const left = Math.max(0, availW - width - 20);
+  const top = Math.max(0, Math.min(48, availH - height));
   const popup = window.open(
     "/?page=triage&mode=queue",
     "taoli1_triage_queue",
-    "width=360,height=680,resizable=yes,scrollbars=yes"
+    `popup=yes,width=${width},height=${height},left=${left},top=${top},resizable=yes,scrollbars=yes`
   );
   if (!popup) {
-    message.warning("独立小窗被浏览器拦截，请允许弹窗后重试");
+    const isDesktopShell = Boolean((window as unknown as { __TAOLI1_DESKTOP__?: boolean }).__TAOLI1_DESKTOP__);
+    if (!isDesktopShell) {
+      message.warning("独立小窗被浏览器拦截，请允许弹窗后重试");
+    }
     return;
   }
   popup.focus?.();
