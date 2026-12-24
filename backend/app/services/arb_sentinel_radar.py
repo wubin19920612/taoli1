@@ -19,9 +19,11 @@ import statistics
 from typing import Any
 
 from app.models.arb_sentinel import (
+    CONSTITUENT_SOURCE_ALIASES,
     DEFAULT_RADAR_P0_MODE,
     RadarP0Mode,
     extract_multiplier_base,
+    normalize_constituent_source_key,
     normalize_sentinel_symbol,
     strip_quote_suffix,
 )
@@ -55,24 +57,6 @@ _EXCHANGE_SHORT: dict[str, str] = {
     "hyperliquid": "HL",
 }
 
-# P1-2：扩充 5 所成分来源别名映射，杜绝 okex vs okx 等假 L1 差异
-CONSTITUENT_SOURCE_ALIASES: dict[str, str] = {
-    "gate.io": "gate",
-    "gateio": "gate",
-    "gate_io": "gate",
-    "huobi": "htx",
-    "huobipro": "htx",
-    "huobi_pro": "htx",
-    "huobi.pro": "htx",
-    "okex": "okx",
-    "mxc": "mexc",
-    "mexc_global": "mexc",
-    "coinbasepro": "coinbase",
-    "coinbase_pro": "coinbase",
-    "cryptocom": "crypto.com",
-    "crypto_com": "crypto.com",
-    "bitmax": "ascendex",
-}
 _DERIV_SYMBOL_SUFFIX_RE = re.compile(
     r"[-_/](?:SWAP|PERP|PERPETUAL|FUTURE|FUTURES|UMCBL)$",
     re.IGNORECASE,
@@ -202,11 +186,10 @@ def _is_derivative_component(item: IndexComponent) -> bool:
 
 
 def normalize_constituent_source(source: str, *, item: IndexComponent | None = None) -> str:
-    """标准化指数成分来源名；P1-2 识别 SWAP/PERP/FUTURE 衍生品成分归类为 <src>_future。"""
-    raw = (source or "").strip().lower()
-    if not raw:
+    """标准化指数成分来源名；结合来源名衍生品后缀与交易对/扩展字段归类为 <src>_future。"""
+    norm = normalize_constituent_source_key(source)
+    if not norm:
         return ""
-    norm = CONSTITUENT_SOURCE_ALIASES.get(raw, raw)
     if item is not None and not norm.endswith("_future") and _is_derivative_component(item):
         norm = f"{norm}_future"
     return norm
@@ -2179,11 +2162,12 @@ class ArbSentinelRadarEngine:
             elif final_is_p0 and stop_loss_reversal:
                 tr.last_p0_ignition_mono = 0.0
                 tr.last_p0_ignition_sign = 0
-            # P0 解耦：仅发生显式成分变更时才写入 45s 成分冷却与同步手动哨兵 S1，绝不让隐式跳变压制后续真改表或污染手动 S1
+            # P0 解耦：仅发生显式成分变更且雷达实际发出 P0 时才写入 45s 成分冷却与同步手动哨兵 S1，
+            # 绝不让隐式跳变或降级 P1 压制后续真改表或吞掉手动 S1 P0
             if has_explicit_comp_diff and final_is_p0:
                 tr.comp_alert_cooldown_until = now_m + RADAR_COMP_ALERT_COOLDOWN_SECONDS
             if is_manual_active:
-                if has_explicit_comp_diff and on_manual_commit is not None and curr_weights:
+                if has_explicit_comp_diff and final_is_p0 and on_manual_commit is not None and curr_weights:
                     on_manual_commit(sym, ex, dict(curr_weights))
             else:
                 self.promote_to_hotlist(

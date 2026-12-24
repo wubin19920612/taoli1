@@ -908,6 +908,9 @@ export interface ArbSentinelConfig {
   spot_squeeze_pct: number;
   snipe_max_spread_pct: number;
   spread_rush_3m_pct: number;
+  watch_exchanges?: string[];
+  watch_signals?: string[];
+  watch_constituents?: string[];
 }
 
 export interface ArbSentinelPerpRuntime {
@@ -1063,6 +1066,9 @@ export interface ArbSentinelUpsertRequest {
   spot_squeeze_pct?: number;
   snipe_max_spread_pct?: number;
   spread_rush_3m_pct?: number;
+  watch_exchanges?: string[];
+  watch_signals?: string[];
+  watch_constituents?: string[];
 }
 
 export interface ArbSentinelUpsertResponse {

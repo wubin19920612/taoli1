@@ -4340,4 +4340,230 @@ describe("TriagePage & AstroDraftDrawer (Phase 2)", () => {
       localStorage.removeItem("taoli1:triage-stealth-mode.v1");
     }
   });
+
+  it("supports scoped Arb Sentinel launch in Block 3, live 0% constituent chips, draft poll isolation and atomic scope save", async () => {
+    window.history.replaceState({}, "", "/?page=triage");
+    localStorage.removeItem("taoli1:triage-detail-hidden.v1");
+    localStorage.removeItem("taoli1:triage-stealth-mode.v1");
+
+    const baseSignals = makeSignalsResp();
+    vi.mocked(listTriageSignals).mockResolvedValue({
+      ...baseSignals,
+      actionable: [
+        {
+          ...baseSignals.actionable[0],
+          symbol: "INITUSDT",
+          route: {
+            ...baseSignals.actionable[0].route,
+            symbol: "INITUSDT",
+            buy_exchange: "binance",
+            sell_exchange: "gate"
+          }
+        }
+      ]
+    });
+    vi.mocked(getTriageDossier).mockResolvedValue(
+      makeDossier({
+        route: {
+          ...makeDossier().route,
+          symbol: "INITUSDT",
+          buy_exchange: "binance",
+          sell_exchange: "gate"
+        }
+      })
+    );
+    vi.mocked(listIndexComponentSnapshots).mockResolvedValue([
+      {
+        exchange: "gate",
+        symbol: "INITUSDT",
+        component_hash: "h-gate-init",
+        source: "gate-index-constituents",
+        observed_at: new Date(NOW_MS).toISOString(),
+        components: [
+          { source: "OKXFutures", symbol: "INIT-USDT-SWAP", weight: 0.5, price: 0.218 },
+          { source: "BybitFutures", symbol: "INITUSDT", weight: 0.25, price: 0.218 },
+          { source: "GateFutures", symbol: "INIT_USDT", weight: 0.25, price: 0.218 },
+          { source: "BinanceFutures", symbol: "INITUSDT", weight: 0, price: 0.201 },
+          { source: "BitgetFutures", symbol: "INITUSDT", weight: 0, price: 0.202 },
+          { source: "bitfinex", symbol: "INITUSDT", weight: 0, price: 0.203, extra: { marketType: "futures" } }
+        ]
+      }
+    ]);
+    vi.mocked(listTriageSentinels).mockResolvedValue({
+      max_symbols: 20,
+      active_count: 0,
+      notifier_ready: true,
+      items: []
+    });
+
+    const scopedInitItem = makeSentinelItem("INIT", {
+      config: {
+        weight_drop_pct: 5.0,
+        spot_warn_drop_pct: 10.0,
+        spot_crash_drop_pct: 17.0,
+        spot_5m_crash_pct: 10.0,
+        spot_squeeze_pct: 15.0,
+        snipe_max_spread_pct: 4.0,
+        spread_rush_3m_pct: 2.5,
+        watch_exchanges: ["gate"],
+        watch_signals: ["S1"],
+        watch_constituents: ["binance_future", "bitget_future"]
+      },
+      runtime: {
+        ...makeSentinelItem("INIT").runtime,
+        constituents: {
+          gate: {
+            okx_future: 50,
+            bybit_future: 25,
+            gate_future: 25,
+            binance_future: 0,
+            bitget_future: 0
+          }
+        }
+      }
+    });
+
+    render(<TriagePage />);
+    const toggleBtn = await screen.findByTestId("arb-sentinel-toggle-btn");
+    const scopedBtn = await screen.findByTestId("arb-sentinel-scoped-btn");
+    expect(toggleBtn.textContent).toContain("开启变盘哨兵");
+    expect(scopedBtn.textContent).toContain("定所开启");
+
+    await waitFor(() => {
+      expect(vi.mocked(listIndexComponentSnapshots)).toHaveBeenCalled();
+    });
+    const snapshotCallsBeforeClick = vi.mocked(listIndexComponentSnapshots).mock.calls.length;
+
+    // 1) 点击「定所开启」：打开抽屉、自动预填 INIT 并展开精准范围区，且零额外快照请求
+    fireEvent.click(scopedBtn);
+    const quickInput = (await screen.findByTestId("sentinel-quick-input")) as HTMLInputElement;
+    await waitFor(() => {
+      expect(quickInput.value).toBe("INIT");
+    });
+    expect(screen.getByTestId("sentinel-quick-scope-panel")).toBeTruthy();
+    expect(vi.mocked(listIndexComponentSnapshots).mock.calls.length).toBe(snapshotCallsBeforeClick);
+
+    // 2) 点选 Gate + 仅 S1 指数改表 + 实时 0% 成分 chip (binance_future / bitget_future)
+    fireEvent.click(screen.getByTestId("sentinel-quick-ex-gate"));
+    fireEvent.click(screen.getByTestId("sentinel-quick-sig-s1only"));
+    const bnChip = await screen.findByTestId("sentinel-quick-chip-binance_future");
+    const bgChip = await screen.findByTestId("sentinel-quick-chip-bitget_future");
+    const bfChip = await screen.findByTestId("sentinel-quick-chip-bitfinex_future");
+    expect(bnChip.textContent).toContain("binance_future 0%");
+    expect(bgChip.textContent).toContain("bitget_future 0%");
+    expect(bfChip.textContent).toContain("bitfinex_future 0%");
+    fireEvent.click(bnChip);
+    fireEvent.click(bgChip);
+
+    vi.mocked(upsertTriageSentinel).mockResolvedValueOnce({
+      ok: true,
+      item: scopedInitItem,
+      max_symbols: 20,
+      active_count: 1,
+      notifier_ready: true,
+      items: [scopedInitItem]
+    });
+    fireEvent.click(screen.getByTestId("sentinel-quick-start-btn"));
+
+    await waitFor(() => {
+      expect(upsertTriageSentinel).toHaveBeenCalledWith({
+        symbol: "INIT",
+        enabled: true,
+        watch_exchanges: ["gate"],
+        watch_signals: ["S1"],
+        watch_constituents: ["binance_future", "bitget_future"]
+      });
+    });
+
+    // 3) 区块 3 按钮显示紧凑范围，抽屉卡片头部展示范围徽章且权重行露出全部 5 个成分含 0%
+    await waitFor(() => {
+      expect(screen.getByTestId("arb-sentinel-toggle-btn").textContent).toContain("变盘哨兵中 (Gate·S1");
+    });
+    const initCard = await screen.findByTestId("sentinel-card-INIT");
+    const badges = within(initCard).getByTestId("sentinel-scope-badges-INIT");
+    expect(badges.textContent).toContain("仅 Gate");
+    expect(badges.textContent).toContain("仅 S1");
+    expect(badges.textContent).toContain("关注: binance_future, bitget_future");
+    expect(initCard.textContent).toContain("binance_future:0%");
+    expect(initCard.textContent).toContain("bitget_future:0%");
+    expect(initCard.textContent).toContain("okx_future:50%");
+
+    // 4) 展开「范围与高级阈值」，编辑范围草稿并在轮询刷新 items 后不被覆写，保存时原子提交
+    fireEvent.click(screen.getByTestId("sentinel-adv-toggle-INIT"));
+    const advPanel = await screen.findByTestId("sentinel-adv-panel-INIT");
+    fireEvent.click(within(advPanel).getByTestId("sentinel-draft-ex-INIT-okx"));
+    fireEvent.click(within(advPanel).getByTestId("sentinel-draft-sig-all-INIT"));
+    fireEvent.click(within(advPanel).getByTestId("sentinel-draft-chip-INIT-bitget_future"));
+
+    // 模拟 8s 后台轮询刷新运行态（perp_count: 6 -> 5）
+    vi.mocked(listTriageSentinels).mockResolvedValueOnce({
+      max_symbols: 20,
+      active_count: 1,
+      notifier_ready: true,
+      items: [
+        makeSentinelItem("INIT", {
+          config: scopedInitItem.config,
+          runtime: { ...scopedInitItem.runtime, perp_count: 5 }
+        })
+      ]
+    });
+    fireEvent.click(screen.getByTestId("sentinel-drawer-refresh-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("sentinel-card-INIT").textContent).toContain("运行中 (5所)");
+    });
+
+    // 保存后验证草稿未被轮询覆写，且显式提交 watch_signals=[] 清空信号筛选
+    const updatedItem = makeSentinelItem("INIT", {
+      config: {
+        ...scopedInitItem.config,
+        watch_exchanges: ["okx", "gate"],
+        watch_signals: [],
+        watch_constituents: ["binance_future"]
+      }
+    });
+    vi.mocked(upsertTriageSentinel).mockResolvedValueOnce({
+      ok: true,
+      item: updatedItem,
+      max_symbols: 20,
+      active_count: 1,
+      notifier_ready: true,
+      items: [updatedItem]
+    });
+    fireEvent.click(screen.getByTestId("sentinel-save-adv-INIT"));
+
+    await waitFor(() => {
+      expect(upsertTriageSentinel).toHaveBeenCalledWith(
+        expect.objectContaining({
+          symbol: "INIT",
+          enabled: true,
+          watch_exchanges: ["okx", "gate"],
+          watch_signals: [],
+          watch_constituents: ["binance_future"]
+        })
+      );
+    });
+
+    // 5) 红队 P2-2：展开顶部「精准范围」且全部不选提交时，须显式传空数组 [] 恢复全量而非留空沿用旧范围
+    fireEvent.click(screen.getByTestId("sentinel-quick-scope-toggle"));
+    fireEvent.change(screen.getByTestId("sentinel-quick-input"), { target: { value: "INIT" } });
+    const fullInitItem = makeSentinelItem("INIT");
+    vi.mocked(upsertTriageSentinel).mockResolvedValueOnce({
+      ok: true,
+      item: fullInitItem,
+      max_symbols: 20,
+      active_count: 1,
+      notifier_ready: true,
+      items: [fullInitItem]
+    });
+    fireEvent.click(screen.getByTestId("sentinel-quick-start-btn"));
+    await waitFor(() => {
+      expect(upsertTriageSentinel).toHaveBeenCalledWith({
+        symbol: "INIT",
+        enabled: true,
+        watch_exchanges: [],
+        watch_signals: [],
+        watch_constituents: []
+      });
+    });
+  });
 });

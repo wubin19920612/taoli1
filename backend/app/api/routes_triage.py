@@ -842,10 +842,15 @@ async def upsert_triage_sentinel(payload: ArbSentinelUpsertRequest, request: Req
             reset_baseline=bool(payload.reset_baseline),
         )
     except ValidationError as exc:
-        raise HTTPException(
-            status_code=422,
-            detail="变盘哨兵阈值参数无效（崩盘阈值须 ≥ 预警阈值且在允许范围内）",
-        ) from exc
+        detail = "变盘哨兵参数无效"
+        errors = exc.errors()
+        if errors:
+            raw_msg = str(errors[0].get("msg") or "").strip()
+            if raw_msg.startswith("Value error, "):
+                raw_msg = raw_msg[len("Value error, ") :].strip()
+            if raw_msg:
+                detail = raw_msg
+        raise HTTPException(status_code=422, detail=detail) from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 

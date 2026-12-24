@@ -17,12 +17,13 @@ import {
   Input,
   InputNumber,
   Segmented,
+  Select,
   Space,
   Switch,
   Tag,
   Typography
 } from "antd";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type {
   ArbSentinelDwVenueRuntime,
   ArbSentinelItem,
@@ -43,6 +44,11 @@ const RADAR_P0_MODE_HINTS: Record<ArbSentinelRadarP0Mode, string> = {
   all: "所有实锤改表与大跳变均发 P0 强响铃（噪声较多，仅建议全量盯盘时开启）。"
 };
 
+export interface SentinelLiveConstituentChip {
+  key: string;
+  weightPct: number | null;
+}
+
 interface ArbSentinelDrawerProps {
   open: boolean;
   items: ArbSentinelItem[];
@@ -52,6 +58,8 @@ interface ArbSentinelDrawerProps {
   busySymbol: string | null;
   radar?: ArbSentinelRadarStatus | null;
   radarBusy?: boolean;
+  scopedLaunchSeq?: number;
+  currentIndexConstituentsByExchange?: Record<string, SentinelLiveConstituentChip[]>;
   onClose: () => void;
   onUpsert: (payload: ArbSentinelUpsertRequest) => Promise<boolean>;
   onDelete: (symbol: string) => Promise<boolean>;
@@ -66,6 +74,187 @@ interface AdvancedDraft {
   spot_warn_drop_pct: number;
   spot_crash_drop_pct: number;
   snipe_max_spread_pct: number;
+  watch_exchanges: string[];
+  watch_signals: string[];
+  watch_constituents: string[];
+}
+
+const SENTINEL_EXCHANGE_OPTIONS = [
+  { value: "binance", label: "BN" },
+  { value: "bybit", label: "Bybit" },
+  { value: "okx", label: "OKX" },
+  { value: "gate", label: "Gate" },
+  { value: "bitget", label: "Bitget" },
+  { value: "hyperliquid", label: "HL" }
+] as const;
+
+const SENTINEL_SIGNAL_OPTIONS = [
+  { value: "S1", label: "S1 指数改表" },
+  { value: "S2", label: "S2 溢价骤缩" },
+  { value: "S3", label: "S3 充提恢复" },
+  { value: "S4", label: "S4 孤岛现货" },
+  { value: "S5", label: "S5 周期/费率" },
+  { value: "S6", label: "S6 吃息/抢跑" }
+] as const;
+
+const FALLBACK_CONSTITUENT_CHIPS: SentinelLiveConstituentChip[] = [
+  { key: "binance_future", weightPct: null },
+  { key: "bitget_future", weightPct: null },
+  { key: "okx_future", weightPct: null },
+  { key: "bybit_future", weightPct: null },
+  { key: "gate_future", weightPct: null },
+  { key: "binance", weightPct: null },
+  { key: "okx", weightPct: null },
+  { key: "bybit", weightPct: null },
+  { key: "bitget", weightPct: null },
+  { key: "gate", weightPct: null }
+];
+
+const CONSTITUENT_SOURCE_ALIASES: Record<string, string> = {
+  "gate.io": "gate",
+  gateio: "gate",
+  gate_io: "gate",
+  huobi: "htx",
+  huobipro: "htx",
+  huobi_pro: "htx",
+  "huobi.pro": "htx",
+  okex: "okx",
+  mxc: "mexc",
+  mexc_global: "mexc",
+  coinbasepro: "coinbase",
+  coinbase_pro: "coinbase",
+  cryptocom: "crypto.com",
+  crypto_com: "crypto.com",
+  bitmax: "ascendex"
+};
+
+const CONSTITUENT_SPOT_DEX_EXEMPT = new Set([
+  "uniswap",
+  "pancakeswap",
+  "sushiswap",
+  "quickswap",
+  "biswap",
+  "apeswap",
+  "spookyswap",
+  "raydium",
+  "serum"
+]);
+
+const CONSTITUENT_DERIV_SUFFIX_RE =
+  /(?:[\s\-_.]*(?:futures?|perpetuals?|perps?|swaps?|umcbl|linear|usdtm)|[\s\-_.]+um)$/i;
+const CONSTITUENT_SPOT_SUFFIX_RE = /[\s\-_.]*spot$/i;
+
+export function normalizeConstituentSourceClient(raw: string): string {
+  let text = (raw || "").trim().toLowerCase();
+  if (!text) return "";
+  if (CONSTITUENT_SPOT_DEX_EXEMPT.has(text)) return text;
+  let isDeriv = false;
+  const derivMatch = CONSTITUENT_DERIV_SUFFIX_RE.exec(text);
+  if (derivMatch && derivMatch.index > 0) {
+    const candidate = text.slice(0, derivMatch.index).trim();
+    if (candidate) {
+      text = candidate;
+      isDeriv = true;
+    }
+  }
+  if (!isDeriv) {
+    const spotMatch = CONSTITUENT_SPOT_SUFFIX_RE.exec(text);
+    if (spotMatch && spotMatch.index > 0) {
+      const candidate = text.slice(0, spotMatch.index).trim();
+      if (candidate) {
+        text = candidate;
+      }
+    }
+  }
+  let norm = CONSTITUENT_SOURCE_ALIASES[text] ?? text;
+  if (isDeriv && !norm.endsWith("_future")) {
+    norm = `${norm}_future`;
+  }
+  return norm;
+}
+
+function dedupeNormalizedConstituents(list: string[]): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of list) {
+    const norm = normalizeConstituentSourceClient(raw);
+    if (!norm || seen.has(norm)) continue;
+    seen.add(norm);
+    out.push(norm);
+  }
+  return out;
+}
+
+function fmtChipWeightPct(weightPct: number | null): string {
+  if (weightPct === null || !Number.isFinite(weightPct)) return "";
+  return `${Math.abs(weightPct - Math.round(weightPct)) < 0.05 ? Math.round(weightPct) : weightPct.toFixed(1)}%`;
+}
+
+function resolveConstituentChips(
+  watchExchanges: string[],
+  runtimeConstituents?: Record<string, Record<string, number>> | null,
+  pageConstituentsByEx?: Record<string, SentinelLiveConstituentChip[]> | null
+): { chips: SentinelLiveConstituentChip[]; isLive: boolean } {
+  const targetExchanges =
+    watchExchanges.length > 0
+      ? watchExchanges.filter((ex) => ex !== "hyperliquid")
+      : ["gate", "binance", "okx", "bybit", "bitget"];
+
+  const singleEx = targetExchanges.length === 1;
+  const merged = new Map<string, number | null>();
+
+  const addFromRuntime = (ex: string) => {
+    const weights = runtimeConstituents?.[ex];
+    if (!weights) return;
+    for (const [src, w] of Object.entries(weights)) {
+      const key = normalizeConstituentSourceClient(src);
+      if (!key) continue;
+      if (!merged.has(key)) {
+        merged.set(key, singleEx && Number.isFinite(w) ? w : null);
+      }
+    }
+  };
+
+  const addFromPage = (ex: string) => {
+    const list = pageConstituentsByEx?.[ex];
+    if (!list) return;
+    for (const item of list) {
+      const key = normalizeConstituentSourceClient(item.key);
+      if (!key) continue;
+      if (!merged.has(key)) {
+        merged.set(key, singleEx ? item.weightPct : null);
+      }
+    }
+  };
+
+  for (const ex of targetExchanges) {
+    addFromRuntime(ex);
+    addFromPage(ex);
+  }
+
+  if (merged.size === 0) {
+    return { chips: FALLBACK_CONSTITUENT_CHIPS, isLive: false };
+  }
+
+  const chips = Array.from(merged.entries())
+    .map(([key, weightPct]) => ({ key, weightPct }))
+    .sort((a, b) => {
+      const wa = a.weightPct ?? -1;
+      const wb = b.weightPct ?? -1;
+      if (wb !== wa) return wb - wa;
+      return a.key.localeCompare(b.key);
+    });
+  return { chips, isLive: true };
+}
+
+function toggleInOrder(current: string[], value: string, order: readonly string[]): string[] {
+  const next = new Set(current);
+  if (next.has(value)) {
+    next.delete(value);
+  } else {
+    next.add(value);
+  }
+  return order.filter((item) => next.has(item));
 }
 
 const DW_EXCHANGE_ORDER = ["binance", "okx", "bybit", "bitget", "gate"] as const;
@@ -145,6 +334,8 @@ export function ArbSentinelDrawer({
   busySymbol,
   radar = null,
   radarBusy = false,
+  scopedLaunchSeq = 0,
+  currentIndexConstituentsByExchange = {},
   onClose,
   onUpsert,
   onDelete,
@@ -156,8 +347,21 @@ export function ArbSentinelDrawer({
   // 独立草稿状态：轮询更新 items（只读运行态）绝不覆写未保存表单草稿
   const [quickSymbol, setQuickSymbol] = useState("");
   const [quickSubmitting, setQuickSubmitting] = useState(false);
+  const [quickScopeOpen, setQuickScopeOpen] = useState(false);
+  const [quickWatchExchanges, setQuickWatchExchanges] = useState<string[]>([]);
+  const [quickWatchSignals, setQuickWatchSignals] = useState<string[]>([]);
+  const [quickWatchConstituents, setQuickWatchConstituents] = useState<string[]>([]);
   const [expandedAdv, setExpandedAdv] = useState<Record<string, boolean>>({});
   const [drafts, setDrafts] = useState<Record<string, AdvancedDraft>>({});
+
+  useEffect(() => {
+    if (scopedLaunchSeq > 0) {
+      if (currentSymbol) {
+        setQuickSymbol(currentSymbol);
+      }
+      setQuickScopeOpen(true);
+    }
+  }, [scopedLaunchSeq, currentSymbol]);
 
   const sortedItems = useMemo(() => {
     const cur = currentSymbol.trim().toUpperCase();
@@ -172,14 +376,47 @@ export function ArbSentinelDrawer({
 
   const activeCount = useMemo(() => items.filter((it) => it.enabled).length, [items]);
 
+  const quickHasS1 = quickWatchSignals.length === 0 || quickWatchSignals.includes("S1");
+  const quickOnlyHL =
+    quickWatchExchanges.length === 1 && quickWatchExchanges[0] === "hyperliquid";
+  const quickMatchesCurrent =
+    Boolean(currentSymbol) &&
+    quickSymbol.trim().toUpperCase().replace(/(USDT|USDC)$/i, "") === currentSymbol.trim().toUpperCase();
+
+  const quickConstituentChipInfo = useMemo(
+    () =>
+      resolveConstituentChips(
+        quickWatchExchanges,
+        null,
+        quickMatchesCurrent || !quickSymbol.trim() ? currentIndexConstituentsByExchange : null
+      ),
+    [quickWatchExchanges, quickMatchesCurrent, quickSymbol, currentIndexConstituentsByExchange]
+  );
+
   const handleQuickStart = async () => {
     const raw = quickSymbol.trim();
     if (!raw || busySymbol !== null || quickSubmitting) return;
     setQuickSubmitting(true);
     try {
-      const ok = await onUpsert({ symbol: raw, enabled: true });
+      const payload: ArbSentinelUpsertRequest = { symbol: raw, enabled: true };
+      const effectiveConstituents = quickHasS1 && !quickOnlyHL ? quickWatchConstituents : [];
+      if (
+        quickScopeOpen ||
+        quickWatchExchanges.length > 0 ||
+        quickWatchSignals.length > 0 ||
+        effectiveConstituents.length > 0
+      ) {
+        payload.watch_exchanges = quickWatchExchanges;
+        payload.watch_signals = quickWatchSignals;
+        payload.watch_constituents = effectiveConstituents;
+      }
+      const ok = await onUpsert(payload);
       if (ok) {
         setQuickSymbol("");
+        setQuickWatchExchanges([]);
+        setQuickWatchSignals([]);
+        setQuickWatchConstituents([]);
+        setQuickScopeOpen(false);
       }
     } finally {
       setQuickSubmitting(false);
@@ -200,7 +437,10 @@ export function ArbSentinelDrawer({
                   weight_drop_pct: item.config.weight_drop_pct,
                   spot_warn_drop_pct: item.config.spot_warn_drop_pct,
                   spot_crash_drop_pct: item.config.spot_crash_drop_pct,
-                  snipe_max_spread_pct: item.config.snipe_max_spread_pct
+                  snipe_max_spread_pct: item.config.snipe_max_spread_pct,
+                  watch_exchanges: [...(item.config.watch_exchanges ?? [])],
+                  watch_signals: [...(item.config.watch_signals ?? [])],
+                  watch_constituents: [...(item.config.watch_constituents ?? [])]
                 }
               }
         );
@@ -209,7 +449,11 @@ export function ArbSentinelDrawer({
     });
   };
 
-  const updateDraftField = (sym: string, field: keyof AdvancedDraft, value: number | null) => {
+  const updateDraftField = (
+    sym: string,
+    field: "weight_drop_pct" | "spot_warn_drop_pct" | "spot_crash_drop_pct" | "snipe_max_spread_pct",
+    value: number | null
+  ) => {
     if (typeof value !== "number" || !Number.isFinite(value)) return;
     setDrafts((prev) => {
       const existing = prev[sym];
@@ -218,16 +462,38 @@ export function ArbSentinelDrawer({
     });
   };
 
+  const updateDraftScope = (
+    sym: string,
+    patch: Partial<Pick<AdvancedDraft, "watch_exchanges" | "watch_signals" | "watch_constituents">>
+  ) => {
+    setDrafts((prev) => {
+      const existing = prev[sym];
+      if (!existing) return prev;
+      const next: AdvancedDraft = { ...existing, ...patch };
+      const hasS1 = next.watch_signals.length === 0 || next.watch_signals.includes("S1");
+      const onlyHL = next.watch_exchanges.length === 1 && next.watch_exchanges[0] === "hyperliquid";
+      if ((!hasS1 || onlyHL) && next.watch_constituents.length > 0) {
+        next.watch_constituents = [];
+      }
+      return { ...prev, [sym]: next };
+    });
+  };
+
   const handleSaveAdvanced = async (item: ArbSentinelItem) => {
     const d = drafts[item.symbol];
     if (!d || busySymbol !== null) return;
+    const draftHasS1 = d.watch_signals.length === 0 || d.watch_signals.includes("S1");
+    const draftOnlyHL = d.watch_exchanges.length === 1 && d.watch_exchanges[0] === "hyperliquid";
     const ok = await onUpsert({
       symbol: item.symbol,
       enabled: item.enabled,
       weight_drop_pct: d.weight_drop_pct,
       spot_warn_drop_pct: d.spot_warn_drop_pct,
       spot_crash_drop_pct: d.spot_crash_drop_pct,
-      snipe_max_spread_pct: d.snipe_max_spread_pct
+      snipe_max_spread_pct: d.snipe_max_spread_pct,
+      watch_exchanges: d.watch_exchanges,
+      watch_signals: d.watch_signals,
+      watch_constituents: draftHasS1 && !draftOnlyHL ? d.watch_constituents : []
     });
     if (ok) {
       setDrafts((prev) => {
@@ -291,29 +557,191 @@ export function ArbSentinelDrawer({
         ) : null}
 
         <Card size="small" title="手动输入币种快速开启（6 路变盘监控 · P0 直推 PingDeck 强响铃）">
-          <Space.Compact style={{ width: "100%" }}>
-            <Input
-              size="small"
-              aria-label="输入变盘哨兵币种"
-              data-testid="sentinel-quick-input"
-              placeholder={`输入币种，如 ${Array.from(new Set([currentSymbol, "INIT", "1000PEPE"].filter((x): x is string => Boolean(x)))).join(" / ")}`}
-              value={quickSymbol}
-              disabled={busySymbol !== null}
-              onChange={(e) => setQuickSymbol(e.target.value)}
-              onPressEnter={() => void handleQuickStart()}
-            />
-            <Button
-              size="small"
-              type="primary"
-              icon={<PlusOutlined />}
-              data-testid="sentinel-quick-start-btn"
-              loading={quickSubmitting}
-              disabled={!quickSymbol.trim() || busySymbol !== null || quickSubmitting || activeCount >= maxSymbols}
-              onClick={() => void handleQuickStart()}
-            >
-              开启哨兵
-            </Button>
-          </Space.Compact>
+          <Space direction="vertical" size={8} style={{ width: "100%" }}>
+            <Space.Compact style={{ width: "100%" }}>
+              <Input
+                size="small"
+                aria-label="输入变盘哨兵币种"
+                data-testid="sentinel-quick-input"
+                placeholder={`输入币种，如 ${Array.from(new Set([currentSymbol, "INIT", "1000PEPE"].filter((x): x is string => Boolean(x)))).join(" / ")}`}
+                value={quickSymbol}
+                disabled={busySymbol !== null}
+                onChange={(e) => setQuickSymbol(e.target.value)}
+                onPressEnter={() => void handleQuickStart()}
+              />
+              <Button
+                size="small"
+                type="primary"
+                icon={<PlusOutlined />}
+                data-testid="sentinel-quick-start-btn"
+                loading={quickSubmitting}
+                disabled={!quickSymbol.trim() || busySymbol !== null || quickSubmitting || activeCount >= maxSymbols}
+                onClick={() => void handleQuickStart()}
+              >
+                开启哨兵
+              </Button>
+            </Space.Compact>
+
+            <div>
+              <Button
+                size="small"
+                type="link"
+                style={{ paddingInline: 0, height: "auto", fontSize: 12 }}
+                data-testid="sentinel-quick-scope-toggle"
+                icon={quickScopeOpen ? <CaretDownOutlined /> : <CaretRightOutlined />}
+                onClick={() => setQuickScopeOpen((v) => !v)}
+              >
+                精准范围（不选=全所 6 路）
+                {quickWatchExchanges.length > 0 || quickWatchSignals.length > 0 || quickWatchConstituents.length > 0
+                  ? ` · 已选 ${quickWatchExchanges.length > 0 ? quickWatchExchanges.map(exShort).join("/") : "全所"} / ${quickWatchSignals.length > 0 ? quickWatchSignals.join("+") : "6路"}${quickWatchConstituents.length > 0 ? ` / ${quickWatchConstituents.length}成分` : ""}`
+                  : ""}
+              </Button>
+
+              {quickScopeOpen ? (
+                <div className="triage-sentinel-scope-box" data-testid="sentinel-quick-scope-panel">
+                  <div className="triage-sentinel-scope-row">
+                    <span className="triage-sentinel-scope-label">监控交易所：</span>
+                    <Space size={4} wrap>
+                      {SENTINEL_EXCHANGE_OPTIONS.map((opt) => {
+                        const selected = quickWatchExchanges.includes(opt.value);
+                        return (
+                          <Tag
+                            key={opt.value}
+                            color={selected ? "cyan" : "default"}
+                            className="triage-sentinel-scope-tag"
+                            data-testid={`sentinel-quick-ex-${opt.value}`}
+                            onClick={() => {
+                              const nextEx = toggleInOrder(
+                                quickWatchExchanges,
+                                opt.value,
+                                SENTINEL_EXCHANGE_OPTIONS.map((x) => x.value)
+                              );
+                              setQuickWatchExchanges(nextEx);
+                              if (nextEx.length === 1 && nextEx[0] === "hyperliquid") {
+                                setQuickWatchConstituents([]);
+                              }
+                            }}
+                          >
+                            {opt.label}
+                          </Tag>
+                        );
+                      })}
+                      {quickWatchExchanges.length > 0 ? (
+                        <Button
+                          size="small"
+                          type="link"
+                          style={{ paddingInline: 4, height: "auto", fontSize: 11 }}
+                          data-testid="sentinel-quick-ex-clear"
+                          onClick={() => setQuickWatchExchanges([])}
+                        >
+                          清空=全所
+                        </Button>
+                      ) : (
+                        <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                          全所
+                        </Typography.Text>
+                      )}
+                    </Space>
+                  </div>
+
+                  <div className="triage-sentinel-scope-row">
+                    <span className="triage-sentinel-scope-label">信号路数：</span>
+                    <Space size={4} wrap>
+                      <Tag
+                        color={quickWatchSignals.length === 0 ? "blue" : "default"}
+                        className="triage-sentinel-scope-tag"
+                        data-testid="sentinel-quick-sig-all"
+                        onClick={() => setQuickWatchSignals([])}
+                      >
+                        全部 6 路
+                      </Tag>
+                      <Tag
+                        color={quickWatchSignals.length === 1 && quickWatchSignals[0] === "S1" ? "purple" : "default"}
+                        className="triage-sentinel-scope-tag"
+                        data-testid="sentinel-quick-sig-s1only"
+                        onClick={() => setQuickWatchSignals(["S1"])}
+                      >
+                        仅 S1 指数改表
+                      </Tag>
+                      {SENTINEL_SIGNAL_OPTIONS.map((opt) => {
+                        const selected = quickWatchSignals.includes(opt.value);
+                        return (
+                          <Tag
+                            key={opt.value}
+                            color={selected ? "purple" : "default"}
+                            className="triage-sentinel-scope-tag"
+                            data-testid={`sentinel-quick-sig-${opt.value}`}
+                            onClick={() => {
+                              const nextSigs = toggleInOrder(
+                                quickWatchSignals,
+                                opt.value,
+                                SENTINEL_SIGNAL_OPTIONS.map((x) => x.value)
+                              );
+                              setQuickWatchSignals(nextSigs);
+                              if (nextSigs.length > 0 && !nextSigs.includes("S1")) {
+                                setQuickWatchConstituents([]);
+                              }
+                            }}
+                          >
+                            {opt.label}
+                          </Tag>
+                        );
+                      })}
+                    </Space>
+                  </div>
+
+                  {quickHasS1 && !quickOnlyHL ? (
+                    <div className="triage-sentinel-scope-row triage-sentinel-scope-col">
+                      <span className="triage-sentinel-scope-label">
+                        S1 重点成分源（不选=全成分，支持任意输入如 BinanceFutures）：
+                      </span>
+                      <Select
+                        mode="tags"
+                        size="small"
+                        allowClear
+                        style={{ width: "100%" }}
+                        data-testid="sentinel-quick-constituents-select"
+                        placeholder="输入如 BinanceFutures / BitgetFutures，或点选下方实时成分"
+                        value={quickWatchConstituents}
+                        onChange={(vals) => setQuickWatchConstituents(dedupeNormalizedConstituents(vals))}
+                        options={quickConstituentChipInfo.chips.map((c) => ({
+                          value: c.key,
+                          label: c.weightPct !== null ? `${c.key} (${fmtChipWeightPct(c.weightPct)})` : c.key
+                        }))}
+                      />
+                      <div className="triage-sentinel-chip-bar" data-testid="sentinel-quick-constituent-chips">
+                        <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                          {quickConstituentChipInfo.isLive ? "实时成分：" : "常用成分："}
+                        </Typography.Text>
+                        {quickConstituentChipInfo.chips.map((chip) => {
+                          const picked = quickWatchConstituents.includes(chip.key);
+                          const wText = fmtChipWeightPct(chip.weightPct);
+                          return (
+                            <Tag
+                              key={chip.key}
+                              color={picked ? "gold" : chip.weightPct === 0 ? "volcano" : "default"}
+                              className="triage-sentinel-scope-tag"
+                              data-testid={`sentinel-quick-chip-${chip.key}`}
+                              onClick={() => {
+                                setQuickWatchConstituents((prev) =>
+                                  prev.includes(chip.key)
+                                    ? prev.filter((k) => k !== chip.key)
+                                    : [...prev, chip.key]
+                                );
+                              }}
+                            >
+                              {chip.key}
+                              {wText ? ` ${wText}` : ""}
+                            </Tag>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
+          </Space>
         </Card>
 
         {radar ? (
@@ -484,10 +912,33 @@ export function ArbSentinelDrawer({
               weight_drop_pct: item.config.weight_drop_pct,
               spot_warn_drop_pct: item.config.spot_warn_drop_pct,
               spot_crash_drop_pct: item.config.spot_crash_drop_pct,
-              snipe_max_spread_pct: item.config.snipe_max_spread_pct
+              snipe_max_spread_pct: item.config.snipe_max_spread_pct,
+              watch_exchanges: [...(item.config.watch_exchanges ?? [])],
+              watch_signals: [...(item.config.watch_signals ?? [])],
+              watch_constituents: [...(item.config.watch_constituents ?? [])]
             };
-            const compEntries = Object.entries(rt.constituents || {});
+            const itemWatchExchanges = item.config.watch_exchanges ?? [];
+            const itemWatchSignals = item.config.watch_signals ?? [];
+            const itemWatchConstituents = item.config.watch_constituents ?? [];
+            const itemWatchConstituentSet = new Set(itemWatchConstituents);
+            const itemIsCompScoped = itemWatchExchanges.length > 0 || itemWatchConstituents.length > 0;
+            const allCompEntries = Object.entries(rt.constituents || {});
+            const scopedCompEntries =
+              itemWatchExchanges.length > 0
+                ? allCompEntries.filter(([ex]) => itemWatchExchanges.includes(ex.toLowerCase()))
+                : allCompEntries;
+            const compEntries = scopedCompEntries.length > 0 ? scopedCompEntries : allCompEntries;
             const dwEntries = DW_EXCHANGE_ORDER.filter((ex) => Boolean(rt.dw_status?.[ex]));
+            const draftHasS1 = draft.watch_signals.length === 0 || draft.watch_signals.includes("S1");
+            const draftOnlyHL =
+              draft.watch_exchanges.length === 1 && draft.watch_exchanges[0] === "hyperliquid";
+            const draftChipInfo = isAdvOpen
+              ? resolveConstituentChips(
+                  draft.watch_exchanges,
+                  rt.constituents,
+                  currentSymbol && item.symbol === currentSymbol ? currentIndexConstituentsByExchange : null
+                )
+              : null;
 
             return (
               <Card
@@ -509,6 +960,32 @@ export function ArbSentinelDrawer({
                     )}
                     {currentSymbol && item.symbol === currentSymbol ? (
                       <Tag color="blue">当前标的</Tag>
+                    ) : null}
+                    {itemWatchExchanges.length > 0 ||
+                    itemWatchSignals.length > 0 ||
+                    itemWatchConstituents.length > 0 ? (
+                      <span
+                        className="triage-sentinel-scope-badges"
+                        data-testid={`sentinel-scope-badges-${item.symbol}`}
+                      >
+                        {itemWatchExchanges.length > 0 ? (
+                          <Tag color="cyan" style={{ marginInlineEnd: 0 }}>
+                            仅 {itemWatchExchanges.map(exShort).join("/")}
+                          </Tag>
+                        ) : null}
+                        {itemWatchSignals.length > 0 ? (
+                          <Tag color="purple" style={{ marginInlineEnd: 0 }}>
+                            {itemWatchSignals.length === 1
+                              ? `仅 ${itemWatchSignals[0]}`
+                              : itemWatchSignals.join("+")}
+                          </Tag>
+                        ) : null}
+                        {itemWatchConstituents.length > 0 ? (
+                          <Tag color="gold" style={{ marginInlineEnd: 0 }}>
+                            关注: {itemWatchConstituents.join(", ")}
+                          </Tag>
+                        ) : null}
+                      </span>
                     ) : null}
                   </Space>
                 }
@@ -598,17 +1075,34 @@ export function ArbSentinelDrawer({
 
                   {compEntries.length > 0 ? (
                     <div className="triage-mono" style={{ fontSize: 11 }}>
-                      <Typography.Text type="secondary">5 所权重：</Typography.Text>
-                      {compEntries
-                        .map(([ex, weights]) => {
-                          const topW = Object.entries(weights)
-                            .sort((a, b) => b[1] - a[1])
-                            .slice(0, 3)
-                            .map(([src, w]) => `${src}:${w.toFixed(0)}%`)
-                            .join("/");
-                          return `${exShort(ex)}(${topW})`;
-                        })
-                        .join(" · ")}
+                      <Typography.Text type="secondary">
+                        {itemWatchExchanges.length > 0 ? "定向权重：" : "5 所权重："}
+                      </Typography.Text>
+                      {compEntries.map(([ex, weights], exIdx) => {
+                        const sortedW = Object.entries(weights).sort(
+                          (a, b) => b[1] - a[1] || a[0].localeCompare(b[0])
+                        );
+                        const shownW = itemIsCompScoped ? sortedW : sortedW.slice(0, 3);
+                        return (
+                          <span key={ex}>
+                            {exIdx > 0 ? " · " : ""}
+                            {exShort(ex)}(
+                            {shownW.map(([src, w], wIdx) => {
+                              const isWatched = itemWatchConstituentSet.has(src);
+                              return (
+                                <span
+                                  key={src}
+                                  className={isWatched ? "triage-sentinel-watched-src" : undefined}
+                                >
+                                  {wIdx > 0 ? "/" : ""}
+                                  {src}:{w.toFixed(0)}%
+                                </span>
+                              );
+                            })}
+                            )
+                          </span>
+                        );
+                      })}
                     </div>
                   ) : null}
 
@@ -640,10 +1134,159 @@ export function ArbSentinelDrawer({
                       icon={isAdvOpen ? <CaretDownOutlined /> : <CaretRightOutlined />}
                       onClick={() => toggleAdvanced(item)}
                     >
-                      高级阈值（4 项常用参数）
+                      范围与高级阈值（交易所 / 信号 / 成分 / 4 项参数）
                     </Button>
                     {isAdvOpen ? (
                       <div className="triage-sentinel-adv-grid" data-testid={`sentinel-adv-panel-${item.symbol}`}>
+                        <div
+                          className="triage-sentinel-scope-box"
+                          style={{ gridColumn: "1 / -1" }}
+                          data-testid={`sentinel-draft-scope-${item.symbol}`}
+                        >
+                          <div className="triage-sentinel-scope-row">
+                            <span className="triage-sentinel-scope-label">监控交易所：</span>
+                            <Space size={4} wrap>
+                              {SENTINEL_EXCHANGE_OPTIONS.map((opt) => {
+                                const selected = draft.watch_exchanges.includes(opt.value);
+                                return (
+                                  <Tag
+                                    key={opt.value}
+                                    color={selected ? "cyan" : "default"}
+                                    className="triage-sentinel-scope-tag"
+                                    data-testid={`sentinel-draft-ex-${item.symbol}-${opt.value}`}
+                                    onClick={() =>
+                                      updateDraftScope(item.symbol, {
+                                        watch_exchanges: toggleInOrder(
+                                          draft.watch_exchanges,
+                                          opt.value,
+                                          SENTINEL_EXCHANGE_OPTIONS.map((x) => x.value)
+                                        )
+                                      })
+                                    }
+                                  >
+                                    {opt.label}
+                                  </Tag>
+                                );
+                              })}
+                              {draft.watch_exchanges.length > 0 ? (
+                                <Button
+                                  size="small"
+                                  type="link"
+                                  style={{ paddingInline: 4, height: "auto", fontSize: 11 }}
+                                  data-testid={`sentinel-draft-ex-clear-${item.symbol}`}
+                                  onClick={() => updateDraftScope(item.symbol, { watch_exchanges: [] })}
+                                >
+                                  清空=全所
+                                </Button>
+                              ) : (
+                                <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                                  全所
+                                </Typography.Text>
+                              )}
+                            </Space>
+                          </div>
+
+                          <div className="triage-sentinel-scope-row">
+                            <span className="triage-sentinel-scope-label">信号路数：</span>
+                            <Space size={4} wrap>
+                              <Tag
+                                color={draft.watch_signals.length === 0 ? "blue" : "default"}
+                                className="triage-sentinel-scope-tag"
+                                data-testid={`sentinel-draft-sig-all-${item.symbol}`}
+                                onClick={() => updateDraftScope(item.symbol, { watch_signals: [] })}
+                              >
+                                全部 6 路
+                              </Tag>
+                              <Tag
+                                color={
+                                  draft.watch_signals.length === 1 && draft.watch_signals[0] === "S1"
+                                    ? "purple"
+                                    : "default"
+                                }
+                                className="triage-sentinel-scope-tag"
+                                data-testid={`sentinel-draft-sig-s1only-${item.symbol}`}
+                                onClick={() => updateDraftScope(item.symbol, { watch_signals: ["S1"] })}
+                              >
+                                仅 S1 指数改表
+                              </Tag>
+                              {SENTINEL_SIGNAL_OPTIONS.map((opt) => {
+                                const selected = draft.watch_signals.includes(opt.value);
+                                return (
+                                  <Tag
+                                    key={opt.value}
+                                    color={selected ? "purple" : "default"}
+                                    className="triage-sentinel-scope-tag"
+                                    data-testid={`sentinel-draft-sig-${item.symbol}-${opt.value}`}
+                                    onClick={() =>
+                                      updateDraftScope(item.symbol, {
+                                        watch_signals: toggleInOrder(
+                                          draft.watch_signals,
+                                          opt.value,
+                                          SENTINEL_SIGNAL_OPTIONS.map((x) => x.value)
+                                        )
+                                      })
+                                    }
+                                  >
+                                    {opt.label}
+                                  </Tag>
+                                );
+                              })}
+                            </Space>
+                          </div>
+
+                          {draftHasS1 && !draftOnlyHL && draftChipInfo ? (
+                            <div className="triage-sentinel-scope-row triage-sentinel-scope-col">
+                              <span className="triage-sentinel-scope-label">
+                                S1 重点成分源（清空即恢复全成分）：
+                              </span>
+                              <Select
+                                mode="tags"
+                                size="small"
+                                allowClear
+                                style={{ width: "100%" }}
+                                data-testid={`sentinel-draft-constituents-${item.symbol}`}
+                                placeholder="输入如 BinanceFutures / BitgetFutures，或点选下方成分"
+                                value={draft.watch_constituents}
+                                onChange={(vals) =>
+                                  updateDraftScope(item.symbol, {
+                                    watch_constituents: dedupeNormalizedConstituents(vals)
+                                  })
+                                }
+                                options={draftChipInfo.chips.map((c) => ({
+                                  value: c.key,
+                                  label: c.weightPct !== null ? `${c.key} (${fmtChipWeightPct(c.weightPct)})` : c.key
+                                }))}
+                              />
+                              <div className="triage-sentinel-chip-bar">
+                                <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                                  {draftChipInfo.isLive ? "实时成分：" : "常用成分："}
+                                </Typography.Text>
+                                {draftChipInfo.chips.map((chip) => {
+                                  const picked = draft.watch_constituents.includes(chip.key);
+                                  const wText = fmtChipWeightPct(chip.weightPct);
+                                  return (
+                                    <Tag
+                                      key={chip.key}
+                                      color={picked ? "gold" : chip.weightPct === 0 ? "volcano" : "default"}
+                                      className="triage-sentinel-scope-tag"
+                                      data-testid={`sentinel-draft-chip-${item.symbol}-${chip.key}`}
+                                      onClick={() =>
+                                        updateDraftScope(item.symbol, {
+                                          watch_constituents: draft.watch_constituents.includes(chip.key)
+                                            ? draft.watch_constituents.filter((k) => k !== chip.key)
+                                            : [...draft.watch_constituents, chip.key]
+                                        })
+                                      }
+                                    >
+                                      {chip.key}
+                                      {wText ? ` ${wText}` : ""}
+                                    </Tag>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          ) : null}
+                        </div>
                         <label className="triage-field">
                           <span>指数权重变动 (%)</span>
                           <InputNumber
@@ -705,7 +1348,7 @@ export function ArbSentinelDrawer({
                             disabled={busySymbol !== null}
                             onClick={() => void handleSaveAdvanced(item)}
                           >
-                            保存阈值
+                            保存配置
                           </Button>
                         </div>
                       </div>

@@ -1363,7 +1363,7 @@ async def test_hotlist_two_poll_debounce_suppresses_single_gate_drop_jitter() ->
             await svc.run_once()
         assert "JIT" in svc.radar._hotlist
         baseline = dict(svc.radar._hotlist["JIT"].comp_ref["gate"])
-        assert "bybitfutures" in baseline
+        assert "bybit_future" in baseline
 
         # +31s：Gate 单拍偶发丢 bybitfutures -> 挂待确认并 10s 快速复核，0 误报
         gate_rows[:] = dropped_gate

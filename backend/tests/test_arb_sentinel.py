@@ -1186,3 +1186,737 @@ def test_recommend_action_for_short_guards_non_positive_spread() -> None:
     pos_action = svc._recommend_action_for_short(pos_view, "gate")
     assert "立刻点启【多 OKX / 空 Gate】" in pos_action
     assert "封顶贴水" in pos_action
+
+
+# ---------------------------------------------------------------------------
+# 精准筛选（定所 / 定信号 / 定 S1 成分源）全量门禁单测（蓝图 §4）
+# ---------------------------------------------------------------------------
+
+
+def test_scope_filter_zero_weight_preserved_across_all_providers() -> None:
+    """P1-1：数值 0 / 0.0 / 字符串 '0' 权重在 Gate/OKX/Bybit/Binance/Bitget 全部保留为 0.0，绝不被 or 吞成 None。"""
+    from app.services.index_components import (
+        BinanceIndexComponentProvider,
+        BitgetIndexComponentProvider,
+        BybitIndexComponentProvider,
+        GateIndexComponentProvider,
+        OKXIndexComponentProvider,
+    )
+
+    dummy_client = SimpleNamespace()
+    mkt_bn = _mk_market("binance", symbol="INITUSDT", raw_symbol="INITUSDT")
+    mkt_okx = _mk_market("okx", symbol="INITUSDT", raw_symbol="INIT-USDT-SWAP")
+    mkt_by = _mk_market("bybit", symbol="INITUSDT", raw_symbol="INITUSDT")
+    mkt_bg = _mk_market("bitget", symbol="INITUSDT", raw_symbol="INITUSDT")
+    mkt_gt = _mk_market("gate", symbol="INITUSDT", raw_symbol="INIT_USDT")
+
+    snap_gt = GateIndexComponentProvider(dummy_client)._snapshot_from_payload(  # type: ignore[arg-type]
+        mkt_gt,
+        {
+            "index": "INIT_USDT",
+            "constituents": [
+                {"exchange": "BinanceFutures", "symbols": ["INITUSDT"], "weight": 0},
+                {"exchange": "BitgetFutures", "symbols": ["INITUSDT"], "weight": "0"},
+                {"exchange": "BybitFutures", "symbols": ["INITUSDT"], "weight": 0.5},
+                {"exchange": "OKXFutures", "symbols": ["INIT-USDT-SWAP"], "weight": 0.5},
+            ],
+        },
+    )
+    assert snap_gt is not None
+    gt_by_src = {c.source: c.weight for c in snap_gt.components}
+    assert gt_by_src["binancefutures"] == 0.0
+    assert gt_by_src["bitgetfutures"] == 0.0
+    assert normalize_constituent_weights(snap_gt.components) == {
+        "binance_future": 0.0,
+        "bitget_future": 0.0,
+        "bybit_future": 50.0,
+        "okx_future": 50.0,
+    }
+
+    snap_okx = OKXIndexComponentProvider(dummy_client)._snapshot_from_payload(  # type: ignore[arg-type]
+        mkt_okx,
+        {
+            "data": {
+                "components": [
+                    {"exch": "Binance", "symbol": "INIT-USDT", "wgt": 0},
+                    {"exch": "Gate", "symbol": "INIT-USDT", "wgt": "0"},
+                    {"exch": "Bybit", "symbol": "INIT-USDT", "wgt": 1.0},
+                ]
+            }
+        },
+    )
+    assert snap_okx is not None
+    okx_by_src = {c.source: c.weight for c in snap_okx.components}
+    assert okx_by_src["binance"] == 0.0
+    assert okx_by_src["gate"] == 0.0
+
+    snap_by = BybitIndexComponentProvider(dummy_client)._snapshot_from_payload(  # type: ignore[arg-type]
+        mkt_by,
+        {
+            "result": {
+                "components": [
+                    {"exchange": "Binance", "symbol": "INITUSDT", "weight": 0.0},
+                    {"exchange": "Gate", "symbol": "INITUSDT", "weight": "0"},
+                    {"exchange": "OKX", "symbol": "INITUSDT", "weight": 1.0},
+                ]
+            }
+        },
+    )
+    assert snap_by is not None
+    by_by_src = {c.source: c.weight for c in snap_by.components}
+    assert by_by_src["binance"] == 0.0
+    assert by_by_src["gate"] == 0.0
+
+    snap_bn = BinanceIndexComponentProvider(dummy_client)._snapshot_from_payload(  # type: ignore[arg-type]
+        mkt_bn,
+        {
+            "symbol": "INITUSDT",
+            "constituents": [
+                {"exchange": "Gate", "symbol": "INITUSDT", "weight": 0},
+                {"exchange": "Bybit", "symbol": "INITUSDT", "weight": "0"},
+                {"exchange": "Binance", "symbol": "INITUSDT", "weight": 1.0},
+            ],
+        },
+    )
+    assert snap_bn is not None
+    bn_by_src = {c.source: c.weight for c in snap_bn.components}
+    assert bn_by_src["gate"] == 0.0
+    assert bn_by_src["bybit"] == 0.0
+
+    snap_bg = BitgetIndexComponentProvider(dummy_client)._snapshot_from_payload(  # type: ignore[arg-type]
+        mkt_bg,
+        {
+            "data": [
+                {
+                    "components": [
+                        {"exchange": "Binance", "symbol": "INITUSDT", "weight": 0},
+                        {"exchange": "Gate", "symbol": "INITUSDT", "weight": "0"},
+                        {"exchange": "OKX", "symbol": "INITUSDT", "weight": 1.0},
+                    ]
+                }
+            ]
+        },
+    )
+    assert snap_bg is not None
+    bg_by_src = {c.source: c.weight for c in snap_bg.components}
+    assert bg_by_src["binance"] == 0.0
+    assert bg_by_src["gate"] == 0.0
+
+
+def test_scope_filter_constituent_source_normalization_alignment() -> None:
+    """P1-4：与 Position Guardian §3.2 100% 同源归一化，及旧落库 JSON 自动再规范化。"""
+    from app.models.arb_sentinel import (
+        ArbSentinelWatchStore,
+        normalize_constituent_source_key,
+    )
+
+    assert normalize_constituent_source_key("BinanceFutures") == "binance_future"
+    assert normalize_constituent_source_key("binancefutures") == "binance_future"
+    assert normalize_constituent_source_key("binance_future") == "binance_future"
+    assert normalize_constituent_source_key("BitgetFutures") == "bitget_future"
+    assert normalize_constituent_source_key("OKExSwap") == "okx_future"
+    assert normalize_constituent_source_key("GateIoPerp") == "gate_future"
+    assert normalize_constituent_source_key("BinanceSpot") == "binance"
+    assert normalize_constituent_source_key("bitfinex_perp") == "bitfinex_future"
+    assert normalize_constituent_source_key("Gate.io") == "gate"
+    assert normalize_constituent_source_key("HuobiPro") == "htx"
+    assert normalize_constituent_source_key("OKEx") == "okx"
+    assert normalize_constituent_source_key("MXC") == "mexc"
+    assert normalize_constituent_source_key("CryptoCom") == "crypto.com"
+    assert normalize_constituent_source_key("binance_um") == "binance_future"
+    # 红队 P2-1：现货 DEX 来源名与短尾词 um 不得误剥为伪合约键
+    assert normalize_constituent_source_key("Raydium") == "raydium"
+    assert normalize_constituent_source_key("Serum") == "serum"
+    assert normalize_constituent_source_key("Uniswap") == "uniswap"
+    assert normalize_constituent_source_key("PancakeSwap") == "pancakeswap"
+    assert normalize_constituent_source_key("SushiSwap") == "sushiswap"
+
+    # ArbSentinelConfig 去重且将任意变体归一化为统一键
+    cfg = ArbSentinelConfig(
+        watch_constituents=["BinanceFutures", "binancefutures", "binance_future", "BitgetFutures"]
+    )
+    assert cfg.watch_constituents == ["binance_future", "bitget_future"]
+
+    # 旧 JSON（无新字段或含未规范旧名）加载向后兼容并自动规范化
+    store_legacy = ArbSentinelWatchStore.model_validate(
+        {
+            "version": 1,
+            "items": {
+                "INIT": {
+                    "symbol": "INIT",
+                    "enabled": True,
+                    "config": {"weight_drop_pct": 6.0},
+                },
+                "SOL": {
+                    "symbol": "SOL",
+                    "enabled": True,
+                    "config": {"watch_constituents": ["BinanceFutures", "OKExSwap"]},
+                },
+            },
+        }
+    )
+    assert store_legacy.items["INIT"].config.watch_exchanges == []
+    assert store_legacy.items["INIT"].config.watch_signals == []
+    assert store_legacy.items["INIT"].config.watch_constituents == []
+    assert store_legacy.items["INIT"].config.is_scoped() is False
+    assert store_legacy.items["SOL"].config.watch_constituents == ["binance_future", "okx_future"]
+
+
+@pytest.mark.asyncio
+async def test_scope_filter_watch_exchanges_and_signals_rest_slim_and_startup() -> None:
+    """黄金场景：watch_exchanges=['gate'] + watch_signals=['S1'] + watch_constituents 只拉 Gate、跳 DW、首拍即推上线卡，且告警卡保留全市场价差。"""
+    db = await connect_database(":memory:", uri=False)
+    try:
+        await initialize_schema(db)
+        repo = SettingsRepository(db)
+        now_dt = datetime(2026, 12, 24, 2, 0, 0, tzinfo=UTC)
+        now_m = [1000.0]
+
+        store = SnapshotStore()
+
+        def _refresh_markets(ts_dt: datetime) -> None:
+            store.set_all_markets([
+                _mk_market("binance", symbol="INITUSDT", base="INIT", bid=0.200, ask=0.201, mark_price=0.2005, index_price=0.200, timestamp=ts_dt),
+                _mk_market("bybit", symbol="INITUSDT", base="INIT", bid=0.202, ask=0.203, mark_price=0.2025, index_price=0.201, timestamp=ts_dt),
+                _mk_market("okx", symbol="INITUSDT", base="INIT", raw_symbol="INIT-USDT-SWAP", bid=0.203, ask=0.204, mark_price=0.2035, index_price=0.202, timestamp=ts_dt),
+                _mk_market("bitget", symbol="INITUSDT", base="INIT", bid=0.204, ask=0.205, mark_price=0.2045, index_price=0.203, timestamp=ts_dt),
+                _mk_market("gate", symbol="INITUSDT", base="INIT", raw_symbol="INIT_USDT", bid=0.220, ask=0.221, mark_price=0.2205, index_price=0.218, timestamp=ts_dt),
+            ])
+
+        _refresh_markets(now_dt)
+
+        polled_comp_exchanges: list[str] = []
+        gate_weights_seq: list[list[IndexComponent]] = [
+            # 拍 1：建线（BinanceFutures=0, BitgetFutures=0）
+            [
+                IndexComponent(source="OKXFutures", symbol="INIT-USDT-SWAP", weight=0.50),
+                IndexComponent(source="BybitFutures", symbol="INITUSDT", weight=0.25),
+                IndexComponent(source="GateFutures", symbol="INIT_USDT", weight=0.25),
+                IndexComponent(source="BinanceFutures", symbol="INITUSDT", weight=0.0),
+                IndexComponent(source="BitgetFutures", symbol="INITUSDT", weight=0.0),
+            ],
+            # 拍 2：BybitFutures 闪跳 25% -> 0%（未关注成分，应 0 告警、0 空签名 8s 死循环）
+            [
+                IndexComponent(source="OKXFutures", symbol="INIT-USDT-SWAP", weight=0.67),
+                IndexComponent(source="BybitFutures", symbol="INITUSDT", weight=0.0),
+                IndexComponent(source="GateFutures", symbol="INIT_USDT", weight=0.33),
+                IndexComponent(source="BinanceFutures", symbol="INITUSDT", weight=0.0),
+                IndexComponent(source="BitgetFutures", symbol="INITUSDT", weight=0.0),
+            ],
+            # 拍 3：BinanceFutures 恢复 0% -> 20%（第 1 轮待确认，压至 8s 复核）
+            [
+                IndexComponent(source="OKXFutures", symbol="INIT-USDT-SWAP", weight=0.40),
+                IndexComponent(source="BybitFutures", symbol="INITUSDT", weight=0.20),
+                IndexComponent(source="GateFutures", symbol="INIT_USDT", weight=0.20),
+                IndexComponent(source="BinanceFutures", symbol="INITUSDT", weight=0.20),
+                IndexComponent(source="BitgetFutures", symbol="INITUSDT", weight=0.0),
+            ],
+            # 拍 4：BinanceFutures 连续第 2 轮实锤 20% -> 立即推 P0！
+            [
+                IndexComponent(source="OKXFutures", symbol="INIT-USDT-SWAP", weight=0.40),
+                IndexComponent(source="BybitFutures", symbol="INITUSDT", weight=0.20),
+                IndexComponent(source="GateFutures", symbol="INIT_USDT", weight=0.20),
+                IndexComponent(source="BinanceFutures", symbol="INITUSDT", weight=0.20),
+                IndexComponent(source="BitgetFutures", symbol="INITUSDT", weight=0.0),
+            ],
+        ]
+        gate_idx = [0]
+
+        class _FakeProvider:
+            def __init__(self, ex: str) -> None:
+                self.exchange = ex
+
+            async def fetch_market_component(self, market: MarketSnapshot) -> IndexComponentSnapshot:
+                polled_comp_exchanges.append(self.exchange)
+                if self.exchange == "gate":
+                    comps = gate_weights_seq[min(gate_idx[0], len(gate_weights_seq) - 1)]
+                    gate_idx[0] += 1
+                else:
+                    comps = [IndexComponent(source=self.exchange, symbol=market.symbol, weight=1.0)]
+                return IndexComponentSnapshot.from_components(
+                    exchange=self.exchange,
+                    symbol=market.symbol,
+                    components=comps,
+                    source=f"{self.exchange}-test",
+                    observed_at=now_dt,
+                )
+
+        provider = MultiIndexComponentProvider(
+            [_FakeProvider(ex) for ex in ("binance", "bybit", "okx", "bitget", "gate")]
+        )
+        dw_calls: list[tuple[str, tuple[str, ...]]] = []
+
+        class _CountingTa:
+            async def fetch_spot_transfers_summary(self, symbol: str, **kwargs) -> dict:
+                dw_calls.append((symbol, tuple(kwargs.get("exchanges") or ())))
+                return {"venues": []}
+
+        sent_msgs: list[dict[str, str]] = []
+
+        class _CapNotifier:
+            can_send_text = True
+
+            async def send_text_confirmed(self, text: str, **kwargs) -> bool:
+                sent_msgs.append({"text": text, "kind": kwargs.get("kind", ""), "level": kwargs.get("level", "")})
+                return True
+
+        svc = ArbSentinelService(
+            store=store,
+            settings_repo=repo,
+            index_component_provider=provider,
+            trade_availability_service=_CountingTa(),
+            feishu_notifier=_CapNotifier(),
+            now_fn=lambda: now_dt,
+            mono_fn=lambda: now_m[0],
+        )
+        svc.radar.set_enabled(False)
+
+        req = ArbSentinelUpsertRequest(
+            symbol="INIT",
+            enabled=True,
+            watch_exchanges=["gate"],
+            watch_signals=["S1"],
+            watch_constituents=["BinanceFutures", "BitgetFutures"],
+        )
+        _, saved, prev = await repo.upsert_arb_sentinel_watch(req)
+        svc.on_watch_upserted(saved, prev_item=prev)
+
+        # 拍 1：只拉 Gate REST、零 D/W 调用、不卡 awaiting_first_dw，首拍即发定向精准上线卡
+        await svc.run_once(run_manual=True, run_radar=False)
+        assert polled_comp_exchanges == ["gate"]
+        assert dw_calls == []
+        assert len(sent_msgs) == 1
+        assert "定向变盘哨兵已上线（Gate · 仅 S1 · 关注 binance_future/bitget_future）" in sent_msgs[0]["text"]
+        assert "多BN/空Gate +9.45%" in sent_msgs[0]["text"]
+        # 定向模式下成分输出全部 5 项（含 0% 休眠成分），不截断 Top-3
+        assert "binance_future:0%" in sent_msgs[0]["text"]
+        assert "bitget_future:0%" in sent_msgs[0]["text"]
+
+        # 拍 2：26s 后 BybitFutures 闪跳 25% -> 0% -> 零告警、零 pending、常规 25s 间隔（绝不卡 8s 死循环）
+        now_m[0] += 26.0
+        now_dt = now_dt + timedelta(seconds=26)
+        _refresh_markets(now_dt)
+        await svc.run_once(run_manual=True, run_radar=False)
+        assert polled_comp_exchanges == ["gate", "gate"]
+        assert dw_calls == []
+        assert len(sent_msgs) == 1
+        st = svc._states["INIT"]
+        assert st.comp_pending_diff == {}
+        assert st.next_comp_poll_at == pytest.approx(now_m[0] + 25.0)
+
+        # 拍 3：26s 后 BinanceFutures 0% -> 20%（第 1 拍挂待确认，重调度至 8s 快速复核）
+        now_m[0] += 26.0
+        now_dt = now_dt + timedelta(seconds=26)
+        _refresh_markets(now_dt)
+        await svc.run_once(run_manual=True, run_radar=False)
+        assert len(sent_msgs) == 1
+        assert "gate" in st.comp_pending_diff
+        assert st.comp_pending_diff["gate"][1] == 1
+        assert st.next_comp_poll_at == pytest.approx(now_m[0] + 8.0)
+
+        # 拍 4：9s 后连续第 2 拍实锤 -> 立推 P0 critical，且保留全市场价差与完整 Gate 成分（含 0%）
+        now_m[0] += 9.0
+        now_dt = now_dt + timedelta(seconds=9)
+        _refresh_markets(now_dt)
+        await svc.run_once(run_manual=True, run_radar=False)
+        assert polled_comp_exchanges == ["gate", "gate", "gate", "gate"]
+        assert len(sent_msgs) == 2
+        assert sent_msgs[1]["kind"] == "arb_sentinel"
+        assert sent_msgs[1]["level"] == "urgent"
+        assert "binance_future: 0.0%→20.0%" in sent_msgs[1]["text"]
+        assert "多BN/空Gate +9.45%" in sent_msgs[1]["text"]
+        assert "bitget_future:0%" in sent_msgs[1]["text"]
+        assert "okx_future:40%" in sent_msgs[1]["text"]
+    finally:
+        await db.close()
+
+
+def test_scope_filter_watched_constituents_edge_cases_and_signal_gating() -> None:
+    """P0-3 + P1-3：0%↔缺失零误报、活跃集变动被动漂移零误报、屏蔽非目标所 S1 与 S2-S6、保护未监控所 persisted_isolated_spots。"""
+    svc = ArbSentinelService(store=SnapshotStore(), settings_repo=SimpleNamespace())  # type: ignore[arg-type]
+
+    # 1) 0% <-> 缺失零误报
+    watch_c = frozenset({"binance_future", "bitget_future"})
+    diffs_z1, sig_z1 = svc._eval_watched_constituent_diffs(
+        {"okx_future": 100.0, "binance_future": 0.0},
+        {"okx_future": 100.0},
+        5.0,
+        watch_c,
+    )
+    assert diffs_z1 == [] and sig_z1 == frozenset()
+    diffs_z2, sig_z2 = svc._eval_watched_constituent_diffs(
+        {"okx_future": 100.0},
+        {"okx_future": 100.0, "binance_future": 0.0},
+        5.0,
+        watch_c,
+    )
+    assert diffs_z2 == [] and sig_z2 == frozenset()
+
+    # 2) 活跃集变动：bybit 退出致 binance 被动 20% -> 25%（相对占比 20/80 == 25/100），零误报且无空签名
+    diffs_rel, sig_rel = svc._eval_watched_constituent_diffs(
+        {"binance_future": 20.0, "okx_future": 60.0, "bybit_future": 20.0},
+        {"binance_future": 25.0, "okx_future": 75.0, "bybit_future": 0.0},
+        5.0,
+        watch_c,
+    )
+    assert diffs_rel == [] and sig_rel == frozenset()
+
+    # 3) 活跃集变动下真权重主动下调（20/80=25% -> 10/100=10%，差 15% >= 5%）：同时产出非空 diff 与非空签名
+    diffs_real, sig_real = svc._eval_watched_constituent_diffs(
+        {"binance_future": 20.0, "okx_future": 60.0, "bybit_future": 20.0},
+        {"binance_future": 10.0, "okx_future": 90.0, "bybit_future": 0.0},
+        5.0,
+        watch_c,
+    )
+    assert len(diffs_real) == 1 and sig_real == frozenset({"w-:binance_future"})
+    assert bool(diffs_real) == bool(sig_real)
+
+    # 3b) 红队 P1-2：len(common_active)==1（100%->5%）与大比例稀释（50%->5%）均不得因相对占比抵消而漏报
+    diffs_solo, sig_solo = svc._eval_watched_constituent_diffs(
+        {"binance_future": 100.0},
+        {"binance_future": 5.0, "gate_future": 95.0},
+        5.0,
+        watch_c,
+    )
+    assert len(diffs_solo) == 1 and sig_solo == frozenset({"w-:binance_future"})
+    diffs_dilute, sig_dilute = svc._eval_watched_constituent_diffs(
+        {"binance_future": 50.0, "okx_future": 50.0},
+        {"binance_future": 5.0, "okx_future": 5.0, "gate_future": 90.0},
+        5.0,
+        watch_c,
+    )
+    assert len(diffs_dilute) == 1 and sig_dilute == frozenset({"w-:binance_future"})
+
+    # 4) 仅 Gate + 仅 S1：屏蔽 OKX/Bybit S1 与所有 S2-S6，且严禁误删 persisted_isolated_spots
+    item = ArbSentinelWatchItem(
+        symbol="INIT",
+        config=ArbSentinelConfig(watch_exchanges=["gate"], watch_signals=["S1"]),
+        persisted_isolated_spots={"okx": 0.30, "gate": 0.30},
+    )
+    st = SymbolSentinelState(symbol="INIT")
+    t0 = datetime(2026, 12, 24, 1, 52, 0, tzinfo=UTC).timestamp()  # UTC+8 09:52，处于 S6a 窗口内
+    v1 = _mk_view(
+        "INIT",
+        ts=t0,
+        perps={
+            "binance": SentinelPerpQuote("binance", "INITUSDT", 0.20, 0.201, 0.200, 0.200, 0.0, -2.0, 1.0, {"binance": 100.0}),
+            "okx": SentinelPerpQuote("okx", "INIT-USDT-SWAP", 0.20, 0.201, 0.240, 0.200, 20.0, -0.5, 4.0, {"okx": 50.0, "gate": 50.0}),
+            "gate": SentinelPerpQuote("gate", "INIT_USDT", 0.25, 0.251, 0.245, 0.205, 19.5, -1.5, 1.0, {"okx": 50.0, "gate": 50.0}),
+        },
+        spots={"okx": 0.205, "gate": 0.205},  # 已回落到合约中位价附近，若跑 S4 会删 persisted_isolated_spots
+        dw_venues={
+            "binance": SentinelDwVenue("binance", "ok", "disabled", "disabled", True),
+            "gate": SentinelDwVenue("gate", "ok", "disabled", "disabled", True),
+        },
+    )
+    evs0, added0, removed0 = svc.evaluate_symbol(st, v1, item)
+    assert evs0 == [] and added0 == {} and removed0 == []  # 未删 persisted_isolated_spots
+
+    # 下一拍同时触发：OKX 成分大改(非Gate)、Gate 溢价骤缩(S2)、Gate 充币重开(S3)、Gate 周期变 4h(S5)、S6a/S6b
+    v2 = _mk_view(
+        "INIT",
+        ts=t0 + 20.0,
+        perps={
+            "binance": SentinelPerpQuote("binance", "INITUSDT", 0.20, 0.201, 0.200, 0.200, 0.0, -2.0, 1.0, {"binance": 100.0}),
+            "okx": SentinelPerpQuote("okx", "INIT-USDT-SWAP", 0.20, 0.201, 0.202, 0.200, 1.0, -0.5, 4.0, {"bybit": 100.0}),
+            "gate": SentinelPerpQuote("gate", "INIT_USDT", 0.205, 0.206, 0.206, 0.205, 0.5, -0.5, 4.0, {"okx": 50.0, "gate": 50.0}),
+        },
+        spots={"okx": 0.205, "gate": 0.205},
+        dw_venues={
+            "binance": SentinelDwVenue("binance", "ok", "disabled", "disabled", True),
+            "gate": SentinelDwVenue("gate", "ok", "enabled", "enabled", True),
+        },
+    )
+    evs1, added1, removed1 = svc.evaluate_symbol(st, v2, item)
+    evs2, added2, removed2 = svc.evaluate_symbol(st, _mk_view("INIT", ts=t0 + 30.0, perps=v2.perps, spots=v2.spots, dw_venues=v2.dw_venues), item)
+    assert evs1 == [] and evs2 == []
+    assert added1 == {} and removed1 == [] and added2 == {} and removed2 == []
+
+    # 5) 仅开 S4 + watch_exchanges=['gate']：保护未监控所 okx 的 persisted_isolated_spots 不被淘汰，同时正常淘汰已消解的 gate
+    item_s4 = ArbSentinelWatchItem(
+        symbol="INIT",
+        config=ArbSentinelConfig(watch_exchanges=["gate"], watch_signals=["S4"]),
+        persisted_isolated_spots={"okx": 0.30, "gate": 0.30},
+    )
+    st_s4 = SymbolSentinelState(symbol="INIT")
+    _, _, removed_s4 = svc.evaluate_symbol(st_s4, v1, item_s4)
+    assert removed_s4 == ["gate"]
+    assert "okx" not in removed_s4
+
+
+@pytest.mark.asyncio
+async def test_scope_filter_hot_update_dw_scoping_and_radar_no_swallow() -> None:
+    """运行中热改范围（None 保留 vs [] 清空 / 放宽同步 comp_ref 不爆旧账 / 收窄清 pending / 重调度）、S3-only DW 瘦身与雷达不吞精准手动 S1。"""
+    db = await connect_database(":memory:", uri=False)
+    try:
+        await initialize_schema(db)
+        repo = SettingsRepository(db)
+        now_dt = datetime(2026, 12, 24, 3, 0, 0, tzinfo=UTC)
+        now_m = [2000.0]
+
+        store = SnapshotStore()
+        store.set_all_markets([
+            _mk_market("binance", symbol="INITUSDT", base="INIT", bid=0.200, ask=0.201, mark_price=0.200, index_price=0.200, timestamp=now_dt),
+            _mk_market("gate", symbol="INITUSDT", base="INIT", raw_symbol="INIT_USDT", bid=0.220, ask=0.221, mark_price=0.220, index_price=0.218, timestamp=now_dt),
+        ])
+
+        dw_ex_calls: list[tuple[str, ...]] = []
+
+        class _RecTa:
+            async def fetch_spot_transfers_summary(self, symbol: str, **kwargs) -> dict:
+                dw_ex_calls.append(tuple(kwargs.get("exchanges") or ()))
+                return {"venues": []}
+
+        svc = ArbSentinelService(
+            store=store,
+            settings_repo=repo,
+            trade_availability_service=_RecTa(),
+            now_fn=lambda: now_dt,
+            mono_fn=lambda: now_m[0],
+        )
+        svc.radar.set_enabled(False)
+
+        # 1) 初始开启：Gate + S1 + 关注 binance_future
+        _, item1, prev1 = await repo.upsert_arb_sentinel_watch(
+            ArbSentinelUpsertRequest(
+                symbol="INIT",
+                enabled=True,
+                watch_exchanges=["gate"],
+                watch_signals=["S1"],
+                watch_constituents=["BinanceFutures"],
+            )
+        )
+        svc.on_watch_upserted(item1, prev_item=prev1)
+        st = svc._states["INIT"]
+        st.initialized = True
+        st.pending_startup_alert = False
+        st.comp_ref["gate"] = {"okx_future": 50.0, "bybit_future": 50.0, "binance_future": 0.0}
+        st.latest_constituents["gate"] = {"okx_future": 100.0, "bybit_future": 0.0, "binance_future": 0.0}
+        st.comp_pending_diff["gate"] = (frozenset({"w+:binance_future"}), 1, 1000.0)
+        st.next_comp_poll_at = 2020.0
+        st.next_dw_poll_at = 2040.0
+
+        # 2) 仅改阈值不传范围字段（None）：严格保留原范围，不重置 comp_pending_diff
+        _, item2, prev2 = await repo.upsert_arb_sentinel_watch(
+            ArbSentinelUpsertRequest(symbol="INIT", enabled=True, weight_drop_pct=8.0)
+        )
+        assert item2.config.watch_exchanges == ["gate"]
+        assert item2.config.watch_signals == ["S1"]
+        assert item2.config.watch_constituents == ["binance_future"]
+        assert item2.config.weight_drop_pct == 8.0
+        svc.on_watch_upserted(item2, prev_item=prev2)
+        assert "gate" in st.comp_pending_diff
+
+        # 3) 热放宽 watch_constituents=[]（显式清空恢复全成分）：清 pending，并将 latest_constituents 覆盖至 comp_ref 防爆旧账
+        _, item3, prev3 = await repo.upsert_arb_sentinel_watch(
+            ArbSentinelUpsertRequest(symbol="INIT", enabled=True, watch_constituents=[])
+        )
+        assert item3.config.watch_constituents == []
+        svc.on_watch_upserted(item3, prev_item=prev3)
+        assert st.comp_pending_diff == {}
+        assert st.comp_ref["gate"] == {"okx_future": 100.0, "bybit_future": 0.0, "binance_future": 0.0}
+
+        # 4) 热切换为仅 S3（不含 S6）+ Gate：重置 next_dw_poll_at=0.0，且 DW 仅拉 ("gate",)
+        _, item4, prev4 = await repo.upsert_arb_sentinel_watch(
+            ArbSentinelUpsertRequest(symbol="INIT", enabled=True, watch_exchanges=["gate"], watch_signals=["S3"])
+        )
+        svc.on_watch_upserted(item4, prev_item=prev4)
+        assert st.next_dw_poll_at == 0.0
+        await svc.run_once(run_manual=True, run_radar=False)
+        assert dw_ex_calls == [("gate",)]
+
+        # 5) 热切换加入 S6（仍限定 Gate）：重置 next_dw_poll_at=0.0，且 DW 保持全 5 所满足 S6a Fail-Closed 口径
+        _, item5, prev5 = await repo.upsert_arb_sentinel_watch(
+            ArbSentinelUpsertRequest(symbol="INIT", enabled=True, watch_exchanges=["gate"], watch_signals=["S3", "S6"])
+        )
+        svc.on_watch_upserted(item5, prev_item=prev5)
+        assert st.next_dw_poll_at == 0.0
+        await svc.run_once(run_manual=True, run_radar=False)
+        assert len(dw_ex_calls) == 2 and len(dw_ex_calls[1]) == 5
+
+        # 6) 热新增交易所 binance + 开 S1：重置 next_comp_poll_at=0.0，且清理新增所陈旧基线；
+        #    同时验证 serialize_item 在 S4 关闭时不透出旧孤岛，重开 S4 时载回 pending_persisted_spots
+        st.next_comp_poll_at = 2500.0
+        st.comp_ref["binance"] = {"stale_src": 100.0}
+        st.dw_prev[("binance", "deposit")] = "disabled"
+        st.interval_ref["binance"] = 8.0
+        st.isolated_spots["gate"] = 0.25
+        await repo.patch_sentinel_isolated_spots_if_active("INIT", {"okx": 0.28})
+        _, item6, prev6 = await repo.upsert_arb_sentinel_watch(
+            ArbSentinelUpsertRequest(
+                symbol="INIT",
+                enabled=True,
+                watch_exchanges=["gate", "binance"],
+                watch_signals=["S1"],
+                watch_constituents=["binance_future"],
+            )
+        )
+        svc.on_watch_upserted(item6, prev_item=prev6)
+        assert st.next_comp_poll_at == 0.0
+        assert "binance" not in st.comp_ref
+        assert ("binance", "deposit") not in st.dw_prev
+        assert "binance" not in st.interval_ref
+        assert svc.serialize_item(item6)["runtime"]["isolated_spots"] == []
+
+        # 热重新开启 S4 + 纳入 okx：将 persisted_isolated_spots["okx"] 载回 pending_persisted_spots
+        _, item6b, prev6b = await repo.upsert_arb_sentinel_watch(
+            ArbSentinelUpsertRequest(
+                symbol="INIT",
+                enabled=True,
+                watch_exchanges=["gate", "binance", "okx"],
+                watch_signals=["S1", "S4"],
+                watch_constituents=["binance_future"],
+            )
+        )
+        svc.on_watch_upserted(item6b, prev_item=prev6b)
+        assert "okx" in st.pending_persisted_spots
+        assert [row["exchange"] for row in svc.serialize_item(item6b)["runtime"]["isolated_spots"]] == ["gate"]
+
+        # 7) P1-2：全市场雷达单飞命中带 watch_constituents 的手动哨兵时，传 on_manual_commit=None，绝不覆写手动 comp_ref / last_fired
+        from app.services.arb_sentinel_radar import (
+            ArbSentinelRadarEngine,
+            FetchedComponentInfo,
+            RadarPerpQuote,
+            RadarSymbolSnapshot,
+            StepJumpCandidate,
+        )
+
+        captured_on_manual_commit: list[object] = []
+
+        def _fake_eval_sf(*args, **kwargs):
+            captured_on_manual_commit.append(kwargs.get("on_manual_commit"))
+            return None
+
+        svc.radar.set_enabled(True)
+        svc.radar.scan_and_select = lambda *a, **kw: (  # type: ignore[method-assign]
+            [StepJumpCandidate("INIT", "gate", 0.0, 4.0, 4.0, 0.0, 4.0, 4.0, 2)],
+            [],
+            {"INIT": {"gate": 4.0, "binance": 0.0}},
+        )
+        svc.radar.evaluate_singleflight_result = _fake_eval_sf  # type: ignore[method-assign]
+        st.comp_ref["gate"] = {"okx_future": 100.0, "binance_future": 0.0}
+        st.next_comp_poll_at = 9999.0  # 仅跑雷达单飞阶段
+        await svc.run_once(run_manual=False, run_radar=True)
+        assert captured_on_manual_commit == [None]
+        assert st.comp_ref["gate"] == {"okx_future": 100.0, "binance_future": 0.0}
+        assert "S1_comp_gate" not in st.last_fired
+
+        # 8) 红队 P1-1：雷达单飞降级为 P1（p0_mode="p1_only"）时，即便手动哨兵未配 watch_constituents 也绝不调用 on_manual_commit 吞手动 P0
+        radar_p1 = ArbSentinelRadarEngine()
+        radar_p1.set_p0_mode("p1_only")
+        manual_commit_called: list[tuple[str, str]] = []
+        snap_p1 = RadarSymbolSnapshot(
+            symbol="INIT",
+            ts=now_dt.timestamp(),
+            perps={
+                "gate": RadarPerpQuote("gate", "INIT_USDT", "INITUSDT", "USDT", 0.220, 0.221, 0.2205, 0.218, 1.1, -0.5, 4.0),
+                "binance": RadarPerpQuote("binance", "INITUSDT", "INITUSDT", "USDT", 0.200, 0.201, 0.2005, 0.200, 0.2, -0.1, 4.0),
+            },
+        )
+        cand_p1 = StepJumpCandidate("INIT", "gate", 0.0, 9.0, 9.0, 0.0, 9.5, 9.0, 2)
+        plan_p1 = radar_p1.evaluate_singleflight_result(
+            cand_p1,
+            snap_p1,
+            {"gate": FetchedComponentInfo(weights={"binance_future": 100.0}, pair_sig=frozenset({("binance_future", "INITUSDT")}), raw_index_price=0.218)},
+            idx_devs={"gate": 9.0, "binance": 0.0},
+            now_dt=now_dt,
+            now_m=2100.0,
+            manual_comp_ref={"gate": {"okx_future": 100.0}},
+            is_manual_active=True,
+            on_manual_commit=lambda s, e, w: manual_commit_called.append((s, e)),
+        )
+        assert plan_p1 is not None and plan_p1.level == "normal"
+        plan_p1.commit()
+        assert manual_commit_called == []
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_scope_filter_routes_422_precise_errors_and_roundtrip(tmp_path) -> None:
+    """P0-1：HL+仅S1 / 非S1+watch_constituents / 非法交易所 精确透传 HTTP 422 具体中文原因，且合法 scope 往返落库。"""
+    db_file = tmp_path / "sentinel_scope_422.db"
+    settings = Settings(
+        database_url=f"sqlite:///{db_file}",
+        environment="production",
+        dashboard_auth_disabled=False,
+        dashboard_password="StrongPassword!123",
+        dashboard_totp_secret="JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP",
+        dashboard_api_token="a" * 64,
+        feishu_live_send_enabled=True,
+        feishu_webhook_enabled=False,
+    )
+    app = create_app(settings=settings, start_background_workers=False)
+
+    with TestClient(app) as client:
+        auth_store: AuthStore = app.state.auth_store
+        full_tok = "c3" * 32
+        now_s = time.time()
+        await auth_store.db.execute(
+            "INSERT INTO auth_sessions (id_hash, created_at, expires_at, last_seen_at, ip, user_agent, scope) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (session_hash(full_tok), now_s, now_s + 3600, now_s, "127.0.0.1", "Chrome", "full"),
+        )
+        await auth_store.db.commit()
+        client.cookies.set(COOKIE_NAME, full_tok)
+
+        # 1) HL + 仅 S1 -> 精确 422
+        r_hl = client.post(
+            "/api/triage/sentinels",
+            json={"symbol": "INIT", "watch_exchanges": ["hyperliquid"], "watch_signals": ["S1"]},
+        )
+        assert r_hl.status_code == 422
+        assert "Hyperliquid 暂不支持 S1 指数成分监控" in r_hl.json()["detail"]
+
+        # 2) 非 S1 + watch_constituents -> 精确 422
+        r_sig = client.post(
+            "/api/triage/sentinels",
+            json={"symbol": "INIT", "watch_signals": ["S2", "S3"], "watch_constituents": ["BinanceFutures"]},
+        )
+        assert r_sig.status_code == 422
+        assert "配置 S1 重点成分来源时，监控信号必须包含 S1" in r_sig.json()["detail"]
+
+        # 3) 非法交易所 -> 精确 422
+        r_ex = client.post(
+            "/api/triage/sentinels",
+            json={"symbol": "INIT", "watch_exchanges": ["kucoin"]},
+        )
+        assert r_ex.status_code == 422
+        assert "不支持的监控交易所" in r_ex.json()["detail"]
+
+        # 4) 合法精准配置往返落库与清空恢复全量
+        r_ok = client.post(
+            "/api/triage/sentinels",
+            json={
+                "symbol": "INIT",
+                "enabled": True,
+                "watch_exchanges": ["Gate"],
+                "watch_signals": ["s1"],
+                "watch_constituents": ["BinanceFutures", "BitgetFutures"],
+            },
+        )
+        assert r_ok.status_code == 200
+        cfg_saved = r_ok.json()["item"]["config"]
+        assert cfg_saved["watch_exchanges"] == ["gate"]
+        assert cfg_saved["watch_signals"] == ["S1"]
+        assert cfg_saved["watch_constituents"] == ["binance_future", "bitget_future"]
+
+        # 局部更新仅改阈值（未传范围字段），保留原范围
+        r_keep = client.post(
+            "/api/triage/sentinels",
+            json={"symbol": "INIT", "enabled": True, "weight_drop_pct": 7.5},
+        )
+        assert r_keep.status_code == 200
+        assert r_keep.json()["item"]["config"]["watch_exchanges"] == ["gate"]
+        assert r_keep.json()["item"]["config"]["watch_constituents"] == ["binance_future", "bitget_future"]
+
+        # 显式传空数组 [] 清空恢复全量
+        r_clear = client.post(
+            "/api/triage/sentinels",
+            json={"symbol": "INIT", "enabled": True, "watch_exchanges": [], "watch_signals": [], "watch_constituents": []},
+        )
+        assert r_clear.status_code == 200
+        cfg_cleared = r_clear.json()["item"]["config"]
+        assert cfg_cleared["watch_exchanges"] == []
+        assert cfg_cleared["watch_signals"] == []
+        assert cfg_cleared["watch_constituents"] == []
+

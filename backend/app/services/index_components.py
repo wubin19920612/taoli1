@@ -8,7 +8,7 @@ from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from inspect import isawaitable
 from math import isfinite
-from typing import Protocol
+from typing import Any, Protocol
 
 from app.db.repositories import IndexComponentRepository, SettingsRepository
 from app.exchanges.base import (
@@ -577,6 +577,14 @@ class ExchangeIndexComponentProvider:
         raise NotImplementedError
 
 
+def _first_present(item: dict[str, Any], *keys: str) -> Any:
+    for key in keys:
+        val = item.get(key)
+        if val is not None and val != "":
+            return val
+    return None
+
+
 class BinanceIndexComponentProvider(ExchangeIndexComponentProvider):
     # Binance USDⓈ-M Futures public REST:
     # GET /fapi/v1/constituents returns the exchange weights behind an index price.
@@ -609,7 +617,7 @@ class BinanceIndexComponentProvider(ExchangeIndexComponentProvider):
                 IndexComponent(
                     source=str(source),
                     symbol=str(symbol),
-                    weight=parse_float(row.get("weight")),
+                    weight=parse_float(_first_present(row, "weight", "wgt")),
                     price=parse_float(row.get("price")),
                     extra=self._extra(row),
                 )
@@ -695,7 +703,7 @@ class OKXIndexComponentProvider(ExchangeIndexComponentProvider):
                 IndexComponent(
                     source=str(source),
                     symbol=str(symbol),
-                    weight=parse_float(item.get("wgt") or item.get("weight")),
+                    weight=parse_float(_first_present(item, "wgt", "weight")),
                     price=parse_float(item.get("symPx") or item.get("price") or item.get("px")),
                     extra=_component_extra(item, {"exch", "exchange", "symbol", "instId", "ccy", "wgt", "weight", "symPx", "price", "px"}),
                 )
@@ -755,7 +763,7 @@ class BybitIndexComponentProvider(ExchangeIndexComponentProvider):
                 IndexComponent(
                     source=str(source),
                     symbol=str(symbol),
-                    weight=parse_float(item.get("weight") or item.get("wgt")),
+                    weight=parse_float(_first_present(item, "weight", "wgt")),
                     price=parse_float(item.get("price") or item.get("quotePrice") or item.get("px")),
                     extra=_component_extra(item, {"exchange", "exch", "quoteSymbol", "spotPair", "symbol", "indexSymbol", "weight", "wgt", "price", "quotePrice", "equivalentPrice", "px"}),
                 )
@@ -807,7 +815,7 @@ class BitgetIndexComponentProvider(ExchangeIndexComponentProvider):
                 IndexComponent(
                     source=str(source),
                     symbol=str(symbol),
-                    weight=parse_float(item.get("weight") or item.get("wgt")),
+                    weight=parse_float(_first_present(item, "weight", "wgt")),
                     price=parse_float(
                         item.get("price")
                         or item.get("indexPrice")
@@ -888,7 +896,7 @@ class GateIndexComponentProvider(ExchangeIndexComponentProvider):
                 IndexComponent(
                     source=str(source),
                     symbol=str(symbol),
-                    weight=parse_float(item.get("weight") or item.get("wgt")),
+                    weight=parse_float(_first_present(item, "weight", "wgt")),
                     price=parse_float(item.get("index_price") or item.get("price") or item.get("px")),
                     extra=_component_extra(item, {"exchange", "exch", "name", "symbol", "symbols", "contract", "weight", "wgt", "index_price", "price", "px"}),
                 )

@@ -97,7 +97,11 @@ import { AstroCardEditModal } from "../components/astro/AstroCardEditModal";
 import { cardConflictBucket } from "../components/astro/AstroCardFormatters";
 import { AstroCardsTable } from "../components/astro/AstroCardsTable";
 import { AstroDraftDrawer } from "../components/triage/AstroDraftDrawer";
-import { ArbSentinelDrawer } from "../components/triage/ArbSentinelDrawer";
+import {
+  ArbSentinelDrawer,
+  normalizeConstituentSourceClient,
+  type SentinelLiveConstituentChip
+} from "../components/triage/ArbSentinelDrawer";
 import {
   buildTriageFundingModel,
   fmtFundingPct,
@@ -256,6 +260,103 @@ function readStrMetric(metrics: Record<string, unknown>, key: string): string | 
 
 const QUICK_MUTE_EXCHANGES = ["binance", "okx", "bybit", "bitget", "gate", "hyperliquid", "lighter"] as const;
 const INDEX_EXCHANGE_ORDER = ["binance", "okx", "bybit", "bitget", "gate"];
+const SENTINEL_COMPACT_EX_SHORT: Record<string, string> = {
+  binance: "BN",
+  bybit: "Bybit",
+  okx: "OKX",
+  gate: "Gate",
+  bitget: "Bitget",
+  hyperliquid: "HL"
+};
+
+function formatSentinelCompactScope(cfg?: ArbSentinelItem["config"] | null): string | null {
+  if (!cfg) return null;
+  const exs = cfg.watch_exchanges ?? [];
+  const sigs = cfg.watch_signals ?? [];
+  const comps = cfg.watch_constituents ?? [];
+  if (exs.length === 0 && sigs.length === 0 && comps.length === 0) {
+    return null;
+  }
+  const parts: string[] = [];
+  if (exs.length > 0) {
+    const labels = exs.map((ex) => SENTINEL_COMPACT_EX_SHORT[ex.toLowerCase()] ?? ex.toUpperCase());
+    parts.push(labels.length <= 2 ? labels.join("/") : `${labels.slice(0, 2).join("/")}+${labels.length - 2}`);
+  } else {
+    parts.push("全所");
+  }
+  if (sigs.length > 0) {
+    parts.push(sigs.length <= 2 ? sigs.join("+") : `${sigs.length}路`);
+  } else {
+    parts.push("6路");
+  }
+  if (comps.length > 0 && exs.length <= 1 && sigs.length <= 1) {
+    parts.push(`${comps.length}源`);
+  }
+  return parts.join("·");
+}
+
+const DERIV_COMPONENT_SYM_SUFFIX_RE = /[-_/](?:SWAP|PERP|PERPETUAL|FUTURE|FUTURES|UMCBL)$/i;
+const DERIV_COMPONENT_EXTRA_KEYS = ["contractType", "contract_type", "marketType", "market_type", "type"] as const;
+
+function isDerivativeComponentClient(c: IndexComponent): boolean {
+  if (DERIV_COMPONENT_SYM_SUFFIX_RE.test((c.symbol || "").trim())) {
+    return true;
+  }
+  const extra = c.extra;
+  if (extra && typeof extra === "object") {
+    for (const k of DERIV_COMPONENT_EXTRA_KEYS) {
+      const val = extra[k];
+      if (typeof val === "string") {
+        const low = val.trim().toLowerCase();
+        if (low.includes("future") || low.includes("perp") || low.includes("swap")) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function extractIndexConstituentsByExchange(
+  snapshots: IndexComponentSnapshot[]
+): Record<string, SentinelLiveConstituentChip[]> {
+  const out: Record<string, SentinelLiveConstituentChip[]> = {};
+  for (const snap of snapshots) {
+    const ex = snap.exchange.trim().toLowerCase();
+    if (!ex || !Array.isArray(snap.components) || snap.components.length === 0) continue;
+    const nonNullWeights = snap.components
+      .map((c) => c.weight)
+      .filter((w): w is number => typeof w === "number" && Number.isFinite(w) && w >= 0);
+    const totalRaw = nonNullWeights.reduce((acc, w) => acc + w, 0);
+    const scale = totalRaw > 0 && totalRaw <= 1.5 ? 100 : 1;
+    const accMap = new Map<string, number | null>();
+    for (const c of snap.components) {
+      let key = normalizeConstituentSourceClient(c.source || "");
+      if (!key) continue;
+      if (!key.endsWith("_future") && isDerivativeComponentClient(c)) {
+        key = `${key}_future`;
+      }
+      const w =
+        typeof c.weight === "number" && Number.isFinite(c.weight) && c.weight >= 0
+          ? c.weight * scale
+          : nonNullWeights.length === 0
+            ? 100 / snap.components.length
+            : 0;
+      const prev = accMap.get(key);
+      accMap.set(key, (prev ?? 0) + w);
+    }
+    if (accMap.size > 0) {
+      out[ex] = Array.from(accMap.entries())
+        .map(([key, weightPct]) => ({
+          key,
+          weightPct: weightPct !== null ? Math.round(weightPct * 100) / 100 : null
+        }))
+        .sort((a, b) => (b.weightPct ?? -1) - (a.weightPct ?? -1) || a.key.localeCompare(b.key));
+    }
+  }
+  return out;
+}
+
 const TRANSFER_EXCHANGE_LABEL: Record<string, string> = {
   binance: "BN",
   okx: "OKX",
@@ -718,6 +819,7 @@ export function TriagePage() {
   const [sentinelMaxSymbols, setSentinelMaxSymbols] = useState(20);
   const [sentinelNotifierReady, setSentinelNotifierReady] = useState(true);
   const [sentinelDrawerOpen, setSentinelDrawerOpen] = useState(false);
+  const [sentinelScopedLaunchSeq, setSentinelScopedLaunchSeq] = useState(0);
   const [sentinelBusySymbol, setSentinelBusySymbol] = useState<string | null>(null);
   const sentinelBusyRef = useRef(false);
   const sentinelRadarBusyRef = useRef(false);
@@ -960,6 +1062,16 @@ export function TriagePage() {
     );
   }, [activeSentinels, currentSentinelSymbol]);
 
+  const activeCurrentSentinelScope = useMemo(
+    () => formatSentinelCompactScope(activeCurrentSentinel?.config),
+    [activeCurrentSentinel]
+  );
+
+  const currentIndexConstituentsByExchange = useMemo(
+    () => extractIndexConstituentsByExchange(indexSnapshots),
+    [indexSnapshots]
+  );
+
   const handleUpsertSentinel = useCallback(async (payload: ArbSentinelUpsertRequest): Promise<boolean> => {
     if (sentinelBusyRef.current) return false;
     sentinelBusyRef.current = true;
@@ -985,7 +1097,12 @@ export function TriagePage() {
       } else if (payload.enabled === false) {
         message.success(`已暂停 ${resp.item.symbol} 变盘哨兵`);
       } else {
-        message.success(`已开启 ${resp.item.symbol} 跨所变盘哨兵（6 路监控），上线确认卡将推送至 PingDeck`);
+        const scopedLabel = formatSentinelCompactScope(resp.item.config);
+        message.success(
+          scopedLabel
+            ? `已更新 ${resp.item.symbol} 定向变盘哨兵（${scopedLabel}），将按所选范围推送 PingDeck`
+            : `已开启 ${resp.item.symbol} 跨所变盘哨兵（6 路监控），上线确认卡将推送至 PingDeck`
+        );
       }
       return true;
     } catch (err) {
@@ -3218,33 +3335,62 @@ export function TriagePage() {
                     currentWatchSymbol || currentSentinelSymbol ? (
                       <Space size={6} wrap>
                         {currentSentinelSymbol ? (
-                          <Tooltip
-                            title={
-                              activeCurrentSentinel
-                                ? "该标的 6 路跨所变盘哨兵运行中，点击打开控制台查看实时状态、重置基线或关闭"
-                                : "一键开启 6 路跨所变盘哨兵（指数改表 / 溢价骤缩 / 充提恢复 / 孤岛现货崩盘 / 周期突变 / 整点吃息），P0 直推 PingDeck 强响铃"
-                            }
-                          >
-                            <Button
-                              size="small"
-                              data-testid="arb-sentinel-toggle-btn"
-                              loading={sentinelBusySymbol === currentSentinelSymbol}
-                              type={activeCurrentSentinel ? "default" : "primary"}
-                              danger={!activeCurrentSentinel}
-                              ghost={!activeCurrentSentinel}
-                              icon={<AlertOutlined />}
-                              className={activeCurrentSentinel ? "triage-sentinel-btn-active" : undefined}
-                              onClick={() => {
-                                if (activeCurrentSentinel) {
-                                  setSentinelDrawerOpen(true);
-                                } else {
-                                  void handleUpsertSentinel({ symbol: currentSentinelSymbol, enabled: true });
-                                }
-                              }}
+                          activeCurrentSentinel ? (
+                            <Tooltip
+                              title={
+                                activeCurrentSentinelScope
+                                  ? `该标的定向变盘哨兵运行中（${activeCurrentSentinelScope}），点击打开控制台调整范围、查看实时状态或关闭`
+                                  : "该标的 6 路跨所变盘哨兵运行中，点击打开控制台查看实时状态、重置基线或关闭"
+                              }
                             >
-                              {activeCurrentSentinel ? "变盘哨兵中 (6路)" : "开启变盘哨兵"}
-                            </Button>
-                          </Tooltip>
+                              <Button
+                                size="small"
+                                data-testid="arb-sentinel-toggle-btn"
+                                loading={sentinelBusySymbol === currentSentinelSymbol}
+                                type="default"
+                                icon={<AlertOutlined />}
+                                className="triage-sentinel-btn-active"
+                                onClick={() => setSentinelDrawerOpen(true)}
+                              >
+                                {activeCurrentSentinelScope
+                                  ? `变盘哨兵中 (${activeCurrentSentinelScope})`
+                                  : "变盘哨兵中 (6路)"}
+                              </Button>
+                            </Tooltip>
+                          ) : (
+                            <Space.Compact size="small">
+                              <Tooltip title="一键开启 6 路跨所变盘哨兵（指数改表 / 溢价骤缩 / 充提恢复 / 孤岛现货崩盘 / 周期突变 / 整点吃息），P0 直推 PingDeck 强响铃">
+                                <Button
+                                  size="small"
+                                  data-testid="arb-sentinel-toggle-btn"
+                                  loading={sentinelBusySymbol === currentSentinelSymbol}
+                                  type="primary"
+                                  danger
+                                  ghost
+                                  icon={<AlertOutlined />}
+                                  onClick={() =>
+                                    void handleUpsertSentinel({ symbol: currentSentinelSymbol, enabled: true })
+                                  }
+                                >
+                                  开启变盘哨兵
+                                </Button>
+                              </Tooltip>
+                              <Tooltip title="定向筛选交易所、信号路数（如仅 S1 指数改表）与重点成分来源后开启，跳过无关所轮询与刷屏">
+                                <Button
+                                  size="small"
+                                  data-testid="arb-sentinel-scoped-btn"
+                                  disabled={sentinelBusySymbol !== null}
+                                  type="default"
+                                  onClick={() => {
+                                    setSentinelScopedLaunchSeq((n) => n + 1);
+                                    setSentinelDrawerOpen(true);
+                                  }}
+                                >
+                                  定所开启
+                                </Button>
+                              </Tooltip>
+                            </Space.Compact>
+                          )
                         ) : null}
                         {currentWatchSymbol ? (
                           <Tooltip
@@ -4141,6 +4287,8 @@ export function TriagePage() {
         busySymbol={sentinelBusySymbol}
         radar={sentinelRadar}
         radarBusy={sentinelRadarBusy}
+        scopedLaunchSeq={sentinelScopedLaunchSeq}
+        currentIndexConstituentsByExchange={currentIndexConstituentsByExchange}
         onClose={() => setSentinelDrawerOpen(false)}
         onUpsert={handleUpsertSentinel}
         onDelete={handleDeleteSentinel}

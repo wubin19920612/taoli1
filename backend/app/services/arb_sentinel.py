@@ -574,6 +574,8 @@ def format_sentinel_alert_text(
     ev: SentinelAlertEvent,
     view: SentinelMarketView,
     state: SymbolSentinelState | None,
+    *,
+    item_cfg: ArbSentinelConfig | None = None,
 ) -> str:
     """按 PingDeck taoli1_bridge.py 卡片排版契约生成纯文本：1行标题 + <=4行KV网格 + 详情与行动指引(<=1800字)。"""
     title_line = " ".join(ev.title.splitlines()).strip()[:MAX_ALERT_TITLE_CHARS]
@@ -583,9 +585,17 @@ def format_sentinel_alert_text(
         for k, v in ev.custom_kvs[:4]:
             kv_lines.append(_sanitize_kv(k, v))
     else:
-        # KV 1: 孤岛现货或合约中位价
+        # KV 1: 孤岛现货或合约中位价（若定向配置关闭了 S4 或排除该所，则展示合约中位价）
+        iso_ex: str | None = None
         if state is not None and state.isolated_spots:
-            iso_ex = next(iter(state.isolated_spots))
+            s4_enabled = item_cfg is None or "S4" in item_cfg.effective_signals()
+            if s4_enabled:
+                eff_ex = item_cfg.effective_exchanges() if item_cfg is not None else None
+                for cand_ex in state.isolated_spots:
+                    if eff_ex is None or cand_ex in eff_ex:
+                        iso_ex = cand_ex
+                        break
+        if iso_ex is not None and state is not None:
             base_px = state.isolated_spots[iso_ex]
             iso_px = view.spots.get(iso_ex)
             if iso_px is not None and base_px > 0:
@@ -596,7 +606,7 @@ def format_sentinel_alert_text(
         else:
             kv_lines.append(_sanitize_kv("合约中位价", f"{_fmt_px(view.perp_median_price())} ({len(view.perps)}所)"))
 
-        # KV 2 & 3: Top-2 回归价差对
+        # KV 2 & 3: Top-2 回归价差对（始终保留全市场内存视图价差上下文）
         top2 = view.top_regression_pairs(2)
         for idx, (lo, hi, sp, _) in enumerate(top2, start=1):
             kv_lines.append(_sanitize_kv(f"回归Top{idx}", f"多{_ex_short(lo)}/空{_ex_short(hi)} {sp:+.2f}%"))
@@ -620,8 +630,18 @@ def format_sentinel_alert_text(
 
     # 第 6 行起：触发详情 + 成分/充提/费率速览 + 行动指引
     body_lines: list[str] = [f"触发详情：{ev.detail}"]
+    show_full_comp = bool(
+        item_cfg is not None and (item_cfg.watch_exchanges or item_cfg.watch_constituents)
+    )
+    scoped_comp_exchanges = (
+        item_cfg.effective_exchanges()
+        if (item_cfg is not None and item_cfg.watch_exchanges)
+        else None
+    )
     comp_parts: list[str] = []
     for ex in TRIAGE_TRANSFER_EXCHANGES:
+        if scoped_comp_exchanges is not None and ex not in scoped_comp_exchanges:
+            continue
         q = view.perps.get(ex)
         cmap = (
             q.constituents
@@ -629,8 +649,11 @@ def format_sentinel_alert_text(
             else (state.latest_constituents.get(ex) if state is not None else None)
         )
         if cmap:
-            top_c = sorted(cmap.items(), key=lambda x: x[1], reverse=True)[:3]
-            comp_parts.append(f"{_ex_short(ex)}(" + "/".join(f"{k}:{v:.0f}%" for k, v in top_c) + ")")
+            if show_full_comp:
+                ordered_c = sorted(cmap.items(), key=lambda x: (-x[1], x[0]))
+            else:
+                ordered_c = sorted(cmap.items(), key=lambda x: x[1], reverse=True)[:3]
+            comp_parts.append(f"{_ex_short(ex)}(" + "/".join(f"{k}:{v:.0f}%" for k, v in ordered_c) + ")")
     if comp_parts:
         body_lines.append("指数成分：" + " | ".join(comp_parts))
 
@@ -781,6 +804,83 @@ class ArbSentinelService:
             self._states[sym] = st
         else:
             self.radar.pop_hotlist_constituents(sym)
+            if prev_item is not None and not reset_baseline:
+                st = self._states[sym]
+                prev_cfg = prev_item.config
+                next_cfg = saved_item.config
+                scope_changed = (
+                    prev_cfg.watch_exchanges != next_cfg.watch_exchanges
+                    or prev_cfg.watch_signals != next_cfg.watch_signals
+                    or prev_cfg.watch_constituents != next_cfg.watch_constituents
+                )
+                if scope_changed:
+                    st.comp_pending_diff.clear()
+                    prev_c = prev_cfg.effective_constituents()
+                    next_c = next_cfg.effective_constituents()
+                    prev_ex = prev_cfg.effective_exchanges()
+                    next_ex = next_cfg.effective_exchanges()
+                    added_ex = next_ex - prev_ex
+                    ex_added = bool(added_ex)
+                    prev_sigs = prev_cfg.effective_signals()
+                    next_sigs = next_cfg.effective_signals()
+                    s1_turned_on = "S1" in next_sigs and "S1" not in prev_sigs
+                    s2_turned_on = "S2" in next_sigs and "S2" not in prev_sigs
+                    s3_turned_on = "S3" in next_sigs and "S3" not in prev_sigs
+                    s4_turned_on = "S4" in next_sigs and "S4" not in prev_sigs
+                    s5_turned_on = "S5" in next_sigs and "S5" not in prev_sigs
+
+                    # S1：由关转开清空陈旧成分基线；已开时仅清新增所陈旧基线，若放宽 watch_constituents 则对已覆盖所同步 latest -> comp_ref 防爆旧账
+                    if s1_turned_on:
+                        st.comp_ref.clear()
+                        st.latest_constituents.clear()
+                    else:
+                        for ex in added_ex:
+                            st.comp_ref.pop(ex, None)
+                            st.latest_constituents.pop(ex, None)
+                        constituents_widened = prev_c is not None and (
+                            next_c is None or not next_c.issubset(prev_c)
+                        )
+                        if constituents_widened:
+                            for ex, latest_w in st.latest_constituents.items():
+                                st.comp_ref[ex] = dict(latest_w)
+
+                    # S2 / S3 / S5：对由关转开或新纳入监控的交易所清陈旧基线，避免首拍对比历史旧账误爆 P0
+                    for ex in (next_ex if s2_turned_on else added_ex):
+                        st.prem_hist.pop(ex, None)
+                        st.deep_prem_venues.discard(ex)
+                        st.s2_rearm_until.pop(ex, None)
+                        st.s2_rearm_streak.pop(ex, None)
+                    if s3_turned_on or added_ex:
+                        for dw_k in list(st.dw_prev):
+                            if s3_turned_on or dw_k[0] in added_ex:
+                                st.dw_prev.pop(dw_k, None)
+                    for ex in (next_ex if s5_turned_on else added_ex):
+                        st.interval_ref.pop(ex, None)
+                        st.interval_pending.pop(ex, None)
+                        st.extreme_1h_venues.discard(ex)
+
+                    # S4：热更新重新开启 S4 或重加交易所时，将落库保留的持久化孤岛基线载入待核验队列
+                    if "S4" in next_sigs and (s4_turned_on or added_ex):
+                        for ex, base_px in saved_item.persisted_isolated_spots.items():
+                            if (
+                                ex in next_ex
+                                and (s4_turned_on or ex in added_ex)
+                                and ex not in st.isolated_spots
+                                and ex not in st.pending_persisted_spots
+                            ):
+                                st.pending_persisted_spots[ex] = (base_px, 0)
+
+                    if next_cfg.needs_comp_poll() and (
+                        (not prev_cfg.needs_comp_poll()) or ex_added or s1_turned_on
+                    ):
+                        st.next_comp_poll_at = 0.0
+                    if next_cfg.needs_dw_poll() and (
+                        (not prev_cfg.needs_dw_poll())
+                        or s3_turned_on
+                        or ("S6" in next_sigs and "S6" not in prev_sigs)
+                        or ex_added
+                    ):
+                        st.next_dw_poll_at = 0.0
         self.notify_wakeup()
 
     def on_watch_deleted(self, symbol: str) -> None:
@@ -888,9 +988,12 @@ class ArbSentinelService:
                 else []
             ),
         }
-        if st is not None:
+        if st is not None and "S4" in item.config.effective_signals():
+            eff_ex = item.config.effective_exchanges()
             med = st.last_perp_median
             for ex, base_px in st.isolated_spots.items():
+                if ex not in eff_ex:
+                    continue
                 cur_px = st.last_spots.get(ex)
                 from_base = ((cur_px - base_px) / base_px * 100.0) if (cur_px and base_px > 0) else None
                 dev_perp = ((cur_px - med) / med * 100.0) if (cur_px and med and med > 0) else None
@@ -961,6 +1064,7 @@ class ArbSentinelService:
         *,
         ignored_exchanges: frozenset[str],
         per_call_timeout: float = COMP_PER_CALL_TIMEOUT_SECONDS,
+        allowed_exchanges_by_sym: dict[str, frozenset[str]] | None = None,
     ) -> dict[str, dict[str, FetchedComponentInfo]]:
         providers = self._extract_comp_providers()
         if not providers or not due_symbols:
@@ -971,8 +1075,13 @@ class ArbSentinelService:
         tasks: list[tuple[str, str, MarketSnapshot, Any]] = []
         for sym in due_symbols:
             sym_mkts = comp_markets_by_sym.get(sym) or {}
+            sym_allowed = (
+                allowed_exchanges_by_sym.get(sym) if allowed_exchanges_by_sym is not None else None
+            )
             for ex, market in sym_mkts.items():
                 if ex in ignored_exchanges:
+                    continue
+                if sym_allowed is not None and ex not in sym_allowed:
                     continue
                 provider = providers.get(ex)
                 if provider is None:
@@ -1047,11 +1156,13 @@ class ArbSentinelService:
         comp_markets_by_sym: dict[str, dict[str, MarketSnapshot]],
         *,
         ignored_exchanges: frozenset[str],
+        allowed_exchanges_by_sym: dict[str, frozenset[str]] | None = None,
     ) -> dict[str, dict[str, dict[str, float]]]:
         detailed = await self._poll_components_detailed(
             due_symbols,
             comp_markets_by_sym,
             ignored_exchanges=ignored_exchanges,
+            allowed_exchanges_by_sym=allowed_exchanges_by_sym,
         )
         return {
             sym: {ex: info.weights for ex, info in ex_map.items()}
@@ -1064,6 +1175,7 @@ class ArbSentinelService:
         ref_markets_by_sym: dict[str, MarketSnapshot | None],
         *,
         ignored_exchanges: frozenset[str],
+        allowed_exchanges_by_sym: dict[str, frozenset[str]] | None = None,
     ) -> dict[str, dict[str, SentinelDwVenue]]:
         ta = self.trade_availability_service
         if ta is None or not due_symbols:
@@ -1077,11 +1189,21 @@ class ArbSentinelService:
         results: dict[str, dict[str, SentinelDwVenue]] = {}
 
         async def _fetch_one(sym: str) -> None:
+            sym_allowed = (
+                allowed_exchanges_by_sym.get(sym) if allowed_exchanges_by_sym is not None else None
+            )
+            sym_exchanges = (
+                tuple(ex for ex in allowed_exchanges if ex in sym_allowed)
+                if sym_allowed is not None
+                else allowed_exchanges
+            )
+            if not sym_exchanges:
+                return
             async with self._dw_sem:
                 try:
                     summary = await ta.fetch_spot_transfers_summary(
                         f"{sym}USDT",
-                        exchanges=allowed_exchanges,
+                        exchanges=sym_exchanges,
                         reference_market=ref_markets_by_sym.get(sym),
                         per_exchange_timeout=DW_PER_EXCHANGE_TIMEOUT_SECONDS,
                         cache_seconds=DW_CACHE_SECONDS,
@@ -1140,6 +1262,27 @@ class ArbSentinelService:
         items = [f"【多 {_ex_label(lo)} / 空 {_ex_label(hi)}】（{sp:+.2f}%）" for lo, hi, sp, _ in pairs]
         return "按顺序第一时间点启：" + " → ".join(items) + "！"
 
+    @staticmethod
+    def _format_scope_summary(cfg: ArbSentinelConfig) -> str:
+        parts: list[str] = []
+        if cfg.watch_exchanges:
+            parts.append("/".join(_ex_label(ex) for ex in cfg.watch_exchanges))
+        else:
+            parts.append("全所")
+        if cfg.watch_signals:
+            if len(cfg.watch_signals) == 1:
+                parts.append(f"仅 {cfg.watch_signals[0]}")
+            else:
+                parts.append("+".join(cfg.watch_signals))
+        else:
+            parts.append("全6路")
+        if cfg.watch_constituents:
+            preview = "/".join(cfg.watch_constituents[:4])
+            if len(cfg.watch_constituents) > 4:
+                preview += f"等{len(cfg.watch_constituents)}源"
+            parts.append(f"关注 {preview}")
+        return " · ".join(parts)
+
     def _build_startup_event(
         self,
         view: SentinelMarketView,
@@ -1148,22 +1291,50 @@ class ArbSentinelService:
     ) -> SentinelAlertEvent:
         sym = view.symbol
         venues = "/".join(_ex_label(ex) for ex in SENTINEL_EXCHANGES if ex in view.perps) or "暂无活跃永续"
-        if state.isolated_spots:
-            iso_desc = ", ".join(
-                f"{_ex_label(ex)} {_fmt_px(px)}(预警<{_fmt_px(px * (1.0 - cfg.spot_warn_drop_pct / 100.0))}/崩盘<{_fmt_px(px * (1.0 - cfg.spot_crash_drop_pct / 100.0))})"
-                for ex, px in state.isolated_spots.items()
+        eff_ex = cfg.effective_exchanges()
+        eff_sigs = cfg.effective_signals()
+        if "S4" in eff_sigs and state.isolated_spots:
+            scoped_isos = [(ex, px) for ex, px in state.isolated_spots.items() if ex in eff_ex]
+            iso_desc = (
+                ", ".join(
+                    f"{_ex_label(ex)} {_fmt_px(px)}(预警<{_fmt_px(px * (1.0 - cfg.spot_warn_drop_pct / 100.0))}/崩盘<{_fmt_px(px * (1.0 - cfg.spot_crash_drop_pct / 100.0))})"
+                    for ex, px in scoped_isos
+                )
+                if scoped_isos
+                else "暂无明显孤岛现货"
             )
-        else:
+        elif "S4" in eff_sigs:
             med = view.perp_median_price()
             pending_iso = [
                 f"{_ex_label(ex)} {_fmt_px(px)}({(px - med) / med * 100.0:+.1f}%待2拍确认)"
                 for ex, px in view.spots.items()
-                if med and med > 0 and (px - med) / med * 100.0 >= S4_ISOLATED_ENTRY_PCT
+                if ex in eff_ex and med and med > 0 and (px - med) / med * 100.0 >= S4_ISOLATED_ENTRY_PCT
             ]
             iso_desc = ", ".join(pending_iso) if pending_iso else "暂无明显孤岛现货"
+        else:
+            iso_desc = ""
 
         def _commit() -> None:
             state.pending_startup_alert = False
+
+        if cfg.is_scoped():
+            scope_summary = self._format_scope_summary(cfg)
+            detail_parts = [f"定向范围：{scope_summary}", f"全市场参考：{venues}"]
+            if iso_desc:
+                detail_parts.append(f"孤岛现货基线：{iso_desc}")
+            return SentinelAlertEvent(
+                code="STARTUP",
+                title=f"✅ [{sym}] 定向变盘哨兵已上线（{scope_summary}）",
+                priority="high",
+                detail=" | ".join(detail_parts) + "。",
+                action=(
+                    f"当前 Top 回归候选：{self._recommend_top_pairs_text(view)} "
+                    f"一旦命中定向监控范围将立即发 P0 强响铃！"
+                ),
+                kind="price_watch",
+                level="normal",
+                commit=_commit,
+            )
 
         return SentinelAlertEvent(
             code="STARTUP",
@@ -1187,6 +1358,8 @@ class ArbSentinelService:
     ) -> tuple[dict[str, float], list[str]]:
         """首拍建线：保留重启后仍处孤岛的持久化基线、清理已消解陈旧基线，避免重启 16s 假崩盘。"""
         now = view.ts
+        eff_ex = item.config.effective_exchanges()
+        eff_sigs = item.config.effective_signals()
         for ex, q in view.perps.items():
             # P1-5：保留 [转固定] 从自动热池继承的旧成分基线，绝不用首拍新拉结果覆写
             if q.constituents and ex not in state.comp_ref:
@@ -1210,23 +1383,29 @@ class ArbSentinelService:
 
         med = view.perp_median_price()
         removed_stale: list[str] = []
-        # 重启恢复持久化孤岛基线：
-        # - 仅当同拍同时观测到有效 cur_px 与 med 时才判定保留 (>=+15%) 或消解删库 (<+15%)；
-        # - 若重启分批采集中单所现货暂缺 (cur_px is None)，暂存 pending_persisted_spots 待后续拍核验，严禁误删峰值基线！
-        for ex, base_px in item.persisted_isolated_spots.items():
-            cur_px = view.spots.get(ex)
-            if cur_px is None or med is None or med <= 0:
-                state.pending_persisted_spots[ex] = (base_px, 1)
-            elif (cur_px - med) / med * 100.0 >= S4_ISOLATED_ENTRY_PCT:
-                state.isolated_spots[ex] = base_px
-            else:
-                removed_stale.append(ex)
+        # P1-3：仅当启用 S4 且交易所属于 eff_ex 时处理孤岛现货持久化基线，严禁误删未监控所基线
+        if "S4" in eff_sigs:
+            # 重启恢复持久化孤岛基线：
+            # - 仅当同拍同时观测到有效 cur_px 与 med 时才判定保留 (>=+15%) 或消解删库 (<+15%)；
+            # - 若重启分批采集中单所现货暂缺 (cur_px is None)，暂存 pending_persisted_spots 待后续拍核验，严禁误删峰值基线！
+            for ex, base_px in item.persisted_isolated_spots.items():
+                if ex not in eff_ex:
+                    continue
+                cur_px = view.spots.get(ex)
+                if cur_px is None or med is None or med <= 0:
+                    state.pending_persisted_spots[ex] = (base_px, 1)
+                elif (cur_px - med) / med * 100.0 >= S4_ISOLATED_ENTRY_PCT:
+                    state.isolated_spots[ex] = base_px
+                else:
+                    removed_stale.append(ex)
 
-        for ex, px in view.spots.items():
-            state.spot_hist[ex] = deque([(now, px)], maxlen=80)
-            if ex not in state.isolated_spots and ex not in state.pending_persisted_spots and med and med > 0:
-                if (px - med) / med * 100.0 >= S4_ISOLATED_ENTRY_PCT:
-                    state.spot_iso_entry_streak[ex] = 1
+            for ex, px in view.spots.items():
+                if ex not in eff_ex:
+                    continue
+                state.spot_hist[ex] = deque([(now, px)], maxlen=80)
+                if ex not in state.isolated_spots and ex not in state.pending_persisted_spots and med and med > 0:
+                    if (px - med) / med * 100.0 >= S4_ISOLATED_ENTRY_PCT:
+                        state.spot_iso_entry_streak[ex] = 1
 
         top_pairs = view.top_regression_pairs(1)
         if top_pairs:
@@ -1260,6 +1439,52 @@ class ArbSentinelService:
                 touched.add(k)
         return diffs, frozenset(touched)
 
+    @staticmethod
+    def _eval_watched_constituent_diffs(
+        prev_map: dict[str, float],
+        curr_map: dict[str, float],
+        weight_drop_pct: float,
+        watch_constituents: frozenset[str],
+    ) -> tuple[list[str], frozenset[str]]:
+        """P0-3：watch_constituents 模式统一产出 (diffs, debounce_sig)，保证 bool(diffs) == bool(debounce_sig)。"""
+        prev_active = {k for k, v in prev_map.items() if v > 0.0}
+        curr_active = {k for k, v in curr_map.items() if v > 0.0}
+        common_active = prev_active & curr_active
+        active_set_changed = prev_active != curr_active
+        sum_prev_common = sum(prev_map[k] for k in common_active)
+        sum_curr_common = sum(curr_map[k] for k in common_active)
+
+        diffs: list[str] = []
+        sig: set[str] = set()
+        for k in sorted(watch_constituents):
+            old_w = prev_map.get(k, 0.0)
+            new_w = curr_map.get(k, 0.0)
+            if old_w <= 0.0 and new_w <= 0.0:
+                continue
+            if old_w <= 0.0 and new_w > 0.0:
+                diffs.append(f"{k}: 0.0%→{new_w:.1f}%")
+                sig.add(f"w+:{k}")
+                continue
+            if old_w > 0.0 and new_w <= 0.0:
+                diffs.append(f"{k}: {old_w:.1f}%→0.0%")
+                sig.add(f"w-:{k}")
+                continue
+            if (
+                active_set_changed
+                and len(common_active) >= 2
+                and min(sum_prev_common, sum_curr_common) >= 50.0
+            ):
+                old_rel = old_w / sum_prev_common * 100.0
+                new_rel = new_w / sum_curr_common * 100.0
+                if abs(new_rel - old_rel) >= weight_drop_pct:
+                    diffs.append(f"{k}: {old_w:.1f}%→{new_w:.1f}%")
+                    sig.add(f"w+:{k}" if new_rel > old_rel else f"w-:{k}")
+            else:
+                if abs(new_w - old_w) >= weight_drop_pct:
+                    diffs.append(f"{k}: {old_w:.1f}%→{new_w:.1f}%")
+                    sig.add(f"w+:{k}" if new_w > old_w else f"w-:{k}")
+        return diffs, frozenset(sig)
+
     def _eval_s1_for_exchange(
         self,
         state: SymbolSentinelState,
@@ -1280,7 +1505,15 @@ class ArbSentinelService:
             state.comp_pending_diff.pop(ex, None)
             return None
 
-        diffs, _ = self._compute_s1_comp_diffs(prev_map, curr_map, cfg.weight_drop_pct)
+        eff_constituents = cfg.effective_constituents()
+        if eff_constituents is not None:
+            diffs, watched_sig = self._eval_watched_constituent_diffs(
+                prev_map, curr_map, cfg.weight_drop_pct, eff_constituents
+            )
+        else:
+            diffs, _ = self._compute_s1_comp_diffs(prev_map, curr_map, cfg.weight_drop_pct)
+            watched_sig = None
+
         if not diffs:
             if is_fresh:
                 state.comp_pending_diff.pop(ex, None)
@@ -1296,10 +1529,14 @@ class ArbSentinelService:
             ):
                 return None
         else:
-            debounce_sig = extract_comp_debounce_signature(
-                prev_map,
-                curr_map,
-                weight_drop_pct=cfg.weight_drop_pct,
+            debounce_sig = (
+                watched_sig
+                if watched_sig is not None
+                else extract_comp_debounce_signature(
+                    prev_map,
+                    curr_map,
+                    weight_drop_pct=cfg.weight_drop_pct,
+                )
             )
             if (
                 pending is not None
@@ -1365,6 +1602,8 @@ class ArbSentinelService:
         运行态由 run_once 精确传入本拍新拉取的交易所集合，防止缓存旧成分被误计为第 2 轮确认。
         """
         cfg = item.config
+        eff_exchanges = cfg.effective_exchanges()
+        eff_signals = cfg.effective_signals()
         now = view.ts
         sym = view.symbol
 
@@ -1385,8 +1624,10 @@ class ArbSentinelService:
             if state.pending_startup_alert and not awaiting_first_dw:
                 events.append(self._build_startup_event(view, state, cfg))
             # P1-5：[转固定] 若继承了热池旧成分基线，首拍建线后走 S1 防抖状态机接力（第 1 轮挂待确认并 8s 复核）
-            if preseeded_comp_exchanges:
+            if preseeded_comp_exchanges and "S1" in eff_signals:
                 for ex in sorted(preseeded_comp_exchanges):
+                    if ex not in eff_exchanges:
+                        continue
                     q = view.perps.get(ex)
                     if q is None or not q.constituents:
                         continue
@@ -1406,438 +1647,458 @@ class ArbSentinelService:
             events.append(self._build_startup_event(view, state, cfg))
 
         # === S1 (P0): 5 所指数成分集合增删（无条件）或权重变动 >= weight_drop_pct，连续 2 轮独立样本确认后告警 ===
-        for ex, q in view.perps.items():
-            if not q.constituents:
-                continue
-            is_fresh = fresh_comp_exchanges is None or ex in fresh_comp_exchanges
-            ev_s1 = self._eval_s1_for_exchange(
-                state, view, cfg, ex, dict(q.constituents), now, is_fresh=is_fresh,
-            )
-            if ev_s1 is not None:
-                events.append(ev_s1)
+        if "S1" in eff_signals:
+            for ex, q in view.perps.items():
+                if ex not in eff_exchanges or not q.constituents:
+                    continue
+                is_fresh = fresh_comp_exchanges is None or ex in fresh_comp_exchanges
+                ev_s1 = self._eval_s1_for_exchange(
+                    state, view, cfg, ex, dict(q.constituents), now, is_fresh=is_fresh,
+                )
+                if ev_s1 is not None:
+                    events.append(ev_s1)
 
         # === S2 (P0): 深度溢价骤缩（|prem|>=15% -> <=9%）或 3m 急缩（>=11% 缩 >=8% 至 <=5%）；触发后 15m 重装观察期（|prem|>=18% 连 6 拍重装） ===
-        for ex, q in view.perps.items():
-            prem = q.prem_pct
-            if prem is None or not isfinite(prem):
-                continue
-            hist = state.prem_hist.setdefault(ex, deque(maxlen=45))
-            hist.append((now, prem))
-            abs_prem = abs(prem)
-
-            rearm_until = state.s2_rearm_until.get(ex)
-            if rearm_until is not None:
-                if now < rearm_until:
-                    if abs_prem >= 18.0:
-                        streak = state.s2_rearm_streak.get(ex, 0) + 1
-                        state.s2_rearm_streak[ex] = streak
-                        if streak >= S2_REARM_STREAK_REQUIRED:
-                            state.deep_prem_venues.add(ex)
-                            state.s2_rearm_until.pop(ex, None)
-                            state.s2_rearm_streak[ex] = 0
-                    else:
-                        state.s2_rearm_streak[ex] = 0
-                    # 观察期内未重装前禁止重复触发 S2
+        if "S2" in eff_signals:
+            for ex, q in view.perps.items():
+                if ex not in eff_exchanges:
                     continue
-                else:
-                    state.s2_rearm_until.pop(ex, None)
-                    state.s2_rearm_streak[ex] = 0
+                prem = q.prem_pct
+                if prem is None or not isfinite(prem):
+                    continue
+                hist = state.prem_hist.setdefault(ex, deque(maxlen=45))
+                hist.append((now, prem))
+                abs_prem = abs(prem)
 
-            if abs_prem >= 15.0:
-                state.deep_prem_venues.add(ex)
+                rearm_until = state.s2_rearm_until.get(ex)
+                if rearm_until is not None:
+                    if now < rearm_until:
+                        if abs_prem >= 18.0:
+                            streak = state.s2_rearm_streak.get(ex, 0) + 1
+                            state.s2_rearm_streak[ex] = streak
+                            if streak >= S2_REARM_STREAK_REQUIRED:
+                                state.deep_prem_venues.add(ex)
+                                state.s2_rearm_until.pop(ex, None)
+                                state.s2_rearm_streak[ex] = 0
+                        else:
+                            state.s2_rearm_streak[ex] = 0
+                        # 观察期内未重装前禁止重复触发 S2
+                        continue
+                    else:
+                        state.s2_rearm_until.pop(ex, None)
+                        state.s2_rearm_streak[ex] = 0
 
-            snap_from_deep = ex in state.deep_prem_venues and abs_prem <= 9.0
-            win_3m = [abs(p) for t, p in hist if now - t <= 180.0]
-            max_abs_3m = max(win_3m) if win_3m else abs_prem
-            rapid_drop_3m = (
-                max_abs_3m >= 11.0
-                and (max_abs_3m - abs_prem) >= 8.0
-                and abs_prem <= 5.0
-            )
-            if (snap_from_deep or rapid_drop_3m) and self._can_fire(state, f"S2_prem_{ex}", now, 300.0):
-                ex_name = _ex_label(ex)
-                reason_txt = (
-                    f"从极端区间（|溢价|≥15%）骤回至 {prem:+.2f}%"
-                    if snap_from_deep
-                    else f"3m 内从 {max_abs_3m:.2f}% 急缩 {max_abs_3m - abs_prem:.2f}% 至 {prem:+.2f}%"
+                if abs_prem >= 15.0:
+                    state.deep_prem_venues.add(ex)
+
+                snap_from_deep = ex in state.deep_prem_venues and abs_prem <= 9.0
+                win_3m = [abs(p) for t, p in hist if now - t <= 180.0]
+                max_abs_3m = max(win_3m) if win_3m else abs_prem
+                rapid_drop_3m = (
+                    max_abs_3m >= 11.0
+                    and (max_abs_3m - abs_prem) >= 8.0
+                    and abs_prem <= 5.0
                 )
+                if (snap_from_deep or rapid_drop_3m) and self._can_fire(state, f"S2_prem_{ex}", now, 300.0):
+                    ex_name = _ex_label(ex)
+                    reason_txt = (
+                        f"从极端区间（|溢价|≥15%）骤回至 {prem:+.2f}%"
+                        if snap_from_deep
+                        else f"3m 内从 {max_abs_3m:.2f}% 急缩 {max_abs_3m - abs_prem:.2f}% 至 {prem:+.2f}%"
+                    )
 
-                def _commit_s2(_ex: str = ex, _t: float = now) -> None:
-                    state.deep_prem_venues.discard(_ex)
-                    state.s2_rearm_until[_ex] = _t + S2_REARM_WINDOW_SECONDS
-                    state.s2_rearm_streak[_ex] = 0
-                    state.last_fired[f"S2_prem_{_ex}"] = _t
+                    def _commit_s2(_ex: str = ex, _t: float = now) -> None:
+                        state.deep_prem_venues.discard(_ex)
+                        state.s2_rearm_until[_ex] = _t + S2_REARM_WINDOW_SECONDS
+                        state.s2_rearm_streak[_ex] = 0
+                        state.last_fired[f"S2_prem_{_ex}"] = _t
+
+                    events.append(
+                        SentinelAlertEvent(
+                            code=f"S2_PREM_SNAP_{ex.upper()}",
+                            title=f"🚨【P0 变盘】[{sym}] {ex_name} 溢价骤缩至 {prem:+.2f}%（疑似隐式剔除/脱困）",
+                            priority="critical",
+                            detail=f"{ex_name} 溢价{reason_txt}（mark {_fmt_px(q.mark)} / index {_fmt_px(q.index)}）。",
+                            action=self._recommend_action_for_short(view, ex),
+                            kind="arb_sentinel",
+                            level="urgent",
+                            commit=_commit_s2,
+                        )
+                    )
+
+        # === S3 (P0): 5 所充提开关恢复（严格仅 prev == "disabled" -> curr in ("enabled", "partial")） ===
+        if "S3" in eff_signals:
+            reopened_items: list[tuple[str, str, str, str]] = []  # (ex, side, side_label, curr_state)
+            for ex, dv in view.dw_venues.items():
+                if ex not in eff_exchanges or dv.query_status != "ok":
+                    continue
+                for side, side_label, curr_state in (
+                    ("deposit", "充币", dv.deposit_state),
+                    ("withdraw", "提币", dv.withdraw_state),
+                ):
+                    if curr_state not in ("enabled", "partial", "disabled"):
+                        continue
+                    k = (ex, side)
+                    prev_state = state.dw_prev.get(k)
+                    if prev_state is None:
+                        state.dw_prev[k] = curr_state
+                    elif prev_state == "disabled" and curr_state in ("enabled", "partial"):
+                        if self._can_fire(state, f"S3_dw_{ex}_{side}", now, 60.0):
+                            reopened_items.append((ex, side, side_label, curr_state))
+                        else:
+                            state.dw_prev[k] = curr_state
+                    else:
+                        state.dw_prev[k] = curr_state
+
+            if reopened_items:
+                labels = [
+                    f"{_ex_label(ex)} {sl}" + ("(部分链)" if cs == "partial" else "")
+                    for ex, _, sl, cs in reopened_items
+                ]
+
+                def _commit_s3(_items: list[tuple[str, str, str, str]] = list(reopened_items), _t: float = now) -> None:
+                    for _ex, _side, _, _cs in _items:
+                        state.dw_prev[(_ex, _side)] = _cs
+                        state.last_fired[f"S3_dw_{_ex}_{_side}"] = _t
 
                 events.append(
                     SentinelAlertEvent(
-                        code=f"S2_PREM_SNAP_{ex.upper()}",
-                        title=f"🚨【P0 变盘】[{sym}] {ex_name} 溢价骤缩至 {prem:+.2f}%（疑似隐式剔除/脱困）",
+                        code="S3_DW_REOPEN",
+                        title=f"🚨【P0 终极核爆】[{sym}] 充提已恢复：{', '.join(labels)}",
                         priority="critical",
-                        detail=f"{ex_name} 溢价{reason_txt}（mark {_fmt_px(q.mark)} / index {_fmt_px(q.index)}）。",
-                        action=self._recommend_action_for_short(view, ex),
+                        detail=f"检测到 {', '.join(labels)} 由暂停(disabled)转为开放！跨所现货搬砖链路恢复，孤岛溢价将快速砸平。",
+                        action=f"全局回归确认！{self._recommend_top_pairs_text(view)}",
                         kind="arb_sentinel",
                         level="urgent",
-                        commit=_commit_s2,
+                        commit=_commit_s3,
                     )
                 )
-
-        # === S3 (P0): 5 所充提开关恢复（严格仅 prev == "disabled" -> curr in ("enabled", "partial")） ===
-        reopened_items: list[tuple[str, str, str, str]] = []  # (ex, side, side_label, curr_state)
-        for ex, dv in view.dw_venues.items():
-            if dv.query_status != "ok":
-                continue
-            for side, side_label, curr_state in (
-                ("deposit", "充币", dv.deposit_state),
-                ("withdraw", "提币", dv.withdraw_state),
-            ):
-                if curr_state not in ("enabled", "partial", "disabled"):
-                    continue
-                k = (ex, side)
-                prev_state = state.dw_prev.get(k)
-                if prev_state is None:
-                    state.dw_prev[k] = curr_state
-                elif prev_state == "disabled" and curr_state in ("enabled", "partial"):
-                    if self._can_fire(state, f"S3_dw_{ex}_{side}", now, 60.0):
-                        reopened_items.append((ex, side, side_label, curr_state))
-                    else:
-                        state.dw_prev[k] = curr_state
-                else:
-                    state.dw_prev[k] = curr_state
-
-        if reopened_items:
-            labels = [
-                f"{_ex_label(ex)} {sl}" + ("(部分链)" if cs == "partial" else "")
-                for ex, _, sl, cs in reopened_items
-            ]
-
-            def _commit_s3(_items: list[tuple[str, str, str, str]] = list(reopened_items), _t: float = now) -> None:
-                for _ex, _side, _, _cs in _items:
-                    state.dw_prev[(_ex, _side)] = _cs
-                    state.last_fired[f"S3_dw_{_ex}_{_side}"] = _t
-
-            events.append(
-                SentinelAlertEvent(
-                    code="S3_DW_REOPEN",
-                    title=f"🚨【P0 终极核爆】[{sym}] 充提已恢复：{', '.join(labels)}",
-                    priority="critical",
-                    detail=f"检测到 {', '.join(labels)} 由暂停(disabled)转为开放！跨所现货搬砖链路恢复，孤岛溢价将快速砸平。",
-                    action=f"全局回归确认！{self._recommend_top_pairs_text(view)}",
-                    kind="arb_sentinel",
-                    level="urgent",
-                    commit=_commit_s3,
-                )
-            )
 
         # === S4 (P1 -> P0): 孤岛现货（>=+15% 连2拍入孤岛 / <+4% 连10拍自动消解 / 预警-崩盘-逼空） ===
-        med = view.perp_median_price()
-        # 延迟核验重启首拍时现货暂缺的持久化基线：仅观测到真实报价与中位价才决定恢复或淘汰
-        for p_ex, (p_base, p_miss) in list(state.pending_persisted_spots.items()):
-            p_px = view.spots.get(p_ex)
-            if p_px is not None and med is not None and med > 0:
-                state.pending_persisted_spots.pop(p_ex, None)
-                if (p_px - med) / med * 100.0 >= S4_ISOLATED_ENTRY_PCT:
-                    state.isolated_spots[p_ex] = p_base
-                else:
-                    removed_isolated.append(p_ex)
-            else:
-                next_miss = p_miss + 1
-                if next_miss >= S4_PERSISTED_SPOT_MISS_LIMIT:
-                    state.pending_persisted_spots.pop(p_ex, None)
-                    removed_isolated.append(p_ex)
-                else:
-                    state.pending_persisted_spots[p_ex] = (p_base, next_miss)
-
-        for ex, px in view.spots.items():
-            hist = state.spot_hist.setdefault(ex, deque(maxlen=80))
-            hist.append((now, px))
-            dev_pct = ((px - med) / med * 100.0) if (med and med > 0) else None
-
-            if ex not in state.isolated_spots:
-                if dev_pct is not None and dev_pct >= S4_ISOLATED_ENTRY_PCT:
-                    streak = state.spot_iso_entry_streak.get(ex, 0) + 1
-                    state.spot_iso_entry_streak[ex] = streak
-                    if streak >= S4_ISOLATED_ENTRY_STREAK:
-                        state.isolated_spots[ex] = px
-                        state.spot_iso_entry_streak[ex] = 0
-                        state.spot_dissolve_streak[ex] = 0
-                        added_isolated[ex] = px
-                else:
-                    state.spot_iso_entry_streak[ex] = 0
-                continue
-
-            # 已在孤岛集合内：检测回落 < +4% 连 10 拍自动消解
-            if dev_pct is not None and dev_pct < S4_ISOLATED_DISSOLVE_PCT:
-                d_streak = state.spot_dissolve_streak.get(ex, 0) + 1
-                state.spot_dissolve_streak[ex] = d_streak
-                if d_streak >= S4_ISOLATED_DISSOLVE_STREAK:
-                    state.isolated_spots.pop(ex, None)
-                    state.spot_dissolve_streak.pop(ex, None)
-                    state.spot_warn_streak.pop(ex, None)
-                    state.spot_crash_streak.pop(ex, None)
-                    state.spot_squeeze_streak.pop(ex, None)
-                    removed_isolated.append(ex)
+        if "S4" in eff_signals:
+            med = view.perp_median_price()
+            # 延迟核验重启首拍时现货暂缺的持久化基线：仅观测到真实报价与中位价才决定恢复或淘汰
+            for p_ex, (p_base, p_miss) in list(state.pending_persisted_spots.items()):
+                if p_ex not in eff_exchanges:
                     continue
-            else:
-                state.spot_dissolve_streak[ex] = 0
-
-            base_px = state.isolated_spots[ex]
-            from_base_pct = (px - base_px) / base_px * 100.0 if base_px > 0 else 0.0
-            win_5m = [v for t, v in hist if now - t <= 300.0]
-            hi_5m = max(win_5m) if win_5m else px
-            drop_5m_pct = (px - hi_5m) / hi_5m * 100.0 if hi_5m > 0 else 0.0
-
-            state.spot_crash_streak[ex] = (
-                state.spot_crash_streak.get(ex, 0) + 1
-                if from_base_pct <= -cfg.spot_crash_drop_pct
-                else 0
-            )
-            state.spot_warn_streak[ex] = (
-                state.spot_warn_streak.get(ex, 0) + 1
-                if from_base_pct <= -cfg.spot_warn_drop_pct
-                else 0
-            )
-            state.spot_squeeze_streak[ex] = (
-                state.spot_squeeze_streak.get(ex, 0) + 1
-                if from_base_pct >= cfg.spot_squeeze_pct
-                else 0
-            )
-
-            ex_name = _ex_label(ex)
-            is_crash = state.spot_crash_streak[ex] >= 2 or drop_5m_pct <= -cfg.spot_5m_crash_pct
-            if is_crash:
-                ck = f"S4_crash_{ex}"
-                if self._can_fire(state, ck, now, 300.0):
-                    def _commit_s4_crash(_ck: str = ck, _t: float = now) -> None:
-                        state.last_fired[_ck] = _t
-
-                    events.append(
-                        SentinelAlertEvent(
-                            code=f"S4_SPOT_CRASH_{ex.upper()}",
-                            title=f"🚨【P0 抢跑】[{sym}] {ex_name} 孤岛现货暴跌至 {_fmt_px(px)}（较基线 {from_base_pct:+.1f}% / 5m {drop_5m_pct:+.1f}%）",
-                            priority="critical",
-                            detail=(
-                                f"{ex_name} 孤岛现货从基线 {_fmt_px(base_px)} 急跌至 {_fmt_px(px)}"
-                                f"（5m 最高 {_fmt_px(hi_5m)}），通常领先充提开关与公告 1~3 分钟！"
-                            ),
-                            action=f"立即核对现货卖盘，抢跑入场！{self._recommend_top_pairs_text(view)}",
-                            kind="arb_sentinel",
-                            level="urgent",
-                            commit=_commit_s4_crash,
-                        )
-                    )
-            elif state.spot_warn_streak[ex] >= 2:
-                ck = f"S4_warn_{ex}"
-                if self._can_fire(state, ck, now, 600.0):
-                    def _commit_s4_warn(_ck: str = ck, _t: float = now) -> None:
-                        state.last_fired[_ck] = _t
-
-                    events.append(
-                        SentinelAlertEvent(
-                            code=f"S4_SPOT_WARN_{ex.upper()}",
-                            title=f"⚠️【P1 预警】[{sym}] {ex_name} 孤岛现货回落 {from_base_pct:+.1f}% → {_fmt_px(px)}",
-                            priority="high",
-                            detail=f"{ex_name} 孤岛现货连续 2 拍较基线（{_fmt_px(base_px)}）跌超 {cfg.spot_warn_drop_pct:.0f}%，疑似筹码松动。",
-                            action=f"打开 Astro 就位，盯紧 {self._recommend_top_pairs_text(view)}",
-                            kind="price_watch",
-                            level="normal",
-                            commit=_commit_s4_warn,
-                        )
-                    )
-            elif state.spot_squeeze_streak[ex] >= 2:
-                ck = f"S4_sqz_{ex}"
-                if self._can_fire(state, ck, now, 600.0):
-                    def _commit_s4_sqz(_ck: str = ck, _t: float = now) -> None:
-                        state.last_fired[_ck] = _t
-
-                    events.append(
-                        SentinelAlertEvent(
-                            code=f"S4_SPOT_SQUEEZE_{ex.upper()}",
-                            title=f"⚠️【P1 风险】[{sym}] {ex_name} 孤岛现货逼空拉涨 {from_base_pct:+.1f}% → {_fmt_px(px)}",
-                            priority="high",
-                            detail=f"{ex_name} 孤岛现货大幅拉涨，将抬高锚定该现货的合约指数与标记价，放大空单假浮亏。",
-                            action=f"切勿提前偷跑空锚定 {ex_name} 现货的合约腿，注意保证金余量。",
-                            kind="price_watch",
-                            level="normal",
-                            commit=_commit_s4_sqz,
-                        )
-                    )
-
-        # === S5 (P0 / P1): 周期切换（避开整点 :00:00~:00:25 + 连 2 拍且间隔 >= 8s） & 1h 极端负费率失速 ===
-        dt_utc = datetime.fromtimestamp(now, UTC)
-        in_hourly_blackout = dt_utc.minute == 0 and dt_utc.second <= 25
-        top_pair = view.top_regression_pairs(1)
-        cheapest_ex = top_pair[0][0] if top_pair else None
-
-        for ex, q in view.perps.items():
-            ex_name = _ex_label(ex)
-            if not in_hourly_blackout and q.interval_h is not None:
-                prev_i = state.interval_ref.get(ex)
-                if prev_i is None:
-                    state.interval_ref[ex] = q.interval_h
-                    state.interval_pending.pop(ex, None)
-                elif abs(q.interval_h - prev_i) <= 0.4:
-                    state.interval_pending.pop(ex, None)
+                p_px = view.spots.get(p_ex)
+                if p_px is not None and med is not None and med > 0:
+                    state.pending_persisted_spots.pop(p_ex, None)
+                    if (p_px - med) / med * 100.0 >= S4_ISOLATED_ENTRY_PCT:
+                        state.isolated_spots[p_ex] = p_base
+                    else:
+                        removed_isolated.append(p_ex)
                 else:
-                    pending = state.interval_pending.get(ex)
-                    if pending is None or abs(pending[0] - q.interval_h) > 0.4:
-                        state.interval_pending[ex] = (q.interval_h, now)
-                    elif (now - pending[1]) >= S5_INTERVAL_CONFIRM_SECONDS:
-                        is_shorten = q.interval_h < prev_i - 0.4
-                        ck = f"S5_short_{ex}" if is_shorten else f"S5_long_{ex}"
-                        if self._can_fire(state, ck, now, 120.0):
-                            new_iv = q.interval_h
+                    next_miss = p_miss + 1
+                    if next_miss >= S4_PERSISTED_SPOT_MISS_LIMIT:
+                        state.pending_persisted_spots.pop(p_ex, None)
+                        removed_isolated.append(p_ex)
+                    else:
+                        state.pending_persisted_spots[p_ex] = (p_base, next_miss)
 
-                            def _commit_s5_iv(_ex: str = ex, _iv: float = new_iv, _ck: str = ck, _t: float = now) -> None:
-                                state.interval_ref[_ex] = _iv
-                                state.interval_pending.pop(_ex, None)
-                                state.last_fired[_ck] = _t
+            for ex, px in view.spots.items():
+                if ex not in eff_exchanges:
+                    continue
+                hist = state.spot_hist.setdefault(ex, deque(maxlen=80))
+                hist.append((now, px))
+                dev_pct = ((px - med) / med * 100.0) if (med and med > 0) else None
 
-                            if is_shorten:
-                                is_low_leg = ex == cheapest_ex
-                                events.append(
-                                    SentinelAlertEvent(
-                                        code=f"S5_INT_SHORT_{ex.upper()}",
-                                        title=(
-                                            f"⚡【P1 利好】[{sym}] 低价多腿 {ex_name} 缩频：{prev_i:g}h → {q.interval_h:g}h"
-                                            if is_low_leg
-                                            else f"🚨【P0 规则突变】[{sym}] {ex_name} 费率周期缩频：{prev_i:g}h → {q.interval_h:g}h！"
-                                        ),
-                                        priority="high" if is_low_leg else "critical",
-                                        detail=f"{ex_name} 结算周期缩短至 {q.interval_h:g}h（当前费率 {_fmt_pct(q.fr_pct)}）。",
-                                        action=(
-                                            f"利好【多 {ex_name}】收息翻倍、推高盘面加速收敛！"
-                                            if is_low_leg
-                                            else f"警惕！{ex_name} 改走高频费率逼收敛路线，严禁盲目空 {ex_name} 防高频付息反杀！"
-                                        ),
-                                        kind="price_watch" if is_low_leg else "arb_sentinel",
-                                        level="normal" if is_low_leg else "urgent",
-                                        commit=_commit_s5_iv,
-                                    )
-                                )
-                            else:
-                                events.append(
-                                    SentinelAlertEvent(
-                                        code=f"S5_INT_LONG_{ex.upper()}",
-                                        title=f"🚨【P0 变盘】[{sym}] {ex_name} 周期恢复拉长：{prev_i:g}h → {q.interval_h:g}h！",
-                                        priority="critical",
-                                        detail=f"{ex_name} 脱离高频结算恢复至 {q.interval_h:g}h，抢息溢价支柱消失！",
-                                        action=f"立即平掉吃息多 {ex_name} 仓位；{self._recommend_action_for_short(view, ex)}",
-                                        kind="arb_sentinel",
-                                        level="urgent",
-                                        commit=_commit_s5_iv,
-                                    )
-                                )
-                        else:
-                            state.interval_ref[ex] = q.interval_h
-                            state.interval_pending.pop(ex, None)
+                if ex not in state.isolated_spots:
+                    if dev_pct is not None and dev_pct >= S4_ISOLATED_ENTRY_PCT:
+                        streak = state.spot_iso_entry_streak.get(ex, 0) + 1
+                        state.spot_iso_entry_streak[ex] = streak
+                        if streak >= S4_ISOLATED_ENTRY_STREAK:
+                            state.isolated_spots[ex] = px
+                            state.spot_iso_entry_streak[ex] = 0
+                            state.spot_dissolve_streak[ex] = 0
+                            added_isolated[ex] = px
+                    else:
+                        state.spot_iso_entry_streak[ex] = 0
+                    continue
 
-            if q.interval_h == 1.0 and q.fr_pct is not None:
-                if q.fr_pct <= -1.3:
-                    state.extreme_1h_venues.add(ex)
-                elif ex in state.extreme_1h_venues and q.fr_pct >= -0.8:
-                    ck = f"S5_fade_{ex}"
+                # 已在孤岛集合内：检测回落 < +4% 连 10 拍自动消解
+                if dev_pct is not None and dev_pct < S4_ISOLATED_DISSOLVE_PCT:
+                    d_streak = state.spot_dissolve_streak.get(ex, 0) + 1
+                    state.spot_dissolve_streak[ex] = d_streak
+                    if d_streak >= S4_ISOLATED_DISSOLVE_STREAK:
+                        state.isolated_spots.pop(ex, None)
+                        state.spot_dissolve_streak.pop(ex, None)
+                        state.spot_warn_streak.pop(ex, None)
+                        state.spot_crash_streak.pop(ex, None)
+                        state.spot_squeeze_streak.pop(ex, None)
+                        removed_isolated.append(ex)
+                        continue
+                else:
+                    state.spot_dissolve_streak[ex] = 0
+
+                base_px = state.isolated_spots[ex]
+                from_base_pct = (px - base_px) / base_px * 100.0 if base_px > 0 else 0.0
+                win_5m = [v for t, v in hist if now - t <= 300.0]
+                hi_5m = max(win_5m) if win_5m else px
+                drop_5m_pct = (px - hi_5m) / hi_5m * 100.0 if hi_5m > 0 else 0.0
+
+                state.spot_crash_streak[ex] = (
+                    state.spot_crash_streak.get(ex, 0) + 1
+                    if from_base_pct <= -cfg.spot_crash_drop_pct
+                    else 0
+                )
+                state.spot_warn_streak[ex] = (
+                    state.spot_warn_streak.get(ex, 0) + 1
+                    if from_base_pct <= -cfg.spot_warn_drop_pct
+                    else 0
+                )
+                state.spot_squeeze_streak[ex] = (
+                    state.spot_squeeze_streak.get(ex, 0) + 1
+                    if from_base_pct >= cfg.spot_squeeze_pct
+                    else 0
+                )
+
+                ex_name = _ex_label(ex)
+                is_crash = state.spot_crash_streak[ex] >= 2 or drop_5m_pct <= -cfg.spot_5m_crash_pct
+                if is_crash:
+                    ck = f"S4_crash_{ex}"
                     if self._can_fire(state, ck, now, 300.0):
-                        def _commit_s5_fade(_ex: str = ex, _ck: str = ck, _t: float = now) -> None:
-                            state.extreme_1h_venues.discard(_ex)
+                        def _commit_s4_crash(_ck: str = ck, _t: float = now) -> None:
                             state.last_fired[_ck] = _t
 
                         events.append(
                             SentinelAlertEvent(
-                                code=f"S5_FR_FADE_{ex.upper()}",
-                                title=f"🚨【P0 变盘】[{sym}] {ex_name} 1h 费率骤降至 {q.fr_pct:+.2f}%",
+                                code=f"S4_SPOT_CRASH_{ex.upper()}",
+                                title=f"🚨【P0 抢跑】[{sym}] {ex_name} 孤岛现货暴跌至 {_fmt_px(px)}（较基线 {from_base_pct:+.1f}% / 5m {drop_5m_pct:+.1f}%）",
                                 priority="critical",
-                                detail=f"{ex_name} 1h 费率从 ≤-1.3% 骤回至 {q.fr_pct:+.2f}%（当前溢价 {_fmt_pct(q.prem_pct)}），高负费率支撑明显松动。",
-                                action=f"若有吃息多 {ex_name} 单立即平仓止损；同时关注 {self._recommend_action_for_short(view, ex)}",
+                                detail=(
+                                    f"{ex_name} 孤岛现货从基线 {_fmt_px(base_px)} 急跌至 {_fmt_px(px)}"
+                                    f"（5m 最高 {_fmt_px(hi_5m)}），通常领先充提开关与公告 1~3 分钟！"
+                                ),
+                                action=f"立即核对现货卖盘，抢跑入场！{self._recommend_top_pairs_text(view)}",
                                 kind="arb_sentinel",
                                 level="urgent",
-                                commit=_commit_s5_fade,
+                                commit=_commit_s4_crash,
                             )
                         )
-                    else:
-                        state.extreme_1h_venues.discard(ex)
+                elif state.spot_warn_streak[ex] >= 2:
+                    ck = f"S4_warn_{ex}"
+                    if self._can_fire(state, ck, now, 600.0):
+                        def _commit_s4_warn(_ck: str = ck, _t: float = now) -> None:
+                            state.last_fired[_ck] = _t
 
-        # === S6a (P1): 整点吃息卡点（:49~:57，严格 Fail-Closed） ===
-        dt_utc8 = dt_utc.astimezone(UTC) + timedelta(hours=8)
-        hour_bucket = dt_utc8.strftime("%Y%m%d%H")
-        if 49 <= dt_utc8.minute <= 57 and state.last_hour_snipe_bucket != hour_bucket:
-            snipe = view.best_funding_snipe_pair()
-            if snipe is not None and snipe[2] <= cfg.snipe_max_spread_pct:
-                confirmed_dw = [
-                    dv for dv in view.dw_venues.values() if dv.query_status == "ok"
-                ]
-                any_open_or_partial = any(
-                    dv.deposit_state in ("enabled", "partial")
-                    or dv.withdraw_state in ("enabled", "partial")
-                    for dv in confirmed_dw
-                )
-                explicitly_disabled = {
-                    dv.exchange
-                    for dv in confirmed_dw
-                    if dv.deposit_state == "disabled" and dv.withdraw_state == "disabled"
-                }
-                iso_keys = set(state.isolated_spots.keys())
-                dw_fail_closed_ok = (
-                    not any_open_or_partial
-                    and len(explicitly_disabled) >= 2
-                    and iso_keys.issubset(explicitly_disabled)
-                )
-                spot_intact = all(
-                    (ex in view.spots)
-                    and base_px > 0
-                    and ((view.spots[ex] - base_px) / base_px * 100.0 > -cfg.spot_warn_drop_pct)
-                    for ex, base_px in state.isolated_spots.items()
-                )
-                if dw_fail_closed_ok and spot_intact:
-                    mins_left = 60 - dt_utc8.minute
-                    l_name, s_name = _ex_label(snipe[0]), _ex_label(snipe[1])
-
-                    def _commit_s6a(_hb: str = hour_bucket) -> None:
-                        state.last_hour_snipe_bucket = _hb
-
-                    events.append(
-                        SentinelAlertEvent(
-                            code="S6_PRE_HOUR_SNIPE",
-                            title=f"🎯【P1 整点卡点】[{sym}] 剩 {mins_left}m：多{l_name}/空{s_name} 价差 {snipe[2]:.2f}%（净息 +{snipe[3]:.2f}%/h）",
-                            priority="high",
-                            detail=(
-                                f"距整点结算仅剩 {mins_left} 分钟，同源指数反开对【多 {l_name} / 空 {s_name}】成本回落至 {snipe[2]:.2f}%"
-                                f"（≤{cfg.snipe_max_spread_pct:.1f}%），每小时净收息约 +{snipe[3]:.2f}%，孤岛现货与 {len(explicitly_disabled)} 所停充提核验一致。"
-                            ),
-                            action=f"若想短博吃息：可小仓位（500~1000U / 2x）卡点反开【多 {l_name} / 空 {s_name}】，秒吃整点息把回本压到 ~1.5~2h！",
-                            kind="price_watch",
-                            level="normal",
-                            commit=_commit_s6a,
+                        events.append(
+                            SentinelAlertEvent(
+                                code=f"S4_SPOT_WARN_{ex.upper()}",
+                                title=f"⚠️【P1 预警】[{sym}] {ex_name} 孤岛现货回落 {from_base_pct:+.1f}% → {_fmt_px(px)}",
+                                priority="high",
+                                detail=f"{ex_name} 孤岛现货连续 2 拍较基线（{_fmt_px(base_px)}）跌超 {cfg.spot_warn_drop_pct:.0f}%，疑似筹码松动。",
+                                action=f"打开 Astro 就位，盯紧 {self._recommend_top_pairs_text(view)}",
+                                kind="price_watch",
+                                level="normal",
+                                commit=_commit_s4_warn,
+                            )
                         )
-                    )
+                elif state.spot_squeeze_streak[ex] >= 2:
+                    ck = f"S4_sqz_{ex}"
+                    if self._can_fire(state, ck, now, 600.0):
+                        def _commit_s4_sqz(_ck: str = ck, _t: float = now) -> None:
+                            state.last_fired[_ck] = _t
 
-        # === S6b (P1): 主回归对 3m 急缩 >= spread_rush_3m_pct（历史高点仅从双腿均在线的记录提取，防单所掉线跨对假告警） ===
-        if top_pair:
-            lo_ex, hi_ex, sp, _ = top_pair[0]
-            state.top_spread_hist.append((now, lo_ex, hi_ex, sp))
-            win_3m = [
-                v
-                for t, h_lo, h_hi, v in state.top_spread_hist
-                if (now - t <= 180.0) and (h_lo in view.perps) and (h_hi in view.perps)
-            ]
-            hi_3m = max(win_3m) if win_3m else sp
-            drop_3m = sp - hi_3m
-            ck = "S6_spread_rush"
-            if drop_3m <= -cfg.spread_rush_3m_pct and self._can_fire(state, ck, now, 600.0):
-                def _commit_s6b(_ck: str = ck, _t: float = now) -> None:
-                    state.last_fired[_ck] = _t
+                        events.append(
+                            SentinelAlertEvent(
+                                code=f"S4_SPOT_SQUEEZE_{ex.upper()}",
+                                title=f"⚠️【P1 风险】[{sym}] {ex_name} 孤岛现货逼空拉涨 {from_base_pct:+.1f}% → {_fmt_px(px)}",
+                                priority="high",
+                                detail=f"{ex_name} 孤岛现货大幅拉涨，将抬高锚定该现货的合约指数与标记价，放大空单假浮亏。",
+                                action=f"切勿提前偷跑空锚定 {ex_name} 现货的合约腿，注意保证金余量。",
+                                kind="price_watch",
+                                level="normal",
+                                commit=_commit_s4_sqz,
+                            )
+                        )
 
-                events.append(
-                    SentinelAlertEvent(
-                        code="S6_SPREAD_RUSH",
-                        title=f"⚡【P1 盘面抢跑】[{sym}] 多{_ex_label(lo_ex)}/空{_ex_label(hi_ex)} 价差 3m 急缩 {drop_3m:+.2f}% → {sp:.2f}%",
-                        priority="high",
-                        detail=f"主回归对价差从 3 分钟高点 {hi_3m:.2f}% 急缩至 {sp:.2f}%，可能有先行资金在公告前抢跑收敛。",
-                        action="立即看盘口与孤岛现货，确认是否抢跑入场或收紧埋伏阈值！",
-                        kind="price_watch",
-                        level="normal",
-                        commit=_commit_s6b,
+        dt_utc = datetime.fromtimestamp(now, UTC)
+        top_pair = view.top_regression_pairs(1)
+
+        # === S5 (P0 / P1): 周期切换（避开整点 :00:00~:00:25 + 连 2 拍且间隔 >= 8s） & 1h 极端负费率失速 ===
+        if "S5" in eff_signals:
+            in_hourly_blackout = dt_utc.minute == 0 and dt_utc.second <= 25
+            cheapest_ex = top_pair[0][0] if top_pair else None
+
+            for ex, q in view.perps.items():
+                if ex not in eff_exchanges:
+                    continue
+                ex_name = _ex_label(ex)
+                if not in_hourly_blackout and q.interval_h is not None:
+                    prev_i = state.interval_ref.get(ex)
+                    if prev_i is None:
+                        state.interval_ref[ex] = q.interval_h
+                        state.interval_pending.pop(ex, None)
+                    elif abs(q.interval_h - prev_i) <= 0.4:
+                        state.interval_pending.pop(ex, None)
+                    else:
+                        pending = state.interval_pending.get(ex)
+                        if pending is None or abs(pending[0] - q.interval_h) > 0.4:
+                            state.interval_pending[ex] = (q.interval_h, now)
+                        elif (now - pending[1]) >= S5_INTERVAL_CONFIRM_SECONDS:
+                            is_shorten = q.interval_h < prev_i - 0.4
+                            ck = f"S5_short_{ex}" if is_shorten else f"S5_long_{ex}"
+                            if self._can_fire(state, ck, now, 120.0):
+                                new_iv = q.interval_h
+
+                                def _commit_s5_iv(_ex: str = ex, _iv: float = new_iv, _ck: str = ck, _t: float = now) -> None:
+                                    state.interval_ref[_ex] = _iv
+                                    state.interval_pending.pop(_ex, None)
+                                    state.last_fired[_ck] = _t
+
+                                if is_shorten:
+                                    is_low_leg = ex == cheapest_ex
+                                    events.append(
+                                        SentinelAlertEvent(
+                                            code=f"S5_INT_SHORT_{ex.upper()}",
+                                            title=(
+                                                f"⚡【P1 利好】[{sym}] 低价多腿 {ex_name} 缩频：{prev_i:g}h → {q.interval_h:g}h"
+                                                if is_low_leg
+                                                else f"🚨【P0 规则突变】[{sym}] {ex_name} 费率周期缩频：{prev_i:g}h → {q.interval_h:g}h！"
+                                            ),
+                                            priority="high" if is_low_leg else "critical",
+                                            detail=f"{ex_name} 结算周期缩短至 {q.interval_h:g}h（当前费率 {_fmt_pct(q.fr_pct)}）。",
+                                            action=(
+                                                f"利好【多 {ex_name}】收息翻倍、推高盘面加速收敛！"
+                                                if is_low_leg
+                                                else f"警惕！{ex_name} 改走高频费率逼收敛路线，严禁盲目空 {ex_name} 防高频付息反杀！"
+                                            ),
+                                            kind="price_watch" if is_low_leg else "arb_sentinel",
+                                            level="normal" if is_low_leg else "urgent",
+                                            commit=_commit_s5_iv,
+                                        )
+                                    )
+                                else:
+                                    events.append(
+                                        SentinelAlertEvent(
+                                            code=f"S5_INT_LONG_{ex.upper()}",
+                                            title=f"🚨【P0 变盘】[{sym}] {ex_name} 周期恢复拉长：{prev_i:g}h → {q.interval_h:g}h！",
+                                            priority="critical",
+                                            detail=f"{ex_name} 脱离高频结算恢复至 {q.interval_h:g}h，抢息溢价支柱消失！",
+                                            action=f"立即平掉吃息多 {ex_name} 仓位；{self._recommend_action_for_short(view, ex)}",
+                                            kind="arb_sentinel",
+                                            level="urgent",
+                                            commit=_commit_s5_iv,
+                                        )
+                                    )
+                            else:
+                                state.interval_ref[ex] = q.interval_h
+                                state.interval_pending.pop(ex, None)
+
+                if q.interval_h == 1.0 and q.fr_pct is not None:
+                    if q.fr_pct <= -1.3:
+                        state.extreme_1h_venues.add(ex)
+                    elif ex in state.extreme_1h_venues and q.fr_pct >= -0.8:
+                        ck = f"S5_fade_{ex}"
+                        if self._can_fire(state, ck, now, 300.0):
+                            def _commit_s5_fade(_ex: str = ex, _ck: str = ck, _t: float = now) -> None:
+                                state.extreme_1h_venues.discard(_ex)
+                                state.last_fired[_ck] = _t
+
+                            events.append(
+                                SentinelAlertEvent(
+                                    code=f"S5_FR_FADE_{ex.upper()}",
+                                    title=f"🚨【P0 变盘】[{sym}] {ex_name} 1h 费率骤降至 {q.fr_pct:+.2f}%",
+                                    priority="critical",
+                                    detail=f"{ex_name} 1h 费率从 ≤-1.3% 骤回至 {q.fr_pct:+.2f}%（当前溢价 {_fmt_pct(q.prem_pct)}），高负费率支撑明显松动。",
+                                    action=f"若有吃息多 {ex_name} 单立即平仓止损；同时关注 {self._recommend_action_for_short(view, ex)}",
+                                    kind="arb_sentinel",
+                                    level="urgent",
+                                    commit=_commit_s5_fade,
+                                )
+                            )
+                        else:
+                            state.extreme_1h_venues.discard(ex)
+
+        # === S6a (P1): 整点吃息卡点（:49~:57，严格 Fail-Closed） & S6b (P1): 主回归对 3m 急缩 ===
+        if "S6" in eff_signals:
+            dt_utc8 = dt_utc.astimezone(UTC) + timedelta(hours=8)
+            hour_bucket = dt_utc8.strftime("%Y%m%d%H")
+            if 49 <= dt_utc8.minute <= 57 and state.last_hour_snipe_bucket != hour_bucket:
+                snipe = view.best_funding_snipe_pair()
+                if (
+                    snipe is not None
+                    and snipe[2] <= cfg.snipe_max_spread_pct
+                    and (not cfg.watch_exchanges or snipe[0] in eff_exchanges or snipe[1] in eff_exchanges)
+                ):
+                    confirmed_dw = [
+                        dv for dv in view.dw_venues.values() if dv.query_status == "ok"
+                    ]
+                    any_open_or_partial = any(
+                        dv.deposit_state in ("enabled", "partial")
+                        or dv.withdraw_state in ("enabled", "partial")
+                        for dv in confirmed_dw
                     )
-                )
+                    explicitly_disabled = {
+                        dv.exchange
+                        for dv in confirmed_dw
+                        if dv.deposit_state == "disabled" and dv.withdraw_state == "disabled"
+                    }
+                    iso_keys = set(state.isolated_spots.keys())
+                    dw_fail_closed_ok = (
+                        not any_open_or_partial
+                        and len(explicitly_disabled) >= 2
+                        and iso_keys.issubset(explicitly_disabled)
+                    )
+                    spot_intact = all(
+                        (ex in view.spots)
+                        and base_px > 0
+                        and ((view.spots[ex] - base_px) / base_px * 100.0 > -cfg.spot_warn_drop_pct)
+                        for ex, base_px in state.isolated_spots.items()
+                    )
+                    if dw_fail_closed_ok and spot_intact:
+                        mins_left = 60 - dt_utc8.minute
+                        l_name, s_name = _ex_label(snipe[0]), _ex_label(snipe[1])
+
+                        def _commit_s6a(_hb: str = hour_bucket) -> None:
+                            state.last_hour_snipe_bucket = _hb
+
+                        events.append(
+                            SentinelAlertEvent(
+                                code="S6_PRE_HOUR_SNIPE",
+                                title=f"🎯【P1 整点卡点】[{sym}] 剩 {mins_left}m：多{l_name}/空{s_name} 价差 {snipe[2]:.2f}%（净息 +{snipe[3]:.2f}%/h）",
+                                priority="high",
+                                detail=(
+                                    f"距整点结算仅剩 {mins_left} 分钟，同源指数反开对【多 {l_name} / 空 {s_name}】成本回落至 {snipe[2]:.2f}%"
+                                    f"（≤{cfg.snipe_max_spread_pct:.1f}%），每小时净收息约 +{snipe[3]:.2f}%，孤岛现货与 {len(explicitly_disabled)} 所停充提核验一致。"
+                                ),
+                                action=f"若想短博吃息：可小仓位（500~1000U / 2x）卡点反开【多 {l_name} / 空 {s_name}】，秒吃整点息把回本压到 ~1.5~2h！",
+                                kind="price_watch",
+                                level="normal",
+                                commit=_commit_s6a,
+                            )
+                        )
+
+            # === S6b (P1): 主回归对 3m 急缩 >= spread_rush_3m_pct（历史高点仅从双腿均在线的记录提取，防单所掉线跨对假告警） ===
+            if top_pair:
+                lo_ex, hi_ex, sp, _ = top_pair[0]
+                state.top_spread_hist.append((now, lo_ex, hi_ex, sp))
+                if not cfg.watch_exchanges or lo_ex in eff_exchanges or hi_ex in eff_exchanges:
+                    win_3m = [
+                        v
+                        for t, h_lo, h_hi, v in state.top_spread_hist
+                        if (now - t <= 180.0) and (h_lo in view.perps) and (h_hi in view.perps)
+                    ]
+                    hi_3m = max(win_3m) if win_3m else sp
+                    drop_3m = sp - hi_3m
+                    ck = "S6_spread_rush"
+                    if drop_3m <= -cfg.spread_rush_3m_pct and self._can_fire(state, ck, now, 600.0):
+                        def _commit_s6b(_ck: str = ck, _t: float = now) -> None:
+                            state.last_fired[_ck] = _t
+
+                        events.append(
+                            SentinelAlertEvent(
+                                code="S6_SPREAD_RUSH",
+                                title=f"⚡【P1 盘面抢跑】[{sym}] 多{_ex_label(lo_ex)}/空{_ex_label(hi_ex)} 价差 3m 急缩 {drop_3m:+.2f}% → {sp:.2f}%",
+                                priority="high",
+                                detail=f"主回归对价差从 3 分钟高点 {hi_3m:.2f}% 急缩至 {sp:.2f}%，可能有先行资金在公告前抢跑收敛。",
+                                action="立即看盘口与孤岛现货，确认是否抢跑入场或收紧埋伏阈值！",
+                                kind="price_watch",
+                                level="normal",
+                                commit=_commit_s6b,
+                            )
+                        )
 
         return events, added_isolated, removed_isolated
 
@@ -1887,11 +2148,12 @@ class ArbSentinelService:
         *,
         rev: int,
         now_dt: datetime,
+        item_cfg: ArbSentinelConfig | None = None,
     ) -> bool:
         notifier = self.feishu_notifier
         if notifier is None or not getattr(notifier, "can_send_text", False):
             return False
-        text = format_sentinel_alert_text(ev, view, state)
+        text = format_sentinel_alert_text(ev, view, state, item_cfg=item_cfg)
         delivered = await notifier.send_text_confirmed(
             text,
             kind=ev.kind,
@@ -2118,15 +2380,22 @@ class ArbSentinelService:
             del ref_markets_by_sym, comp_markets_by_sym
             return True
 
-        # 手动哨兵到期调度
+        # 手动哨兵到期调度（按 watch_exchanges / watch_signals 精准瘦身 REST 轮询）
         due_comp_syms: list[str] = []
+        due_comp_exchanges: dict[str, frozenset[str]] = {}
         due_dw_syms: list[str] = []
-        for sym in active_items:
+        due_dw_exchanges: dict[str, frozenset[str]] = {}
+        dw_venue_set = frozenset(TRIAGE_TRANSFER_EXCHANGES)
+        for sym, item in active_items.items():
             st = self._states.setdefault(sym, SymbolSentinelState(symbol=sym))
-            if now_m >= st.next_comp_poll_at:
+            if item.config.needs_comp_poll() and now_m >= st.next_comp_poll_at:
                 due_comp_syms.append(sym)
-            if now_m >= st.next_dw_poll_at:
+                due_comp_exchanges[sym] = item.config.effective_exchanges()
+            if item.config.needs_dw_poll() and now_m >= st.next_dw_poll_at:
                 due_dw_syms.append(sym)
+                eff_sigs = item.config.effective_signals()
+                if "S6" not in eff_sigs and item.config.watch_exchanges:
+                    due_dw_exchanges[sym] = item.config.effective_exchanges() & dw_venue_set
 
         due_dw_syms.sort(
             key=lambda s: (
@@ -2168,19 +2437,36 @@ class ArbSentinelService:
             if radar_comp_targets
             else {}
         )
-        # 若雷达单飞命中某活跃手动哨兵币且同拍手动也到期，避免重复拉 2 份同币成分
+        # 若雷达单飞命中某活跃手动哨兵币且同拍手动也到期，仅当单飞覆盖手动所需全部交易所时才复用单飞结果，避免重复拉或漏拉
         sf_sym_set = set(sf_syms)
-        manual_only_comp_syms = [s for s in due_comp_syms if s not in sf_sym_set]
+        sf_covered_exchanges = {
+            s: frozenset(radar_comp_markets.get(s, ())) - radar_ignored_exchanges
+            for s in sf_sym_set
+        }
+        manual_only_comp_syms = [
+            s
+            for s in due_comp_syms
+            if (s not in sf_sym_set)
+            or not (
+                (
+                    (due_comp_exchanges.get(s, frozenset()) & frozenset(comp_markets_by_sym.get(s, ())))
+                    - ignored_exchanges
+                )
+                <= sf_covered_exchanges.get(s, frozenset())
+            )
+        ]
 
         manual_comp_coro = self._poll_components_for_symbols(
             manual_only_comp_syms,
             comp_markets_by_sym,
             ignored_exchanges=ignored_exchanges,
+            allowed_exchanges_by_sym=due_comp_exchanges,
         )
         manual_dw_coro = self._poll_dw_for_symbols(
             dispatched_dw_syms,
             ref_markets_by_sym,
             ignored_exchanges=ignored_exchanges,
+            allowed_exchanges_by_sym=due_dw_exchanges or None,
         )
         radar_sf_coro = self._poll_components_detailed(
             sf_syms,
@@ -2202,17 +2488,18 @@ class ArbSentinelService:
         )
         del ref_markets_by_sym, comp_markets_by_sym, radar_comp_markets
 
-        # 将雷达单飞顺带拉回的成分也合入手动到期币视图（零重复 HTTP）
+        # 将雷达单飞顺带拉回的成分也合入手动到期币视图（零重复 HTTP，且严格限定在该币监控交易所内）
         for sym in due_comp_syms:
             if sym in sf_comp_results and sym not in comp_results:
-                comp_results[sym] = {
-                    ex: info.weights for ex, info in sf_comp_results[sym].items()
+                sym_allowed = due_comp_exchanges.get(sym)
+                merged_sf = {
+                    ex: info.weights
+                    for ex, info in sf_comp_results[sym].items()
+                    if sym_allowed is None or ex in sym_allowed
                 }
+                if merged_sf:
+                    comp_results[sym] = merged_sf
 
-        has_dw_service = (
-            self.trade_availability_service is not None
-            and any(ex not in ignored_exchanges for ex in TRIAGE_TRANSFER_EXCHANGES)
-        )
         post_m = self._mono_fn()
         any_manual_delivery_failed = False
 
@@ -2247,7 +2534,20 @@ class ArbSentinelService:
                         st.latest_dw_venues[ex] = dv
             view = replace(view, dw_venues=dict(st.latest_dw_venues))
 
-            awaiting_first_dw = bool(has_dw_service and not st.dw_polled_once)
+            sym_dw_targets = due_dw_exchanges.get(sym)
+            if sym_dw_targets is None:
+                sym_dw_targets = (
+                    (item.config.effective_exchanges() & dw_venue_set)
+                    if ("S6" not in item.config.effective_signals() and item.config.watch_exchanges)
+                    else dw_venue_set
+                )
+            has_sym_dw = bool(
+                self.trade_availability_service is not None
+                and any(ex not in ignored_exchanges for ex in sym_dw_targets)
+            )
+            awaiting_first_dw = bool(
+                has_sym_dw and item.config.needs_dw_poll() and not st.dw_polled_once
+            )
             events, added_iso, removed_iso = self.evaluate_symbol(
                 st,
                 view,
@@ -2280,7 +2580,9 @@ class ArbSentinelService:
             for ev in events:
                 if not self._is_active_revision(sym, rev):
                     break
-                delivered = await self._deliver_event(ev, view, st, rev=rev, now_dt=now_dt)
+                delivered = await self._deliver_event(
+                    ev, view, st, rev=rev, now_dt=now_dt, item_cfg=item.config
+                )
                 if not delivered:
                     any_manual_delivery_failed = True
 
@@ -2320,15 +2622,24 @@ class ArbSentinelService:
                 snap = radar_snapshots.get(sym)
                 if snap is None:
                     continue
-                is_manual_now = (
-                    sym in self._watch_cache and self._watch_cache[sym].enabled
-                )
+                manual_item = self._watch_cache.get(sym)
+                is_manual_now = bool(manual_item is not None and manual_item.enabled)
                 manual_st = self._states.get(sym) if is_manual_now else None
                 # 若同拍手动哨兵刚发过 S1 告警，二次复核互斥避免连发两条 P0（P1-5）
                 if manual_st is not None:
                     prev_s1 = manual_st.last_fired.get(f"S1_comp_{cand.exchange}")
                     if prev_s1 is not None and (now_ts - prev_s1) < RADAR_MANUAL_S1_MUTEX_SECONDS:
                         continue
+
+                # P1-2：若手动哨兵配了 watch_constituents、或 cand.exchange 不在监控所内、或关闭了 S1，
+                # 严禁雷达通过 _on_manual_commit 覆写手动 comp_ref 与 last_fired，防止静默吞掉精准手动 P0
+                allow_radar_manual_commit = bool(
+                    is_manual_now
+                    and manual_item is not None
+                    and not manual_item.config.watch_constituents
+                    and "S1" in manual_item.config.effective_signals()
+                    and cand.exchange in manual_item.config.effective_exchanges()
+                )
 
                 def _on_manual_commit(
                     _sym: str,
@@ -2353,7 +2664,7 @@ class ArbSentinelService:
                     now_m=post_m,
                     manual_comp_ref=manual_st.comp_ref if manual_st is not None else None,
                     is_manual_active=is_manual_now,
-                    on_manual_commit=_on_manual_commit,
+                    on_manual_commit=_on_manual_commit if allow_radar_manual_commit else None,
                 )
                 if plan is not None:
                     ok_sf = await self._deliver_radar_plan(
