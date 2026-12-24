@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 from datetime import datetime
+from math import isfinite
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator
+
+from app.models.position_guardian import WebAstroGuardianBadge
 
 CardToggleField = Literal["status", "disableOpen", "disableClose"]
 CardRiskLevel = Literal["L0", "L1", "L2", "L3"]
@@ -38,7 +41,7 @@ OpStatus = Literal[
     "not_applied",
     "diverged",
 ]
-OpKind = Literal["control", "params", "switch", "reconcile", "delete"]
+OpKind = Literal["control", "params", "switch", "reconcile", "delete", "safe_close"]
 OpSource = Literal["web", "web_l0", "mobile_kill"]
 ConditionInput = float | Literal["Infinity", "-Infinity"]
 
@@ -263,6 +266,7 @@ class WebAstroCard(BaseModel):
     unresolved_op_id: str | None = None
     delete_eligible: bool = False
     delete_block_reason: str = ""
+    guardian: WebAstroGuardianBadge | None = None
 
     # 数据质量
     upstream_order: int | None = None
@@ -282,6 +286,9 @@ class WebAstroSwitchStatus(BaseModel):
     allow_enable_live: bool
     allow_delete_card: bool = False
     delete_effective: bool = False
+    allow_safe_close: bool = True
+    safe_close_effective: bool = False
+    safe_close_max_buffer_pct: float = 3.0
     confirm_delete: bool = True
     confirm_toggle: bool = True
     max_leverage: int
@@ -342,6 +349,40 @@ class WebAstroCardParamChangesInput(BaseModel):
         return value
 
 
+class WebAstroCardSafeCloseInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    slippage_buffer_pct: float | None = None
+
+    @field_validator("slippage_buffer_pct", mode="before")
+    @classmethod
+    def _reject_invalid_buffer(cls, value: object) -> object:
+        if value is None:
+            return None
+        if isinstance(value, bool):
+            raise ValueError("滑点保护带不能为布尔值")
+        if isinstance(value, (int, float)) and not isfinite(float(value)):
+            raise ValueError("滑点保护带必须是有限数值")
+        return value
+
+
+class WebAstroSafeClosePreviewMeta(BaseModel):
+    close_spread_now: float
+    target_close_pct: float
+    slippage_buffer_pct: float
+    recommended_buffer_pct: float
+    max_buffer_pct: float
+    book_width_pct: float | None = None
+    worst_extra_slippage_usdt: float | None = None
+    bleed_24h_usdt: float | None = None
+    notional_usdt: float = 0.0
+    leg_imbalance: bool = False
+    spot_exit_probe_unknown: bool = False
+    ratio_mode: bool = False
+    raw_close_target: str = ""
+    ttl_seconds: int = 45
+
+
 class WebAstroDiffItem(BaseModel):
     field: str
     astro_key: str
@@ -358,28 +399,32 @@ class WebAstroDiffItem(BaseModel):
 class WebAstroCardPreviewRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    kind: Literal["control", "params", "delete"]
+    kind: Literal["control", "params", "delete", "safe_close"]
     toggle: WebAstroCardToggleInput | None = None
     changes: WebAstroCardParamChangesInput | None = None
+    safe_close: WebAstroCardSafeCloseInput | None = None
 
     @model_validator(mode="after")
     def _validate_kind_fields(self) -> "WebAstroCardPreviewRequest":
         if self.kind == "delete":
+            if self.toggle is not None or self.changes is not None or self.safe_close is not None:
+                raise ValueError("删除卡片预览不得携带 toggle、changes 或 safe_close 参数")
+        elif self.kind == "safe_close":
             if self.toggle is not None or self.changes is not None:
-                raise ValueError("删除卡片预览不得携带 toggle 或 changes 参数")
+                raise ValueError("一键安全平仓预览不得携带 toggle 或 changes 参数")
         elif self.kind == "control":
-            if self.toggle is None or self.changes is not None:
-                raise ValueError("开关控制预览必须携带 toggle 且不得携带 changes")
+            if self.toggle is None or self.changes is not None or self.safe_close is not None:
+                raise ValueError("开关控制预览必须携带 toggle 且不得携带 changes 或 safe_close")
         elif self.kind == "params":
-            if self.changes is None or self.toggle is not None:
-                raise ValueError("参数修改预览必须携带 changes 且不得携带 toggle")
+            if self.changes is None or self.toggle is not None or self.safe_close is not None:
+                raise ValueError("参数修改预览必须携带 changes 且不得携带 toggle 或 safe_close")
         return self
 
 
 class WebAstroCardPreviewResponse(BaseModel):
     card_id: str
     card_name: str
-    kind: Literal["control", "params", "delete"]
+    kind: Literal["control", "params", "delete", "safe_close"]
     changed: bool
     diff: list[WebAstroDiffItem] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
@@ -394,22 +439,25 @@ class WebAstroCardPreviewResponse(BaseModel):
     requires_immediate_exec_ack: bool = False
     allow_enable_live_blocked: bool = False
     allow_delete_card_blocked: bool = False
+    allow_safe_close_blocked: bool = False
     is_l0_brake: bool = False
     preview_token: str | None = None
     token_issued_at_ms: int | None = None
     token_expires_at_ms: int | None = None
+    safe_close_meta: WebAstroSafeClosePreviewMeta | None = None
     card: WebAstroCard
 
 
 class WebAstroCardCommitRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    kind: Literal["control", "params", "delete"]
+    kind: Literal["control", "params", "delete", "safe_close"]
     idempotency_key: str = Field(..., min_length=8, max_length=128)
     preview_token: str | None = Field(default=None, max_length=2048)
     toggle: WebAstroCardToggleInput | None = None
     expected_value: bool | None = None
     changes: WebAstroCardParamChangesInput | None = None
+    safe_close: WebAstroCardSafeCloseInput | None = None
     confirm_card_name: str | None = Field(default=None, max_length=160)
     confirm_ack: bool = False
     immediate_exec_ack: bool = False
@@ -417,16 +465,31 @@ class WebAstroCardCommitRequest(BaseModel):
     @model_validator(mode="after")
     def _validate_kind_fields(self) -> "WebAstroCardCommitRequest":
         if self.kind == "delete":
-            if self.toggle is not None or self.changes is not None or self.expected_value is not None:
-                raise ValueError("删除卡片提交不得携带 toggle、changes 或 expected_value")
+            if (
+                self.toggle is not None
+                or self.changes is not None
+                or self.expected_value is not None
+                or self.safe_close is not None
+            ):
+                raise ValueError("删除卡片提交不得携带 toggle、changes、safe_close 或 expected_value")
             if not isinstance(self.preview_token, str) or not self.preview_token.strip():
                 raise ValueError("删除卡片提交必须携带 preview_token")
+        elif self.kind == "safe_close":
+            if self.toggle is not None or self.changes is not None or self.expected_value is not None:
+                raise ValueError("一键安全平仓提交不得携带 toggle、changes 或 expected_value")
+            if not isinstance(self.preview_token, str) or not self.preview_token.strip():
+                raise ValueError("一键安全平仓提交必须携带 preview_token")
         elif self.kind == "control":
-            if self.toggle is None or self.changes is not None:
-                raise ValueError("开关控制提交必须携带 toggle 且不得携带 changes")
+            if self.toggle is None or self.changes is not None or self.safe_close is not None:
+                raise ValueError("开关控制提交必须携带 toggle 且不得携带 changes 或 safe_close")
         elif self.kind == "params":
-            if self.changes is None or self.toggle is not None or self.expected_value is not None:
-                raise ValueError("参数修改提交必须携带 changes 且不得携带 toggle 或 expected_value")
+            if (
+                self.changes is None
+                or self.toggle is not None
+                or self.expected_value is not None
+                or self.safe_close is not None
+            ):
+                raise ValueError("参数修改提交必须携带 changes 且不得携带 toggle、safe_close 或 expected_value")
             if not isinstance(self.preview_token, str) or not self.preview_token.strip():
                 raise ValueError("参数修改提交必须携带 preview_token")
         return self

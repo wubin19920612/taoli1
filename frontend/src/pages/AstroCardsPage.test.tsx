@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   AstroCardApiError,
   commitWebAstroCard,
+  fetchWebAstroCardGuardian,
   fetchWebAstroCards,
   fetchWebAstroOps,
   previewWebAstroCard,
@@ -13,6 +14,7 @@ import {
   updateWebAstroSwitch,
   type WebAstroCard,
   type WebAstroCardPreviewResponse,
+  type WebAstroGuardianDossier,
   type WebAstroIntervalTransition,
   type WebAstroSwitchStatus,
 } from "../api/astroCards";
@@ -70,6 +72,7 @@ vi.mock("../api/astroCards", async () => {
     ...actual,
     fetchWebAstroCards: vi.fn(),
     fetchWebAstroCardDetail: vi.fn(),
+    fetchWebAstroCardGuardian: vi.fn(),
     previewWebAstroCard: vi.fn(),
     commitWebAstroCard: vi.fn(),
     reconcileWebAstroOp: vi.fn(),
@@ -113,6 +116,9 @@ function makeSwitch(overrides?: Partial<WebAstroSwitchStatus>): WebAstroSwitchSt
     allow_enable_live: true,
     allow_delete_card: true,
     delete_effective: true,
+    allow_safe_close: true,
+    safe_close_effective: true,
+    safe_close_max_buffer_pct: 3.0,
     confirm_delete: true,
     confirm_toggle: true,
     max_leverage: 10,
@@ -232,6 +238,7 @@ describe("AstroCardsStore & AstroCardsPage", () => {
     vi.mocked(commitWebAstroCard).mockReset();
     vi.mocked(previewWebAstroCard).mockReset();
     vi.mocked(reconcileWebAstroOp).mockReset();
+    vi.mocked(fetchWebAstroCardGuardian).mockReset();
     astroCardsStore.resetForTest();
     window.localStorage.clear();
     vi.mocked(getFeatures).mockResolvedValue({ disabled: [] });
@@ -2849,5 +2856,427 @@ describe("AstroCardsStore & AstroCardsPage", () => {
     expect(tableLink.getAttribute("href")).toContain("buy_exchange=binance");
     expect(tableLink.getAttribute("href")).toContain("sell_exchange=gate");
     window.removeEventListener("taoli1:navigate", onNav);
+  });
+
+  it("持仓保镖胶囊（网格/表格去噪 + 日流血 + 降级角标）与体检 Tab 懒加载（0%红亮 + 底部一键安全平仓/一键停卡）", async () => {
+    const initCard = makeCard({
+      id: "c-init",
+      name: "INIT",
+      type: "FF",
+      buy_ex: "gc-binance",
+      sell_ex: "gc-gate",
+      venue_a: "gc-binance",
+      venue_b: "gc-gate",
+      route_variant: "gc",
+      status: true,
+      disable_open: true,
+      disable_close: false,
+      state: "open_disabled",
+      holding: true,
+      qty_a: 6000,
+      qty_b: 6000,
+      notional_usdt: 6000,
+      close_spread_now: 11.6,
+      guardian: {
+        verdict: "EXIT_NOW",
+        severity: "red",
+        label: "建议平仓",
+        primary_rule: "R1-A",
+        primary_reason: "Gate 剔除 BinanceFutures 权重为 0 且日流血 -198U",
+        bleed_24h_usdt: -198.0,
+        f24_pct: -3.3,
+        adverse_dev_pct: 10.6,
+        data_degraded: true,
+        evidence_count: 2,
+        post_close_hygiene: false,
+        hygiene_message: "",
+        evaluated_at_ms: Date.now(),
+      },
+    });
+    const neutralCard = makeCard({
+      id: "c-neutral",
+      name: "ADA",
+      holding: true,
+      qty_a: 100,
+      qty_b: 100,
+      notional_usdt: 100,
+      guardian: {
+        verdict: "NEUTRAL_HOLD",
+        severity: "neutral",
+        label: "正常持仓",
+        primary_rule: "",
+        primary_reason: "",
+        bleed_24h_usdt: 0,
+        f24_pct: 0.05,
+        adverse_dev_pct: 0.1,
+        data_degraded: false,
+        evidence_count: 0,
+        post_close_hygiene: false,
+        hygiene_message: "",
+        evaluated_at_ms: Date.now(),
+      },
+    });
+    const hygieneCard = makeCard({
+      id: "c-hyg",
+      name: "XRP",
+      status: true,
+      disable_open: true,
+      state: "open_disabled",
+      holding: false,
+      qty_a: 0,
+      qty_b: 0,
+      notional_usdt: 0,
+      guardian: {
+        verdict: "NEUTRAL_HOLD",
+        severity: "green",
+        label: "已平清",
+        primary_rule: "SAFE_CLOSE_DONE",
+        primary_reason: "",
+        bleed_24h_usdt: null,
+        f24_pct: null,
+        adverse_dev_pct: null,
+        data_degraded: false,
+        evidence_count: 0,
+        post_close_hygiene: true,
+        hygiene_message: "安全平仓已双腿归零，请点击一键停卡保持卫生",
+        evaluated_at_ms: Date.now(),
+      },
+    });
+
+    const initDossier: WebAstroGuardianDossier = {
+      card_id: "c-init",
+      card_name: "INIT",
+      holding: true,
+      verdict: "EXIT_NOW",
+      severity: "red",
+      action_headline: "🔴 建议立即平仓：跨所指数断锚 + 日流血 -198U",
+      action_detail: "Binance 开启 LPP 切 100% binance_future；Gate 剔除 BinanceFutures/BitgetFutures 权重为 0。",
+      primary_rule: "R1-A",
+      primary_reason: "指数断锚且逆向偏离 +10.6%",
+      data_degraded: true,
+      degraded_reasons: ["event_intel 快照 >30s"],
+      leg_a_constituents: {
+        leg: "A",
+        side: "long",
+        raw_exchange: "gc-binance",
+        canonical_exchange: "binance",
+        is_gc_route: true,
+        symbol: "INITUSDT",
+        status: "ok",
+        source_origin: "arb_sentinel",
+        active_weights: { binance_future: 100.0 },
+        zeroed_sources: [],
+        self_future_weight_pct: 100.0,
+        total_deriv_weight_pct: 100.0,
+        dominant_source: "binance_future",
+        observed_age_s: 12,
+      },
+      leg_b_constituents: {
+        leg: "B",
+        side: "short",
+        raw_exchange: "gc-gate",
+        canonical_exchange: "gate",
+        is_gc_route: true,
+        symbol: "INITUSDT",
+        status: "ok",
+        source_origin: "shared_sampler",
+        active_weights: { gate_future: 60.0, okx_future: 40.0 },
+        zeroed_sources: ["binance_future", "bitget_future"],
+        self_future_weight_pct: 60.0,
+        total_deriv_weight_pct: 100.0,
+        dominant_source: "gate_future",
+        observed_age_s: 8,
+      },
+      anchor_severed: true,
+      anchor_severed_reasons: ["A腿 LPP 自引 100%", "B腿显式归零 binance_future"],
+      accounting: {
+        close_spread_now: 11.6,
+        real_open_spread: 1.0,
+        adverse_dev_pct: 10.6,
+        target_close_pct: 0.2,
+        f24_pct: -3.3,
+        bleed_24h_usdt: -198.0,
+        remaining_gross_usdt: 684.0,
+        runway_h: 82.9,
+        runway_infinite: false,
+        notional_a_usdt: 6000,
+        notional_b_usdt: 6000,
+        notional_imbalance_pct: 0.0,
+        anchor_overlap_pct: 0.0,
+        book_width_pct: 0.4,
+        recommended_slippage_buffer_pct: 0.45,
+      },
+      evidences: [
+        {
+          rule_code: "R1-A",
+          category: "anchor_severed",
+          severity: "red",
+          title: "跨所指数断锚且逆向偏离 +10.6%",
+          detail: "Gate 已将 binance_future 与 bitget_future 权重打为 0",
+          source: "shared_sampler",
+          hit_scope: "BOTH_LEGS",
+          match_quality: "EXACT_SYMBOL",
+          venue: "gate",
+          url: "https://www.gate.io/announcements/init-index",
+        },
+        {
+          rule_code: "R2-A",
+          category: "funding_bleed",
+          severity: "red",
+          title: "恶意 XSS 链接过滤测试",
+          detail: "24h 资费流血 -198U",
+          source: "projection",
+          url: "javascript:alert(1)",
+        },
+      ],
+      source_health: [
+        { source: "projection", critical: true, status: "ok", age_s: 1.2, detail: "实时" },
+        { source: "event_intel", critical: false, status: "stale", age_s: 45, detail: "超过 30s" },
+      ],
+      safe_close: {
+        eligible: true,
+        block_code: "",
+        block_reason: "",
+        recommended_buffer_pct: 0.45,
+        max_buffer_pct: 3.0,
+        active_safe_close_status: "none",
+        hygiene_message: "",
+      },
+      evaluated_at_ms: Date.now(),
+    };
+
+    vi.mocked(fetchWebAstroCards).mockResolvedValue({
+      cards: [initCard, neutralCard, hygieneCard],
+      total_count: 3,
+      filtered_count: 3,
+      fetched_at_ms: Date.now(),
+      cache_age_ms: 200,
+      switch: makeSwitch(),
+      unknown_card_ids: [],
+    });
+    vi.mocked(fetchWebAstroCardGuardian).mockResolvedValue(initDossier);
+
+    render(<AstroCardsPage />);
+    // 1. INIT 卡片显示红胶囊 + 日流血 -198U + 数据降级；中性卡 ADA 零胶囊减噪；XRP 显示卫生胶囊
+    const initPill = await screen.findByTestId("astro-guardian-pill-c-init");
+    expect(initPill.textContent).toContain("🔴 建议平仓");
+    expect(screen.getByTestId("astro-guardian-bleed-c-init").textContent).toContain("日流血 -198U");
+    expect(screen.getByTestId("astro-guardian-degraded-c-init").textContent).toContain("数据降级");
+    expect(screen.queryByTestId("astro-guardian-pill-c-neutral")).toBeNull();
+    expect(screen.getByTestId("astro-guardian-pill-c-hyg").textContent).toContain("已平清");
+
+    // 2. 点击常规查看详情（默认 overview Tab）：严禁提前触发 guardian 体检请求（懒加载）
+    fireEvent.click(screen.getByRole("button", { name: "查看详情 INIT" }));
+    expect(await screen.findByTestId("astro-safe-close-btn")).toBeTruthy();
+    expect(fetchWebAstroCardGuardian).not.toHaveBeenCalled();
+
+    // 3. 切换到「持仓体检」Tab：懒加载体检接口，展示 0% 红亮来源、安全外链（过滤 javascript:）、算账明细
+    fireEvent.click(screen.getByTestId("astro-drawer-guardian-tab-label"));
+    await waitFor(() => expect(fetchWebAstroCardGuardian).toHaveBeenCalledWith("c-init"));
+    expect(await screen.findByTestId("guardian-zeroed-source-binance_future")).toBeTruthy();
+    expect(screen.getByTestId("guardian-zeroed-source-bitget_future").textContent).toContain("0%（已剔除）");
+    const links = screen.getAllByRole("link", { name: /查看原始公告/ });
+    expect(links).toHaveLength(1);
+    expect(links[0].getAttribute("href")).toBe("https://www.gate.io/announcements/init-index");
+
+    // 4. 切到表格视图验证表格同样展示红胶囊
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    fireEvent.click(screen.getByText("表格"));
+    expect((await screen.findByTestId("astro-table-guardian-pill-c-init")).textContent).toContain("🔴 建议平仓");
+
+    // 5. 打开卫生态卡片 XRP 体检抽屉：底部自动切换为「⏸ 一键停卡」并走 L0 刹车提交
+    vi.mocked(commitWebAstroCard).mockResolvedValueOnce({
+      ok: true,
+      replayed: false,
+      op_id: "op_hyg_1",
+      status: "confirmed",
+      warning: null,
+      card: { ...hygieneCard, status: false, state: "paused" },
+    });
+    fireEvent.click(screen.getByTestId("astro-table-guardian-pill-c-hyg"));
+    const pauseBtn = await screen.findByTestId("astro-hygiene-pause-btn");
+    fireEvent.click(pauseBtn);
+    await waitFor(() =>
+      expect(commitWebAstroCard).toHaveBeenCalledWith(
+        "c-hyg",
+        expect.objectContaining({
+          kind: "control",
+          toggle: { field: "status", value: false },
+          expected_value: true,
+        })
+      )
+    );
+  });
+
+  it("Safe Close 确认弹窗：5项原子横幅、滑点快选自动重预览升 L3、最坏滑点 vs 日流血、45s TTL 过期锁死与 409/unknown 闭环", async () => {
+    const initCard = makeCard({
+      id: "c-sc",
+      name: "INIT",
+      type: "FF",
+      holding: true,
+      qty_a: 6000,
+      qty_b: 6000,
+      notional_usdt: 6000,
+      close_spread_now: 11.6,
+    });
+    const makeSafeClosePreview = (overrides?: Partial<WebAstroCardPreviewResponse>): WebAstroCardPreviewResponse => ({
+      card_id: "c-sc",
+      card_name: "INIT",
+      kind: "safe_close",
+      changed: true,
+      diff: [
+        { field: "disableOpen", astro_key: "disableOpen", label: "禁止开仓", before: "关闭", after: "开启", raw_before: "false", raw_after: "true", ratio_multiplier: null, unit: "", direction: "tighten" },
+        { field: "openPosition", astro_key: "openPosition", label: "开仓条件", before: "1.0%", after: "不自动 (Infinity)", raw_before: "0.01", raw_after: "Infinity", ratio_multiplier: null, unit: "", direction: "tighten" },
+        { field: "disableClose", astro_key: "disableClose", label: "禁止平仓", before: "关闭", after: "关闭", raw_before: "false", raw_after: "false", ratio_multiplier: null, unit: "", direction: "neutral" },
+        { field: "status", astro_key: "status", label: "总开关(启用卡片)", before: "关闭", after: "开启", raw_before: "false", raw_after: "true", ratio_multiplier: null, unit: "", direction: "enable" },
+        { field: "closePosition", astro_key: "closePosition", label: "清仓条件", before: "0.2%", after: "12.05%", raw_before: "0.002", raw_after: "0.1205", ratio_multiplier: null, unit: "%", direction: "loosen" },
+      ],
+      warnings: [],
+      risk_level: "L2",
+      risk_flag_codes: ["SAFE_CLOSE_EXECUTE"],
+      risk_reasons: ["一键安全平仓（L2 仅清仓保护带）"],
+      summary_bullets: ["5 项单次原子提交，仅平仓不新开"],
+      immediate_exec_warning: null,
+      cooldown_seconds: 0,
+      requires_ack: true,
+      requires_card_name: false,
+      requires_immediate_exec_ack: false,
+      allow_enable_live_blocked: false,
+      allow_safe_close_blocked: false,
+      is_l0_brake: false,
+      preview_token: "tok-sc-1.sig",
+      token_issued_at_ms: Date.now(),
+      token_expires_at_ms: Date.now() + 45_000,
+      safe_close_meta: {
+        close_spread_now: 11.6,
+        target_close_pct: 12.05,
+        slippage_buffer_pct: 0.45,
+        recommended_buffer_pct: 0.45,
+        max_buffer_pct: 3.0,
+        book_width_pct: 0.4,
+        worst_extra_slippage_usdt: 27.0,
+        bleed_24h_usdt: -198.0,
+        notional_usdt: 6000,
+        leg_imbalance: false,
+        spot_exit_probe_unknown: false,
+        ratio_mode: false,
+        raw_close_target: "0.1205",
+        ttl_seconds: 45,
+      },
+      card: initCard,
+      ...overrides,
+    });
+
+    const onPreviewReplaced = vi.fn();
+    const onUnknownOp = vi.fn();
+    const firstPrev = makeSafeClosePreview();
+    const l3Prev = makeSafeClosePreview({
+      preview_token: "tok-sc-l3.sig",
+      risk_level: "L3",
+      requires_card_name: true,
+      risk_flag_codes: ["SAFE_CLOSE_EXECUTE", "SAFE_CLOSE_WIDE_SLIPPAGE"],
+      risk_reasons: ["滑点保护带 1.0% 已升级测试为 L3"],
+      safe_close_meta: {
+        ...firstPrev.safe_close_meta!,
+        slippage_buffer_pct: 1.0,
+        target_close_pct: 12.6,
+        worst_extra_slippage_usdt: 60.0,
+      },
+    });
+    vi.mocked(previewWebAstroCard).mockResolvedValueOnce(l3Prev);
+
+    const { rerender } = render(
+      <AstroCardConfirmModal
+        open
+        preview={firstPrev}
+        onCancel={vi.fn()}
+        onSuccess={vi.fn()}
+        onPreviewReplaced={onPreviewReplaced}
+        onUnknownOp={onUnknownOp}
+      />
+    );
+
+    expect(screen.getByTestId("safe-close-top-banner").textContent).toContain("仅清仓模式·5 项单次原子提交·已双重锁禁开");
+    expect(screen.getByTestId("safe-close-cost-compare").textContent).toContain("27.00 U");
+    expect(screen.getByTestId("safe-close-cost-compare").textContent).toContain("-198.00 U");
+    expect(screen.getByTestId("safe-close-ttl-countdown").textContent).toContain("凭证有效");
+
+    // 点击 1.0% 滑点快选 -> 自动触发重新预览
+    fireEvent.click(screen.getByRole("button", { name: "1.0%" }));
+    await waitFor(() =>
+      expect(previewWebAstroCard).toHaveBeenCalledWith("c-sc", {
+        kind: "safe_close",
+        safe_close: { slippage_buffer_pct: 1.0 },
+      })
+    );
+    expect(onPreviewReplaced).toHaveBeenCalledWith(l3Prev);
+
+    // 切到 L3 预览：需勾选 ack + 禁粘贴手输卡名；提交遇 409 价差漂移切换一键重预览
+    rerender(
+      <AstroCardConfirmModal
+        open
+        preview={l3Prev}
+        onCancel={vi.fn()}
+        onSuccess={vi.fn()}
+        onPreviewReplaced={onPreviewReplaced}
+        onUnknownOp={onUnknownOp}
+      />
+    );
+    const submitBtn = screen.getByTestId("astro-confirm-submit-btn") as HTMLButtonElement;
+    expect(submitBtn.disabled).toBe(true);
+    fireEvent.click(screen.getByRole("checkbox"));
+    fireEvent.change(screen.getByLabelText("L3确认卡片名称"), { target: { value: "INIT" } });
+    expect(submitBtn.disabled).toBe(false);
+
+    vi.mocked(commitWebAstroCard).mockRejectedValueOnce(
+      new AstroCardApiError("盘口平仓价差已漂移，请重新预览", 409, {
+        code: "SPREAD_DRIFTED_REPREVIEW",
+        conflictCard: { ...initCard, close_spread_now: 13.0 },
+      })
+    );
+    fireEvent.click(submitBtn);
+    expect(await screen.findByTestId("safe-close-repreview-btn")).toBeTruthy();
+
+    // 模拟 45s TTL 已过期：立即锁死提交并展示过期横幅 + 重预览按钮
+    const expiredPrev = makeSafeClosePreview({
+      preview_token: "tok-sc-exp.sig",
+      token_issued_at_ms: Date.now() - 50_000,
+      token_expires_at_ms: Date.now() - 5_000,
+    });
+    rerender(
+      <AstroCardConfirmModal
+        open
+        preview={expiredPrev}
+        onCancel={vi.fn()}
+        onSuccess={vi.fn()}
+        onPreviewReplaced={onPreviewReplaced}
+        onUnknownOp={onUnknownOp}
+      />
+    );
+    expect(await screen.findByTestId("safe-close-ttl-expired-alert")).toBeTruthy();
+    expect(screen.getByTestId("safe-close-repreview-btn").textContent).toContain("重新预览最新盘口");
+
+    // 模拟 WRITE_OUTCOME_UNKNOWN -> 内嵌「立即只读同步对账」按钮
+    const freshPrev = makeSafeClosePreview({ preview_token: "tok-sc-unk.sig" });
+    rerender(
+      <AstroCardConfirmModal
+        open
+        preview={freshPrev}
+        onCancel={vi.fn()}
+        onSuccess={vi.fn()}
+        onPreviewReplaced={onPreviewReplaced}
+        onUnknownOp={onUnknownOp}
+      />
+    );
+    fireEvent.click(screen.getByRole("checkbox"));
+    vi.mocked(commitWebAstroCard).mockRejectedValueOnce(
+      new AstroCardApiError("写结果未明", 409, {
+        code: "WRITE_OUTCOME_UNKNOWN",
+        opId: "op_sc_unk_99",
+      })
+    );
+    fireEvent.click(screen.getByTestId("astro-confirm-submit-btn"));
+    expect(await screen.findByRole("button", { name: "立即只读同步对账" })).toBeTruthy();
+    expect(onUnknownOp).toHaveBeenCalledWith("c-sc", "op_sc_unk_99");
   });
 });

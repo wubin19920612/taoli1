@@ -311,6 +311,13 @@ SERVICE_PATHS = (
     "astro_trade_journal._last_positions",
     "astro_trade_journal._last_holding_frames",
     "astro_trade_journal._missing_streaks",
+    "position_guardian._reports_by_card_id",
+    "position_guardian._alert_states",
+    "position_guardian._ann_by_base",
+    "position_guardian._active_safe_closes",
+    "position_guardian._prev_anchor_state",
+    "shared_constituent_sampler._cache",
+    "shared_constituent_sampler._neg_cache",
 )
 
 _QUERY_ATTRIBUTES = (

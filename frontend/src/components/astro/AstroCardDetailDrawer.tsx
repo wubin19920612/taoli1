@@ -1,15 +1,40 @@
-import { CompassOutlined, DeleteOutlined, ReloadOutlined } from "@ant-design/icons";
-import { Alert, Button, Descriptions, Divider, Drawer, Space, Table, Tag, Tooltip, Typography, theme } from "antd";
+import {
+  CompassOutlined,
+  DeleteOutlined,
+  PauseCircleOutlined,
+  ReloadOutlined,
+  SafetyCertificateOutlined,
+} from "@ant-design/icons";
+import {
+  Alert,
+  Button,
+  Descriptions,
+  Divider,
+  Drawer,
+  Empty,
+  Space,
+  Spin,
+  Table,
+  Tabs,
+  Tag,
+  Tooltip,
+  Typography,
+  theme,
+} from "antd";
 import type { ColumnsType } from "antd/es/table";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 
 import {
   AstroCardApiError,
   fetchWebAstroCardDetail,
+  fetchWebAstroCardGuardian,
   fetchWebAstroOps,
   reconcileWebAstroOp,
+  type GuardianEvidenceItem,
+  type GuardianLegConstituentView,
   type WebAstroCard,
   type WebAstroCardOpRecord,
+  type WebAstroGuardianDossier,
   type WebAstroSwitchStatus,
 } from "../../api/astroCards";
 import {
@@ -35,39 +60,100 @@ import { SettlementCountdownSingle } from "./settlementClock";
 interface AstroCardDetailDrawerProps {
   open: boolean;
   card: WebAstroCard | null;
+  initialTab?: "overview" | "guardian";
   fallbackTargetMs?: number | null;
   switchStatus: WebAstroSwitchStatus | null;
   writeDisabledReason?: string | null;
   deleteBusy?: boolean;
+  safeCloseBusy?: boolean;
+  hygienePauseBusy?: boolean;
   externalBusy?: boolean;
   onClose: () => void;
   onEdit: (card: WebAstroCard) => void;
   onDelete?: (card: WebAstroCard) => void;
+  onSafeClose?: (card: WebAstroCard) => void;
+  onHygienePause?: (card: WebAstroCard) => void;
   onCardSynced?: (card: WebAstroCard) => void;
   onCardDeleted?: (cardId: string) => void;
+}
+
+function safeExternalUrl(url: string | null | undefined): string | null {
+  if (!url) return null;
+  const trimmed = url.trim();
+  return /^https?:\/\//i.test(trimmed) ? trimmed : null;
+}
+
+function constituentStatusLabel(status: GuardianLegConstituentView["status"]): { text: string; color: string } {
+  switch (status) {
+    case "ok":
+      return { text: "正常", color: "green" };
+    case "exempt_spot":
+      return { text: "现货豁免", color: "default" };
+    case "exempt_hl":
+      return { text: "HL 豁免", color: "default" };
+    case "unsupported_404":
+      return { text: "不支持(404)", color: "default" };
+    default:
+      return { text: "缺失/陈旧", color: "red" };
+  }
+}
+
+function sourceHealthColor(status: string): string {
+  switch (status) {
+    case "ok":
+      return "green";
+    case "stale":
+      return "orange";
+    case "missing":
+      return "red";
+    default:
+      return "default";
+  }
+}
+
+function evidenceSeverityTag(severity: GuardianEvidenceItem["severity"]): { text: string; color: string } {
+  switch (severity) {
+    case "red":
+      return { text: "🔴 高危", color: "error" };
+    case "yellow":
+      return { text: "🟡 警戒", color: "warning" };
+    case "green":
+      return { text: "🟢 利好", color: "success" };
+    default:
+      return { text: "ℹ️ 参考", color: "default" };
+  }
 }
 
 export function AstroCardDetailDrawer({
   open,
   card,
+  initialTab = "overview",
   fallbackTargetMs = null,
   switchStatus,
   writeDisabledReason,
   deleteBusy = false,
+  safeCloseBusy = false,
+  hygienePauseBusy = false,
   externalBusy = false,
   onClose,
   onEdit,
   onDelete,
+  onSafeClose,
+  onHygienePause,
   onCardSynced,
   onCardDeleted,
 }: AstroCardDetailDrawerProps) {
   const { token } = theme.useToken();
+  const [activeTab, setActiveTab] = useState<"overview" | "guardian">(initialTab);
   const [freshLoading, setFreshLoading] = useState(false);
   const [ops, setOps] = useState<WebAstroCardOpRecord[]>([]);
   const [opsLoading, setOpsLoading] = useState(false);
   const [reconcilingId, setReconcilingId] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [dossier, setDossier] = useState<WebAstroGuardianDossier | null>(null);
+  const [dossierLoading, setDossierLoading] = useState(false);
+  const [dossierError, setDossierError] = useState<string | null>(null);
 
   const loadCardOps = async (cardId: string) => {
     setOpsLoading(true);
@@ -81,13 +167,52 @@ export function AstroCardDetailDrawer({
     }
   };
 
+  const loadGuardianDossier = useCallback(async (cardId: string) => {
+    setDossierLoading(true);
+    setDossierError(null);
+    try {
+      const res = await fetchWebAstroCardGuardian(cardId);
+      setDossier(res);
+    } catch (err: unknown) {
+      setDossierError(err instanceof Error ? err.message : "加载持仓体检报告失败");
+    } finally {
+      setDossierLoading(false);
+    }
+  }, []);
+
   useEffect(() => {
     if (open && card?.id) {
+      setActiveTab(initialTab);
       setNotice(null);
       setErrorMsg(null);
+      setDossier(null);
+      setDossierError(null);
       void loadCardOps(card.id);
     }
-  }, [open, card?.id]);
+  }, [open, card?.id, initialTab]);
+
+  // 仅当打开「持仓体检」Tab 时按需懒加载 GET /api/astro/cards/{id}/guardian
+  useEffect(() => {
+    if (!open || !card?.id || activeTab !== "guardian") return;
+    let cancelled = false;
+    setDossierLoading(true);
+    setDossierError(null);
+    void fetchWebAstroCardGuardian(card.id)
+      .then((res) => {
+        if (!cancelled) setDossier(res);
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) {
+          setDossierError(err instanceof Error ? err.message : "加载持仓体检报告失败");
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setDossierLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, card?.id, activeTab]);
 
   if (!card) return null;
 
@@ -204,11 +329,436 @@ export function AstroCardDetailDrawer({
       ? card.interval_transition_b
       : null;
 
+  const isPostCloseHygiene =
+    !card.holding &&
+    card.status &&
+    Boolean(
+      card.guardian?.post_close_hygiene ||
+        dossier?.safe_close.active_safe_close_status === "completed_hygiene"
+    );
+  const hygieneMessage =
+    dossier?.safe_close.hygiene_message ||
+    card.guardian?.hygiene_message ||
+    "安全平仓已双腿归零，建议一键停卡保持账面卫生（L0 刹车，不自动改参）";
+
+  const safeCloseBlockReason = (() => {
+    if (writeDisabledReason) return writeDisabledReason;
+    if (card.has_unresolved_op) return "存在未决写操作（unknown），请先点击「同步对账」";
+    if (!card.id) return "卡片缺少有效 ID";
+    if (!card.holding) return "当前空仓，无需安全平仓";
+    if (card.qty_a === 0 || card.qty_b === 0) {
+      return "纯单腿残仓禁止一键安全平仓，请直接到交易所手工处理";
+    }
+    if (switchStatus && switchStatus.allow_safe_close === false) {
+      return "服务端未开启 WEB_ASTRO_ALLOW_SAFE_CLOSE 开关";
+    }
+    if (switchStatus && !switchStatus.effective && !switchStatus.dry_run_only) {
+      return switchStatus.reason || "当前处于只读模式，请先开启网页改卡开关";
+    }
+    if (dossier && !dossier.safe_close.eligible && dossier.safe_close.block_reason) {
+      return dossier.safe_close.block_reason;
+    }
+    return null;
+  })();
+
+  const renderConstituentLeg = (legView: GuardianLegConstituentView | null, label: string) => {
+    if (!legView) {
+      return (
+        <div
+          style={{
+            padding: "8px 10px",
+            borderRadius: token.borderRadius,
+            border: `1px solid ${token.colorBorderSecondary}`,
+            background: token.colorFillQuaternary,
+          }}
+        >
+          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+            {label}：暂无指数成分数据
+          </Typography.Text>
+        </div>
+      );
+    }
+    const st = constituentStatusLabel(legView.status);
+    const rows: Array<{ key: string; source: string; weightPct: number | null; zeroed: boolean }> = [
+      ...Object.entries(legView.active_weights)
+        .sort((a, b) => b[1] - a[1])
+        .map(([src, w]) => ({
+          key: `active-${src}`,
+          source: src,
+          weightPct: w,
+          zeroed: false,
+        })),
+      ...legView.zeroed_sources.map((src) => ({
+        key: `zero-${src}`,
+        source: src,
+        weightPct: 0,
+        zeroed: true,
+      })),
+    ];
+    return (
+      <div
+        data-testid={`guardian-constituent-leg-${legView.leg}`}
+        style={{
+          padding: "10px 12px",
+          borderRadius: token.borderRadius,
+          border: `1px solid ${token.colorBorderSecondary}`,
+          background: token.colorBgContainer,
+        }}
+      >
+        <Space size={6} wrap style={{ marginBottom: 6 }}>
+          <Typography.Text strong style={{ fontSize: 12.5 }}>
+            {label}：{legView.raw_exchange || legView.canonical_exchange}
+          </Typography.Text>
+          <Tag color={st.color} style={{ margin: 0, fontSize: 11 }}>
+            {st.text}
+          </Tag>
+          {legView.self_future_weight_pct >= 80 ? (
+            <Tag color="error" style={{ margin: 0, fontSize: 11 }}>
+              自引 {legView.self_future_weight_pct.toFixed(0)}% (LPP)
+            </Tag>
+          ) : null}
+          {legView.observed_age_s !== null && legView.observed_age_s !== undefined ? (
+            <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+              采样龄 {Math.round(legView.observed_age_s)}s
+            </Typography.Text>
+          ) : null}
+        </Space>
+        {rows.length > 0 ? (
+          <Table
+            size="small"
+            pagination={false}
+            rowKey={(r) => r.key}
+            dataSource={rows}
+            columns={[
+              {
+                title: "指数成分源",
+                dataIndex: "source",
+                key: "source",
+                render: (src: string, row) => (
+                  <Typography.Text
+                    strong={row.zeroed}
+                    type={row.zeroed ? "danger" : undefined}
+                    style={{ fontSize: 12, fontFamily: "ui-monospace, monospace" }}
+                  >
+                    {src}
+                  </Typography.Text>
+                ),
+              },
+              {
+                title: "权重",
+                dataIndex: "weightPct",
+                key: "weightPct",
+                width: 150,
+                render: (w: number | null, row) =>
+                  row.zeroed ? (
+                    <Tag color="error" data-testid={`guardian-zeroed-source-${row.source}`} style={{ margin: 0, fontWeight: 700 }}>
+                      0%（已剔除）
+                    </Tag>
+                  ) : (
+                    <Typography.Text strong={Boolean(w !== null && w >= 50)} style={{ fontSize: 12 }}>
+                      {w !== null ? `${w.toFixed(1)}%` : "—"}
+                    </Typography.Text>
+                  ),
+              },
+            ]}
+          />
+        ) : (
+          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+            {legView.status === "exempt_spot"
+              ? "现货腿不适用永续指数成分"
+              : legView.status === "exempt_hl"
+                ? "Hyperliquid / HIP-3 腿豁免外部成分拉取（零权重开销）"
+                : "无可用成分权重明细"}
+          </Typography.Text>
+        )}
+      </div>
+    );
+  };
+
+  const renderGuardianTab = () => {
+    if (dossierLoading && !dossier) {
+      return (
+        <div style={{ padding: "36px 0", textAlign: "center" }}>
+          <Spin tip="加载持仓体检报告..." />
+        </div>
+      );
+    }
+    if (dossierError) {
+      return (
+        <Alert
+          type="error"
+          showIcon
+          message="持仓体检加载失败"
+          description={dossierError}
+          action={
+            <Button size="small" onClick={() => card.id && void loadGuardianDossier(card.id)}>
+              重试
+            </Button>
+          }
+        />
+      );
+    }
+    if (!dossier) {
+      return <Empty description="暂无该卡片的持仓体检记录" />;
+    }
+
+    const alertType =
+      dossier.verdict === "EXIT_NOW"
+        ? "error"
+        : dossier.verdict === "WATCH_REDUCE"
+          ? "warning"
+          : dossier.verdict === "FAVORABLE_HOLD"
+            ? "success"
+            : "info";
+    const acct = dossier.accounting;
+
+    return (
+      <Space direction="vertical" size={12} style={{ width: "100%" }} data-testid="astro-guardian-tab-panel">
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+          <Space size={6} wrap>
+            <SafetyCertificateOutlined />
+            <Typography.Text strong>持仓事件保镖体检（纯内存只读）</Typography.Text>
+            {dossier.data_degraded ? <Tag color="default">数据降级</Tag> : null}
+            {dossier.anchor_severed ? <Tag color="error">指数断锚</Tag> : null}
+          </Space>
+          <Button
+            size="small"
+            icon={<ReloadOutlined />}
+            loading={dossierLoading}
+            onClick={() => card.id && void loadGuardianDossier(card.id)}
+          >
+            刷新体检
+          </Button>
+        </div>
+
+        <Alert
+          type={alertType}
+          showIcon
+          data-testid="guardian-verdict-alert"
+          message={dossier.action_headline || dossier.verdict}
+          description={
+            <Space direction="vertical" size={4} style={{ width: "100%" }}>
+              {dossier.action_detail ? <div>{dossier.action_detail}</div> : null}
+              {dossier.anchor_severed_reasons.length > 0 ? (
+                <Typography.Text type="danger" style={{ fontSize: 12 }}>
+                  断锚依据：{dossier.anchor_severed_reasons.join("；")}
+                </Typography.Text>
+              ) : null}
+              {dossier.degraded_reasons.length > 0 ? (
+                <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                  降级说明：{dossier.degraded_reasons.join("；")}
+                </Typography.Text>
+              ) : null}
+            </Space>
+          }
+        />
+
+        {isPostCloseHygiene ? (
+          <Alert
+            type="success"
+            showIcon
+            data-testid="guardian-hygiene-banner"
+            message="安全平仓已完成并归零"
+            description={hygieneMessage}
+          />
+        ) : null}
+
+        <Descriptions size="small" bordered column={2} title="方向性价差与流血算账" data-testid="guardian-accounting-desc">
+          <Descriptions.Item label="实清价差 / 实开均价差">
+            {formatPct(acct.close_spread_now, 2, true)} / {formatPct(acct.real_open_spread, 2, true)}
+          </Descriptions.Item>
+          <Descriptions.Item label="逆向偏离 (adverse_dev)">
+            <Typography.Text
+              strong={Boolean(acct.adverse_dev_pct !== null && acct.adverse_dev_pct >= 2)}
+              type={acct.adverse_dev_pct !== null && acct.adverse_dev_pct >= 2 ? "danger" : undefined}
+            >
+              {formatPct(acct.adverse_dev_pct, 2, true)}
+            </Typography.Text>
+          </Descriptions.Item>
+          <Descriptions.Item label="24h 净资费 (F24)">
+            <Typography.Text
+              strong={Boolean(acct.f24_pct !== null && acct.f24_pct <= -0.8)}
+              type={acct.f24_pct !== null && acct.f24_pct < 0 ? "danger" : acct.f24_pct !== null && acct.f24_pct > 0 ? "success" : undefined}
+            >
+              {formatPct(acct.f24_pct, 2, true)}
+            </Typography.Text>
+          </Descriptions.Item>
+          <Descriptions.Item label="24h 资费流血 (USDT)">
+            <Typography.Text
+              strong
+              type={acct.bleed_24h_usdt !== null && acct.bleed_24h_usdt < 0 ? "danger" : "success"}
+            >
+              {acct.bleed_24h_usdt !== null ? `${acct.bleed_24h_usdt >= 0 ? "+" : ""}${acct.bleed_24h_usdt.toFixed(1)} U/天` : "—"}
+            </Typography.Text>
+          </Descriptions.Item>
+          <Descriptions.Item label="剩余毛利空间 / 跑道">
+            {formatUsdt(acct.remaining_gross_usdt, 1)} ｜{" "}
+            {acct.runway_infinite ? "无流血 (∞)" : acct.runway_h !== null ? `${acct.runway_h.toFixed(1)}h` : "—"}
+          </Descriptions.Item>
+          <Descriptions.Item label="两腿重叠 / 名义失衡">
+            {acct.anchor_overlap_pct !== null ? `${acct.anchor_overlap_pct.toFixed(0)}%` : "—"} /{" "}
+            {acct.notional_imbalance_pct !== null ? `${acct.notional_imbalance_pct.toFixed(1)}%` : "—"}
+          </Descriptions.Item>
+          <Descriptions.Item label="双腿盘口宽 / 推荐滑点带" span={2}>
+            {acct.book_width_pct !== null ? `${acct.book_width_pct.toFixed(2)}%` : "缺失"} ｜ 推荐保护带{" "}
+            <strong>{acct.recommended_slippage_buffer_pct.toFixed(2)}%</strong>（上限 {dossier.safe_close.max_buffer_pct.toFixed(1)}%）
+          </Descriptions.Item>
+        </Descriptions>
+
+        <div>
+          <Typography.Text strong style={{ display: "block", marginBottom: 6 }}>
+            两腿指数成分权重（0% 剔除来源红亮）
+          </Typography.Text>
+          <Space direction="vertical" size={8} style={{ width: "100%" }}>
+            {renderConstituentLeg(dossier.leg_a_constituents, "买腿 A（多头）")}
+            {renderConstituentLeg(dossier.leg_b_constituents, "卖腿 B（空头）")}
+          </Space>
+        </div>
+
+        <div>
+          <Typography.Text strong style={{ display: "block", marginBottom: 6 }}>
+            可追溯证据链（{dossier.evidences.length} 条）
+          </Typography.Text>
+          {dossier.evidences.length === 0 ? (
+            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+              当前无异常或事件证据命中
+            </Typography.Text>
+          ) : (
+            <Space direction="vertical" size={6} style={{ width: "100%" }} data-testid="guardian-evidence-list">
+              {dossier.evidences.map((ev, idx) => {
+                const sev = evidenceSeverityTag(ev.severity);
+                const href = safeExternalUrl(ev.url);
+                return (
+                  <div
+                    key={`${ev.rule_code}-${idx}`}
+                    style={{
+                      padding: "8px 10px",
+                      borderRadius: token.borderRadius,
+                      border: `1px solid ${token.colorBorderSecondary}`,
+                      background: token.colorFillQuaternary,
+                    }}
+                  >
+                    <Space size={6} wrap style={{ marginBottom: 2 }}>
+                      <Tag color={sev.color} style={{ margin: 0, fontSize: 11 }}>
+                        {sev.text}
+                      </Tag>
+                      <Tag style={{ margin: 0, fontSize: 11, fontFamily: "ui-monospace, monospace" }}>
+                        {ev.rule_code}
+                      </Tag>
+                      <Typography.Text strong style={{ fontSize: 12.5 }}>
+                        {ev.title}
+                      </Typography.Text>
+                      {ev.hit_scope ? <Tag style={{ margin: 0, fontSize: 10.5 }}>{ev.hit_scope}</Tag> : null}
+                      {ev.match_quality ? <Tag style={{ margin: 0, fontSize: 10.5 }}>{ev.match_quality}</Tag> : null}
+                    </Space>
+                    <div style={{ fontSize: 12, color: token.colorTextSecondary, marginTop: 2 }}>{ev.detail}</div>
+                    <Space size={10} wrap style={{ marginTop: 4, fontSize: 11 }}>
+                      <Typography.Text type="secondary">来源：{ev.source}</Typography.Text>
+                      {ev.venue ? <Typography.Text type="secondary">所：{ev.venue}</Typography.Text> : null}
+                      {ev.event_time ? (
+                        <Typography.Text type="secondary">
+                          生效：{new Date(ev.event_time).toLocaleString()}
+                        </Typography.Text>
+                      ) : null}
+                      {ev.observed_at ? (
+                        <Typography.Text type="secondary">
+                          观测：{new Date(ev.observed_at).toLocaleString()}
+                        </Typography.Text>
+                      ) : null}
+                      {href ? (
+                        <a href={href} target="_blank" rel="noopener noreferrer">
+                          查看原始公告 ↗
+                        </a>
+                      ) : null}
+                    </Space>
+                  </div>
+                );
+              })}
+            </Space>
+          )}
+        </div>
+
+        <div>
+          <Typography.Text strong style={{ display: "block", marginBottom: 6 }}>
+            数据源健康条（* 为 Fail-Closed 关键源）
+          </Typography.Text>
+          <Space size={6} wrap data-testid="guardian-source-health-strip">
+            {dossier.source_health.map((sh, idx) => (
+              <Tooltip key={`${sh.source}-${idx}`} title={sh.detail || `${sh.source}: ${sh.status}`}>
+                <Tag color={sourceHealthColor(sh.status)} style={{ margin: 0, fontSize: 11 }}>
+                  {sh.critical ? "*" : ""}
+                  {sh.source}: {sh.status}
+                  {sh.age_s !== null ? ` (${Math.round(sh.age_s)}s)` : ""}
+                </Tag>
+              </Tooltip>
+            ))}
+          </Space>
+        </div>
+      </Space>
+    );
+  };
+
+  const drawerFooter =
+    onSafeClose || onHygienePause ? (
+      <div
+        data-testid="astro-drawer-guardian-footer"
+        style={{
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 12,
+          flexWrap: "wrap",
+        }}
+      >
+        {isPostCloseHygiene && onHygienePause ? (
+          <>
+            <Typography.Text type="success" style={{ fontSize: 12 }}>
+              ✅ 平仓已归零，可一键停卡保持账面卫生
+            </Typography.Text>
+            <Button
+              type="primary"
+              icon={<PauseCircleOutlined />}
+              data-testid="astro-hygiene-pause-btn"
+              loading={hygienePauseBusy}
+              disabled={externalBusy || Boolean(writeDisabledReason) || !switchStatus?.effective}
+              onClick={() => onHygienePause(card)}
+            >
+              一键停卡
+            </Button>
+          </>
+        ) : (
+          <>
+            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+              {safeCloseBlockReason
+                ? `一键安全平仓暂不可用：${safeCloseBlockReason}`
+                : "仅清仓模式 · 单次原子写 5 项（禁开 + openPosition=Infinity + 滑点保护带）"}
+            </Typography.Text>
+            <Tooltip title={safeCloseBlockReason || "打开一键安全平仓预览弹窗（不立即写入）"}>
+              <span className="astro-icon-btn-wrap">
+                <Button
+                  type="primary"
+                  danger
+                  icon={<SafetyCertificateOutlined />}
+                  data-testid="astro-safe-close-btn"
+                  loading={safeCloseBusy}
+                  disabled={Boolean(safeCloseBlockReason) || safeCloseBusy || externalBusy || !onSafeClose}
+                  onClick={() => onSafeClose?.(card)}
+                >
+                  一键安全平仓
+                </Button>
+              </span>
+            </Tooltip>
+          </>
+        )}
+      </div>
+    ) : undefined;
+
   return (
     <Drawer
       open={open}
       onClose={onClose}
-      width={680}
+      width={720}
+      footer={drawerFooter}
       title={
         <Space size={8} wrap>
           <span>{displayTitle}</span>
@@ -280,6 +830,15 @@ export function AstroCardDetailDrawer({
         {notice ? <Alert type="success" showIcon message={notice} /> : null}
         {errorMsg ? <Alert type="error" showIcon message={errorMsg} /> : null}
 
+        <Tabs
+          activeKey={activeTab}
+          onChange={(k) => setActiveTab(k as "overview" | "guardian")}
+          items={[
+            {
+              key: "overview",
+              label: "卡片详情与审计",
+              children: (
+                <Space direction="vertical" size={12} style={{ width: "100%" }}>
         <Descriptions size="small" bordered column={2}>
           <Descriptions.Item label="卡片 ID">{card.id ?? "—"}</Descriptions.Item>
           <Descriptions.Item label="配置指纹">{card.config_fingerprint.slice(0, 12)}</Descriptions.Item>
@@ -677,6 +1236,44 @@ export function AstroCardDetailDrawer({
             </Tooltip>
           </div>
         ) : null}
+                </Space>
+              ),
+            },
+            {
+              key: "guardian",
+              label: (
+                <Space size={4} data-testid="astro-drawer-guardian-tab-label">
+                  <span>持仓体检</span>
+                  {card.guardian && card.guardian.verdict !== "NEUTRAL_HOLD" ? (
+                    <Tag
+                      color={
+                        card.guardian.post_close_hygiene || card.guardian.verdict === "FAVORABLE_HOLD"
+                          ? "success"
+                          : card.guardian.verdict === "EXIT_NOW"
+                            ? "error"
+                            : card.guardian.verdict === "WATCH_REDUCE"
+                              ? "warning"
+                              : "default"
+                      }
+                      style={{ margin: 0, fontSize: 10, lineHeight: "16px", paddingInline: 4 }}
+                    >
+                      {card.guardian.post_close_hygiene
+                        ? "已平清"
+                        : card.guardian.verdict === "EXIT_NOW"
+                          ? "🔴"
+                          : card.guardian.verdict === "WATCH_REDUCE"
+                            ? "🟡"
+                            : card.guardian.verdict === "FAVORABLE_HOLD"
+                              ? "🟢"
+                              : "⚪"}
+                    </Tag>
+                  ) : null}
+                </Space>
+              ),
+              children: renderGuardianTab(),
+            },
+          ]}
+        />
       </Space>
     </Drawer>
   );

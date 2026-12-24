@@ -14,6 +14,7 @@ import {
   type WebAstroCardCommitResponse,
   type WebAstroCardPreviewResponse,
   type WebAstroCardToggleInput,
+  type WebAstroGuardianBadge,
   type WebAstroSwitchStatus,
 } from "../../api/astroCards";
 import { AstroCardConfirmModal } from "./AstroCardConfirmModal";
@@ -53,7 +54,7 @@ interface AstroCardsTableProps {
   fallbackTargetMsByCardId?: Readonly<Record<string, number>>;
   externalBusy?: boolean;
   onEditCard: (card: WebAstroCard) => void;
-  onInspectCard: (card: WebAstroCard) => void;
+  onInspectCard: (card: WebAstroCard, initialTab?: "overview" | "guardian") => void;
   onCardMutated: (card: WebAstroCard, meta?: { previousCard?: WebAstroCard; warning?: string | null }) => void;
   onUnknownOp?: (cardId: string, opId: string) => void;
   onBusyChange?: (busy: boolean) => void;
@@ -70,6 +71,48 @@ const TABLE_SCROLL_FULL = { x: 1450 };
 
 function astroCardRowKey(c: WebAstroCard): string {
   return c.id || `${c.name}-${c.type}-${c.buy_ex}-${c.sell_ex}`;
+}
+
+function resolveTableGuardianPill(badge: WebAstroGuardianBadge | null | undefined): {
+  text: string;
+  color: string;
+  bleedText: string | null;
+  degraded: boolean;
+  tip: string;
+} | null {
+  if (!badge) return null;
+  if (badge.post_close_hygiene) {
+    return {
+      text: "✅ 已平清 · 可停卡",
+      color: "success",
+      bleedText: null,
+      degraded: false,
+      tip: badge.hygiene_message || "安全平仓已归零，建议打开体检抽屉一键停卡（L0）",
+    };
+  }
+  if (badge.verdict === "NEUTRAL_HOLD") return null;
+  const meta: Record<string, { text: string; color: string }> = {
+    EXIT_NOW: { text: "🔴 建议平仓", color: "error" },
+    WATCH_REDUCE: { text: "🟡 警戒", color: "warning" },
+    FAVORABLE_HOLD: { text: "🟢 利好", color: "success" },
+    DATA_INCOMPLETE: { text: "⚪ 信息不全", color: "default" },
+  };
+  const matched = meta[badge.verdict];
+  if (!matched) return null;
+  const bleedText =
+    badge.bleed_24h_usdt !== null &&
+    Number.isFinite(badge.bleed_24h_usdt) &&
+    badge.bleed_24h_usdt <= -1
+      ? `日流血 ${Math.round(badge.bleed_24h_usdt)}U`
+      : null;
+  const degraded = Boolean(badge.data_degraded && badge.verdict !== "DATA_INCOMPLETE");
+  return {
+    text: matched.text,
+    color: matched.color,
+    bleedText,
+    degraded,
+    tip: [badge.primary_reason || badge.label || matched.text, "点击查看持仓体检"].filter(Boolean).join(" ｜ "),
+  };
 }
 
 export const AstroCardsTable = memo(function AstroCardsTable({
@@ -347,6 +390,7 @@ export const AstroCardsTable = memo(function AstroCardsTable({
         const typeMeta = cardTypeMeta(card.type);
         const displayTitle = formatCardDisplayTitle(card);
         const titleCollapsed = displayTitle !== (card.name || "").trim();
+        const gPill = resolveTableGuardianPill(card.guardian);
         return (
           <Space direction="vertical" size={2}>
             <Space size={4} wrap>
@@ -392,8 +436,42 @@ export const AstroCardsTable = memo(function AstroCardsTable({
                 </Tag>
               ) : null}
             </Space>
-            {card.has_unresolved_op || card.leg_imbalance || card.stale ? (
+            {gPill || card.has_unresolved_op || card.leg_imbalance || card.stale ? (
               <Space size={4} wrap>
+                {gPill ? (
+                  <>
+                    <Tooltip title={gPill.tip}>
+                      <Tag
+                        color={gPill.color}
+                        data-testid={`astro-table-guardian-pill-${card.id ?? card.name}`}
+                        onClick={() => onInspectCard(card, "guardian")}
+                        style={{ margin: 0, fontSize: 10, fontWeight: 600, cursor: "pointer" }}
+                      >
+                        {gPill.text}
+                      </Tag>
+                    </Tooltip>
+                    {gPill.bleedText ? (
+                      <Tag
+                        color="red"
+                        onClick={() => onInspectCard(card, "guardian")}
+                        style={{ margin: 0, fontSize: 10, fontWeight: 600, cursor: "pointer" }}
+                      >
+                        {gPill.bleedText}
+                      </Tag>
+                    ) : null}
+                    {gPill.degraded ? (
+                      <Tooltip title="部分保镖数据源缺失或陈旧（已降级标注）">
+                        <Tag
+                          color="default"
+                          onClick={() => onInspectCard(card, "guardian")}
+                          style={{ margin: 0, fontSize: 10, cursor: "pointer" }}
+                        >
+                          数据降级
+                        </Tag>
+                      </Tooltip>
+                    ) : null}
+                  </>
+                ) : null}
                 {card.has_unresolved_op ? (
                   <Tag icon={<ExclamationCircleOutlined />} color="error" style={{ margin: 0, fontSize: 10 }}>
                     未决需对账

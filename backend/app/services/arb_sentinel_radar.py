@@ -196,7 +196,10 @@ def normalize_constituent_source(source: str, *, item: IndexComponent | None = N
 
 
 def normalize_constituent_weights(components: list[IndexComponent]) -> dict[str, float]:
-    """将单所指数成分权重归一化至 0~100 百分点并按标准化来源名累加。"""
+    """将单所指数成分权重归一化至 0~100 百分点并按标准化来源名累加。
+
+    严格区分 weight == 0.0（显式剔除，保留 0.0）与 weight is None（未知，不伪造 0.0）。
+    """
     items: list[tuple[str, float | None]] = []
     for item in components:
         src = normalize_constituent_source(item.source or "", item=item)
@@ -219,7 +222,9 @@ def normalize_constituent_weights(components: list[IndexComponent]) -> dict[str,
         total_raw = sum(non_null_weights)
         scale = 100.0 if (0.0 < total_raw <= 1.5) else 1.0
         for src, w in items:
-            out[src] = out.get(src, 0.0) + ((w * scale) if w is not None else 0.0)
+            if w is None:
+                continue
+            out[src] = out.get(src, 0.0) + (w * scale)
     return {k: round(v, 2) for k, v in out.items()}
 
 
@@ -453,6 +458,7 @@ class AutoHotlistEntry:
     comp_pending_diff: dict[str, tuple[frozenset[str], int, float, float, float]] = field(default_factory=dict)
     pair_sig_ref: dict[str, frozenset[tuple[str, str]]] = field(default_factory=dict)
     latest_constituents: dict[str, dict[str, float]] = field(default_factory=dict)
+    latest_constituents_mono: dict[str, float] = field(default_factory=dict)
     last_idx_dev_by_ex: dict[str, float] = field(default_factory=dict)
     last_perp_dev_by_ex: dict[str, float] = field(default_factory=dict)
     last_event_summary: dict[str, Any] | None = None
@@ -1885,6 +1891,7 @@ class ArbSentinelRadarEngine:
         for ex, info in fetched.items():
             if info.weights:
                 entry.latest_constituents[ex] = dict(info.weights)
+                entry.latest_constituents_mono[ex] = now_m
                 # 仅对首次留底或本次单飞显式提交的触发所更新 comp_ref 并清待确认；兄弟所与隐式跳变严禁静默覆写基线吞改表
                 if ex not in entry.comp_ref or ex in commit_exchanges:
                     entry.comp_ref[ex] = dict(info.weights)
@@ -2241,6 +2248,7 @@ class ArbSentinelRadarEngine:
             if not info.weights:
                 continue
             entry.latest_constituents[ex] = dict(info.weights)
+            entry.latest_constituents_mono[ex] = now_m
             prev_weights = entry.comp_ref.get(ex)
             prev_pair_sig = entry.pair_sig_ref.get(ex)
             if prev_weights is None:

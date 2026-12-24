@@ -116,6 +116,11 @@ class Settings:
     web_astro_card_control_enabled: bool = False
     web_astro_allow_enable_live: bool = False
     web_astro_allow_delete_card: bool = False
+    web_astro_allow_safe_close: bool = True
+    safe_close_max_buffer_pct: float = 3.0
+    position_guardian_enabled: bool = True
+    position_guardian_push_enabled: bool = False
+    position_guardian_poll_seconds: float = 15.0
     web_astro_max_leverage: int = 0
     web_astro_large_cap_usdt: float = 5000.0
     web_astro_est_mmr_pct: float = 1.0
@@ -299,6 +304,20 @@ class Settings:
             or not 0 < self.web_astro_est_mmr_pct < 50
         ):
             raise ValueError("WEB_ASTRO_EST_MMR_PCT must be finite and 0 < x < 50")
+        if (
+            isinstance(self.safe_close_max_buffer_pct, bool)
+            or not isinstance(self.safe_close_max_buffer_pct, (int, float))
+            or not math.isfinite(self.safe_close_max_buffer_pct)
+            or not 0.05 <= self.safe_close_max_buffer_pct <= 5.0
+        ):
+            raise ValueError("SAFE_CLOSE_MAX_BUFFER_PCT must be finite and between 0.05 and 5.0")
+        if (
+            isinstance(self.position_guardian_poll_seconds, bool)
+            or not isinstance(self.position_guardian_poll_seconds, (int, float))
+            or not math.isfinite(self.position_guardian_poll_seconds)
+            or self.position_guardian_poll_seconds < 5.0
+        ):
+            raise ValueError("POSITION_GUARDIAN_POLL_SECONDS must be finite and >= 5.0")
 
     @property
     def effective_web_astro_max_leverage(self) -> int:
@@ -555,6 +574,11 @@ def get_settings() -> Settings:
         web_astro_card_control_enabled=bool_env("WEB_ASTRO_CARD_CONTROL_ENABLED", False),
         web_astro_allow_enable_live=bool_env("WEB_ASTRO_ALLOW_ENABLE_LIVE", False),
         web_astro_allow_delete_card=bool_env("WEB_ASTRO_ALLOW_DELETE_CARD", False),
+        web_astro_allow_safe_close=bool_env("WEB_ASTRO_ALLOW_SAFE_CLOSE", True),
+        safe_close_max_buffer_pct=float(os.getenv("SAFE_CLOSE_MAX_BUFFER_PCT", "3.0")),
+        position_guardian_enabled=bool_env("POSITION_GUARDIAN_ENABLED", True),
+        position_guardian_push_enabled=bool_env("POSITION_GUARDIAN_PUSH_ENABLED", False),
+        position_guardian_poll_seconds=float(os.getenv("POSITION_GUARDIAN_POLL_SECONDS", "15")),
         web_astro_max_leverage=int(os.getenv("WEB_ASTRO_MAX_LEVERAGE", "0")),
         web_astro_large_cap_usdt=float(os.getenv("WEB_ASTRO_LARGE_CAP_USDT", "5000")),
         web_astro_est_mmr_pct=float(os.getenv("WEB_ASTRO_EST_MMR_PCT", "1.0")),

@@ -337,6 +337,7 @@ class SymbolSentinelState:
     comp_ref: dict[str, dict[str, float]] = field(default_factory=dict)
     comp_pending_diff: dict[str, tuple[frozenset[str], int, float]] = field(default_factory=dict)  # ex -> (debounce_sig, streak, first_seen_ts)
     latest_constituents: dict[str, dict[str, float]] = field(default_factory=dict)
+    latest_constituents_mono: dict[str, float] = field(default_factory=dict)
     deep_prem_venues: set[str] = field(default_factory=set)
     prem_hist: dict[str, deque[tuple[float, float]]] = field(default_factory=dict)
     s2_rearm_until: dict[str, float] = field(default_factory=dict)
@@ -735,6 +736,48 @@ class ArbSentinelService:
 
     def notify_wakeup(self) -> None:
         self._wakeup_event.set()
+
+    def get_constituent_snapshot(
+        self,
+        symbol: str,
+        exchange: str,
+    ) -> tuple[dict[str, float], float] | None:
+        """纯只读访问器：优先返回 ArbSentinel 手动盯盘或自动热池内的最新指数成分 (weights, age_s)。"""
+        try:
+            sym = normalize_sentinel_symbol(symbol)
+        except (ValueError, TypeError):
+            return None
+        ex_raw = (exchange or "").strip().lower().removeprefix("gc-")
+        ex = _CONSTITUENT_SOURCE_ALIASES.get(ex_raw, {"bitgetr": "bitget", "hl": "hyperliquid"}.get(ex_raw, ex_raw))
+        if not ex:
+            return None
+        now_m = self._mono_fn()
+        now_dt = _as_utc(self._now_fn())
+        candidates: list[tuple[float, dict[str, float]]] = []
+
+        st = self._states.get(sym)
+        if st is not None:
+            weights = st.latest_constituents.get(ex)
+            if weights:
+                ts_m = st.latest_constituents_mono.get(ex)
+                if ts_m is not None and ts_m > 0.0:
+                    candidates.append((max(0.0, now_m - ts_m), dict(weights)))
+                elif st.last_tick_at is not None:
+                    age = max(0.0, (now_dt - _as_utc(st.last_tick_at)).total_seconds())
+                    candidates.append((age, dict(weights)))
+
+        hot_entry = self.radar._hotlist.get(sym)
+        if hot_entry is not None:
+            weights = hot_entry.latest_constituents.get(ex)
+            if weights:
+                ts_m = hot_entry.latest_constituents_mono.get(ex)
+                if ts_m is not None and ts_m > 0.0:
+                    candidates.append((max(0.0, now_m - ts_m), dict(weights)))
+
+        if not candidates:
+            return None
+        best_age, best_weights = min(candidates, key=lambda item: item[0])
+        return best_weights, round(best_age, 1)
 
     def _next_revision(self, symbol: str) -> int:
         rev = self._watch_revisions.get(symbol, 0) + 1
@@ -2520,6 +2563,7 @@ class ArbSentinelService:
                 if fetched_c:
                     for ex, wmap in fetched_c.items():
                         st.latest_constituents[ex] = dict(wmap)
+                        st.latest_constituents_mono[ex] = post_m
                         fresh_comp_exchanges.add(ex)
             for ex, q in view.perps.items():
                 if ex in st.latest_constituents:

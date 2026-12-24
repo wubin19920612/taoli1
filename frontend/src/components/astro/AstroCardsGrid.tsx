@@ -28,6 +28,7 @@ import {
   type WebAstroCardParamChangesInput,
   type WebAstroCardPreviewResponse,
   type WebAstroCardToggleInput,
+  type WebAstroGuardianBadge,
   type WebAstroSwitchStatus,
 } from "../../api/astroCards";
 import { AstroCardConfirmModal } from "./AstroCardConfirmModal";
@@ -78,7 +79,7 @@ interface AstroCardsGridProps {
   externalBusy?: boolean;
   onTogglePin: (cardId: string) => void;
   onEditCard: (card: WebAstroCard, initialPatch?: Partial<WebAstroCardParamChangesInput> | null) => void;
-  onInspectCard: (card: WebAstroCard) => void;
+  onInspectCard: (card: WebAstroCard, initialTab?: "overview" | "guardian") => void;
   onCardMutated: (card: WebAstroCard, meta?: { previousCard?: WebAstroCard; warning?: string | null }) => void;
   onRequestDeleteCard?: (card: WebAstroCard) => Promise<void> | void;
   onCardDeleted?: (cardId: string) => void;
@@ -100,6 +101,57 @@ interface CardColorTokens {
 type CardBusyKind = CardToggleField | "delete" | "reconcile" | null;
 
 const getBodyContainer = (): HTMLElement => document.body;
+
+function resolveGuardianPill(badge: WebAstroGuardianBadge | null | undefined): {
+  text: string;
+  color: string;
+  bleedText: string | null;
+  degraded: boolean;
+  hygiene: boolean;
+  tip: string;
+} | null {
+  if (!badge) return null;
+  if (badge.post_close_hygiene) {
+    return {
+      text: "✅ 已平清 · 可停卡",
+      color: "success",
+      bleedText: null,
+      degraded: false,
+      hygiene: true,
+      tip: badge.hygiene_message || "安全平仓已归零，建议打开体检抽屉一键停卡（L0）",
+    };
+  }
+  if (badge.verdict === "NEUTRAL_HOLD") return null;
+  const meta: Record<string, { text: string; color: string }> = {
+    EXIT_NOW: { text: "🔴 建议平仓", color: "error" },
+    WATCH_REDUCE: { text: "🟡 警戒", color: "warning" },
+    FAVORABLE_HOLD: { text: "🟢 利好", color: "success" },
+    DATA_INCOMPLETE: { text: "⚪ 信息不全", color: "default" },
+  };
+  const matched = meta[badge.verdict];
+  if (!matched) return null;
+  const bleedText =
+    badge.bleed_24h_usdt !== null &&
+    Number.isFinite(badge.bleed_24h_usdt) &&
+    badge.bleed_24h_usdt <= -1
+      ? `日流血 ${Math.round(badge.bleed_24h_usdt)}U`
+      : null;
+  const degraded = Boolean(badge.data_degraded && badge.verdict !== "DATA_INCOMPLETE");
+  const tipParts = [
+    badge.primary_reason || badge.label || matched.text,
+    bleedText ? `24h 资费流血 ${badge.bleed_24h_usdt!.toFixed(1)} U` : "",
+    degraded ? "部分数据源降级，请打开体检核对" : "",
+    "点击查看持仓体检报告",
+  ].filter(Boolean);
+  return {
+    text: matched.text,
+    color: matched.color,
+    bleedText,
+    degraded,
+    hygiene: false,
+    tip: tipParts.join(" ｜ "),
+  };
+}
 
 function astroStateLabel(state: CardState): string {
   switch (state) {
@@ -296,7 +348,7 @@ export interface AstroCardItemProps {
   hasDeleteHandler: boolean;
   onTogglePin: (cardId: string) => void;
   onEditCard: (card: WebAstroCard, initialPatch?: Partial<WebAstroCardParamChangesInput> | null) => void;
-  onInspectCard: (card: WebAstroCard) => void;
+  onInspectCard: (card: WebAstroCard, initialTab?: "overview" | "guardian") => void;
   onL0Toggle: (card: WebAstroCard, field: CardToggleField, nextValue: boolean) => void;
   onNonL0Toggle: (card: WebAstroCard, field: CardToggleField, nextValue: boolean) => void;
   onDeleteClick: (card: WebAstroCard) => void;
@@ -367,6 +419,7 @@ export const AstroCardItem = memo(function AstroCardItem({
   const displayTitle = formatCardDisplayTitle(card);
   const titleCollapsed = displayTitle !== (card.name || "").trim();
   const deleteAction = resolveDeleteActionState(card, switchStatus, anyBusy);
+  const guardianPill = resolveGuardianPill(card.guardian);
 
   const legANotional = card.leg_a_mark_notional ?? card.leg_a_notional ?? 0;
   const legBNotional = card.leg_b_mark_notional ?? card.leg_b_notional ?? 0;
@@ -669,9 +722,44 @@ export const AstroCardItem = memo(function AstroCardItem({
         ) : null}
       </div>
 
-      {/* 仅异常时出现的微警徽条 */}
-      {card.has_unresolved_op || card.leg_imbalance || card.stale || card.risk.spot_exit_limit_severity ? (
+      {/* 仅异常或保镖激活时出现的微警徽条 */}
+      {guardianPill || card.has_unresolved_op || card.leg_imbalance || card.stale || card.risk.spot_exit_limit_severity ? (
         <div className="astro-card-alert-strip">
+          {guardianPill ? (
+            <>
+              <Tag
+                color={guardianPill.color}
+                data-testid={`astro-guardian-pill-${card.id ?? card.name}`}
+                title={guardianPill.tip}
+                onClick={() => onInspectCard(card, "guardian")}
+                style={{ margin: 0, fontSize: 11, fontWeight: 600, cursor: "pointer" }}
+              >
+                {guardianPill.text}
+              </Tag>
+              {guardianPill.bleedText ? (
+                <Tag
+                  color="red"
+                  data-testid={`astro-guardian-bleed-${card.id ?? card.name}`}
+                  title={`24h 资费流血估算：${card.guardian?.bleed_24h_usdt?.toFixed(1)} U（点击查看算账明细）`}
+                  onClick={() => onInspectCard(card, "guardian")}
+                  style={{ margin: 0, fontSize: 11, fontWeight: 600, cursor: "pointer" }}
+                >
+                  {guardianPill.bleedText}
+                </Tag>
+              ) : null}
+              {guardianPill.degraded ? (
+                <Tag
+                  color="default"
+                  data-testid={`astro-guardian-degraded-${card.id ?? card.name}`}
+                  title="部分保镖数据源缺失或陈旧（已降级标注），请点击查看数据源健康条"
+                  onClick={() => onInspectCard(card, "guardian")}
+                  style={{ margin: 0, fontSize: 10.5, cursor: "pointer" }}
+                >
+                  数据降级
+                </Tag>
+              ) : null}
+            </>
+          ) : null}
           {card.risk.spot_exit_limit_severity ? (
             <Tag
               color={card.risk.spot_exit_limit_severity === "warn" ? "orange" : "red"}

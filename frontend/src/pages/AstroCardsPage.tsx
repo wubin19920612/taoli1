@@ -199,6 +199,7 @@ export function AstroCardsPage() {
   const [hideEmptyPaused, setHideEmptyPaused] = useState<boolean>(loadInitialHideEmptyPaused);
 
   const [detailCardId, setDetailCardId] = useState<string | null>(null);
+  const [detailInitialTab, setDetailInitialTab] = useState<"overview" | "guardian">("overview");
   const [editCard, setEditCard] = useState<WebAstroCard | null>(null);
   const [editInitialPatch, setEditInitialPatch] = useState<Partial<WebAstroCardParamChangesInput> | null>(null);
   const [deletePreview, setDeletePreview] = useState<WebAstroCardPreviewResponse | null>(null);
@@ -206,6 +207,13 @@ export function AstroCardsPage() {
   deletePreviewOpenRef.current = deletePreview !== null;
   const [deleteBusy, setDeleteBusy] = useState(false);
   const deleteBusyRef = useRef(false);
+  const [safeClosePreview, setSafeClosePreview] = useState<WebAstroCardPreviewResponse | null>(null);
+  const safeClosePreviewOpenRef = useRef(false);
+  safeClosePreviewOpenRef.current = safeClosePreview !== null;
+  const [safeCloseBusy, setSafeCloseBusy] = useState(false);
+  const safeCloseBusyRef = useRef(false);
+  const [hygienePauseBusy, setHygienePauseBusy] = useState(false);
+  const hygienePauseBusyRef = useRef(false);
   const [toggleBusy, setToggleBusy] = useState(false);
   const toggleBusyRef = useRef(false);
   const [opsOpen, setOpsOpen] = useState(false);
@@ -301,6 +309,7 @@ export function AstroCardsPage() {
       return prev;
     });
     setDeletePreview((prev) => (prev?.card_id === cardId ? null : prev));
+    setSafeClosePreview((prev) => (prev?.card_id === cardId ? null : prev));
     setPinnedOrder((prev) => {
       if (!prev.includes(cardId)) return prev;
       const next = prev.filter((id) => id !== cardId);
@@ -411,7 +420,80 @@ export function AstroCardsPage() {
     [openEditModal]
   );
 
-  const handleInspectCard = useCallback((card: WebAstroCard) => {
+  const handleRequestSafeClose = useCallback(async (card: WebAstroCard) => {
+    if (
+      !card.id ||
+      safeCloseBusyRef.current ||
+      deleteBusyRef.current ||
+      toggleBusyRef.current ||
+      safeClosePreviewOpenRef.current
+    ) {
+      return;
+    }
+    safeCloseBusyRef.current = true;
+    setSafeCloseBusy(true);
+    try {
+      const prev = await previewWebAstroCard(card.id, { kind: "safe_close" });
+      astroCardsStore.replaceCard(prev.card);
+      setSafeClosePreview(prev);
+    } catch (err: unknown) {
+      if (err instanceof AstroCardApiError) {
+        if (err.conflictCard) {
+          astroCardsStore.replaceCard(err.conflictCard);
+        }
+        if (err.code === "WRITE_OUTCOME_UNKNOWN" && err.opId) {
+          handleCardUnknown(card.id, err.opId);
+        }
+        message.error(err.message);
+      } else {
+        message.error(err instanceof Error ? err.message : "生成安全平仓预览失败");
+      }
+    } finally {
+      safeCloseBusyRef.current = false;
+      setSafeCloseBusy(false);
+    }
+  }, [handleCardUnknown]);
+
+  const handleHygienePause = useCallback(async (card: WebAstroCard) => {
+    if (!card.id || hygienePauseBusyRef.current || toggleBusyRef.current) return;
+    hygienePauseBusyRef.current = true;
+    setHygienePauseBusy(true);
+    try {
+      const res = await commitWebAstroCard(card.id, {
+        kind: "control",
+        idempotency_key: createIdempotencyKey("l0"),
+        toggle: { field: "status", value: false },
+        expected_value: card.status,
+      });
+      if (res.card) {
+        astroCardsStore.replaceCard(res.card);
+      }
+      if (res.warning) {
+        message.warning(res.warning, 6);
+      } else {
+        message.success(`卡片「${card.name}」已一键停卡（L0 刹车）`);
+      }
+      void astroCardsStore.refresh({ silent: true, force: true });
+    } catch (err: unknown) {
+      if (err instanceof AstroCardApiError) {
+        if (err.conflictCard) {
+          astroCardsStore.replaceCard(err.conflictCard);
+        }
+        if (err.code === "WRITE_OUTCOME_UNKNOWN" && err.opId) {
+          handleCardUnknown(card.id, err.opId);
+        }
+        message.error(err.message);
+      } else {
+        message.error(err instanceof Error ? err.message : "一键停卡失败");
+      }
+    } finally {
+      hygienePauseBusyRef.current = false;
+      setHygienePauseBusy(false);
+    }
+  }, [handleCardUnknown]);
+
+  const handleInspectCard = useCallback((card: WebAstroCard, initialTab: "overview" | "guardian" = "overview") => {
+    setDetailInitialTab(initialTab);
     setDetailCardId(card.id);
   }, []);
 
@@ -565,6 +647,9 @@ export function AstroCardsPage() {
         const ia = a.card.leg_imbalance ? 0 : 1;
         const ib = b.card.leg_imbalance ? 0 : 1;
         if (ia !== ib) return ia - ib;
+        const ga = a.card.guardian?.verdict === "EXIT_NOW" ? 0 : a.card.guardian?.verdict === "WATCH_REDUCE" ? 1 : 2;
+        const gb = b.card.guardian?.verdict === "EXIT_NOW" ? 0 : b.card.guardian?.verdict === "WATCH_REDUCE" ? 1 : 2;
+        if (ga !== gb) return ga - gb;
         const la = LIQ_LEVEL_RANK[a.card.risk.liq_level] ?? 9;
         const lb = LIQ_LEVEL_RANK[b.card.risk.liq_level] ?? 9;
         if (la !== lb) return la - lb;
@@ -1186,7 +1271,7 @@ export function AstroCardsPage() {
               fallbackTargetMsByCardId={snap.fallbackTargetMsByCardId}
               gridCols={gridCols}
               gridDensity={gridDensity}
-              externalBusy={deleteBusy || deletePreview !== null}
+              externalBusy={deleteBusy || deletePreview !== null || safeCloseBusy || safeClosePreview !== null}
               onTogglePin={handleTogglePin}
               onEditCard={handleGridEditCard}
               onInspectCard={handleInspectCard}
@@ -1204,7 +1289,7 @@ export function AstroCardsPage() {
               switchStatus={sw}
               highlightCardId={detailCardId}
               fallbackTargetMsByCardId={snap.fallbackTargetMsByCardId}
-              externalBusy={deleteBusy || deletePreview !== null}
+              externalBusy={deleteBusy || deletePreview !== null || safeCloseBusy || safeClosePreview !== null}
               onEditCard={handleTableEditCard}
               onInspectCard={handleInspectCard}
               onCardMutated={handleCardMutated}
@@ -1219,6 +1304,7 @@ export function AstroCardsPage() {
         <AstroCardDetailDrawer
           open
           card={detailCard}
+          initialTab={detailInitialTab}
           fallbackTargetMs={
             detailCard.id && detailCard.id in snap.fallbackTargetMsByCardId
               ? snap.fallbackTargetMsByCardId[detailCard.id]
@@ -1226,12 +1312,39 @@ export function AstroCardsPage() {
           }
           switchStatus={sw}
           deleteBusy={deleteBusy}
-          externalBusy={toggleBusy || deletePreview !== null}
+          safeCloseBusy={safeCloseBusy}
+          hygienePauseBusy={hygienePauseBusy}
+          externalBusy={toggleBusy || deletePreview !== null || safeClosePreview !== null}
           onClose={() => setDetailCardId(null)}
           onEdit={(card) => openEditModal(card, null)}
           onDelete={(card) => void handleRequestDelete(card)}
+          onSafeClose={(card) => void handleRequestSafeClose(card)}
+          onHygienePause={(card) => void handleHygienePause(card)}
           onCardSynced={(card) => astroCardsStore.replaceCard(card)}
           onCardDeleted={handleCardDeleted}
+        />
+      ) : null}
+
+      {safeClosePreview !== null ? (
+        <AstroCardConfirmModal
+          open
+          preview={safeClosePreview}
+          onCancel={() => setSafeClosePreview(null)}
+          onPreviewReplaced={(nextPrev) => setSafeClosePreview(nextPrev)}
+          onCardSynced={(card) => astroCardsStore.replaceCard(card)}
+          onUnknownOp={handleCardUnknown}
+          onSuccess={(res) => {
+            if (res.card) {
+              astroCardsStore.replaceCard(res.card);
+            }
+            setSafeClosePreview(null);
+            if (res.warning) {
+              message.warning(res.warning, 6);
+            } else {
+              message.success("一键安全平仓已原子提交，卡片已切入仅清仓模式");
+            }
+            void astroCardsStore.refresh({ silent: true, force: true });
+          }}
         />
       ) : null}
 

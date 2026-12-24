@@ -49,6 +49,7 @@ from app.services.arb_sentinel_radar import (
     extract_constituent_pair_signature,
     extract_radar_market_snapshots,
     has_cold_constituent_anomaly,
+    normalize_constituent_source,
     normalize_rest_index_price,
     prepare_component_query_market,
 )
@@ -751,6 +752,36 @@ def test_p1_2_constituent_aliases_derivative_suffix_and_pair_sig() -> None:
     sig1 = extract_constituent_pair_signature([IndexComponent(source="gate.io", symbol="INIT_USDT", weight=1.0)])
     sig2 = extract_constituent_pair_signature([IndexComponent(source="gate.io", symbol="INIT_USDC", weight=1.0)])
     assert sig1 != sig2
+
+    # G0：通用衍生品/现货后缀归一化 + 严格区分 weight==0.0（显式剔除）与 None（未知）
+    assert normalize_constituent_source("BinanceFutures") == "binance_future"
+    assert normalize_constituent_source("BitgetFutures") == "bitget_future"
+    assert normalize_constituent_source("OKExSwap") == "okx_future"
+    assert normalize_constituent_source("GateIoPerp") == "gate_future"
+    assert normalize_constituent_source("BinanceSpot") == "binance"
+    assert normalize_constituent_source("bitfinex_perp") == "bitfinex_future"
+    assert normalize_constituent_source("BybitLinear") == "bybit_future"
+    assert normalize_constituent_source("BinanceUSDTM") == "binance_future"
+    assert normalize_constituent_source("Bitget_UMCBL") == "bitget_future"
+    assert normalize_constituent_source("Gate.io") == "gate"
+    assert normalize_constituent_source("HuobiPro") == "htx"
+
+    w_zero_vs_none = normalize_constituent_weights(
+        [
+            IndexComponent(source="BinanceFutures", symbol="INITUSDT", weight=0.0),
+            IndexComponent(source="BitgetFutures", symbol="INITUSDT", weight=0.0),
+            IndexComponent(source="Gate", symbol="INIT_USDT", weight=0.5),
+            IndexComponent(source="OKX", symbol="INIT-USDT", weight=0.5),
+            IndexComponent(source="KuCoin", symbol="INIT-USDT", weight=None),
+        ]
+    )
+    assert w_zero_vs_none == {
+        "binance_future": 0.0,
+        "bitget_future": 0.0,
+        "gate": 50.0,
+        "okx": 50.0,
+    }
+    assert "kucoin" not in w_zero_vs_none
 
 
 # ---------------------------------------------------------------------------

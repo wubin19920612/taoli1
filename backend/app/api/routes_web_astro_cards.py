@@ -13,6 +13,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 
 from app.core.security import client_ip, require_authentication
+from app.models.position_guardian import WebAstroGuardianDossier
 from app.models.web_astro_cards import (
     AstroTradeJournalResponse,
     WebAstroCardCommitRequest,
@@ -235,6 +236,31 @@ async def list_astro_trade_journal(
         limit=limit,
         offset=offset,
         include_events=include_events,
+    )
+
+
+@router.get("/{card_id}/guardian", response_model=WebAstroGuardianDossier)
+async def get_web_astro_card_guardian(
+    request: Request,
+    card_id: str,
+):
+    """纯内存只读端点：返回指定卡片的持仓保镖体检报告（零 I/O）。"""
+    guardian = getattr(request.app.state, "position_guardian", None)
+    if guardian is None:
+        raise HTTPException(503, "持仓事件保镖服务未初始化")
+    dossier = guardian.get_dossier(card_id)
+    if dossier is not None:
+        return dossier
+    return WebAstroGuardianDossier(
+        card_id=card_id,
+        card_name="",
+        holding=False,
+        verdict="NEUTRAL_HOLD",
+        severity="neutral",
+        action_headline="当前无持仓或等待首拍体检",
+        action_detail="持仓事件保镖每 15 秒自动体检所有持仓卡片；空仓卡片无需体检。",
+        primary_rule="",
+        primary_reason="暂无持仓体检记录",
     )
 
 

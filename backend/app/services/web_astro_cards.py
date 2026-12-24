@@ -41,6 +41,7 @@ from app.models.web_astro_cards import (
     WebAstroCardReconcileResponse,
     WebAstroCardsListResponse,
     WebAstroDiffItem,
+    WebAstroSafeClosePreviewMeta,
     WebAstroSwitchStatus,
 )
 from app.services.astro_alerts import _same_logical_route
@@ -50,6 +51,7 @@ from app.services.astro_card_core import (
     WEB_TOGGLE_LABELS,
     RiskEvaluation,
     check_delete_eligibility,
+    check_safe_close_eligibility,
     collect_delete_warnings,
     compute_diff_hash,
     config_fingerprint,
@@ -61,6 +63,9 @@ from app.services.astro_card_core import (
     prepare_web_mutation,
     verify_strict_zero_position,
 )
+from app.services.guardian_rules import compute_recommended_slippage_buffer
+from app.services.astro_thresholds import parse_finite_decimal
+from app.services.mobile_summary import ratio_mode
 from app.services.exchange_open_gate import (
     _effective_live_probe_multiplier,
     _normalize_leverage_exchange,
@@ -81,6 +86,13 @@ logger = logging.getLogger(__name__)
 audit_logger = logging.getLogger("app.web_astro_cards")
 
 PREVIEW_TOKEN_TTL_SECONDS = 120.0
+SAFE_CLOSE_PREVIEW_TOKEN_TTL_SECONDS = 45.0
+SAFE_CLOSE_MAX_SPREAD_CAP_PCT = 49.5
+SAFE_CLOSE_SNAPSHOT_MAX_AGE_SECONDS = 15.0
+SAFE_CLOSE_QTY_DRIFT_RATIO = 0.05
+SAFE_CLOSE_CARD_COOLDOWN_SECONDS = 30.0
+SAFE_CLOSE_GLOBAL_PER_MIN_LIMIT = 3
+SAFE_CLOSE_L0_BORROW_10S_TOKENS = 2
 OP_RETENTION_DAYS = 90
 OP_MAX_ROWS = 10_000
 MAX_RATE_SESSIONS = 128
@@ -137,6 +149,12 @@ class _SdkTokenBucket:
         while self._timestamps and self._timestamps[0] <= cutoff:
             self._timestamps.popleft()
 
+    def borrow_needed(self, cost: int, *, now: float | None = None) -> int:
+        ts = time.monotonic() if now is None else now
+        self._prune(ts)
+        normal_limit = max(0, self.capacity - self.l0_reserve)
+        return max(0, (len(self._timestamps) + cost) - normal_limit)
+
     def acquire(self, cost: int, *, is_l0: bool = False, now: float | None = None) -> bool:
         ts = time.monotonic() if now is None else now
         self._prune(ts)
@@ -172,6 +190,48 @@ class _BoundedSessionRateLimiter:
         while len(self._windows) > self.max_keys:
             self._windows.popitem(last=False)
         return True
+
+    def is_allowed(
+        self,
+        bucket_key: str,
+        *,
+        limit: int,
+        window_seconds: float = 60.0,
+        cost: int = 1,
+        now: float | None = None,
+    ) -> bool:
+        """只读检查窗口余量，不消耗配额（供提交前预检避免校验失败误烧冷却）。"""
+        ts = time.monotonic() if now is None else now
+        dq = self._windows.get(bucket_key)
+        if dq is None:
+            return cost <= limit
+        cutoff = ts - window_seconds
+        while dq and dq[0] <= cutoff:
+            dq.popleft()
+        return len(dq) + cost <= limit
+
+    def record(
+        self,
+        bucket_key: str,
+        *,
+        window_seconds: float = 60.0,
+        cost: int = 1,
+        now: float | None = None,
+    ) -> None:
+        ts = time.monotonic() if now is None else now
+        dq = self._windows.get(bucket_key)
+        if dq is None:
+            dq = deque()
+            self._windows[bucket_key] = dq
+        else:
+            self._windows.move_to_end(bucket_key)
+        cutoff = ts - window_seconds
+        while dq and dq[0] <= cutoff:
+            dq.popleft()
+        for _ in range(max(1, cost)):
+            dq.append(ts)
+        while len(self._windows) > self.max_keys:
+            self._windows.popitem(last=False)
 
     def __len__(self) -> int:
         return len(self._windows)
@@ -337,12 +397,15 @@ class WebAstroCardService:
         dry_run = bool(getattr(settings, "astro_dry_run_only", True))
         allow_live = bool(getattr(settings, "web_astro_allow_enable_live", False))
         allow_delete = bool(getattr(settings, "web_astro_allow_delete_card", False))
+        allow_safe_close = bool(getattr(settings, "web_astro_allow_safe_close", True))
+        safe_close_max_buf = float(getattr(settings, "safe_close_max_buffer_pct", 3.0))
         single_worker = check_single_worker_env()
         runtime_enabled, changed_at, changed_by, confirm_delete, confirm_toggle = (
             await self._read_switch_and_preferences(use_cache=use_cache)
         )
         effective = env_enabled and (not dry_run) and runtime_enabled and single_worker
         delete_effective = effective and allow_delete
+        safe_close_effective = effective and allow_safe_close
 
         reason = ""
         if not single_worker:
@@ -363,6 +426,9 @@ class WebAstroCardService:
             allow_enable_live=allow_live,
             allow_delete_card=allow_delete,
             delete_effective=delete_effective,
+            allow_safe_close=allow_safe_close,
+            safe_close_effective=safe_close_effective,
+            safe_close_max_buffer_pct=safe_close_max_buf,
             confirm_delete=confirm_delete,
             confirm_toggle=confirm_toggle,
             max_leverage=int(settings.effective_web_astro_max_leverage),
@@ -663,7 +729,7 @@ class WebAstroCardService:
             stale_after=stale_after,
         )
         pf_mem, trading_schedule, fee_settings, liq_risk_monitor, iv_tracker, symbol_index = self._projection_deps()
-        return project_web_astro_card(
+        card = project_web_astro_card(
             pair,
             lookup,
             now=now,
@@ -678,6 +744,79 @@ class WebAstroCardService:
             interval_transition_tracker=iv_tracker,
             symbol_index=symbol_index,
         )
+        guardian = getattr(self.state, "position_guardian", None)
+        if guardian is not None and card.id:
+            card.guardian = guardian.get_badge(card.id)
+        return card
+
+    async def project_holding_cards_for_guardian(
+        self,
+    ) -> tuple[list[WebAstroCard], dict[str, Any], dict[str, tuple[str, bool, bool]]]:
+        """仅供 PositionGuardianService 调用：复用只读缓存，仅投影 holding 持仓卡（0 SDK 写配额）。"""
+        client = getattr(self.state, "astro_client", None)
+        if client is None or not getattr(getattr(client, "config", None), "configured", False):
+            return [], {}, {}
+        try:
+            readonly_fn = getattr(client, "list_pairs_cached_readonly", None)
+            pairs = await (readonly_fn() if callable(readonly_fn) else client.list_pairs_cached())
+        except AstroClientError:
+            return [], {}, {}
+
+        all_status: dict[str, tuple[str, bool, bool]] = {}
+        holding_pairs: list[tuple[int, Any]] = []
+        for idx, pair in enumerate(pairs):
+            if not hasattr(pair, "get"):
+                continue
+            cid = str(pair.get("id") or "").strip()
+            cname = str(pair.get("name") or "").strip()
+            is_enabled = bool(pair.get("status"))
+            holding, _, _ = pair_holding_and_imbalance(pair)  # type: ignore[arg-type]
+            if cid:
+                all_status[cid] = (cname, is_enabled, holding)
+            if holding:
+                holding_pairs.append((idx, pair))
+
+        if not holding_pairs:
+            return [], {}, all_status
+
+        cache_age_ms = compute_pairs_cache_age_ms(client)
+        now = datetime.now(UTC)
+        risk_settings = await self._load_risk_settings_for_list()
+        stale_after = float(getattr(risk_settings, "stale_after_seconds", 120.0) or 120.0)
+        lookup = build_market_lookup_from_state(
+            self.state,
+            risk_settings,
+            now=now,
+            stale_after=stale_after,
+        )
+        est_mmr = float(self._settings().web_astro_est_mmr_pct)
+        unresolved = await self._unresolved_ops_by_card(use_cache=True)
+        pf_mem, trading_schedule, fee_settings, liq_risk_monitor, iv_tracker, symbol_index = self._projection_deps()
+
+        projected: list[WebAstroCard] = []
+        raw_by_id: dict[str, Any] = {}
+        for idx, pair in holding_pairs:
+            cid = str(pair.get("id") or "")
+            card = project_web_astro_card(
+                pair,
+                lookup,
+                now=now,
+                stale_after=stale_after,
+                est_mmr_pct=est_mmr,
+                cache_age_ms=cache_age_ms,
+                unresolved_op_id=unresolved.get(cid),
+                upstream_order=idx,
+                premium_funding_memory=pf_mem,
+                trading_schedule=trading_schedule,
+                fee_settings=fee_settings,
+                liq_risk_monitor=liq_risk_monitor,
+                interval_transition_tracker=iv_tracker,
+                symbol_index=symbol_index,
+            )
+            projected.append(card)
+            if cid:
+                raw_by_id[cid] = pair
+        return projected, raw_by_id, all_status
 
     async def list_cards(
         self,
@@ -727,6 +866,13 @@ class WebAstroCardService:
             )
             for idx, pair in enumerate(pairs)
         ]
+        # O(1) 纯内存挂保镖轻量胶囊（零 I/O）
+        guardian = getattr(self.state, "position_guardian", None)
+        if guardian is not None:
+            get_badge = guardian.get_badge
+            for card in cards:
+                if card.id:
+                    card.guardian = get_badge(card.id)
         self._touch_live_bbo_sources(cards, replace=True)
         self._pin_interval_transition_targets(cards)
         total_count = len(cards)
@@ -1025,6 +1171,138 @@ class WebAstroCardService:
             return True, "；".join(blocked_reasons)
         return False, ""
 
+    async def _check_spot_exit_gate_for_safe_close(
+        self,
+        pair: dict[str, Any],
+        card: WebAstroCard,
+    ) -> tuple[bool, str]:
+        """一键安全平仓专用 SF/FS/SS 现货退路限价墙核查（preview 与锁内 commit 双执行）。
+
+        - 权威 blocked -> 直接抛 409 SPOT_EXIT_BLOCKED 硬拒绝（严禁制造单腿裸敞口）；
+        - 探针超时/未知/缺参考价 -> 返回 (True, reason) 供上层升级 L3 强确认。
+        """
+        pair_type = str(pair.get("type") or card.type or "").strip().upper()
+        if pair_type not in {"SF", "FS", "SS"}:
+            return False, ""
+
+        open_gate = getattr(self.state, "exchange_open_gate", None)
+        if open_gate is None:
+            return True, "现货退路限价墙服务未就绪，无法确认退路畅通，请人工核实"
+
+        snapshot_store = getattr(self.state, "snapshot_store", None)
+        if snapshot_store is not None:
+            get_all_fn = getattr(snapshot_store, "get_all_markets", None)
+            all_markets = get_all_fn() if callable(get_all_fn) else snapshot_store.get_markets()
+        else:
+            all_markets = []
+
+        def _match_spot_market(ex_norm: str, raw_sym: str | None, sym_hint: str | None) -> MarketSnapshot | None:
+            raw_u = (raw_sym or "").strip().upper()
+            if ex_norm == "okx" and raw_u:
+                raw_u = _normalize_okx_spot_inst_id(raw_u)
+            sym_u = (sym_hint or "").strip().upper()
+            if sym_u and not sym_u.endswith("USDT"):
+                sym_u = f"{sym_u}USDT"
+            fallback: MarketSnapshot | None = None
+            for m in all_markets:
+                if m.market_type != MarketType.SPOT or m.exchange.lower() != ex_norm:
+                    continue
+                m_raw_u = m.raw_symbol.upper()
+                if ex_norm == "okx":
+                    m_raw_u = _normalize_okx_spot_inst_id(m_raw_u)
+                if raw_u and m_raw_u == raw_u:
+                    return m
+                if sym_u and m.symbol.upper() == sym_u:
+                    fallback = m
+            return fallback
+
+        legs_to_check: list[tuple[str, str | None, str | None, str]] = []
+        if pair_type in {"SF", "SS"}:
+            legs_to_check.append(
+                (
+                    _normalize_leverage_exchange(card.venue_a or card.buy_ex or str(pair.get("buyEx") or "")),
+                    card.raw_symbol_a,
+                    card.symbol_a or card.name,
+                    "sell",
+                )
+            )
+        if pair_type in {"FS", "SS"}:
+            legs_to_check.append(
+                (
+                    _normalize_leverage_exchange(card.venue_b or card.sell_ex or str(pair.get("sellEx") or "")),
+                    card.raw_symbol_b,
+                    card.symbol_b or card.name,
+                    "buy",
+                )
+            )
+
+        unknown_reasons: list[str] = []
+        for ex_norm, raw_hint, sym_hint, close_side in legs_to_check:
+            if not ex_norm:
+                continue
+            mkt = _match_spot_market(ex_norm, raw_hint, sym_hint)
+            raw_sym = (mkt.raw_symbol if mkt is not None else None) or raw_hint
+            if not raw_sym and sym_hint:
+                base = sym_hint.strip().upper().split("-", 1)[0].removesuffix("USDT")
+                if base:
+                    raw_sym = f"{base}-USDT" if ex_norm == "okx" else f"{base}USDT"
+            if ex_norm == "okx" and raw_sym:
+                raw_sym = _normalize_okx_spot_inst_id(raw_sym)
+            if not raw_sym:
+                unknown_reasons.append(f"{ex_norm} 无法识别现货交易对，退路探针未知")
+                continue
+
+            probe = None
+            probe_failed = False
+            try:
+                probe = await open_gate.probe_leg_live(
+                    ex_norm,
+                    MarketType.SPOT,
+                    raw_sym,
+                    timeout_seconds=1.2,
+                )
+            except Exception:  # noqa: BLE001
+                probe = None
+                probe_failed = True
+
+            ref_px = (mkt.bid if close_side == "sell" else mkt.ask) if mkt is not None else None
+            mult = _effective_live_probe_multiplier(
+                mkt.symbol_alias_price_multiplier if mkt is not None else 1.0,
+                mkt,
+            )
+            verdict = open_gate.evaluate_close_leg(
+                exchange=ex_norm,
+                market_type=MarketType.SPOT,
+                raw_symbol=raw_sym,
+                close_side=close_side,  # type: ignore[arg-type]
+                reference_price=ref_px,
+                index_price=mkt.index_price if mkt is not None else None,
+                spot_mid_price=_spot_mid_price_from_market(mkt, ref_px),
+                live_probe=probe,
+                price_multiplier=mult,
+            )
+            if verdict.state == "blocked":
+                raise WebAstroConflictError(
+                    409,
+                    "SPOT_EXIT_BLOCKED",
+                    f"现货平仓退路受限（{verdict.exchange} {verdict.raw_symbol} {verdict.title}：{verdict.detail}），已硬拒绝一键安全平仓以防制造单腿裸敞口",
+                    card=card,
+                )
+            if probe_failed or verdict.state == "unknown" or (
+                ex_norm in {"bybit", "okx"} and probe is None and not verdict.authoritative
+            ):
+                unknown_reasons.append(
+                    f"{ex_norm} {raw_sym} 现货退路限价探针超时或未知，需 L3 强确认后方可继续"
+                )
+            elif verdict.authoritative and verdict.limit_price is not None and ref_px is None:
+                unknown_reasons.append(
+                    f"{verdict.exchange} {verdict.raw_symbol} 缺失本地现货盘口参考价（限价 {verdict.limit_price:g}），需 L3 强确认"
+                )
+
+        if unknown_reasons:
+            return True, "；".join(unknown_reasons)
+        return False, ""
+
     async def preview(
         self,
         card_id: str,
@@ -1035,6 +1313,8 @@ class WebAstroCardService:
         """无副作用预览：仅走 list_pairs_cached（0 次无缓存 SDK 调用），签发带服务端冷却时间戳的 preview_token。"""
         if req.kind == "delete":
             return await self._preview_delete(card_id, session_hash=session_hash)
+        if req.kind == "safe_close":
+            return await self._preview_safe_close(card_id, req, session_hash=session_hash)
         client = self._astro_client()
         try:
             pairs = await client.list_pairs_cached()
@@ -1144,12 +1424,14 @@ class WebAstroCardService:
         card_id: str,
         pair: dict[str, Any],
         now_ms: int | None = None,
+        *,
+        action_label: str = "删卡",
     ) -> tuple[str, str] | None:
-        """删卡专用草案账本冲突核查（拦截保护态/在途引用/跨型等价路由与未过期 pending）。"""
+        """删卡/安全平仓共用草案账本冲突核查（拦截保护态/在途引用/跨型等价路由与未过期 pending）。"""
         store = getattr(self.state, "astro_draft_store", None)
         items = getattr(store, "_items", None)
         if store is None or not isinstance(items, dict):
-            raise HTTPException(503, "建卡草案账本不可用，已拒绝删卡")
+            raise HTTPException(503, f"建卡草案账本不可用，已拒绝{action_label}")
         ts = int(time.time() * 1000) if now_ms is None else now_ms
         target_route = route_key(pair)
         eq_bases = build_equivalent_bases(str(pair.get("name") or ""))
@@ -1356,6 +1638,217 @@ class WebAstroCardService:
             card=card,
         )
 
+    async def _preview_safe_close(
+        self,
+        card_id: str,
+        req: WebAstroCardPreviewRequest,
+        *,
+        session_hash: str,
+    ) -> WebAstroCardPreviewResponse:
+        """一键安全平仓（Safe Close）无副作用预览：执行 7 道前置门禁并签发 45s TTL HMAC Token。"""
+        client = self._astro_client()
+        try:
+            pairs = await client.list_pairs_cached()
+        except AstroClientError:
+            raise HTTPException(502, "获取 Astro 卡片缓存失败，无法生成安全平仓预览") from None
+        pair = self._match_pair_strict(pairs, card_id)
+        cache_age_ms = compute_pairs_cache_age_ms(client)
+        unresolved_id = await self._unresolved_op_for_card(card_id)
+        card = await self._project_single(pair, cache_age_ms=cache_age_ms, unresolved_op_id=unresolved_id)
+
+        # 门禁③：严格物理持仓资格（Fail-Closed，单腿为 0 硬拒，双腿失衡按 D4 允许并升 L3）
+        eligible, code, reason, sc_imbalance = check_safe_close_eligibility(
+            pair,
+            mark_price_a=card.mark_price_a,
+            mark_price_b=card.mark_price_b,
+        )
+        if not eligible:
+            raise WebAstroConflictError(409, code, reason, card=card)
+
+        # 门禁④：行情新鲜度（close_spread_now is None / stale / snapshot_age_s > 15s）
+        if (
+            card.close_spread_now is None
+            or card.stale
+            or (card.snapshot_age_s is not None and card.snapshot_age_s > SAFE_CLOSE_SNAPSHOT_MAX_AGE_SECONDS)
+        ):
+            raise WebAstroConflictError(
+                409,
+                "MARKET_DATA_STALE_FOR_SAFE_CLOSE",
+                "实时行情缺失或陈旧（超过 15 秒），禁止执行一键安全平仓，请等待行情刷新",
+                card=card,
+            )
+
+        # 门禁⑤：三账本硬拦截（ops / drafts / attempts）
+        if unresolved_id is not None:
+            raise WebAstroConflictError(
+                409,
+                "WRITE_OUTCOME_UNKNOWN",
+                "该卡片存在未决写操作（unknown），禁止安全平仓，请先点击「同步对账」核实",
+                card=card,
+                op_id=unresolved_id,
+            )
+        draft_conflict = self._check_draft_conflict_for_delete(card_id, pair, action_label="安全平仓")
+        if draft_conflict is not None:
+            raise WebAstroConflictError(409, draft_conflict[0], draft_conflict[1], card=card)
+        if await self._has_unresolved_attempt(pair):
+            raise WebAstroConflictError(
+                409,
+                "ATTEMPT_UNRESOLVED",
+                "同路由存在未决建卡尝试（pending/unknown），禁止执行一键安全平仓",
+                card=card,
+            )
+
+        # 门禁⑥：SF/FS/SS 现货退路限价墙（权威 blocked 直接 409 硬拒绝；探针未知升 L3）
+        spot_probe_unknown, spot_probe_reason = await self._check_spot_exit_gate_for_safe_close(pair, card)
+
+        settings = self._settings()
+        max_buf = float(settings.safe_close_max_buffer_pct)
+        book_width = card.rationality.book_width_pct if card.rationality is not None else None
+        rec_buf, bw_missing = compute_recommended_slippage_buffer(book_width)
+        if req.safe_close is not None and req.safe_close.slippage_buffer_pct is not None:
+            buf = round(float(req.safe_close.slippage_buffer_pct), 4)
+            if not (0.05 <= buf <= max_buf):
+                raise HTTPException(422, f"滑点保护带必须在 0.05% 至 {max_buf:.2f}% 之间")
+        else:
+            buf = rec_buf
+
+        live_close_spread = float(card.close_spread_now)
+        target_close_pct = round(live_close_spread + buf, 4)
+        if abs(target_close_pct) > SAFE_CLOSE_MAX_SPREAD_CAP_PCT:
+            raise WebAstroConflictError(
+                409,
+                "SPREAD_BEYOND_SAFE_CLOSE_CAP",
+                f"目标清仓价差 {target_close_pct:+.2f}% 超过安全平仓保护上限（±{SAFE_CLOSE_MAX_SPREAD_CAP_PCT:.1f}%），请前往交易所手工拆单处理",
+                card=card,
+            )
+
+        updated, diff, warnings = prepare_web_mutation(
+            pair,
+            "safe_close",
+            target_close_pct=target_close_pct,
+            max_leverage=int(settings.effective_web_astro_max_leverage),
+        )
+        if bw_missing:
+            warnings = ["实时盘口宽度缺失，已回退默认滑点保护带 0.50%", *warnings]
+
+        eval_res = evaluate_web_risk(
+            pair,
+            updated,
+            card,
+            "safe_close",
+            diff,
+            large_cap_usdt=float(settings.web_astro_large_cap_usdt),
+            allow_enable_live=bool(settings.web_astro_allow_enable_live),
+            slippage_buffer_pct=buf,
+            safe_close_leg_imbalance=sc_imbalance,
+            spot_exit_probe_unknown=spot_probe_unknown,
+            spot_exit_probe_reason=spot_probe_reason,
+        )
+
+        # 门禁①：全局开关 + 运行时开关 + WEB_ASTRO_ALLOW_SAFE_CLOSE + 单 worker
+        sw = await self.switch_status()
+        can_issue_token = sw.allow_safe_close and sw.single_worker_ok and (sw.effective or sw.dry_run_only)
+        allow_sc_blocked = not can_issue_token
+        risk_reasons = list(eval_res.risk_reasons)
+        if not sw.allow_safe_close:
+            risk_reasons.append("服务端未开启 WEB_ASTRO_ALLOW_SAFE_CLOSE 子开关，禁止一键安全平仓")
+        elif not can_issue_token:
+            risk_reasons.append(sw.reason or "当前处于只读模式，禁止执行一键安全平仓")
+        elif sw.dry_run_only and not sw.effective:
+            warnings = [*warnings, "当前处于 ASTRO_DRY_RUN_ONLY 演练模式：支持完整预览，实际提交将被拦截"]
+
+        card_name = str(pair["name"]).strip()
+        qty_a_dec = abs(parse_finite_decimal(pair.get("aExPosition")) or 0)
+        qty_b_dec = abs(parse_finite_decimal(pair.get("bExPosition")) or 0)
+        diff_hash = compute_diff_hash(
+            "safe_close",
+            None,
+            None,
+            target_close_pct=target_close_pct,
+            slippage_buffer_pct=buf,
+        )
+
+        token: str | None = None
+        issued_ms: int | None = None
+        expires_ms: int | None = None
+        if can_issue_token:
+            now_s = time.time()
+            issued_ms = int(now_s * 1000)
+            expires_ms = int((now_s + SAFE_CLOSE_PREVIEW_TOKEN_TTL_SECONDS) * 1000)
+            token_payload = {
+                "card_id": card_id,
+                "card_name": card_name,
+                "kind": "safe_close",
+                "fp": config_fingerprint(pair),
+                "holding": True,
+                "leg_imbalance": sc_imbalance,
+                "qty_a": str(qty_a_dec),
+                "qty_b": str(qty_b_dec),
+                "target_close_pct": target_close_pct,
+                "slippage_buffer_pct": buf,
+                "preview_close_spread_pct": live_close_spread,
+                "risk_level": eval_res.risk_level,
+                "risk_flag_codes": list(eval_res.risk_flag_codes),
+                "diff_hash": diff_hash,
+                "write_generation": self._write_generation,
+                "issued_at": round(now_s, 3),
+                "cooldown": eval_res.cooldown_seconds,
+                "session": hashlib.sha256(session_hash.encode("utf-8")).hexdigest()[:16],
+            }
+            token = self._sign_preview_token(token_payload)
+
+        n_a = card.leg_a_mark_notional if card.leg_a_mark_notional is not None else (card.leg_a_notional or 0.0)
+        n_b = card.leg_b_mark_notional if card.leg_b_mark_notional is not None else (card.leg_b_notional or 0.0)
+        one_side_ntl = (n_a + n_b) / 2.0 if (n_a > 0 and n_b > 0) else max(n_a, n_b)
+        worst_extra_slip = round(one_side_ntl * buf / 100.0, 2) if one_side_ntl > 0 else None
+        bleed_24h = card.guardian.bleed_24h_usdt if card.guardian is not None else None
+        if bleed_24h is None and card.net_funding_hourly_pct is not None and one_side_ntl > 0:
+            bleed_24h = round(24.0 * card.net_funding_hourly_pct / 100.0 * one_side_ntl, 2)
+
+        meta = WebAstroSafeClosePreviewMeta(
+            close_spread_now=round(live_close_spread, 4),
+            target_close_pct=target_close_pct,
+            slippage_buffer_pct=buf,
+            recommended_buffer_pct=rec_buf,
+            max_buffer_pct=max_buf,
+            book_width_pct=round(book_width, 4) if book_width is not None else None,
+            worst_extra_slippage_usdt=worst_extra_slip,
+            bleed_24h_usdt=bleed_24h,
+            notional_usdt=round(max(float(card.notional_usdt or 0.0), n_a + n_b), 2),
+            leg_imbalance=sc_imbalance,
+            spot_exit_probe_unknown=spot_probe_unknown,
+            ratio_mode=ratio_mode(pair),
+            raw_close_target=str(updated.get("closePosition") or ""),
+            ttl_seconds=int(SAFE_CLOSE_PREVIEW_TOKEN_TTL_SECONDS),
+        )
+
+        return WebAstroCardPreviewResponse(
+            card_id=card_id,
+            card_name=card_name,
+            kind="safe_close",
+            changed=True,
+            diff=diff,
+            warnings=warnings,
+            risk_level=eval_res.risk_level,
+            risk_flag_codes=list(eval_res.risk_flag_codes),
+            risk_reasons=risk_reasons,
+            summary_bullets=list(eval_res.summary_bullets),
+            immediate_exec_warning=None,
+            cooldown_seconds=eval_res.cooldown_seconds,
+            requires_ack=eval_res.requires_ack,
+            requires_card_name=eval_res.requires_card_name,
+            requires_immediate_exec_ack=False,
+            allow_enable_live_blocked=False,
+            allow_delete_card_blocked=False,
+            allow_safe_close_blocked=allow_sc_blocked,
+            is_l0_brake=False,
+            preview_token=token,
+            token_issued_at_ms=issued_ms,
+            token_expires_at_ms=expires_ms,
+            safe_close_meta=meta,
+            card=card,
+        )
+
     async def _find_op_by_idempotency_key(self, key: str) -> dict[str, Any] | None:
         async with self._db_lock:
             async with self.db.execute(
@@ -1540,6 +2033,14 @@ class WebAstroCardService:
         """执行实盘卡片修改/开关/安全删卡提交（严格遵循锁、CAS、幂等、unknown 兜底与 L0 绿色通道）。"""
         if req.kind == "delete":
             return await self._commit_delete(
+                card_id,
+                req,
+                session_hash=session_hash,
+                client_ip=client_ip,
+                browser_label=browser_label,
+            )
+        if req.kind == "safe_close":
+            return await self._commit_safe_close(
                 card_id,
                 req,
                 session_hash=session_hash,
@@ -2462,6 +2963,588 @@ class WebAstroCardService:
             deleted_card_id=card_id,
         )
 
+    async def _commit_safe_close(
+        self,
+        card_id: str,
+        req: WebAstroCardCommitRequest,
+        *,
+        session_hash: str,
+        client_ip: str,
+        browser_label: str,
+    ) -> WebAstroCardCommitResponse:
+        """L3 一键安全平仓单次原子提交：7 道硬门禁 + 45s Token + 锁内无缓存双向漂移/量变复核 + 三道 write_generation 急停。"""
+        # 1. 门禁①：写开关与单 worker（绝不可穿透）
+        sw = await self.switch_status()
+        if not sw.allow_safe_close:
+            raise WebAstroConflictError(
+                403,
+                "SAFE_CLOSE_DISABLED",
+                "服务端未开启 WEB_ASTRO_ALLOW_SAFE_CLOSE 开关，禁止一键安全平仓",
+            )
+        if not sw.effective:
+            raise HTTPException(503, sw.reason or "网页改卡当前处于只读模式")
+
+        # 2. 幂等键优先检查（支持已确认操作在 45s 后或服务重启后安全回放）
+        parsed_tok_for_idem: dict[str, Any] | None = None
+        try:
+            parsed_tok_for_idem = self._verify_preview_token(req.preview_token)
+        except HTTPException:
+            parsed_tok_for_idem = None
+
+        existing_op = await self._find_op_by_idempotency_key(req.idempotency_key)
+        if existing_op is not None:
+            same_binding = (
+                str(existing_op["card_id"]) == card_id
+                and str(existing_op["session_hash_prefix"]) == session_hash[:8]
+                and str(existing_op["kind"]) == "safe_close"
+            )
+            if same_binding and parsed_tok_for_idem is not None:
+                tok_dh = str(parsed_tok_for_idem.get("diff_hash") or "")
+                op_dh = str(existing_op.get("diff_hash") or "")
+                if op_dh and tok_dh and op_dh != tok_dh:
+                    same_binding = False
+            if not same_binding:
+                raise WebAstroConflictError(
+                    409,
+                    "IDEMPOTENCY_KEY_MISMATCH",
+                    "该幂等键已绑定其他卡片、会话或平仓载荷，严禁复用，请重新预览生成新键",
+                    op_id=str(existing_op["id"]),
+                )
+            st = str(existing_op["status"])
+            if st in ("confirmed", "confirmed_by_recheck"):
+                return WebAstroCardCommitResponse(
+                    ok=True,
+                    replayed=True,
+                    op_id=str(existing_op["id"]),
+                    status=st,  # type: ignore[arg-type]
+                    warning="命中幂等回放：该一键安全平仓操作此前已成功提交，未重复写入",
+                    card=None,
+                )
+            if st in ("submitting", "unknown"):
+                raise WebAstroConflictError(
+                    409,
+                    "WRITE_OUTCOME_UNKNOWN",
+                    "同幂等键安全平仓操作结果未明，严禁盲重试，请先只读对账",
+                    op_id=str(existing_op["id"]),
+                )
+            raise WebAstroConflictError(
+                409,
+                "IDEMPOTENCY_KEY_USED",
+                f"该幂等键此前已终结（{st}），请重新预览并生成新请求",
+                op_id=str(existing_op["id"]),
+            )
+
+        client = self._astro_client()
+        alert_svc = self._alert_service()
+        settings = self._settings()
+
+        # 3. 锁前缓存定位
+        try:
+            cached_pairs = await client.list_pairs_cached()
+        except AstroClientError:
+            raise HTTPException(502, "获取 Astro 卡片缓存失败，无法定位卡片") from None
+        initial_pair = self._match_pair_strict(cached_pairs, card_id)
+        cache_age_ms = compute_pairs_cache_age_ms(client)
+
+        # 4. 完整预检 45s preview_token（置于限流与令牌桶扣减前）
+        expected_session_digest = hashlib.sha256(session_hash.encode("utf-8")).hexdigest()[:16]
+        tok = parsed_tok_for_idem if parsed_tok_for_idem is not None else self._verify_preview_token(req.preview_token)
+        if tok.get("card_id") != card_id:
+            raise HTTPException(400, "预览凭证与目标卡片不匹配，请重新预览")
+        if tok.get("session") != expected_session_digest:
+            raise HTTPException(403, "预览凭证不属于当前登录会话，请重新预览")
+        if tok.get("kind") != "safe_close":
+            raise HTTPException(400, "预览凭证类型不是一键安全平仓凭证，请重新预览")
+
+        try:
+            tok_target = float(tok["target_close_pct"])
+            tok_buf = float(tok["slippage_buffer_pct"])
+            tok_preview_spread = float(tok["preview_close_spread_pct"])
+            tok_qty_a = float(tok["qty_a"])
+            tok_qty_b = float(tok["qty_b"])
+        except (KeyError, TypeError, ValueError):
+            raise HTTPException(400, "安全平仓预览凭证缺少关键绑定字段，请重新预览") from None
+
+        if req.safe_close is not None and req.safe_close.slippage_buffer_pct is not None:
+            if abs(float(req.safe_close.slippage_buffer_pct) - tok_buf) > 1e-6:
+                raise HTTPException(400, "提交滑点保护带与预览凭证不一致，请重新预览")
+
+        req_diff_hash = compute_diff_hash(
+            "safe_close",
+            None,
+            None,
+            target_close_pct=tok_target,
+            slippage_buffer_pct=tok_buf,
+        )
+        if tok.get("diff_hash") != req_diff_hash:
+            raise HTTPException(400, "安全平仓凭证摘要校验失败，请重新预览")
+
+        now_s = time.time()
+        issued_at = float(tok.get("issued_at") or 0.0)
+        if now_s - issued_at > SAFE_CLOSE_PREVIEW_TOKEN_TTL_SECONDS:
+            cached_card = await self._project_single(initial_pair, cache_age_ms=cache_age_ms)
+            raise WebAstroConflictError(
+                409,
+                "PREVIEW_EXPIRED",
+                "安全平仓预览凭证已过期（超过 45 秒），请重新预览",
+                card=cached_card,
+            )
+
+        # 门禁②（第 1 道）：token 绑定 write_generation
+        tok_gen = tok.get("write_generation")
+        if type(tok_gen) is not int or tok_gen != self._write_generation:
+            cached_card = await self._project_single(initial_pair, cache_age_ms=cache_age_ms)
+            raise WebAstroConflictError(
+                409,
+                "PREVIEW_STALE",
+                "写控制代次已变更（曾触发一键只读急停），预览凭证已失效，请重新预览",
+                card=cached_card,
+            )
+
+        tok_cd = int(tok.get("cooldown") or 0)
+        if tok_cd > 0 and (now_s - issued_at) < tok_cd - 0.05:
+            remain = max(1, int(round(tok_cd - (now_s - issued_at))))
+            raise HTTPException(400, f"服务端冷却尚未结束，请等待 {remain} 秒后再提交")
+
+        if not req.confirm_ack:
+            raise HTTPException(400, "一键安全平仓必须勾选确认滑点保护与仅清仓说明")
+
+        tok_level = str(tok.get("risk_level") or "L2")
+        tok_card_name = str(tok.get("card_name") or "").strip()
+        if tok_level == "L3":
+            if (req.confirm_card_name or "").strip() != tok_card_name:
+                raise HTTPException(400, f"L3 安全平仓必须准确输入卡片名称「{tok_card_name}」")
+
+        # 5. 门禁⑤预检（unknown 熔断绝不可穿透）
+        unresolved_id = await self._unresolved_op_for_card(card_id)
+        if unresolved_id is not None:
+            raise WebAstroConflictError(
+                409,
+                "WRITE_OUTCOME_UNKNOWN",
+                "该卡片存在未决写操作（unknown），禁止安全平仓，请先点击「同步对账」核实",
+                op_id=unresolved_id,
+            )
+
+        # 6. 门禁⑦：单卡 30s 冷却 + 全局 3 次/分 + 借用 L0 预留（每 10s 最多 2 枚）
+        card_cd_key = f"safe_close_card:{card_id}"
+        global_min_key = "safe_close_global_min"
+        sdk_10s_key = "safe_close_sdk_10s"
+        if not self._rate_limiter.is_allowed(card_cd_key, limit=1, window_seconds=SAFE_CLOSE_CARD_COOLDOWN_SECONDS):
+            raise WebAstroConflictError(
+                429,
+                "SAFE_CLOSE_CARD_COOLDOWN",
+                "该卡片刚执行过安全平仓，30 秒冷却期内禁止重复提交",
+            )
+        if not self._rate_limiter.is_allowed(global_min_key, limit=SAFE_CLOSE_GLOBAL_PER_MIN_LIMIT, window_seconds=60.0):
+            raise WebAstroConflictError(
+                429,
+                "SAFE_CLOSE_GLOBAL_RATE_LIMIT",
+                "全局安全平仓频率达到上限（3 次/分钟），请稍后再试",
+            )
+        borrow_cost = self._sdk_bucket.borrow_needed(2)
+        if borrow_cost > 0:
+            if not self._rate_limiter.is_allowed(
+                sdk_10s_key,
+                limit=SAFE_CLOSE_L0_BORROW_10S_TOKENS,
+                window_seconds=10.0,
+                cost=borrow_cost,
+            ):
+                raise HTTPException(429, "安全平仓 10 秒借用 L0 预留令牌额度已满（上限 2 枚/10s），请稍后再试")
+            if not self._sdk_bucket.acquire(2, is_l0=True):
+                raise HTTPException(429, "Astro 接口配额繁忙，请稍后再试")
+            self._rate_limiter.record(sdk_10s_key, window_seconds=10.0, cost=borrow_cost)
+        else:
+            if not self._sdk_bucket.acquire(2, is_l0=False):
+                raise HTTPException(429, "Astro 接口配额繁忙，请稍后再试")
+
+        locked_keys = self._pair_lock_keys(initial_pair)
+        gen_before_lock = int(tok_gen)
+        op_id = f"op_{uuid4().hex[:16]}"
+        card_name = tok_card_name
+        final_status: Any = "confirmed"
+        final_pair_for_projection: dict[str, Any]
+        diff_dicts: list[dict[str, Any]]
+        risk_level_for_notice = tok_level
+        pair_symbol_for_tracker = ""
+
+        # 7. 锁内无缓存复核与单次原子写入
+        async with AsyncExitStack() as stack:
+            for key in locked_keys:
+                await stack.enter_async_context(alert_svc.pair_lock(key))
+
+            # 门禁②（第 2 道）：锁内 fetch 前复核
+            sw_in_lock = await self.switch_status()
+            if not sw_in_lock.safe_close_effective or self._write_generation != gen_before_lock:
+                raise HTTPException(503, "安全平仓已在锁内被「一键只读」或开关变更中断，未向 Astro 发送写请求")
+
+            try:
+                live_pairs = await client.list_pairs()
+            except AstroClientError:
+                raise HTTPException(502, "锁内读取 Astro 最新卡片状态失败，已中止安全平仓") from None
+            pair = self._match_pair_strict(live_pairs, card_id)
+            card_name = str(pair["name"]).strip()
+            unresolved_in_lock = await self._unresolved_op_for_card(card_id)
+            fresh_card = await self._project_single(pair, cache_age_ms=0, unresolved_op_id=unresolved_in_lock)
+            pair_symbol_for_tracker = fresh_card.symbol_a or fresh_card.symbol_b or card_name
+
+            fresh_keys = self._pair_lock_keys(pair)
+            if fresh_keys != locked_keys:
+                raise WebAstroConflictError(
+                    409,
+                    "CARD_IDENTITY_CHANGED",
+                    "卡片路由标识在排队期间已变化，已中止安全平仓，请重新预览",
+                    card=fresh_card,
+                )
+
+            # TOCTOU ①：配置指纹
+            current_fp = config_fingerprint(pair)
+            if tok.get("fp") != current_fp:
+                raise WebAstroConflictError(
+                    409,
+                    "CONFIG_CONFLICT",
+                    "远端卡片参数或开关在预览后已发生变更，请查看最新快照后重新预览",
+                    card=fresh_card,
+                )
+
+            # TOCTOU ②：严格物理持仓复核（已归零 → ALREADY_CLOSED_TO_ZERO 绝不重开卡；单腿 → 硬拒）
+            eligible_now, code_now, reason_now, sc_imbalance_now = check_safe_close_eligibility(
+                pair,
+                mark_price_a=fresh_card.mark_price_a,
+                mark_price_b=fresh_card.mark_price_b,
+            )
+            if not eligible_now:
+                if code_now == "CARD_HAS_NO_POSITION":
+                    raise WebAstroConflictError(
+                        409,
+                        "ALREADY_CLOSED_TO_ZERO",
+                        "卡片双腿持仓已归零，已中止安全平仓且绝不重新开启卡片",
+                        card=fresh_card,
+                    )
+                raise WebAstroConflictError(409, code_now, reason_now, card=fresh_card)
+
+            # TOCTOU ③：任一腿持仓量变化 >5%
+            live_qty_a = float(abs(parse_finite_decimal(pair.get("aExPosition")) or 0))
+            live_qty_b = float(abs(parse_finite_decimal(pair.get("bExPosition")) or 0))
+            if (
+                tok_qty_a <= 0
+                or tok_qty_b <= 0
+                or abs(live_qty_a - tok_qty_a) / tok_qty_a > SAFE_CLOSE_QTY_DRIFT_RATIO
+                or abs(live_qty_b - tok_qty_b) / tok_qty_b > SAFE_CLOSE_QTY_DRIFT_RATIO
+            ):
+                raise WebAstroConflictError(
+                    409,
+                    "POSITION_CHANGED",
+                    "持仓数量在预览后发生超过 5% 变化，已中止安全平仓，请重新预览",
+                    card=fresh_card,
+                )
+
+            # TOCTOU ④：行情新鲜度复核
+            if (
+                fresh_card.close_spread_now is None
+                or fresh_card.stale
+                or (
+                    fresh_card.snapshot_age_s is not None
+                    and fresh_card.snapshot_age_s > SAFE_CLOSE_SNAPSHOT_MAX_AGE_SECONDS
+                )
+            ):
+                raise WebAstroConflictError(
+                    409,
+                    "MARKET_DATA_STALE_FOR_SAFE_CLOSE",
+                    "实时行情缺失或陈旧（>15s），已中止安全平仓",
+                    card=fresh_card,
+                )
+
+            # TOCTOU ⑤：双向价差漂移复核（逆向逼穿保护带 OR 有利回落超 max(1.0, 2Δ)）
+            live_spread = float(fresh_card.close_spread_now)
+            adverse_drifted = live_spread > (tok_target - 0.02)
+            favorable_drifted = live_spread < (tok_preview_spread - max(1.0, 2.0 * tok_buf))
+            if adverse_drifted or favorable_drifted:
+                drift_msg = (
+                    f"盘口平仓价差已漂移至 {live_spread:+.2f}%（预览 {tok_preview_spread:+.2f}%，保护带目标 {tok_target:+.2f}%），"
+                    + ("已逼近或穿透保护带，请重新预览！" if adverse_drifted else "已大幅有利回落，请重新预览以省去无谓滑点！")
+                )
+                raise WebAstroConflictError(
+                    409,
+                    "SPREAD_DRIFTED_REPREVIEW",
+                    drift_msg,
+                    card=fresh_card,
+                )
+
+            # TOCTOU ⑥：锁内三账本复核
+            if unresolved_in_lock is not None:
+                raise WebAstroConflictError(
+                    409,
+                    "WRITE_OUTCOME_UNKNOWN",
+                    "该卡片存在未决写操作（unknown），禁止安全平仓，请先点击「同步对账」核实",
+                    card=fresh_card,
+                    op_id=unresolved_in_lock,
+                )
+            draft_conflict = self._check_draft_conflict_for_delete(card_id, pair, action_label="安全平仓")
+            if draft_conflict is not None:
+                raise WebAstroConflictError(409, draft_conflict[0], draft_conflict[1], card=fresh_card)
+            if await self._has_unresolved_attempt(pair):
+                raise WebAstroConflictError(
+                    409,
+                    "ATTEMPT_UNRESOLVED",
+                    "同路由存在未决建卡尝试（pending/unknown），已中止安全平仓",
+                    card=fresh_card,
+                )
+
+            # TOCTOU ⑦：锁内 SF/FS/SS 现货退路限价墙复核
+            spot_probe_unknown_now, spot_probe_reason_now = await self._check_spot_exit_gate_for_safe_close(
+                pair, fresh_card
+            )
+
+            updated_pair, diff, _ = prepare_web_mutation(
+                pair,
+                "safe_close",
+                target_close_pct=tok_target,
+                max_leverage=int(settings.effective_web_astro_max_leverage),
+            )
+            eval_res = evaluate_web_risk(
+                pair,
+                updated_pair,
+                fresh_card,
+                "safe_close",
+                diff,
+                large_cap_usdt=float(settings.web_astro_large_cap_usdt),
+                allow_enable_live=bool(settings.web_astro_allow_enable_live),
+                slippage_buffer_pct=tok_buf,
+                safe_close_leg_imbalance=sc_imbalance_now,
+                spot_exit_probe_unknown=spot_probe_unknown_now,
+                spot_exit_probe_reason=spot_probe_reason_now,
+            )
+
+            # 防风险升级穿透
+            tok_flags = set(tok.get("risk_flag_codes") or ())
+            new_flags = set(eval_res.risk_flag_codes) - tok_flags
+            if new_flags or RISK_ORDER[eval_res.risk_level] > RISK_ORDER.get(tok_level, 0):  # type: ignore[arg-type]
+                raise WebAstroConflictError(
+                    409,
+                    "RISK_ESCALATED",
+                    "锁内实时风险评估在预览后升级，请重新预览确认",
+                    card=fresh_card,
+                )
+            if eval_res.requires_card_name and (req.confirm_card_name or "").strip() != card_name:
+                raise HTTPException(400, f"L3 安全平仓必须准确输入卡片名称「{card_name}」")
+
+            # 复核单卡 30s 与全局 3/min 并记录（置于全部业务冲突检验之后）
+            if not self._rate_limiter.is_allowed(card_cd_key, limit=1, window_seconds=SAFE_CLOSE_CARD_COOLDOWN_SECONDS):
+                raise WebAstroConflictError(
+                    429,
+                    "SAFE_CLOSE_CARD_COOLDOWN",
+                    "该卡片刚执行过安全平仓，30 秒冷却期内禁止重复提交",
+                    card=fresh_card,
+                )
+            if not self._rate_limiter.is_allowed(global_min_key, limit=SAFE_CLOSE_GLOBAL_PER_MIN_LIMIT, window_seconds=60.0):
+                raise WebAstroConflictError(
+                    429,
+                    "SAFE_CLOSE_GLOBAL_RATE_LIMIT",
+                    "全局安全平仓频率达到上限（3 次/分钟），请稍后再试",
+                    card=fresh_card,
+                )
+
+            before_fp = current_fp
+            after_fp = config_fingerprint(updated_pair)
+            diff_dicts = [item.model_dump(mode="json") for item in diff]
+            risk_level_for_notice = eval_res.risk_level
+
+            # 写前落盘 submitting（shield 保护）
+            await asyncio.shield(
+                self._insert_submitting_op(
+                    op_id=op_id,
+                    idempotency_key=req.idempotency_key,
+                    source="web",
+                    session_hash=session_hash,
+                    client_ip=client_ip,
+                    browser_label=browser_label,
+                    card_id=card_id,
+                    card_name=card_name,
+                    pair_type=str(pair.get("type") or ""),
+                    kind="safe_close",
+                    risk_level=eval_res.risk_level,
+                    risk_flag_codes=eval_res.risk_flag_codes,
+                    holding_at_write=True,
+                    diff=diff_dicts,
+                    diff_hash=req_diff_hash,
+                    before_fp=before_fp,
+                    after_fp=after_fp,
+                )
+            )
+
+            # 门禁②（第 3 道）：紧贴 update_pair 前一刻最终核验 write_generation 与开关
+            sw_final_gate = await self.switch_status()
+            if not sw_final_gate.safe_close_effective or self._write_generation != gen_before_lock:
+                await asyncio.shield(
+                    self._update_op_status(
+                        op_id,
+                        "not_applied",
+                        error_code="ABORTED_BY_READONLY",
+                        message="安全平仓最终门禁检测到已降级只读或关闭开关，已中止且未向 Astro 发出写请求",
+                    )
+                )
+                raise HTTPException(503, "安全平仓已在发出前被「一键只读」中断，未向 Astro 发送写请求")
+
+            self._rate_limiter.record(card_cd_key, window_seconds=SAFE_CLOSE_CARD_COOLDOWN_SECONDS)
+            self._rate_limiter.record(global_min_key, window_seconds=60.0)
+
+            # 单次原子调用 update_pair（绝不拆分、绝不自动重试）
+            final_pair_for_projection = updated_pair
+            update_succeeded = False
+            try:
+                await client.update_pair(updated_pair)
+                update_succeeded = True
+            except AstroClientError as exc:
+                is_rejected = exc.explicitly_rejected or (
+                    type(exc.astro_code) is int and exc.astro_code != 0
+                )
+                if is_rejected:
+                    await asyncio.shield(
+                        self._update_op_status(
+                            op_id,
+                            "failed",
+                            error_code=f"ASTRO_HTTP_{exc.status_code}",
+                            message="Astro 上游拒绝安全平仓更新（未发生变更）",
+                        )
+                    )
+                    raise HTTPException(502, "Astro 上游拒绝安全平仓更新（未发生变更）") from None
+                try:
+                    matched_pair = await self._recheck_after_ambiguous_error(client, card_id, after_fp)
+                except asyncio.CancelledError:
+                    await asyncio.shield(
+                        self._update_op_status(
+                            op_id,
+                            "unknown",
+                            error_code="RECHECK_CANCELLED",
+                            message="安全平仓异常后回查被取消，结果未明，禁止盲重试",
+                        )
+                    )
+                    raise
+                if matched_pair is not None:
+                    await asyncio.shield(
+                        self._update_op_status(
+                            op_id,
+                            "confirmed_by_recheck",
+                            message="安全平仓响应异常，锁内只读回查确认 5 项原子配置已生效",
+                        )
+                    )
+                    final_status = "confirmed_by_recheck"
+                    final_pair_for_projection = matched_pair
+                else:
+                    await asyncio.shield(
+                        self._update_op_status(
+                            op_id,
+                            "unknown",
+                            error_code="WRITE_OUTCOME_UNKNOWN",
+                            message="Astro 上游通信超时或响应异常，安全平仓结果未明，禁止盲重试",
+                        )
+                    )
+                    raise WebAstroConflictError(
+                        409,
+                        "WRITE_OUTCOME_UNKNOWN",
+                        "Astro 上游通信异常或超时，安全平仓结果未明（禁止盲重试），请点击「同步对账」核实",
+                        op_id=op_id,
+                    ) from None
+            except asyncio.CancelledError:
+                await asyncio.shield(
+                    self._update_op_status(
+                        op_id,
+                        "unknown",
+                        error_code="REQUEST_CANCELLED",
+                        message="安全平仓请求被中途取消，结果未明，禁止盲重试",
+                    )
+                )
+                raise
+            except Exception:
+                try:
+                    matched_pair = await self._recheck_after_ambiguous_error(client, card_id, after_fp)
+                except asyncio.CancelledError:
+                    await asyncio.shield(
+                        self._update_op_status(
+                            op_id,
+                            "unknown",
+                            error_code="RECHECK_CANCELLED",
+                            message="安全平仓异常后回查被取消，结果未明，禁止盲重试",
+                        )
+                    )
+                    raise
+                if matched_pair is not None:
+                    await asyncio.shield(
+                        self._update_op_status(
+                            op_id,
+                            "confirmed_by_recheck",
+                            message="安全平仓遇网络异常，锁内只读回查确认 5 项原子配置已生效",
+                        )
+                    )
+                    final_status = "confirmed_by_recheck"
+                    final_pair_for_projection = matched_pair
+                else:
+                    await asyncio.shield(
+                        self._update_op_status(
+                            op_id,
+                            "unknown",
+                            error_code="WRITE_OUTCOME_UNKNOWN",
+                            message="安全平仓发生未知异常，结果未明，禁止盲重试",
+                        )
+                    )
+                    raise WebAstroConflictError(
+                        409,
+                        "WRITE_OUTCOME_UNKNOWN",
+                        "Astro 上游通信异常或超时，安全平仓结果未明（禁止盲重试），请点击「同步对账」核实",
+                        op_id=op_id,
+                    ) from None
+
+            if update_succeeded:
+                await asyncio.shield(self._update_op_status(op_id, "confirmed", message="已单次原子提交安全平仓"))
+                final_status = "confirmed"
+
+        # 8. 锁外注册平仓后追踪 + 审计与手机急推
+        guardian = getattr(self.state, "position_guardian", None)
+        reg_fn = getattr(guardian, "register_safe_close", None)
+        if callable(reg_fn):
+            try:
+                reg_fn(
+                    card_id=card_id,
+                    card_name=card_name,
+                    symbol=pair_symbol_for_tracker,
+                    target_close_pct=tok_target,
+                    op_id=op_id,
+                )
+            except Exception:  # noqa: BLE001
+                logger.debug("register_safe_close hook failed", exc_info=False)
+
+        audit_logger.info(
+            "web_astro_safe_close op_id=%s card_id=%s level=%s target=%+.4f buf=%.2f status=%s",
+            op_id,
+            card_id,
+            risk_level_for_notice,
+            tok_target,
+            tok_buf,
+            final_status,
+        )
+        await self._emit_external_notice(
+            title=f"一键安全平仓：{card_name}",
+            body=f"[{risk_level_for_notice}] 仅清仓保护带 {tok_target:+.2f}%（+{tok_buf:.2f}%），已双重锁禁开（来源：{browser_label or 'web'}）",
+            card_id=card_id,
+            card_name=card_name,
+            send_push=True,
+        )
+
+        unresolved_after = await self._unresolved_op_for_card(card_id)
+        projected = await self._project_single(
+            final_pair_for_projection,
+            cache_age_ms=0,
+            unresolved_op_id=unresolved_after,
+        )
+        return WebAstroCardCommitResponse(
+            ok=True,
+            replayed=False,
+            op_id=op_id,
+            status=final_status,
+            warning=None,
+            card=projected,
+        )
+
     async def _recheck_delete_after_ambiguous_error(
         self,
         client: Any,
@@ -2603,6 +3686,36 @@ class WebAstroCardService:
 
         unresolved_after = await self._unresolved_op_for_card(card_id)
         projected = await self._project_single(pair, cache_age_ms=0, unresolved_op_id=unresolved_after)
+
+        if op["kind"] == "safe_close":
+            guardian = getattr(self.state, "position_guardian", None)
+            if guardian is not None:
+                if result_status == "diverged":
+                    div_fn = getattr(guardian, "notify_safe_close_diverged", None)
+                    if callable(div_fn):
+                        try:
+                            await div_fn(
+                                card_id=card_id,
+                                card_name=str(op.get("card_name") or projected.name),
+                                op_id=op_id,
+                                symbol=projected.symbol_a or projected.symbol_b or projected.name,
+                            )
+                        except Exception:  # noqa: BLE001
+                            logger.debug("notify_safe_close_diverged failed", exc_info=False)
+                elif result_status == "confirmed":
+                    reg_fn = getattr(guardian, "register_safe_close", None)
+                    if callable(reg_fn) and getattr(guardian, "get_active_safe_close", lambda _: None)(card_id) is None:
+                        try:
+                            reg_fn(
+                                card_id=card_id,
+                                card_name=str(op.get("card_name") or projected.name),
+                                symbol=projected.symbol_a or projected.symbol_b or projected.name,
+                                target_close_pct=float(projected.close_condition_pct or 0.0),
+                                op_id=op_id,
+                            )
+                        except Exception:  # noqa: BLE001
+                            logger.debug("reconcile register_safe_close failed", exc_info=False)
+
         return WebAstroCardReconcileResponse(
             op_id=op_id,
             card_id=card_id,

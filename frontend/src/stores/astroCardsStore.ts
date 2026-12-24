@@ -108,6 +108,9 @@ function isSwitchStatusEqual(
     a.allow_enable_live === b.allow_enable_live &&
     a.allow_delete_card === b.allow_delete_card &&
     a.delete_effective === b.delete_effective &&
+    a.allow_safe_close === b.allow_safe_close &&
+    a.safe_close_effective === b.safe_close_effective &&
+    a.safe_close_max_buffer_pct === b.safe_close_max_buffer_pct &&
     a.confirm_delete === b.confirm_delete &&
     a.confirm_toggle === b.confirm_toggle &&
     a.max_leverage === b.max_leverage &&
@@ -247,6 +250,28 @@ function isRationalityVisuallyEqual(
   );
 }
 
+function isGuardianBadgeEqual(
+  a: WebAstroCard["guardian"],
+  b: WebAstroCard["guardian"]
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.verdict === b.verdict &&
+    a.severity === b.severity &&
+    a.label === b.label &&
+    a.primary_rule === b.primary_rule &&
+    a.primary_reason === b.primary_reason &&
+    isRoundedIntEqual(a.bleed_24h_usdt, b.bleed_24h_usdt) &&
+    isRounded3Equal(a.f24_pct, b.f24_pct) &&
+    isRounded3Equal(a.adverse_dev_pct, b.adverse_dev_pct) &&
+    a.data_degraded === b.data_degraded &&
+    a.evidence_count === b.evidence_count &&
+    a.post_close_hygiene === b.post_close_hygiene &&
+    a.hygiene_message === b.hygiene_message
+  );
+}
+
 /**
  * 卡片视觉等值比较（用于 Store 结构共享，跳过 cache_age_ms / snapshot_age_s 等纯拍次漂移字段；
  * 严格比对 upstream_order、stale、配置与全部展示指标）。
@@ -342,7 +367,8 @@ export function isCardVisuallyEqual(
     isRiskEqual(prev.risk, next.risk) &&
     isIntervalTransitionEqual(prev.interval_transition_a, next.interval_transition_a) &&
     isIntervalTransitionEqual(prev.interval_transition_b, next.interval_transition_b) &&
-    isRationalityVisuallyEqual(prev.rationality, next.rationality)
+    isRationalityVisuallyEqual(prev.rationality, next.rationality) &&
+    isGuardianBadgeEqual(prev.guardian, next.guardian)
   );
 }
 

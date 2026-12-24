@@ -126,6 +126,11 @@ from app.services.position_liq_monitor import (
     LiquidationRiskMonitorService,
     POSITION_LIQ_MONITOR_TASK_NAME,
 )
+from app.services.position_guardian import (
+    POSITION_GUARDIAN_TASK_NAME,
+    PositionGuardianService,
+)
+from app.services.shared_constituent_sampler import SharedConstituentSampler
 from app.services.astro_alerts import AstroAlertService
 from app.services.astro_client import AstroClientError, AstroSdkClient, AstroSdkConfig
 from app.services.astro_drafts import AstroDraftStore
@@ -2218,6 +2223,18 @@ def create_app(
             open_gate_index=app.state.exchange_open_gate,
             order_book_fetcher=_fetch_spot_exit_book,
         )
+        app.state.shared_constituent_sampler = SharedConstituentSampler(
+            index_component_provider=getattr(app.state, "index_component_provider", None),
+            arb_sentinel_service=app.state.arb_sentinel_service,
+        )
+        app.state.position_guardian = PositionGuardianService(
+            app_state=app.state,
+            shared_constituent_sampler=app.state.shared_constituent_sampler,
+            enabled=app_settings.position_guardian_enabled,
+            push_enabled=app_settings.position_guardian_push_enabled,
+            active_poll_seconds=app_settings.position_guardian_poll_seconds,
+            safe_close_max_buffer_pct=app_settings.safe_close_max_buffer_pct,
+        )
         if start_background_workers:
             _start_background_task(
                 supervisor,
@@ -2230,6 +2247,12 @@ def create_app(
                     lambda: app.state.position_liq_monitor.run_loop(stop_event),
                     name=POSITION_LIQ_MONITOR_TASK_NAME,
                 )
+                if app_settings.position_guardian_enabled:
+                    _start_background_task(
+                        supervisor,
+                        lambda: app.state.position_guardian.run_loop(stop_event),
+                        name=POSITION_GUARDIAN_TASK_NAME,
+                    )
         if start_background_workers and app_settings.memory_probe_enabled:
             from app.runtime.memory_probe import MemoryProbe
 
@@ -2417,6 +2440,8 @@ def create_app(
     app.state.astro_preadd_service = None
     app.state.arb_sentinel_service = None
     app.state.position_liq_monitor = None
+    app.state.shared_constituent_sampler = None
+    app.state.position_guardian = None
     app.state.astro_card_live_bbo = AstroCardLiveBboService()
     app.state.web_astro_card_service = None
     app.state.astro_trade_journal_repo = None

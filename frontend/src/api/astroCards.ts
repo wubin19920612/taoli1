@@ -139,6 +139,140 @@ export interface WebAstroIntervalTransition {
   detail_text: string;
 }
 
+export type GuardianVerdict =
+  | "EXIT_NOW"
+  | "WATCH_REDUCE"
+  | "FAVORABLE_HOLD"
+  | "NEUTRAL_HOLD"
+  | "DATA_INCOMPLETE";
+
+export type GuardianSeverity = "red" | "yellow" | "green" | "neutral" | "incomplete";
+export type GuardianEvidenceSeverity = "red" | "yellow" | "green" | "info";
+export type GuardianHitScope =
+  | "LONG_LEG"
+  | "SHORT_LEG"
+  | "BOTH_LEGS"
+  | "ANCHOR_CONSTITUENT_VENUE"
+  | "EXTERNAL_INFO";
+export type GuardianMatchQuality = "EXACT_SYMBOL" | "BASE_WITH_CONTEXT" | "BASE_ONLY";
+export type ConstituentLegStatus =
+  | "ok"
+  | "exempt_spot"
+  | "exempt_hl"
+  | "unsupported_404"
+  | "missing_or_stale";
+export type SourceHealthStatus = "ok" | "exempt" | "unsupported" | "stale" | "missing";
+export type SafeCloseTrackStatus = "none" | "closing" | "completed_hygiene" | "residual_warn";
+
+export interface GuardianEvidenceItem {
+  rule_code: string;
+  category: string;
+  severity: GuardianEvidenceSeverity;
+  title: string;
+  detail: string;
+  source: string;
+  hit_scope?: GuardianHitScope | null;
+  match_quality?: GuardianMatchQuality | null;
+  venue?: string | null;
+  observed_at?: string | null;
+  event_time?: string | null;
+  url?: string | null;
+  dedup_key?: string | null;
+  pushable?: boolean;
+}
+
+export interface GuardianLegConstituentView {
+  leg: "A" | "B";
+  side: "long" | "short";
+  raw_exchange: string;
+  canonical_exchange: string;
+  is_gc_route: boolean;
+  symbol: string;
+  status: ConstituentLegStatus;
+  source_origin: string;
+  active_weights: Record<string, number>;
+  zeroed_sources: string[];
+  self_future_weight_pct: number;
+  total_deriv_weight_pct: number;
+  dominant_source?: string | null;
+  observed_age_s?: number | null;
+}
+
+export interface GuardianAccountingView {
+  close_spread_now: number | null;
+  real_open_spread: number | null;
+  adverse_dev_pct: number | null;
+  target_close_pct: number | null;
+  f24_pct: number | null;
+  bleed_24h_usdt: number | null;
+  remaining_gross_usdt: number | null;
+  runway_h: number | null;
+  runway_infinite: boolean;
+  notional_a_usdt: number | null;
+  notional_b_usdt: number | null;
+  notional_imbalance_pct: number | null;
+  anchor_overlap_pct: number | null;
+  book_width_pct: number | null;
+  recommended_slippage_buffer_pct: number;
+}
+
+export interface GuardianSourceHealth {
+  source: string;
+  critical: boolean;
+  status: SourceHealthStatus;
+  age_s: number | null;
+  detail: string;
+}
+
+export interface GuardianSafeCloseHint {
+  eligible: boolean;
+  block_code: string;
+  block_reason: string;
+  recommended_buffer_pct: number;
+  max_buffer_pct: number;
+  active_safe_close_status: SafeCloseTrackStatus;
+  hygiene_message: string;
+}
+
+export interface WebAstroGuardianBadge {
+  verdict: GuardianVerdict;
+  severity: GuardianSeverity;
+  label: string;
+  primary_rule: string;
+  primary_reason: string;
+  bleed_24h_usdt: number | null;
+  f24_pct: number | null;
+  adverse_dev_pct: number | null;
+  data_degraded: boolean;
+  evidence_count: number;
+  post_close_hygiene: boolean;
+  hygiene_message: string;
+  evaluated_at_ms: number;
+}
+
+export interface WebAstroGuardianDossier {
+  card_id: string;
+  card_name: string;
+  holding: boolean;
+  verdict: GuardianVerdict;
+  severity: GuardianSeverity;
+  action_headline: string;
+  action_detail: string;
+  primary_rule: string;
+  primary_reason: string;
+  data_degraded: boolean;
+  degraded_reasons: string[];
+  leg_a_constituents: GuardianLegConstituentView | null;
+  leg_b_constituents: GuardianLegConstituentView | null;
+  anchor_severed: boolean;
+  anchor_severed_reasons: string[];
+  accounting: GuardianAccountingView;
+  evidences: GuardianEvidenceItem[];
+  source_health: GuardianSourceHealth[];
+  safe_close: GuardianSafeCloseHint;
+  evaluated_at_ms: number;
+}
+
 export interface WebAstroCard {
   id: string | null;
   name: string;
@@ -230,6 +364,7 @@ export interface WebAstroCard {
   unresolved_op_id: string | null;
   delete_eligible?: boolean;
   delete_block_reason?: string;
+  guardian?: WebAstroGuardianBadge | null;
 
   upstream_order?: number | null;
   snapshot_age_s: number | null;
@@ -248,6 +383,9 @@ export interface WebAstroSwitchStatus {
   allow_enable_live: boolean;
   allow_delete_card?: boolean;
   delete_effective?: boolean;
+  allow_safe_close?: boolean;
+  safe_close_effective?: boolean;
+  safe_close_max_buffer_pct?: number;
   confirm_delete?: boolean;
   confirm_toggle?: boolean;
   max_leverage: number;
@@ -292,6 +430,27 @@ export interface WebAstroCardParamChangesInput {
   leverage?: number;
 }
 
+export interface WebAstroCardSafeCloseInput {
+  slippage_buffer_pct?: number | null;
+}
+
+export interface WebAstroSafeClosePreviewMeta {
+  close_spread_now: number;
+  target_close_pct: number;
+  slippage_buffer_pct: number;
+  recommended_buffer_pct: number;
+  max_buffer_pct: number;
+  book_width_pct: number | null;
+  worst_extra_slippage_usdt: number | null;
+  bleed_24h_usdt: number | null;
+  notional_usdt: number;
+  leg_imbalance: boolean;
+  spot_exit_probe_unknown: boolean;
+  ratio_mode: boolean;
+  raw_close_target: string;
+  ttl_seconds: number;
+}
+
 export interface WebAstroDiffItem {
   field: string;
   astro_key: string;
@@ -306,15 +465,16 @@ export interface WebAstroDiffItem {
 }
 
 export interface WebAstroCardPreviewRequest {
-  kind: "control" | "params" | "delete";
+  kind: "control" | "params" | "delete" | "safe_close";
   toggle?: WebAstroCardToggleInput;
   changes?: WebAstroCardParamChangesInput;
+  safe_close?: WebAstroCardSafeCloseInput;
 }
 
 export interface WebAstroCardPreviewResponse {
   card_id: string;
   card_name: string;
-  kind: "control" | "params" | "delete";
+  kind: "control" | "params" | "delete" | "safe_close";
   changed: boolean;
   diff: WebAstroDiffItem[];
   warnings: string[];
@@ -329,20 +489,23 @@ export interface WebAstroCardPreviewResponse {
   requires_immediate_exec_ack: boolean;
   allow_enable_live_blocked: boolean;
   allow_delete_card_blocked?: boolean;
+  allow_safe_close_blocked?: boolean;
   is_l0_brake: boolean;
   preview_token: string | null;
   token_issued_at_ms: number | null;
   token_expires_at_ms: number | null;
+  safe_close_meta?: WebAstroSafeClosePreviewMeta | null;
   card: WebAstroCard;
 }
 
 export interface WebAstroCardCommitRequest {
-  kind: "control" | "params" | "delete";
+  kind: "control" | "params" | "delete" | "safe_close";
   idempotency_key: string;
   preview_token?: string | null;
   toggle?: WebAstroCardToggleInput;
   expected_value?: boolean;
   changes?: WebAstroCardParamChangesInput;
+  safe_close?: WebAstroCardSafeCloseInput;
   confirm_card_name?: string;
   confirm_ack?: boolean;
   immediate_exec_ack?: boolean;
@@ -371,7 +534,7 @@ export interface WebAstroCardOpRecord {
   card_id: string;
   card_name: string;
   pair_type: string;
-  kind: "control" | "params" | "switch" | "reconcile" | "delete";
+  kind: "control" | "params" | "switch" | "reconcile" | "delete" | "safe_close";
   risk_level: string;
   risk_flag_codes: string[];
   holding_at_write: boolean;
@@ -480,6 +643,11 @@ export async function fetchWebAstroCardDetail(
   const qs = options?.fresh ? "?fresh=true" : "";
   const res = await sessionFetch(`${API_BASE}/${encodeURIComponent(cardId)}${qs}`);
   return parseJsonOrThrow<WebAstroCardDetailResponse>(res);
+}
+
+export async function fetchWebAstroCardGuardian(cardId: string): Promise<WebAstroGuardianDossier> {
+  const res = await sessionFetch(`${API_BASE}/${encodeURIComponent(cardId)}/guardian`);
+  return parseJsonOrThrow<WebAstroGuardianDossier>(res);
 }
 
 export async function previewWebAstroCard(

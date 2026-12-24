@@ -173,7 +173,18 @@ _ASTRO_CARD_OPS_DEFAULT_EMPTY_TEXT_COLS: frozenset[str] = frozenset(
 )
 
 
-def _astro_card_ops_ddl(table: str) -> str:
+_ASTRO_CARD_OPS_KINDS: tuple[str, ...] = (
+    "control",
+    "params",
+    "switch",
+    "reconcile",
+    "delete",
+    "safe_close",
+)
+
+
+def _astro_card_ops_ddl(table: str, kinds: tuple[str, ...] = _ASTRO_CARD_OPS_KINDS) -> str:
+    kinds_sql = ",".join(f"'{k}'" for k in kinds)
     return f"""
         CREATE TABLE IF NOT EXISTS {table} (
           id TEXT PRIMARY KEY,
@@ -187,7 +198,7 @@ def _astro_card_ops_ddl(table: str) -> str:
           card_id TEXT NOT NULL DEFAULT '',
           card_name TEXT NOT NULL DEFAULT '',
           pair_type TEXT NOT NULL DEFAULT '',
-          kind TEXT NOT NULL CHECK(kind IN ('control','params','switch','reconcile','delete')),
+          kind TEXT NOT NULL CHECK(kind IN ({kinds_sql})),
           risk_level TEXT NOT NULL DEFAULT 'L0',
           risk_flag_codes TEXT NOT NULL DEFAULT '[]',
           holding_at_write INTEGER NOT NULL DEFAULT 0,
@@ -202,8 +213,11 @@ def _astro_card_ops_ddl(table: str) -> str:
     """
 
 
-async def _migrate_astro_card_ops_kind_delete(db: aiosqlite.Connection) -> None:
-    """无损幂等迁移 astro_card_ops：扩展 kind CHECK 以支持 'delete'（零 rollback、零新连接、重跑自愈）。"""
+async def _migrate_astro_card_ops_kind_constraints(
+    db: aiosqlite.Connection,
+    required: tuple[str, ...] = _ASTRO_CARD_OPS_KINDS,
+) -> None:
+    """无损幂等迁移 astro_card_ops：扩展 kind CHECK 以覆盖 required 全集（零 rollback、零新连接、兼容 4/5/6-kind 及残留 __mig 自愈）。"""
     async with db.execute(
         "SELECT sql FROM sqlite_master WHERE type='table' AND name='astro_card_ops'"
     ) as cursor:
@@ -211,7 +225,8 @@ async def _migrate_astro_card_ops_kind_delete(db: aiosqlite.Connection) -> None:
     if row is None:
         return
     table_sql = str(row["sql"] or "")
-    if "'delete'" in table_sql:
+    if all(f"'{k}'" in table_sql for k in required):
+        await db.execute("DROP TABLE IF EXISTS astro_card_ops__mig")
         await db.execute(
             "CREATE INDEX IF NOT EXISTS idx_astro_card_ops_card_status ON astro_card_ops(card_id, status)"
         )
@@ -234,7 +249,7 @@ async def _migrate_astro_card_ops_kind_delete(db: aiosqlite.Connection) -> None:
 
     cols_csv = ", ".join(_ASTRO_CARD_OPS_COLS)
     select_csv = ", ".join(select_exprs)
-    mig_ddl = _astro_card_ops_ddl("astro_card_ops__mig")
+    mig_ddl = _astro_card_ops_ddl("astro_card_ops__mig", kinds=required)
     await db.commit()
     await db.executescript(
         f"""
@@ -252,6 +267,11 @@ async def _migrate_astro_card_ops_kind_delete(db: aiosqlite.Connection) -> None:
         COMMIT;
         """
     )
+
+
+async def _migrate_astro_card_ops_kind_delete(db: aiosqlite.Connection) -> None:
+    """向后兼容别名：转发至通用 kind CHECK 迁移。"""
+    await _migrate_astro_card_ops_kind_constraints(db)
 
 
 async def initialize_schema(db: aiosqlite.Connection) -> None:
@@ -1435,7 +1455,7 @@ async def initialize_schema(db: aiosqlite.Connection) -> None:
         + """
         """
     )
-    await _migrate_astro_card_ops_kind_delete(db)
+    await _migrate_astro_card_ops_kind_constraints(db)
     await _ensure_opportunity_history_columns(db)
     await _ensure_exchange_announcement_columns(db)
     await _ensure_second_level_sample_columns(db)

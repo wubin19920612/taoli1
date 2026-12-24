@@ -216,6 +216,19 @@ class SpotExitLimitRiskSnapshot:
     updated_mono: float
 
 
+@dataclass(frozen=True, slots=True)
+class CardLiqGuardianSnapshot:
+    """供 PositionGuardianService 只读消费的单卡强平与现货退路墙纯标量快照（零 HTTP）。"""
+
+    card_id: str
+    liq_level: LiqRiskSeverity
+    worst_liq_dist_pct: float | None = None
+    account_mmr_pct: float | None = None
+    spot_exit_limit_severity: str | None = None
+    spot_exit_limit_brief: str | None = None
+    stale: bool = False
+
+
 @dataclass(slots=True)
 class _PendingAlertMessage:
     key: str
@@ -1915,6 +1928,105 @@ class LiquidationRiskMonitorService:
         )
         key, snap = gc_entries[0]
         return snap, self._stress_results.get(key), self._is_snapshot_stale(key, now_m)
+
+    def snapshot_for_card(self, card_id: str) -> CardLiqGuardianSnapshot | None:
+        """纯内存 O(1) 只读快照：按 card_id 返回该卡当前强平档位与现货退路限价墙状态（零 HTTP、零写态）。"""
+        cid = (card_id or "").strip()
+        if not cid:
+            return None
+        pair = next((p for p in self._latest_astro_pairs if p.get("id") == cid), None)
+        if pair is None:
+            return None
+
+        qty_a = abs(number(pair.get("aExPosition")) or 0.0)
+        qty_b = abs(number(pair.get("bExPosition")) or 0.0)
+        buy_raw = text_field(pair, "buyEx").strip().lower()
+        sell_raw = text_field(pair, "sellEx").strip().lower()
+        legs = legs_for(pair)
+        if not legs:
+            return None
+
+        sev_order = {"safe": 0, "unknown": 1, "warn": 2, "danger": 3, "breached": 4, "critical": 4}
+        worst_level: LiqRiskSeverity = "unknown"
+        dists: list[float] = []
+        mmrs: list[float] = []
+        any_stale = False
+        spot_sev: str | None = None
+        spot_brief: str | None = None
+        spot_rank = {"warn": 1, "danger": 2, "critical": 3}
+
+        for idx, leg in enumerate(legs):
+            leg_qty = qty_a if idx == 0 else qty_b
+            if leg_qty <= 0.0:
+                continue
+            raw_ex = buy_raw if idx == 0 else sell_raw
+            side = "long" if idx == 0 else "short"
+            base, mult = extract_canonical_base_and_multiplier(leg.symbol)
+            if leg.market_type == MarketType.SPOT:
+                close_side = "sell" if idx == 0 else "buy"
+                hit = self.match_spot_exit_risk(
+                    exchange=raw_ex or leg.exchange,
+                    raw_symbol=None,
+                    canonical_base=base,
+                    close_side=close_side,
+                )
+                if hit is not None:
+                    s_lbl = "critical" if hit.severity_int >= 3 else ("danger" if hit.severity_int == 2 else "warn")
+                    if spot_sev is None or spot_rank[s_lbl] > spot_rank[spot_sev]:
+                        spot_sev = s_lbl
+                        action_zh = "卖出" if hit.close_side == "sell" else "买回"
+                        hr_txt = f"{hit.headroom_pct:+.1f}%" if hit.headroom_pct is not None else "--"
+                        comp_txt = f"${hit.compliant_depth_usdt:.0f}" if hit.compliant_depth_usdt is not None else "--"
+                        spot_brief = f"现货{action_zh}受限 · 余量 {hr_txt} · 合规 {comp_txt}"
+                continue
+
+            is_gc = raw_ex.startswith("gc-")
+            ex_key = "gate_crossex" if is_gc else leg.exchange
+            sub_ex = leg.exchange
+            dex = (
+                leg.dex.strip().lower()
+                if (sub_ex == "hyperliquid" and leg.dex and leg.dex.strip())
+                else (self._infer_hl_dex_from_store(leg.symbol) if sub_ex == "hyperliquid" else None)
+            )
+            matched = self.match_leg_position(
+                exchange=ex_key,
+                sub_exchange=sub_ex,
+                canonical_base=base,
+                multiplier=mult,
+                side=side,
+                dex=dex,
+            )
+            if matched is None:
+                continue
+            if matched.stale:
+                any_stale = True
+            acct = matched.account
+            pos = matched.position
+            if acct.mmr_usage_pct is not None and isfinite(acct.mmr_usage_pct):
+                mmrs.append(float(acct.mmr_usage_pct))
+            if pos.liq_dist_pct is not None and isfinite(pos.liq_dist_pct):
+                dists.append(float(pos.liq_dist_pct))
+                p_lvl = _severity_to_label(self._evaluate_position_severity(pos))
+                if pos.liq_dist_pct <= 0.0:
+                    p_lvl = "critical"
+            else:
+                a_sev, _ = self._evaluate_account_severity(acct, matched.stress)
+                p_lvl = _severity_to_label(a_sev)
+            if sev_order.get(p_lvl, 0) > sev_order.get(worst_level, 0):
+                worst_level = p_lvl
+
+        normalized_level: LiqRiskSeverity = "danger" if worst_level == "critical" else worst_level
+        if dists and min(dists) <= 0.0:
+            normalized_level = "critical"
+        return CardLiqGuardianSnapshot(
+            card_id=cid,
+            liq_level=normalized_level,
+            worst_liq_dist_pct=round(min(dists), 2) if dists else None,
+            account_mmr_pct=round(max(mmrs), 2) if mmrs else None,
+            spot_exit_limit_severity=spot_sev,
+            spot_exit_limit_brief=spot_brief,
+            stale=any_stale,
+        )
 
     async def _poll_single_target(
         self,
