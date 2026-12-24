@@ -103,6 +103,7 @@ def _mobile_route(request: Request) -> bool:
         ("POST", "/api/mobile/astro/drafts/preview"),
         ("POST", "/api/mobile/triage/mute"),
         ("POST", "/api/mobile/triage/mutes/remove"),
+        ("POST", "/api/mobile/triage/drafts/clear-finished"),
         ("POST", "/api/mobile/inbox"),
     }
 

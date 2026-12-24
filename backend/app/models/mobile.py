@@ -700,6 +700,13 @@ class MobileTriageIndexComponentChange(BaseModel):
     weight_changes: list[MobileTriageComponentWeightDiff]
 
 
+from app.models.web_astro_cards import (
+    AstroTradeJournalResponse,
+    WebAstroCardDetailResponse,
+    WebAstroCardsListResponse,
+)
+
+
 class MobileTriageIndexComponentsResponse(BaseModel):
     symbol: str
     fetched_at: datetime
@@ -708,3 +715,17 @@ class MobileTriageIndexComponentsResponse(BaseModel):
     snapshots: list[MobileTriageIndexComponentSnapshot]
     recent_changes: list[MobileTriageIndexComponentChange]
     missing_exchanges: list[str]
+
+
+class MobileAstroCardsListResponse(WebAstroCardsListResponse):
+    """手机端全量 Astro 卡片列表响应：在 Web 契约外层附带同源 params_versions 与未截断条件值，避免改动 Web 模型。"""
+
+    params_versions: dict[str, str] = Field(default_factory=dict)
+    exact_conditions: dict[str, dict[str, float | None]] = Field(default_factory=dict)
+
+
+class MobileAstroCardDetailResponse(WebAstroCardDetailResponse):
+    """手机端单张 Astro 卡片详情响应：附带同源 params_version 与未截断条件值供改参数乐观锁校验。"""
+
+    params_version: str | None = None
+    exact_condition: dict[str, float | None] | None = None

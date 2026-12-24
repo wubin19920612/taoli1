@@ -279,7 +279,8 @@ async def resolve_dossier_spec(
         plan = rec.plan
         pair = rec.authoritative_pair
         ptype = str(pair.get("type") or plan.get("pair_type") or "FR").upper()
-        buy_mkt = MarketType.SPOT if ptype == "SF" else MarketType.FUTURE
+        buy_mkt = MarketType.SPOT if ptype.startswith("S") else MarketType.FUTURE
+        sell_mkt = MarketType.SPOT if (len(ptype) >= 2 and ptype[1] == "S") else MarketType.FUTURE
         raw_buy_ex = str(plan.get("buy_exchange") or pair.get("buyEx") or "").removeprefix("gc-")
         raw_sell_ex = str(plan.get("sell_exchange") or pair.get("sellEx") or "").removeprefix("gc-")
         raw_buy_ex = "hyperliquid" if raw_buy_ex == "hl" else raw_buy_ex
@@ -287,18 +288,24 @@ async def resolve_dossier_spec(
         sym = str(plan.get("symbol") or str(pair.get("name", "")).split("-", 1)[0])
         if sym and not sym.upper().endswith(("USDT", "USDC", "USD")):
             sym = f"{sym.upper()}USDT"
+        intent = str(plan.get("strategy_intent") or "").strip().upper()
+        mapped_strategy = (
+            "EVENT_DRIVEN"
+            if rec.source == "event_intel_hmac"
+            else (intent if intent in {"SPREAD_REVERSION", "FUNDING_CARRY", "EVENT_DRIVEN"} else strategy_type)
+        )
         return DossierRouteSpec(
             symbol=sym,
             pair_type=ptype,
             buy_exchange=raw_buy_ex,
             buy_market_type=buy_mkt,
             sell_exchange=raw_sell_ex,
-            sell_market_type=MarketType.FUTURE,
+            sell_market_type=sell_mkt,
             buy_raw_symbol=plan.get("buy_raw_symbol"),
             sell_raw_symbol=plan.get("sell_raw_symbol"),
             buy_hl_dex=plan.get("buy_hl_dex") or pair.get("aHlDex"),
             sell_hl_dex=plan.get("sell_hl_dex") or pair.get("bHlDex"),
-            strategy_type="EVENT_DRIVEN" if rec.source == "event_intel_hmac" else strategy_type,
+            strategy_type=mapped_strategy,
             draft_id=draft_id,
         )
 

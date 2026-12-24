@@ -65,7 +65,7 @@ from app.services.astro_card_core import (
 )
 from app.services.guardian_rules import compute_recommended_slippage_buffer
 from app.services.astro_thresholds import parse_finite_decimal
-from app.services.mobile_summary import ratio_mode
+from app.services.mobile_summary import card_params_version, condition as mobile_condition, ratio_mode
 from app.services.exchange_open_gate import (
     _effective_live_probe_multiplier,
     _normalize_leverage_exchange,
@@ -827,6 +827,25 @@ class WebAstroCardService:
         pair_type: str | None = None,
         route: str | None = None,
     ) -> WebAstroCardsListResponse:
+        resp, _, _ = await self.list_cards_with_versions(
+            q=q,
+            exchange=exchange,
+            state=state,
+            pair_type=pair_type,
+            route=route,
+        )
+        return resp
+
+    async def list_cards_with_versions(
+        self,
+        *,
+        q: str | None = None,
+        exchange: str | None = None,
+        state: str | None = None,
+        pair_type: str | None = None,
+        route: str | None = None,
+    ) -> tuple[WebAstroCardsListResponse, dict[str, str], dict[str, dict[str, float | None]]]:
+        """同源快照投影卡片列表并计算 card_id -> params_version 与未 4 位截断条件值，避免 TOCTOU 撕裂与 409 误报。"""
         client = self._astro_client()
         try:
             readonly_fn = getattr(client, "list_pairs_cached_readonly", None)
@@ -847,25 +866,36 @@ class WebAstroCardService:
         unresolved = await self._unresolved_ops_by_card(use_cache=True)
         pf_mem, trading_schedule, fee_settings, liq_risk_monitor, iv_tracker, symbol_index = self._projection_deps()
 
-        cards = [
-            project_web_astro_card(
-                pair,
-                lookup,
-                now=now,
-                stale_after=stale_after,
-                est_mmr_pct=est_mmr,
-                cache_age_ms=cache_age_ms,
-                unresolved_op_id=unresolved.get(str(pair.get("id") or "")),
-                upstream_order=idx,
-                premium_funding_memory=pf_mem,
-                trading_schedule=trading_schedule,
-                fee_settings=fee_settings,
-                liq_risk_monitor=liq_risk_monitor,
-                interval_transition_tracker=iv_tracker,
-                symbol_index=symbol_index,
+        versions_all: dict[str, str] = {}
+        exact_all: dict[str, dict[str, float | None]] = {}
+        cards: list[WebAstroCard] = []
+        for idx, pair in enumerate(pairs):
+            raw_id = pair.get("id")
+            card_id_str = str(raw_id) if raw_id is not None and str(raw_id).strip() else ""
+            if card_id_str:
+                versions_all[card_id_str] = card_params_version(pair)
+                exact_all[card_id_str] = {
+                    "open_condition_pct": mobile_condition(pair, "openPosition"),
+                    "close_condition_pct": mobile_condition(pair, "closePosition"),
+                }
+            cards.append(
+                project_web_astro_card(
+                    pair,
+                    lookup,
+                    now=now,
+                    stale_after=stale_after,
+                    est_mmr_pct=est_mmr,
+                    cache_age_ms=cache_age_ms,
+                    unresolved_op_id=unresolved.get(str(raw_id or "")),
+                    upstream_order=idx,
+                    premium_funding_memory=pf_mem,
+                    trading_schedule=trading_schedule,
+                    fee_settings=fee_settings,
+                    liq_risk_monitor=liq_risk_monitor,
+                    interval_transition_tracker=iv_tracker,
+                    symbol_index=symbol_index,
+                )
             )
-            for idx, pair in enumerate(pairs)
-        ]
         # O(1) 纯内存挂保镖轻量胶囊（零 I/O）
         guardian = getattr(self.state, "position_guardian", None)
         if guardian is not None:
@@ -937,15 +967,29 @@ class WebAstroCardService:
                 continue
             filtered.append(card)
 
+        filtered_versions = {
+            card.id: versions_all[card.id]
+            for card in filtered
+            if card.id and card.id in versions_all
+        }
+        filtered_exact = {
+            card.id: exact_all[card.id]
+            for card in filtered
+            if card.id and card.id in exact_all
+        }
         # 默认严格保留 Astro 上游原生顺位（最新新增在前），不再按卡名字母排序打乱新增顺序
-        return WebAstroCardsListResponse(
-            cards=filtered,
-            total_count=total_count,
-            filtered_count=len(filtered),
-            fetched_at_ms=int(now.timestamp() * 1000),
-            cache_age_ms=cache_age_ms,
-            switch=await self.switch_status(use_cache=True),
-            unknown_card_ids=sorted(unresolved.keys()),
+        return (
+            WebAstroCardsListResponse(
+                cards=filtered,
+                total_count=total_count,
+                filtered_count=len(filtered),
+                fetched_at_ms=int(now.timestamp() * 1000),
+                cache_age_ms=cache_age_ms,
+                switch=await self.switch_status(use_cache=True),
+                unknown_card_ids=sorted(unresolved.keys()),
+            ),
+            filtered_versions,
+            filtered_exact,
         )
 
     async def get_card(
@@ -955,6 +999,17 @@ class WebAstroCardService:
         fresh: bool = False,
         session_hash: str,
     ) -> WebAstroCardDetailResponse:
+        resp, _, _ = await self.get_card_with_version(card_id, fresh=fresh, session_hash=session_hash)
+        return resp
+
+    async def get_card_with_version(
+        self,
+        card_id: str,
+        *,
+        fresh: bool = False,
+        session_hash: str,
+    ) -> tuple[WebAstroCardDetailResponse, str, dict[str, float | None]]:
+        """同源快照投影单张卡片并计算 params_version 与未截断条件值，兼容 fresh=True（list_pairs 不回填缓存）。"""
         client = self._astro_client()
         if fresh:
             if not self._rate_limiter.admit(f"fresh:{session_hash}", limit=6, window_seconds=60.0):
@@ -974,15 +1029,24 @@ class WebAstroCardService:
             cache_age_ms = compute_pairs_cache_age_ms(client)
 
         pair = self._match_pair_strict(pairs, card_id)
+        params_ver = card_params_version(pair)
+        exact_cond = {
+            "open_condition_pct": mobile_condition(pair, "openPosition"),
+            "close_condition_pct": mobile_condition(pair, "closePosition"),
+        }
         unresolved_id = await self._unresolved_op_for_card(card_id)
         card = await self._project_single(pair, cache_age_ms=cache_age_ms, unresolved_op_id=unresolved_id)
         self._touch_live_bbo_sources([card], replace=False)
         self._pin_interval_transition_targets([card])
-        return WebAstroCardDetailResponse(
-            card=card,
-            fetched_at_ms=int(time.time() * 1000),
-            fresh=fresh,
-            switch=await self.switch_status(),
+        return (
+            WebAstroCardDetailResponse(
+                card=card,
+                fetched_at_ms=int(time.time() * 1000),
+                fresh=fresh,
+                switch=await self.switch_status(),
+            ),
+            params_ver,
+            exact_cond,
         )
 
     @staticmethod

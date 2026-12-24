@@ -36,10 +36,12 @@ from app.api import (
 from app.api.routes_astro import (
     AstroDraftConfirmRequest,
     AstroDraftPreviewRequest,
+    _admit_draft_rate,
     execute_confirm_paused_draft,
     list_astro_pairs,
     preview_paused_draft,
 )
+from app.api.routes_web_astro_cards import _conflict_response as _astro_conflict_response
 from app.api.routes_triage import (
     TriageMuteRequest,
     TriageUnmuteRequest,
@@ -70,6 +72,8 @@ from app.models.mobile import (
     EqnNewsSettings,
     HistoryPoint,
     MobileAlert,
+    MobileAstroCardDetailResponse,
+    MobileAstroCardsListResponse,
     MobileRangeBacktestRequest,
     MobileRangeBacktestResult,
     MobileSummary,
@@ -81,6 +85,8 @@ from app.models.mobile import (
     UnlockSettings,
 )
 from app.models.mobile_inbox import MAX_IMAGES, InboxItem
+from app.models.position_guardian import WebAstroGuardianDossier
+from app.models.web_astro_cards import AstroTradeJournalResponse
 from app.models.pair_range_backtest import PairRangeBacktestRequest
 from app.models.pair_spread import PairSpreadLegQuery
 from app.models.settings import FeeSettings
@@ -99,6 +105,7 @@ from app.services.mobile_summary import (
 )
 from app.services.pair_spread_query import PairSpreadQueryError, PairSpreadQueryService
 from app.services.symbol_aliases import SymbolAliasResolver
+from app.services.web_astro_cards import WebAstroConflictError
 
 router = APIRouter(prefix="/mobile")
 router.include_router(routes_mobile_app.router)
@@ -641,6 +648,153 @@ async def mobile_triage_mute(payload: TriageMuteRequest, request: Request):
 async def mobile_triage_unmute(payload: TriageUnmuteRequest, request: Request):
     """手机端从黑名单或临时静音中移除指定条目。"""
     return await remove_triage_mute(payload, request)
+
+
+def _mobile_draft_store(request: Request):
+    store = getattr(request.app.state, "astro_draft_store", None)
+    if store is None:
+        raise HTTPException(503, "Astro 草案服务未初始化")
+    return store
+
+
+@router.get("/triage/drafts", dependencies=[Depends(require_session)])
+async def mobile_list_triage_drafts(
+    request: Request,
+    limit: int = Query(default=50, ge=1, le=200),
+) -> list[dict]:
+    """只读查询近期 Astro 暂停卡草案列表（复用 AstroDraftStore）。"""
+    return _mobile_draft_store(request).list_recent(limit=limit)
+
+
+@router.post("/triage/drafts/clear-finished", dependencies=[Depends(require_session)])
+async def mobile_clear_finished_triage_drafts(request: Request) -> dict:
+    """手机端安全清空已完结或已过期 Astro 草案（锁内 100% 保护未过期 pending、submitting、unknown 与在途请求）。"""
+    _admit_draft_rate(request, "mobile_clear_drafts", limit=15)
+    result = await _mobile_draft_store(request).clear_finished()
+    return {"ok": True, **result}
+
+
+def _mobile_web_astro_service(request: Request):
+    svc = getattr(request.app.state, "web_astro_card_service", None)
+    if svc is None:
+        raise HTTPException(503, "Astro 卡片只读服务未初始化")
+    return svc
+
+
+@router.get(
+    "/astro-cards",
+    response_model=MobileAstroCardsListResponse,
+    dependencies=[Depends(require_session)],
+)
+async def mobile_list_astro_cards(
+    request: Request,
+    q: str | None = Query(default=None, max_length=120),
+    exchange: str | None = Query(default=None, max_length=40),
+    state: str | None = Query(default=None, max_length=32),
+    pair_type: str | None = Query(default=None, alias="type", max_length=16),
+    route: str | None = Query(default=None, max_length=16),
+):
+    """只读手机端全量 Astro 卡片列表（同源快照附带 params_versions，复用 WebAstroCardService）。"""
+    resp, versions, exact_conditions = await _mobile_web_astro_service(request).list_cards_with_versions(
+        q=q,
+        exchange=exchange,
+        state=state,
+        pair_type=pair_type,
+        route=route,
+    )
+    return MobileAstroCardsListResponse(
+        **resp.model_dump(),
+        params_versions=versions,
+        exact_conditions=exact_conditions,
+    )
+
+
+# 固定静态路径必须注册在 /astro-cards/{card_id} 之前，避免 "journal" 被当作 card_id 匹配。
+@router.get(
+    "/astro-cards/journal",
+    response_model=AstroTradeJournalResponse,
+    dependencies=[Depends(require_session)],
+)
+async def mobile_astro_trade_journal(
+    request: Request,
+    status: Literal["ALL", "OPEN", "CLOSED", "CLOSED_DISAPPEARED"] = Query(default="ALL"),
+    card_id: str | None = Query(default=None, max_length=128),
+    round_id: str | None = Query(default=None, max_length=64),
+    symbol: str | None = Query(default=None, max_length=40),
+    strategy: str | None = Query(default=None, max_length=48),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0, le=10_000),
+    include_events: bool = Query(default=False),
+):
+    """只读实盘留档列表（双属性兜底获取 repo，零写操作）。"""
+    journal = getattr(request.app.state, "astro_trade_journal", None)
+    repo = getattr(journal, "repo", None) or getattr(
+        request.app.state, "astro_trade_journal_repo", None
+    )
+    if repo is None:
+        raise HTTPException(503, "Astro 实盘留档服务未初始化")
+    return await repo.query_journal(
+        status=status,
+        card_id=card_id,
+        round_id=round_id,
+        symbol=symbol,
+        strategy=strategy,
+        limit=limit,
+        offset=offset,
+        include_events=include_events,
+    )
+
+
+@router.get(
+    "/astro-cards/{card_id}/guardian",
+    response_model=WebAstroGuardianDossier,
+    dependencies=[Depends(require_session)],
+)
+async def mobile_astro_card_guardian(card_id: str, request: Request):
+    """纯内存只读端点：返回指定卡片的持仓事件保镖体检报告（按需懒加载，零 I/O）。"""
+    guardian = getattr(request.app.state, "position_guardian", None)
+    if guardian is None:
+        raise HTTPException(503, "持仓事件保镖服务未初始化")
+    dossier = guardian.get_dossier(card_id)
+    if dossier is not None:
+        return dossier
+    return WebAstroGuardianDossier(
+        card_id=card_id,
+        card_name="",
+        holding=False,
+        verdict="NEUTRAL_HOLD",
+        severity="neutral",
+        action_headline="当前无持仓或等待首拍体检",
+        action_detail="持仓事件保镖每 15 秒自动体检所有持仓卡片；空仓卡片无需体检。",
+        primary_rule="",
+        primary_reason="暂无持仓体检记录",
+    )
+
+
+@router.get(
+    "/astro-cards/{card_id}",
+    response_model=MobileAstroCardDetailResponse,
+    dependencies=[Depends(require_session)],
+)
+async def mobile_get_astro_card(
+    card_id: str,
+    request: Request,
+    fresh: bool = Query(default=False),
+):
+    """只读单卡按 ID 精准拉取（同源快照附带 params_version，兼容 fresh=true）。"""
+    try:
+        resp, params_ver, exact_cond = await _mobile_web_astro_service(request).get_card_with_version(
+            card_id,
+            fresh=fresh,
+            session_hash=request.state.auth_session_hash,
+        )
+    except WebAstroConflictError as exc:
+        return _astro_conflict_response(exc)
+    return MobileAstroCardDetailResponse(
+        **resp.model_dump(),
+        params_version=params_ver,
+        exact_condition=exact_cond,
+    )
 
 
 @router.get("/session", status_code=204, dependencies=[Depends(require_session)])
