@@ -4933,4 +4933,39 @@ describe("TriagePage & AstroDraftDrawer (Phase 2)", () => {
       vi.useRealTimers();
     }
   });
+
+  it("renders pareto style companion alt-route button with style tag, open spread and 4h funding (P0-a)", async () => {
+    window.history.replaceState({}, "", "/?page=triage");
+    const resp = makeSignalsResp();
+    resp.actionable[0] = {
+      ...resp.actionable[0],
+      metrics: {
+        ...resp.actionable[0].metrics,
+        has_pareto_companion: true,
+        pareto_style_tag: "高价差",
+        alt_routes: [
+          {
+            buy_exchange: "gate",
+            buy_market_type: "future",
+            sell_exchange: "binance",
+            sell_market_type: "future",
+            executable_open_pct: 1.93,
+            net_edge_pct: 1.78,
+            expected_4h_net_funding_pct: 0.0,
+            score: 58.2,
+            pareto_uncertain: true,
+            style_tag: "稳健低息",
+            cap_summary: "1h±2%/1h±2%"
+          }
+        ]
+      }
+    };
+    vi.mocked(listTriageSignals).mockResolvedValue(resp);
+    vi.mocked(listAstroDrafts).mockResolvedValue([]);
+
+    render(<TriagePage />);
+    await waitFor(() => {
+      expect(screen.getByText(/稳健低息 · gate→binance · 开\+1\.93% · 4h\+0\.00%/)).toBeTruthy();
+    });
+  });
 });

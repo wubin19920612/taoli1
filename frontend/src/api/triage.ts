@@ -59,8 +59,12 @@ export interface TriageAltRoute {
   sell_hl_dex?: string | null;
   executable_open_pct?: number | null;
   net_edge_pct?: number | null;
+  expected_4h_net_funding_pct?: number | null;
   max_positive_edge_usdt?: number | null;
   score?: number | null;
+  pareto_uncertain?: boolean;
+  style_tag?: string | null;
+  cap_summary?: string | null;
 }
 
 export interface TriageSignalItem {

@@ -31,6 +31,7 @@ from app.services.delisting_context import _expand_base_keys, _extract_delisting
 logger = logging.getLogger(__name__)
 
 TRAP_FLAG_CODE = "PRICED_IN_FUNDING_TRAP"
+CAP_MISMATCH_FLAG_CODE = "FUNDING_CAP_MISMATCH"
 FUNDING_MISMATCH_FLAG_CODE = "FUNDING_HEADWIND_MISMATCH"
 FUNDING_RESET_FLAG_CODE = "FUNDING_RESET_WINDOW"
 FUNDING_RULE_CHANGE_FLAG_CODE = "FUNDING_RULE_CHANGE_NOTICE"
@@ -1788,6 +1789,11 @@ class ArbitrageRegimeReport:
     structural_high_p50: bool
     interval_transition_signal: str | None = None
     projected_4h_net_funding_pct: float | None = None
+    cap_mismatch_risk: bool = False
+    cap_mismatch_stress_4h_pct: float | None = None
+    cap_asymmetry_excess_4h_pct: float = 0.0
+    cap_mismatch_detail: str = ""
+    symmetric_cap_neutralized: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1817,7 +1823,322 @@ class ArbitrageRegimeReport:
             "below_baseline_p50": self.below_baseline_p50,
             "structural_high_p50": self.structural_high_p50,
             "interval_transition_signal": self.interval_transition_signal,
+            "cap_mismatch_risk": self.cap_mismatch_risk,
+            "cap_mismatch_stress_4h_pct": (
+                round(self.cap_mismatch_stress_4h_pct, 4)
+                if _is_finite_num(self.cap_mismatch_stress_4h_pct)
+                else None
+            ),
+            "cap_asymmetry_excess_4h_pct": round(self.cap_asymmetry_excess_4h_pct, 4),
+            "cap_mismatch_detail": self.cap_mismatch_detail,
+            "symmetric_cap_neutralized": self.symmetric_cap_neutralized,
         }
+
+
+def _infer_premium_from_reported_rate(
+    leg_state: LegFundingPremiumState,
+    leg_market: MarketSnapshot | None,
+    reported_rate_pct: float | None,
+) -> float | None:
+    """P1-2 保守反推兜底：仅用于收息腿触顶且付息腿已实锤穿顶却缺失溢价指数的极端冷启场景。"""
+    if not _is_finite_num(reported_rate_pct):
+        return None
+    rep = float(reported_rate_pct)
+    formula_type = (leg_market.funding_formula_type or "").strip().lower() if leg_market is not None else ""
+    if leg_state.exchange == "okx" and formula_type == "norate":
+        return rep
+    iv = int(leg_state.interval_hours) if (leg_state.interval_hours and leg_state.interval_hours > 0) else 8
+    return rep * (8.0 / float(iv))
+
+
+def _evaluate_cap_symmetry_and_stress(
+    *,
+    buy_state: LegFundingPremiumState,
+    sell_state: LegFundingPremiumState,
+    buy_proj_w: Any | None,
+    sell_proj_w: Any | None,
+    guarded_buy: MarketSnapshot | None,
+    guarded_sell: MarketSnapshot | None,
+    unattenuated_4h: float | None,
+    spot_med: float | None,
+    now: datetime,
+    buy_transition: Any = None,
+    sell_transition: Any = None,
+    trading_schedule: Any | None = None,
+) -> tuple[bool, float | None, float, str, bool, bool]:
+    """同源共模基差加法压力模拟：识别对称封顶减罚与封顶不对称尾部放血风险。
+
+    返回 `(cap_mismatch_risk, cap_mismatch_stress_4h_pct, cap_asymmetry_excess_4h_pct,
+          cap_mismatch_detail, symmetric_cap_neutralized, cap_trap_severe)`。
+    """
+    default_ret = (False, None, 0.0, "", False, False)
+    if (
+        buy_state.market_type != "future"
+        or sell_state.market_type != "future"
+        or buy_proj_w is None
+        or sell_proj_w is None
+        or guarded_buy is None
+        or guarded_sell is None
+    ):
+        return default_ret
+    real_cap_sources = {"exchange", "protocol_default"}
+    if buy_proj_w.cap_source not in real_cap_sources or sell_proj_w.cap_source not in real_cap_sources:
+        return default_ret
+
+    b_prem = float(buy_state.premium_pct) if _is_finite_num(buy_state.premium_pct) else None
+    s_prem = float(sell_state.premium_pct) if _is_finite_num(sell_state.premium_pct) else None
+
+    # P1-2：严格优先使用去噪溢价；仅当收息腿 is_capped=True 且付息腿 |reported| > recv_bound 却缺溢价时保守反推
+    if b_prem is None or s_prem is None:
+        b_rep = (
+            float(buy_proj_w.reported_rate_pct)
+            if _is_finite_num(buy_proj_w.reported_rate_pct)
+            else (
+                float(buy_state.effective_funding_rate_pct)
+                if _is_finite_num(buy_state.effective_funding_rate_pct)
+                else None
+            )
+        )
+        s_rep = (
+            float(sell_proj_w.reported_rate_pct)
+            if _is_finite_num(sell_proj_w.reported_rate_pct)
+            else (
+                float(sell_state.effective_funding_rate_pct)
+                if _is_finite_num(sell_state.effective_funding_rate_pct)
+                else None
+            )
+        )
+        b_floor_abs = (
+            abs(float(buy_proj_w.floor_pct))
+            if (_is_finite_num(buy_proj_w.floor_pct) and float(buy_proj_w.floor_pct) < 0.0)
+            else None
+        )
+        s_cap_abs = (
+            abs(float(sell_proj_w.cap_pct))
+            if (_is_finite_num(sell_proj_w.cap_pct) and float(sell_proj_w.cap_pct) > 0.0)
+            else None
+        )
+        # 负费极性：买腿收息触底，卖腿付息已实锤穿顶
+        neg_breach = (
+            buy_state.is_capped
+            and b_floor_abs is not None
+            and s_rep is not None
+            and s_rep < 0.0
+            and abs(s_rep) > b_floor_abs
+            and (b_rep is None or b_rep < 0.0)
+            and (b_prem is None or b_prem < 0.0)
+        )
+        # 正费极性：卖腿收息触顶，买腿付息已实锤穿顶
+        pos_breach = (
+            sell_state.is_capped
+            and s_cap_abs is not None
+            and b_rep is not None
+            and b_rep > 0.0
+            and abs(b_rep) > s_cap_abs
+            and (s_rep is None or s_rep > 0.0)
+            and (s_prem is None or s_prem > 0.0)
+        )
+        if neg_breach or pos_breach:
+            if b_prem is None:
+                b_prem = _infer_premium_from_reported_rate(buy_state, guarded_buy, b_rep)
+            if s_prem is None:
+                s_prem = _infer_premium_from_reported_rate(sell_state, guarded_sell, s_rep)
+
+    if b_prem is None or s_prem is None:
+        return default_ret
+    dom_prem = b_prem if abs(b_prem) >= abs(s_prem) else s_prem
+    if abs(dom_prem) < 2.0:
+        return default_ret
+
+    buy_iv = int(buy_proj_w.interval_hours or buy_state.interval_hours or 0)
+    sell_iv = int(sell_proj_w.interval_hours or sell_state.interval_hours or 0)
+    if buy_iv <= 0 or sell_iv <= 0:
+        return default_ret
+
+    if dom_prem < 0.0:
+        b_bound = abs(float(buy_proj_w.floor_pct)) if (_is_finite_num(buy_proj_w.floor_pct) and float(buy_proj_w.floor_pct) < 0.0) else None
+        s_bound = abs(float(sell_proj_w.floor_pct)) if (_is_finite_num(sell_proj_w.floor_pct) and float(sell_proj_w.floor_pct) < 0.0) else None
+        recv_state, pay_state = buy_state, sell_state
+        recv_bound, pay_bound = b_bound, s_bound
+        pay_side = "short"
+    else:
+        b_bound = abs(float(buy_proj_w.cap_pct)) if (_is_finite_num(buy_proj_w.cap_pct) and float(buy_proj_w.cap_pct) > 0.0) else None
+        s_bound = abs(float(sell_proj_w.cap_pct)) if (_is_finite_num(sell_proj_w.cap_pct) and float(sell_proj_w.cap_pct) > 0.0) else None
+        recv_state, pay_state = sell_state, buy_state
+        recv_bound, pay_bound = s_bound, b_bound
+        pay_side = "long"
+
+    if recv_bound is None or pay_bound is None or recv_bound <= 0.0 or pay_bound <= 0.0 or b_bound is None or s_bound is None:
+        return default_ret
+
+    from app.services.triage_equilibrium import (
+        _formula_unclamped_steady_rate_pct,
+        project_leg_funding,
+    )
+
+    b_raw_steady = _formula_unclamped_steady_rate_pct(
+        buy_state.exchange,
+        premium_pct=b_prem,
+        interval_hours=buy_iv,
+        formula_type=guarded_buy.funding_formula_type,
+    )
+    s_raw_steady = _formula_unclamped_steady_rate_pct(
+        sell_state.exchange,
+        premium_pct=s_prem,
+        interval_hours=sell_iv,
+        formula_type=guarded_sell.funding_formula_type,
+    )
+    recv_raw_steady = b_raw_steady if dom_prem < 0.0 else s_raw_steady
+
+    # P0-1：对称封顶减罚严格 6 条件（同频 + 下次结算时差 <= 5m + 4h 内双腿同次且 >0 结算 + pay_bound <= recv_bound + 0.05 + 同向双腿逼近/触顶 + 单期稳态对冲差 <= 0.15%）
+    b_next = buy_proj_w.next_settlement_at
+    s_next = sell_proj_w.next_settlement_at
+    b_cnt_4h = _count_settlements_in_window(b_next, buy_iv, now, 4) if b_next is not None else 0
+    s_cnt_4h = _count_settlements_in_window(s_next, sell_iv, now, 4) if s_next is not None else 0
+    buy_steady_cf = -float(buy_proj_w.steady_rate_pct) * float(buy_proj_w.notional_weight)
+    sell_steady_cf = float(sell_proj_w.steady_rate_pct) * float(sell_proj_w.notional_weight)
+    b_near_or_capped = bool(buy_state.is_capped or abs(b_raw_steady) >= 0.85 * b_bound)
+    s_near_or_capped = bool(sell_state.is_capped or abs(s_raw_steady) >= 0.85 * s_bound)
+    symmetric_cap_neutralized = bool(
+        buy_iv == sell_iv
+        and b_next is not None
+        and s_next is not None
+        and abs((b_next - s_next).total_seconds()) <= 300.0
+        and b_cnt_4h > 0
+        and b_cnt_4h == s_cnt_4h
+        and pay_bound <= recv_bound + 0.05
+        and (b_prem * s_prem > 0.0)
+        and b_near_or_capped
+        and s_near_or_capped
+        and abs(buy_steady_cf + sell_steady_cf) <= 0.15
+        and (unattenuated_4h is None or unattenuated_4h >= -0.25)
+    )
+    if symmetric_cap_neutralized:
+        return (False, None, 0.0, "", True, False)
+
+    recv_near_or_capped = bool(recv_state.is_capped or abs(recv_raw_steady) >= 0.85 * recv_bound)
+    if unattenuated_4h is None or not (
+        recv_near_or_capped or buy_iv != sell_iv or pay_bound > recv_bound + 0.05
+    ):
+        return default_ret
+
+    # P0-2 & P1-1：同源共模基差加法冲击（去掉 b*s>0 限制，直接喂给 project_leg_funding + _simulate_unattenuated_4h_net_cf）
+    delta_prem = copysign(max(1.0, 0.35 * abs(dom_prem)), dom_prem)
+    b_prem_stress = b_prem + delta_prem
+    s_prem_stress = s_prem + delta_prem
+    b_proj_stress = project_leg_funding(
+        guarded_buy,
+        side="long",
+        now=now,
+        notional_weight=float(buy_proj_w.notional_weight),
+        peer_index_median=spot_med,
+        override_premium_pct=b_prem_stress,
+        trading_schedule=trading_schedule,
+    )
+    s_proj_stress = project_leg_funding(
+        guarded_sell,
+        side="short",
+        now=now,
+        notional_weight=float(sell_proj_w.notional_weight),
+        peer_index_median=spot_med,
+        override_premium_pct=s_prem_stress,
+        trading_schedule=trading_schedule,
+    )
+    stress_4h_actual = _simulate_unattenuated_4h_net_cf(
+        b_proj_stress,
+        s_proj_stress,
+        guarded_buy,
+        guarded_sell,
+        now=now,
+        buy_transition=buy_transition,
+        sell_transition=sell_transition,
+        horizon_hours=4,
+    )
+    delta_vs_base = min(0.0, stress_4h_actual - float(unattenuated_4h))
+
+    if buy_iv == sell_iv:
+        sym_bound = min(pay_bound, recv_bound)
+
+        def _clamp_sym(val: float) -> float:
+            return max(-sym_bound, min(sym_bound, float(val)))
+
+        if pay_side == "short":
+            s_proj_sym = replace(
+                s_proj_stress,
+                cap_pct=sym_bound,
+                floor_pct=-sym_bound,
+                steady_rate_pct=_clamp_sym(s_proj_stress.steady_rate_pct),
+                projected_current_rate_pct=_clamp_sym(s_proj_stress.projected_current_rate_pct),
+            )
+            s_mkt_sym = (
+                guarded_sell.model_copy(
+                    update={"funding_next_rate_pct": _clamp_sym(guarded_sell.funding_next_rate_pct)}
+                )
+                if _is_finite_num(guarded_sell.funding_next_rate_pct)
+                else guarded_sell
+            )
+            stress_4h_sym = _simulate_unattenuated_4h_net_cf(
+                b_proj_stress,
+                s_proj_sym,
+                guarded_buy,
+                s_mkt_sym,
+                now=now,
+                buy_transition=buy_transition,
+                sell_transition=sell_transition,
+                horizon_hours=4,
+            )
+        else:
+            b_proj_sym = replace(
+                b_proj_stress,
+                cap_pct=sym_bound,
+                floor_pct=-sym_bound,
+                steady_rate_pct=_clamp_sym(b_proj_stress.steady_rate_pct),
+                projected_current_rate_pct=_clamp_sym(b_proj_stress.projected_current_rate_pct),
+            )
+            b_mkt_sym = (
+                guarded_buy.model_copy(
+                    update={"funding_next_rate_pct": _clamp_sym(guarded_buy.funding_next_rate_pct)}
+                )
+                if _is_finite_num(guarded_buy.funding_next_rate_pct)
+                else guarded_buy
+            )
+            stress_4h_sym = _simulate_unattenuated_4h_net_cf(
+                b_proj_sym,
+                s_proj_stress,
+                b_mkt_sym,
+                guarded_sell,
+                now=now,
+                buy_transition=buy_transition,
+                sell_transition=sell_transition,
+                horizon_hours=4,
+            )
+        delta_vs_sym = min(0.0, stress_4h_actual - stress_4h_sym)
+        cap_asymmetry_excess_4h = max(delta_vs_base, delta_vs_sym)
+    else:
+        cap_asymmetry_excess_4h = delta_vs_base
+
+    cap_mismatch_risk = cap_asymmetry_excess_4h <= -0.40
+    cap_mismatch_detail = ""
+    if cap_mismatch_risk:
+        cap_mismatch_detail = (
+            f"封顶不对称尾险：收息腿 {recv_state.exchange}({recv_state.interval_hours}h ±{recv_bound:.2f}%) "
+            f"vs 付息腿 {pay_state.exchange}({pay_state.interval_hours}h ±{pay_bound:.2f}%)，"
+            f"共模溢价扩大压力 4h 净资费 {stress_4h_actual:+.2f}%（纯不对称增量 {cap_asymmetry_excess_4h:+.2f}%）"
+        )
+    cap_trap_severe = bool(
+        cap_mismatch_risk
+        and cap_asymmetry_excess_4h <= -0.60
+        and stress_4h_actual <= -1.50
+        and recv_near_or_capped
+    )
+    return (
+        cap_mismatch_risk,
+        stress_4h_actual,
+        cap_asymmetry_excess_4h,
+        cap_mismatch_detail,
+        False,
+        cap_trap_severe,
+    )
 
 
 def analyze_arb_regime(
@@ -1960,6 +2281,8 @@ def analyze_arb_regime(
     # - 返回空元组表示 4h 窗口内确实 0 结算点，明确记 0.0。
     projected_4h: float | None = None
     unattenuated_4h: float | None = None
+    buy_proj_w: Any | None = None
+    sell_proj_w: Any | None = None
     has_future_leg = (buy_market_type == MarketType.FUTURE) or (sell_market_type == MarketType.FUTURE)
     if has_future_leg and buy_proj is not None and sell_proj is not None:
         from app.services.triage_equilibrium import (
@@ -2018,6 +2341,32 @@ def analyze_arb_regime(
             sell_transition=sell_transition,
             horizon_hours=4,
         )
+
+    (
+        cap_mismatch_risk,
+        cap_mismatch_stress_4h,
+        cap_asymmetry_excess_4h,
+        cap_mismatch_detail,
+        symmetric_cap_neutralized,
+        cap_trap_severe,
+    ) = _evaluate_cap_symmetry_and_stress(
+        buy_state=buy_state,
+        sell_state=sell_state,
+        buy_proj_w=buy_proj_w,
+        sell_proj_w=sell_proj_w,
+        guarded_buy=guarded_buy,
+        guarded_sell=guarded_sell,
+        unattenuated_4h=unattenuated_4h,
+        spot_med=spot_med,
+        now=current,
+        buy_transition=buy_transition,
+        sell_transition=sell_transition,
+        trading_schedule=trading_schedule,
+    )
+
+    # 对称封顶对冲确认（双腿同频同相双双打满对称封顶）：单边 gamma 衰减为伪影，4h 预估回归真实无衰减净息
+    if symmetric_cap_neutralized and unattenuated_4h is not None:
+        projected_4h = unattenuated_4h
 
     premium_gap = (
         (sell_state.premium_pct - buy_state.premium_pct)
@@ -2226,6 +2575,10 @@ def analyze_arb_regime(
     if buy_state.is_capped or sell_state.is_capped:
         capped_legs = [x for x in (f"买腿({buy_state.exchange})" if buy_state.is_capped else "", f"卖腿({sell_state.exchange})" if sell_state.is_capped else "") if x]
         reasons.append(f"费率逼近/触及上限：{'、'.join(capped_legs)}")
+    if cap_mismatch_risk and cap_mismatch_detail:
+        reasons.append(cap_mismatch_detail)
+    elif symmetric_cap_neutralized:
+        reasons.append("双腿同频同相且对称封顶对冲，极端溢价对冲损耗已受封顶约束")
     if any_reset:
         reasons.append("检测到刚过整点结算重置窗，已按近期有效费率/溢价保守折算防假顺风")
     if any_ramping:
@@ -2322,19 +2675,43 @@ def analyze_arb_regime(
         and (sell_state.market_type == "spot" or sell_state.effective_funding_rate_pct is not None)
     )
 
-    if (
-        extreme_distortion
-        and severe_headwind
-        and trap_open_ok
+    room_base = (
+        (delta_p50 - est_fee_pct)
+        if (structural_high_p50 and delta_p50 is not None)
+        else fee_adj_open
+    )
+    stress_after_4h = (
+        (room_base + cap_mismatch_stress_4h)
+        if (room_base is not None and cap_mismatch_stress_4h is not None)
+        else None
+    )
+    cap_trap_triggered = bool(
+        cap_trap_severe
         and premium_trend != "collapsing"
-        and trap_structural_or_cold
-        and not_beating_funding
+        and trap_open_ok
+        and stress_after_4h is not None
+        and stress_after_4h < 0.50
+    )
+
+    if (
+        (
+            extreme_distortion
+            and severe_headwind
+            and trap_open_ok
+            and premium_trend != "collapsing"
+            and trap_structural_or_cold
+            and not_beating_funding
+        )
+        or cap_trap_triggered
     ):
         code = "PRICED_IN_FUNDING_TRAP"
         label = "高溢价错配僵局"
         direction_advice = "AVOID_BOTH"
         confidence = "high"
-        headline = "正反皆不宜：高溢价与资费错配已被价差充分折现，正开扛资费血亏、反开吃逆向价差风险极高"
+        if cap_trap_triggered and cap_mismatch_detail:
+            headline = f"正反皆不宜：{cap_mismatch_detail}"
+        else:
+            headline = "正反皆不宜：高溢价与资费错配已被价差充分折现，正开扛资费血亏、反开吃逆向价差风险极高"
     elif (
         premium_trend == "collapsing"
         and open_spread is not None
@@ -2426,4 +2803,9 @@ def analyze_arb_regime(
         structural_high_p50=structural_high_p50,
         interval_transition_signal=interval_transition_signal,
         projected_4h_net_funding_pct=projected_4h,
+        cap_mismatch_risk=cap_mismatch_risk,
+        cap_mismatch_stress_4h_pct=cap_mismatch_stress_4h,
+        cap_asymmetry_excess_4h_pct=cap_asymmetry_excess_4h,
+        cap_mismatch_detail=cap_mismatch_detail,
+        symmetric_cap_neutralized=symmetric_cap_neutralized,
     )

@@ -3218,9 +3218,20 @@ export function TriagePage() {
                             key={`${sig.signal_id}-alt-${idx}`}
                             size="small"
                             type="dashed"
+                            title={alt.cap_summary ? `封顶摘要: ${alt.cap_summary}` : undefined}
                             onClick={() => selectAltRoute(sig, alt)}
                           >
-                            切至 {alt.buy_exchange}→{alt.sell_exchange} ({fmtSignedPct(alt.net_edge_pct)})
+                            {alt.pareto_uncertain
+                              ? `${alt.style_tag ? `${alt.style_tag} · ` : ""}${alt.buy_exchange}→${alt.sell_exchange}${
+                                  isFiniteNum(alt.executable_open_pct)
+                                    ? ` · 开${fmtSignedPct(alt.executable_open_pct)}`
+                                    : ""
+                                }${
+                                  isFiniteNum(alt.expected_4h_net_funding_pct)
+                                    ? ` · 4h${fmtSignedPct(alt.expected_4h_net_funding_pct)}`
+                                    : ""
+                                }`
+                              : `切至 ${alt.buy_exchange}→${alt.sell_exchange} (${fmtSignedPct(alt.net_edge_pct)})`}
                           </Button>
                         ))}
                       </div>

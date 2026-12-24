@@ -25,6 +25,7 @@ from app.models.settings import AstroCardSettings, FeeSettings, RiskSettings
 from app.services.arb_regime_analyzer import (
     BELOW_P50_FLAG_CODE,
     BOTH_OUTLIER_FLAG_CODE,
+    CAP_MISMATCH_FLAG_CODE,
     FUNDING_MISMATCH_FLAG_CODE,
     FUNDING_RESET_FLAG_CODE,
     FUNDING_RULE_CHANGE_FLAG_CODE,
@@ -1801,16 +1802,29 @@ class TriageDossierService:
             for og_warn in reversed(open_gate_report.soft_warnings()):
                 soft_warnings.insert(insert_pos, og_warn)
         if regime.code == "PRICED_IN_FUNDING_TRAP":
+            trap_detail = regime.headline
+            if regime.cap_mismatch_detail and regime.cap_mismatch_detail not in trap_detail:
+                trap_detail = f"{trap_detail}（{regime.cap_mismatch_detail}）"
             hard_flags.insert(
                 0,
                 {
                     "code": TRAP_FLAG_CODE,
                     "severity": "hard",
                     "title": "高溢价错配僵局 · 正反皆不宜",
-                    "detail": regime.headline,
+                    "detail": trap_detail,
                 },
             )
         else:
+            if regime.cap_mismatch_risk:
+                soft_warnings.append({
+                    "code": CAP_MISMATCH_FLAG_CODE,
+                    "severity": "warning",
+                    "title": "封顶不对称尾险（收息封顶窄、付息封顶宽）",
+                    "detail": (
+                        regime.cap_mismatch_detail
+                        or f"共模溢价扩大压力下 4h 纯封顶不对称增量 {regime.cap_asymmetry_excess_4h_pct:+.2f}%"
+                    ),
+                })
             if (
                 (regime.hourly_net_funding_pct is not None and regime.hourly_net_funding_pct <= -0.15)
                 or (regime.expected_4h_net_funding_pct is not None and regime.expected_4h_net_funding_pct <= -0.50)

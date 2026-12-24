@@ -318,6 +318,7 @@ SERVICE_PATHS = (
     "position_guardian._prev_anchor_state",
     "shared_constituent_sampler._cache",
     "shared_constituent_sampler._neg_cache",
+    "semi_signal_engine._low_score_streaks",
 )
 
 _QUERY_ATTRIBUTES = (
