@@ -2099,7 +2099,12 @@ export function TriagePage() {
     const va = dossier.venue_anchor;
     if (isFiniteNum(va.index_max_gap_pct) && va.index_max_gap_pct >= 0.5) {
       const worst = [...va.ladder]
-        .filter((e) => isFiniteNum(e.index_dev_from_median_pct))
+        .filter(
+          (e) =>
+            e.market_type === "future"
+            && !e.excluded_from_anchor
+            && isFiniteNum(e.index_dev_from_median_pct)
+        )
         .sort((a, b) => Math.abs(b.index_dev_from_median_pct!) - Math.abs(a.index_dev_from_median_pct!))[0];
       if (worst && isFiniteNum(worst.index_dev_from_median_pct)) {
         const dir = worst.index_dev_from_median_pct > 0 ? "偏高" : "偏低";
@@ -3323,14 +3328,9 @@ export function TriagePage() {
                 />
 
                 <Card
-                  className="triage-block-card"
+                  className="triage-block-card triage-anchor-card"
                   size="small"
-                  title={
-                    <Space size={6} wrap>
-                      <span>各交易所报价与指数对比</span>
-                      {anchorBadge ? <Tag color={anchorBadge.color}>{anchorBadge.text}</Tag> : null}
-                    </Space>
-                  }
+                  title="各交易所报价与指数对比"
                   extra={
                     currentWatchSymbol || currentSentinelSymbol ? (
                       <Space size={6} wrap>
@@ -3458,15 +3458,21 @@ export function TriagePage() {
                         )}
                       </strong>
                     </span>
+                    {anchorBadge ? (
+                      <Tag color={anchorBadge.color} style={{ marginInlineEnd: 0 }}>
+                        {anchorBadge.text}
+                      </Tag>
+                    ) : null}
                   </div>
 
                   <Table
+                    className="triage-anchor-table"
                     size="small"
                     pagination={false}
                     rowKey={(r) => `${r.exchange}-${r.market_type}-${r.raw_symbol ?? ""}-${r.dex ?? ""}`}
                     columns={anchorColumns}
                     dataSource={dossier.venue_anchor.ladder}
-                    scroll={{ y: 210, x: 480 }}
+                    scroll={{ y: 210, x: "max-content" }}
                     locale={{ emptyText: "暂无跨所实时报价" }}
                   />
 

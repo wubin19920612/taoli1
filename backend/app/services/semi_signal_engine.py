@@ -2955,7 +2955,409 @@ def _build_pingdeck_funding_summary(
         "body_segment": body_segment,
         "direction_field": direction_field,
         "legs_field": legs_field,
+        "buy_rate": buy_rate,
+        "sell_rate": sell_rate,
+        "buy_iv": buy_iv,
+        "sell_iv": sell_iv,
+        "buy_next_t": buy_next_t,
+        "sell_next_t": sell_next_t,
+        "buy_mins": buy_mins,
+        "sell_mins": sell_mins,
+        "buy_reset": buy_reset,
+        "sell_reset": sell_reset,
+        "single_diff": single_diff,
+        "hourly_net": hourly_net,
+        "imm_net": imm_net,
+        "same_interval_confirmed": same_interval_confirmed,
+        "mismatch_text": mismatch_text,
+        "has_any_future_rate": has_any_future_rate,
+        "effective_fallback_edge": effective_fallback_edge,
     }
+
+
+_DISPLAY_EXCHANGE_NAMES: dict[str, str] = {
+    "binance": "Binance",
+    "okx": "OKX",
+    "bybit": "Bybit",
+    "bitget": "Bitget",
+    "gate": "Gate",
+    "hyperliquid": "Hyperliquid",
+    "aster": "Aster",
+    "lighter": "Lighter",
+    "htx": "HTX",
+    "mexc": "MEXC",
+}
+
+
+def _display_exchange_name(raw: Any) -> str:
+    text = str(raw or "").strip()
+    if not text:
+        return "—"
+    return _DISPLAY_EXCHANGE_NAMES.get(text.lower(), text)
+
+
+def _format_volume_compact_zh(value: float | None) -> str:
+    if value is None or not isfinite(value) or value < 0.0:
+        return "—"
+    if value >= 100_000_000.0:
+        return f"{value / 100_000_000.0:.1f}亿"
+    if value >= 100_000.0:
+        return f"{value / 10_000.0:.0f}万"
+    if value >= 10_000.0:
+        return f"{value / 10_000.0:.1f}万"
+    return f"{value:,.0f}"
+
+
+def _book_width_from_spreads(open_pct: Any, close_pct: Any) -> float | None:
+    op = _finite_float(open_pct)
+    cl = _finite_float(close_pct)
+    if op is None or cl is None:
+        return None
+    return round(max(0.0, cl - op), 4)
+
+
+def _extract_route_leg_premium_pct(
+    *,
+    is_spot: bool,
+    regime_leg: Any = None,
+    anchor: VenueAnchorReport | None = None,
+    side: str,
+    opp_fallback: Any = None,
+) -> float | None:
+    if is_spot:
+        return None
+    if regime_leg is not None:
+        val = _finite_float(getattr(regime_leg, "premium_pct", None))
+        if val is not None:
+            return round(val, 4)
+    if anchor is not None:
+        flag_key = "is_buy_leg" if side == "buy" else "is_sell_leg"
+        for entry in anchor.ladder:
+            if entry.get(flag_key) and str(entry.get("market_type") or "").lower() != "spot":
+                val = _finite_float(entry.get("premium_pct"))
+                if val is not None:
+                    return round(val, 4)
+    fb = _finite_float(opp_fallback)
+    return round(fb, 4) if fb is not None else None
+
+
+def _format_settle_table_cell(
+    iv: float | None,
+    next_t: datetime | None,
+    mins: float | None,
+    *,
+    is_spot: bool,
+) -> str:
+    if is_spot:
+        return "—"
+    iv_txt = _format_interval_hours(iv)
+    hhmm = ""
+    if next_t is not None:
+        try:
+            hhmm = next_t.astimezone(BEIJING_TZ).strftime("%H:%M")
+        except (OverflowError, ValueError):
+            hhmm = ""
+    cd = _format_countdown_minutes(mins)
+    time_part = f"{hhmm} ({cd})" if (hhmm and cd) else (hhmm or cd)
+    parts = [p for p in (iv_txt, time_part) if p]
+    return " · ".join(parts) if parts else "—"
+
+
+def _format_rate_table_cell(
+    *,
+    side: str,
+    is_spot: bool,
+    rate: float | None,
+    reset: bool,
+) -> str:
+    if is_spot:
+        return "免息"
+    if rate is None:
+        return "—"
+    rate_txt = _format_funding_rate_pct(rate)
+    notes: list[str] = []
+    if abs(rate) >= 0.0005:
+        is_receive = (rate < 0.0) if side == "buy" else (rate > 0.0)
+        notes.append("收" if is_receive else "付")
+    if reset:
+        notes.append("防抖")
+    if notes:
+        return f"{rate_txt} ({'·'.join(notes)})"
+    return rate_txt
+
+
+def _format_premium_table_cell(value: float | None, *, is_spot: bool) -> str:
+    if is_spot:
+        return "现货"
+    if value is None:
+        return "—"
+    if abs(value) < 0.005:
+        return "0.00%"
+    return f"{value:+.2f}%"
+
+
+def _compact_risk_summary(other_flags: list[dict[str, Any]]) -> str:
+    if not other_flags:
+        return ""
+    notes: list[str] = []
+    deep_prem_buy = False
+    deep_prem_sell = False
+    for flag in other_flags[:3]:
+        raw_title = str(flag.get("title") or flag.get("code") or "").strip()
+        if not raw_title:
+            continue
+        cleaned = re.sub(r"[（(]\s*[+\-−]?\d+(?:\.\d+)?%\s*[)）]", "", raw_title).strip()
+        cleaned = re.sub(r"深溢价易触发动态风控", "深溢价风控", cleaned)
+        if "深溢价" in cleaned:
+            if cleaned.startswith("买腿"):
+                deep_prem_buy = True
+                continue
+            if cleaned.startswith("卖腿"):
+                deep_prem_sell = True
+                continue
+        if cleaned and cleaned not in notes:
+            notes.append(cleaned)
+    if deep_prem_buy and deep_prem_sell:
+        notes.insert(0, "双腿深溢价风控")
+    elif deep_prem_buy:
+        notes.insert(0, "买腿深溢价风控")
+    elif deep_prem_sell:
+        notes.insert(0, "卖腿深溢价风控")
+    return " · ".join(notes)[:140]
+
+
+def _build_semi_card_v3(
+    *,
+    route: dict[str, Any],
+    metrics: dict[str, Any],
+    funding_summary: dict[str, Any] | None,
+    first_info: dict[str, Any] | None,
+    delist_flag: dict[str, Any] | None,
+    other_flags: list[dict[str, Any]],
+    is_confluence: bool,
+    is_interval_accel: bool,
+    is_interval_revert: bool,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str]:
+    buy_mt = str(route.get("buy_market_type") or "future").lower()
+    sell_mt = str(route.get("sell_market_type") or "future").lower()
+    buy_is_spot = buy_mt == "spot"
+    sell_is_spot = sell_mt == "spot"
+    buy_name = _display_exchange_name(route.get("buy_exchange"))
+    sell_name = _display_exchange_name(route.get("sell_exchange"))
+    buy_ex_cell = f"{buy_name} {'现货' if buy_is_spot else '合约'}" if buy_name != "—" else "买腿"
+    sell_ex_cell = f"{sell_name} {'现货' if sell_is_spot else '合约'}" if sell_name != "—" else "卖腿"
+
+    open_pct = _finite_float(metrics.get("executable_open_pct"))
+    if open_pct is None:
+        open_pct = _finite_float(metrics.get("open_spread_pct"))
+    close_pct = _finite_float(metrics.get("executable_close_pct"))
+    if close_pct is None:
+        close_pct = _finite_float(metrics.get("close_spread_pct"))
+
+    book_width_pct = _finite_float(metrics.get("book_width_500_pct"))
+    if book_width_pct is None:
+        book_width_pct = _finite_float(metrics.get("book_width_pct"))
+    if book_width_pct is None:
+        book_width_pct = _book_width_from_spreads(
+            metrics.get("open_spread_pct"),
+            metrics.get("close_spread_pct"),
+        )
+
+    depth_usdt = _finite_float(metrics.get("max_positive_edge_usdt"))
+    if depth_usdt is None:
+        depth_usdt = _finite_float(metrics.get("min_depth_usdt"))
+    if depth_usdt is None:
+        depth_usdt = _finite_float(metrics.get("depth_usdt"))
+    p50_pct = _finite_float(metrics.get("baseline_p50_pct"))
+
+    buy_vol = _finite_float(metrics.get("buy_volume_24h_usdt"))
+    sell_vol = _finite_float(metrics.get("sell_volume_24h_usdt"))
+    legacy_vol = _finite_float(metrics.get("volume_24h_usdt"))
+
+    # 1) 顶部 4 格全实盘硬指标 KPI
+    open_kpi: dict[str, Any] = {
+        "label": "开仓价差",
+        "value": f"{open_pct:+.2f}%" if open_pct is not None else "—",
+        "delta": f"买 {buy_name} → 卖 {sell_name}",
+    }
+    if open_pct is not None:
+        if open_pct > 0:
+            open_kpi["trend"] = "up"
+            open_kpi["tone"] = "success"
+        elif open_pct < 0:
+            open_kpi["trend"] = "down"
+            open_kpi["tone"] = "danger"
+    else:
+        open_kpi["tone"] = "muted"
+
+    close_kpi: dict[str, Any] = {
+        "label": "平仓价差",
+        "value": f"{close_pct:+.2f}%" if close_pct is not None else "—",
+        "delta": f"盘口宽 {book_width_pct:.2f}%" if book_width_pct is not None else "盘口宽 —",
+    }
+    if close_pct is None:
+        close_kpi["tone"] = "muted"
+
+    depth_kpi: dict[str, Any] = {
+        "label": "可吃深度",
+        "value": f"{depth_usdt:,.0f} U" if depth_usdt is not None else "—",
+        "delta": f"24h 中位 {p50_pct:+.2f}%" if p50_pct is not None else "24h 中位 —",
+    }
+    if depth_usdt is None:
+        depth_kpi["tone"] = "muted"
+
+    if buy_vol is not None or sell_vol is not None:
+        vol_value = f"{_format_volume_compact_zh(buy_vol)} / {_format_volume_compact_zh(sell_vol)}"
+        vol_kpi: dict[str, Any] = {
+            "label": "24h 成交额 (买 / 卖)",
+            "value": vol_value,
+            "unit": "U",
+            "delta": f"买 {buy_name} / 卖 {sell_name}",
+        }
+    elif legacy_vol is not None:
+        vol_kpi = {
+            "label": "24h 成交额 (买 / 卖)",
+            "value": _format_volume_compact_zh(legacy_vol),
+            "unit": "U",
+            "delta": "最小侧成交额",
+        }
+    else:
+        vol_kpi = {
+            "label": "24h 成交额 (买 / 卖)",
+            "value": "—",
+            "delta": f"买 {buy_name} / 卖 {sell_name}",
+            "tone": "muted",
+        }
+
+    card_metrics = [open_kpi, close_kpi, depth_kpi, vol_kpi]
+
+    # 2) 中段精简锚点区（下架提醒置顶，其余严格 short: True 对齐）
+    fields: list[dict[str, Any]] = []
+    if delist_flag:
+        delist_val = str(delist_flag.get("detail") or delist_flag.get("title") or "该标的近期存在交易所下架公告")
+        fields.append({"label": "⚠️ 下架提醒", "value": delist_val[:160], "short": False, "tone": "danger"})
+
+    if funding_summary is not None:
+        fs_status = str(funding_summary["status"])
+        fs_suffix = {
+            "FAVORABLE": "顺风收息",
+            "ADVERSE": "反手贴费",
+            "NEAR_ADVERSE": "近端贴费",
+            "NEUTRAL": "中性",
+            "UNKNOWN": "资费待补",
+        }.get(fs_status, "资费待补")
+        fs_tone = str(funding_summary.get("tone") or "muted")
+        single_diff = funding_summary["single_diff"]
+        hourly_net = funding_summary["hourly_net"]
+        imm_net = funding_summary["imm_net"]
+        fallback_edge = funding_summary["effective_fallback_edge"]
+        mismatch_text = funding_summary["mismatch_text"]
+        single_nonneg = (
+            (not funding_summary["same_interval_confirmed"])
+            or single_diff is None
+            or single_diff >= 0.0
+        )
+        hourly_nonneg = hourly_net is None or hourly_net >= 0.0
+        prefer_imm_adverse = (
+            imm_net is not None
+            and (
+                fs_status == "NEAR_ADVERSE"
+                or (fs_status == "ADVERSE" and imm_net < 0.0 and single_nonneg and hourly_nonneg)
+            )
+        )
+        if fs_status == "UNKNOWN":
+            net_val = "资费待补"
+        elif prefer_imm_adverse:
+            tag_tail = f"{fs_suffix}·{mismatch_text}" if mismatch_text else fs_suffix
+            net_val = f"近端{_format_funding_rate_pct(imm_net)}（{tag_tail}）"
+        elif funding_summary["same_interval_confirmed"] and single_diff is not None:
+            net_val = f"{_format_funding_rate_pct(single_diff)}（{fs_suffix}）"
+        elif hourly_net is not None:
+            tag_tail = f"{fs_suffix}·{mismatch_text}" if mismatch_text else fs_suffix
+            net_val = f"{_format_hourly_funding_pct(hourly_net)}（{tag_tail}）"
+        elif imm_net is not None:
+            net_val = f"近端{_format_funding_rate_pct(imm_net)}（{fs_suffix}）"
+        elif fallback_edge is not None:
+            net_val = f"{_format_funding_rate_pct(fallback_edge)}（{fs_suffix}）"
+        else:
+            net_val = fs_suffix
+        fields.append({"label": "单次净资费", "value": net_val, "short": True, "tone": fs_tone})
+    elif buy_is_spot and sell_is_spot:
+        fields.append({"label": "单次净资费", "value": "免息（双现货）", "short": True, "tone": "muted"})
+    else:
+        fields.append({"label": "单次净资费", "value": "—", "short": True, "tone": "muted"})
+
+    idx_diff = _finite_float(metrics.get("buy_sell_index_diff_pct"))
+    if idx_diff is not None:
+        abs_idx = abs(idx_diff)
+        if abs_idx >= 0.50:
+            idx_val, idx_tone = f"{idx_diff:+.2f}%（偏离警报）", "danger"
+        elif abs_idx >= 0.15:
+            idx_val, idx_tone = f"{idx_diff:+.2f}%（略有偏差）", "warning"
+        else:
+            idx_val, idx_tone = f"{idx_diff:+.2f}%（一致）", "success"
+    else:
+        idx_val, idx_tone = "—", "muted"
+    fields.append({"label": "两所指数差", "value": idx_val, "short": True, "tone": idx_tone})
+
+    if first_info is not None:
+        fields.append({"label": "首报时间", "value": first_info["field_value"], "short": True})
+
+    # 3) 下方纯 2 行 5 列双腿对照表（复用 PingDeck 原生 MarkdownView）+ 简洁引用风控条（零复读底部正文）
+    buy_rate = funding_summary["buy_rate"] if funding_summary is not None else _finite_float(metrics.get("buy_funding_rate_pct"))
+    sell_rate = funding_summary["sell_rate"] if funding_summary is not None else _finite_float(metrics.get("sell_funding_rate_pct"))
+    buy_iv = funding_summary["buy_iv"] if funding_summary is not None else _positive_hours(metrics.get("buy_funding_interval_hours"))
+    sell_iv = funding_summary["sell_iv"] if funding_summary is not None else _positive_hours(metrics.get("sell_funding_interval_hours"))
+    buy_next_t = funding_summary["buy_next_t"] if funding_summary is not None else None
+    sell_next_t = funding_summary["sell_next_t"] if funding_summary is not None else None
+    buy_mins = funding_summary["buy_mins"] if funding_summary is not None else _finite_float(metrics.get("buy_minutes_to_settlement"))
+    sell_mins = funding_summary["sell_mins"] if funding_summary is not None else _finite_float(metrics.get("sell_minutes_to_settlement"))
+    buy_reset = bool(funding_summary["buy_reset"]) if funding_summary is not None else bool(metrics.get("buy_funding_reset_suspected"))
+    sell_reset = bool(funding_summary["sell_reset"]) if funding_summary is not None else bool(metrics.get("sell_funding_reset_suspected"))
+    buy_prem = None if buy_is_spot else _finite_float(metrics.get("buy_premium_pct"))
+    sell_prem = None if sell_is_spot else _finite_float(metrics.get("sell_premium_pct"))
+
+    md_lines = [
+        "| 方向 | 交易所 | 当前资费 | 周期 · 下次结算 | 溢价指数 |",
+        "| :--- | :--- | ---: | ---: | ---: |",
+        (
+            f"| 买 (多) | {buy_ex_cell} "
+            f"| {_format_rate_table_cell(side='buy', is_spot=buy_is_spot, rate=buy_rate, reset=buy_reset)} "
+            f"| {_format_settle_table_cell(buy_iv, buy_next_t, buy_mins, is_spot=buy_is_spot)} "
+            f"| {_format_premium_table_cell(buy_prem, is_spot=buy_is_spot)} |"
+        ),
+        (
+            f"| 卖 (空) | {sell_ex_cell} "
+            f"| {_format_rate_table_cell(side='sell', is_spot=sell_is_spot, rate=sell_rate, reset=sell_reset)} "
+            f"| {_format_settle_table_cell(sell_iv, sell_next_t, sell_mins, is_spot=sell_is_spot)} "
+            f"| {_format_premium_table_cell(sell_prem, is_spot=sell_is_spot)} |"
+        ),
+    ]
+
+    risk_note = _compact_risk_summary(other_flags)
+    quote_parts: list[str] = []
+    if is_confluence:
+        quote_parts.append("✓ 双腿顺风 · 建议 2x 杠杆（不假设价差归零）")
+    elif is_interval_accel:
+        ev_label = str(metrics.get("transition_event_label") or "资费周期加速").strip()
+        quote_parts.append(f"⚡ {ev_label} · 建议 2x 杠杆，禁倒挂追高")
+        peer_warn = str(metrics.get("opposing_leg_transition_note") or "").strip()
+        if peer_warn:
+            quote_parts.append(peer_warn[:80])
+    elif is_interval_revert:
+        ev_label = str(metrics.get("transition_event_label") or "资费周期刚恢复").strip()
+        quote_parts.append(f"✓ {ev_label} · 按回归锚分批清仓，建议 2x 杠杆")
+    if risk_note:
+        quote_parts.append(f"⚠ 风控：{risk_note}")
+    elif not quote_parts:
+        regime_code = str(metrics.get("regime_code") or "")
+        regime_label = str(metrics.get("regime_label") or "").strip()
+        if regime_code in {"PREMIUM_COLLAPSE_LAG", "PREMIUM_SURGE_LAG", "FUNDING_INTERVAL_CHANGE"} and regime_label:
+            quote_parts.append(regime_label[:80])
+    if quote_parts:
+        md_lines.extend(["", f"> {' · '.join(quote_parts)}"])
+
+    return card_metrics, fields, "\n".join(md_lines)
 
 
 def _pingdeck_message_key(sig: dict[str, Any], first_info: dict[str, Any] | None) -> str:
@@ -3096,21 +3498,26 @@ def render_semi_signal_pingdeck_payload(
         if _finite_float(metrics.get("scalp_window_minutes")) is not None
         else _finite_float(metrics.get("minutes_to_settlement"))
     ) if is_short_window_scalp else None
+    other_flags = [f for f in raw_flags if isinstance(f, dict) and f.get("code") != DELISTING_FLAG_CODE]
+    card_metrics, fields, card_markdown = _build_semi_card_v3(
+        route=route,
+        metrics=metrics,
+        funding_summary=funding_summary,
+        first_info=first_info,
+        delist_flag=delist_flag,
+        other_flags=other_flags,
+        is_confluence=is_confluence,
+        is_interval_accel=is_interval_accel,
+        is_interval_revert=is_interval_revert,
+    )
 
     if is_confluence:
-        bw_500 = _finite_float(metrics.get("book_width_500_pct"))
         rt_friction = _finite_float(metrics.get("round_trip_friction_pct"))
-        rt_fee = _finite_float(metrics.get("round_trip_taker_fee_pct"))
         steady_hr = _finite_float(metrics.get("steady_hourly_net_funding_pct"))
         if steady_hr is None:
             steady_hr = _finite_float(metrics.get("hourly_net_funding_pct"))
-        exp_4h = _finite_float(metrics.get("expected_4h_net_funding_pct"))
         exp_8h = _finite_float(metrics.get("expected_8h_net_funding_pct"))
         be_hours = _finite_float(metrics.get("breakeven_hours"))
-        p50_val = _finite_float(metrics.get("baseline_p50_pct"))
-        p90_val = _finite_float(metrics.get("baseline_p90_pct"))
-        widen_be_h = _finite_float(metrics.get("widen_breakeven_hours"))
-
         if open_pct is not None:
             body_parts.append(f"500U可执行基差 {float(open_pct):+.2f}%")
         if rt_friction is not None:
@@ -3128,110 +3535,9 @@ def render_semi_signal_pingdeck_payload(
         if first_info is not None:
             body_parts.append(first_info["body_segment"])
         body = " | ".join(body_parts) or "发现双正共振（正基差+顺风息）半自动机会"
-
-        card_metrics = []
-        if open_pct is not None:
-            card_metrics.append({"label": "500U可执行基差", "value": f"{float(open_pct):+.2f}%", "trend": "up"})
-        if net_pct is not None:
-            card_metrics.append({
-                "label": "8h扣摩擦净息",
-                "value": f"{float(net_pct):+.2f}%",
-                "tone": "success" if float(net_pct) > 0.0 else "warning",
-            })
-        if be_hours is not None:
-            card_metrics.append({
-                "label": "原位吃息回本",
-                "value": f"{float(be_hours):.1f}h",
-                "tone": "success" if float(be_hours) <= 12.0 else "warning",
-            })
-        elif cap_usdt is not None:
-            card_metrics.append({"label": "正边际容量", "value": f"{float(cap_usdt):,.0f}U", "tone": "muted"})
-
-        fields = []
-        if delist_flag:
-            delist_val = str(delist_flag.get("detail") or delist_flag.get("title") or "该标的近期存在交易所下架公告")
-            fields.append({"label": "⚠️ 下架提醒", "value": delist_val[:160], "short": False, "tone": "danger"})
-        fields.append({"label": "路线", "value": f"买 {buy_label} → 卖 {sell_label}", "short": False})
-
-        basis_parts: list[str] = []
-        if open_pct is not None:
-            basis_parts.append(f"可执行 {float(open_pct):+.2f}%")
-        if bw_500 is not None:
-            basis_parts.append(f"500U盘口宽 {float(bw_500):.2f}%")
-        if rt_fee is not None:
-            basis_parts.append(f"4腿费 {float(rt_fee):.2f}%")
-        if rt_friction is not None:
-            basis_parts.append(f"往返总摩擦 {float(rt_friction):.2f}%")
-        if basis_parts:
-            fields.append({
-                "label": "500U 基差与往返摩擦",
-                "value": " · ".join(basis_parts)[:160],
-                "short": False,
-                "tone": "success",
-            })
-
-        carry_parts: list[str] = []
-        if steady_hr is not None:
-            carry_parts.append(f"稳态 {_format_hourly_funding_pct(steady_hr)}")
-        if exp_4h is not None:
-            carry_parts.append(f"4h {exp_4h:+.2f}%")
-        if exp_8h is not None:
-            carry_parts.append(f"8h衰减 {exp_8h:+.2f}%")
-        if be_hours is not None:
-            carry_parts.append(f"原位吃息回本 {be_hours:.1f}h")
-        if carry_parts:
-            fields.append({
-                "label": "稳态净息与回本",
-                "value": " · ".join(carry_parts)[:160],
-                "short": False,
-                "tone": "success",
-            })
-
-        if funding_summary is not None and funding_summary["legs_field"] is not None:
-            fields.append(funding_summary["legs_field"])
-
-        if p50_val is not None or p90_val is not None:
-            p_parts: list[str] = []
-            if p50_val is not None:
-                p_parts.append(f"P50 {p50_val:+.2f}%")
-            if p90_val is not None:
-                p_parts.append(f"P90 {p90_val:+.2f}%")
-            if widen_be_h is not None:
-                p_parts.append(f"扩口至P90吃息回本 {widen_be_h:.1f}h")
-            elif metrics.get("baseline_structural_high_coverage") is False:
-                p_parts.append("24h未达结构高覆盖（左截断参考）")
-            fields.append({
-                "label": "24h 分位与扩口缓冲",
-                "value": " · ".join(p_parts)[:160],
-                "short": False,
-            })
-
-        fields.append({
-            "label": "操作建议",
-            "value": "不假设价差归零（持续吃息/波段收敛双退出）· 建议 2x 杠杆防跨所单边强平",
-            "short": False,
-            "tone": "warning",
-        })
-
-        score_val = _finite_float(sig.get("score"))
-        fields.extend([
-            {"label": "综合评分", "value": f"{(score_val if score_val is not None else 0.0):.0f}/100", "short": True},
-            {"label": "策略类型", "value": strategy_zh, "short": True},
-        ])
-        if first_info is not None:
-            fields.append({"label": "首报时间", "value": first_info["field_value"], "short": True})
-        other_flags = [f for f in raw_flags if isinstance(f, dict) and f.get("code") != DELISTING_FLAG_CODE]
-        if other_flags:
-            warn_titles = "、".join(str(f.get("title") or f.get("code")) for f in other_flags[:3])
-            fields.append({"label": "风险提醒", "value": warn_titles[:120], "short": False, "tone": "warning"})
     elif is_interval_accel:
         trigger_event_label = str(metrics.get("transition_event_label") or "资费周期加速")
         dyn_4h = _finite_float(metrics.get("expected_4h_net_funding_pct"))
-        dyn_8h = _finite_float(metrics.get("expected_8h_net_funding_pct"))
-        rt_friction = _finite_float(metrics.get("round_trip_friction_pct"))
-        bw_500 = _finite_float(metrics.get("book_width_500_pct"))
-        peer_warn = str(metrics.get("opposing_leg_transition_note") or "")
-
         body_parts.append(trigger_event_label)
         if open_pct is not None:
             body_parts.append(f"500U基差 {float(open_pct):+.2f}%")
@@ -3245,68 +3551,10 @@ def render_semi_signal_pingdeck_payload(
         if first_info is not None:
             body_parts.append(first_info["body_segment"])
         body = " | ".join(body_parts) or "发现跨所资费周期加速套利机会"
-
-        card_metrics = []
-        if open_pct is not None:
-            card_metrics.append({"label": "500U可执行基差", "value": f"{float(open_pct):+.2f}%", "trend": "up"})
-        if dyn_4h is not None:
-            card_metrics.append({
-                "label": "切换后4h净息",
-                "value": f"{dyn_4h:+.2f}%",
-                "tone": "success" if dyn_4h >= 0.50 else "warning",
-            })
-        if net_pct is not None:
-            card_metrics.append({
-                "label": "4h扣摩擦净边际",
-                "value": f"{float(net_pct):+.2f}%",
-                "tone": "success" if float(net_pct) > 0.25 else "warning",
-            })
-
-        fields = []
-        if delist_flag:
-            delist_val = str(delist_flag.get("detail") or delist_flag.get("title") or "该标的近期存在交易所下架公告")
-            fields.append({"label": "⚠️ 下架提醒", "value": delist_val[:160], "short": False, "tone": "danger"})
-        fields.append({"label": "路线", "value": f"买 {buy_label} → 卖 {sell_label}", "short": False})
-        fields.append({"label": "实锤催化", "value": trigger_event_label[:140], "short": False, "tone": "warning"})
-        accel_parts: list[str] = []
-        if dyn_4h is not None:
-            accel_parts.append(f"4h动态净息 {dyn_4h:+.2f}%")
-        if dyn_8h is not None:
-            accel_parts.append(f"8h动态净息 {dyn_8h:+.2f}%")
-        if bw_500 is not None:
-            accel_parts.append(f"500U盘口宽 {bw_500:.2f}%")
-        if rt_friction is not None:
-            accel_parts.append(f"往返摩擦 {rt_friction:.2f}%")
-        if accel_parts:
-            fields.append({"label": "动态现金流与摩擦", "value": " · ".join(accel_parts)[:160], "short": False, "tone": "success"})
-        if funding_summary is not None and funding_summary["legs_field"] is not None:
-            fields.append(funding_summary["legs_field"])
-        if peer_warn:
-            fields.append({"label": "对手腿联审", "value": peer_warn[:140], "short": False, "tone": "warning"})
-        fields.append({
-            "label": "操作建议",
-            "value": "切入高频收息顺风侧·严禁倒挂追高（<-0.20% 停手）·建议 2x 杠杆并盯紧对手腿切频",
-            "short": False,
-            "tone": "warning",
-        })
-        score_val = _finite_float(sig.get("score"))
-        fields.extend([
-            {"label": "综合评分", "value": f"{(score_val if score_val is not None else 0.0):.0f}/100", "short": True},
-            {"label": "策略类型", "value": strategy_zh, "short": True},
-        ])
-        if first_info is not None:
-            fields.append({"label": "首报时间", "value": first_info["field_value"], "short": True})
-        other_flags = [f for f in raw_flags if isinstance(f, dict) and f.get("code") != DELISTING_FLAG_CODE]
-        if other_flags:
-            warn_titles = "、".join(str(f.get("title") or f.get("code")) for f in other_flags[:3])
-            fields.append({"label": "风险提醒", "value": warn_titles[:120], "short": False, "tone": "warning"})
     elif is_interval_revert:
         trigger_event_label = str(metrics.get("transition_event_label") or "资费周期刚恢复")
         rev_room = _finite_float(metrics.get("reversion_net_room_pct"))
-        rev_anchor = _finite_float(metrics.get("reversion_anchor_pct"))
         dyn_8h = _finite_float(metrics.get("expected_8h_net_funding_pct"))
-        bw_500 = _finite_float(metrics.get("book_width_500_pct"))
-
         body_parts.append(trigger_event_label)
         if open_pct is not None:
             body_parts.append(f"500U基差 {float(open_pct):+.2f}%")
@@ -3320,59 +3568,6 @@ def render_semi_signal_pingdeck_payload(
         if first_info is not None:
             body_parts.append(first_info["body_segment"])
         body = " | ".join(body_parts) or "发现跨所资费周期恢复回归机会"
-
-        card_metrics = []
-        if open_pct is not None:
-            card_metrics.append({"label": "500U可执行基差", "value": f"{float(open_pct):+.2f}%", "trend": "up"})
-        if rev_room is not None:
-            card_metrics.append({
-                "label": "回归净空间",
-                "value": f"{rev_room:+.2f}%",
-                "tone": "success" if rev_room >= 0.60 else "warning",
-            })
-        if dyn_8h is not None:
-            card_metrics.append({
-                "label": "切后8h净息",
-                "value": f"{dyn_8h:+.2f}%",
-                "tone": "success" if dyn_8h >= 0.0 else "warning",
-            })
-
-        fields = []
-        if delist_flag:
-            delist_val = str(delist_flag.get("detail") or delist_flag.get("title") or "该标的近期存在交易所下架公告")
-            fields.append({"label": "⚠️ 下架提醒", "value": delist_val[:160], "short": False, "tone": "danger"})
-        fields.append({"label": "路线", "value": f"买 {buy_label} → 卖 {sell_label}", "short": False})
-        fields.append({"label": "实锤恢复", "value": trigger_event_label[:140], "short": False, "tone": "success"})
-        rev_parts: list[str] = []
-        if open_pct is not None:
-            rev_parts.append(f"当前 {float(open_pct):+.2f}%")
-        if rev_anchor is not None:
-            rev_parts.append(f"回归锚 {rev_anchor:+.2f}%")
-        if rev_room is not None:
-            rev_parts.append(f"净空间 {rev_room:+.2f}%")
-        if bw_500 is not None:
-            rev_parts.append(f"盘口宽 {bw_500:.2f}%")
-        if rev_parts:
-            fields.append({"label": "价差回归评估", "value": " · ".join(rev_parts)[:160], "short": False, "tone": "success"})
-        if funding_summary is not None and funding_summary["legs_field"] is not None:
-            fields.append(funding_summary["legs_field"])
-        fields.append({
-            "label": "操作建议",
-            "value": "快周期结束催化贴水/升水均值回归·按回归锚分批清仓·建议 2x 杠杆",
-            "short": False,
-            "tone": "warning",
-        })
-        score_val = _finite_float(sig.get("score"))
-        fields.extend([
-            {"label": "综合评分", "value": f"{(score_val if score_val is not None else 0.0):.0f}/100", "short": True},
-            {"label": "策略类型", "value": strategy_zh, "short": True},
-        ])
-        if first_info is not None:
-            fields.append({"label": "首报时间", "value": first_info["field_value"], "short": True})
-        other_flags = [f for f in raw_flags if isinstance(f, dict) and f.get("code") != DELISTING_FLAG_CODE]
-        if other_flags:
-            warn_titles = "、".join(str(f.get("title") or f.get("code")) for f in other_flags[:3])
-            fields.append({"label": "风险提醒", "value": warn_titles[:120], "short": False, "tone": "warning"})
     else:
         if open_pct is not None:
             body_parts.append(f"可执行开仓 {float(open_pct):+.2f}%")
@@ -3393,78 +3588,9 @@ def render_semi_signal_pingdeck_payload(
             body_parts.append(first_info["body_segment"])
         body = " | ".join(body_parts) or "发现高信噪比半自动套利机会"
 
-        card_metrics = []
-        if open_pct is not None:
-            card_metrics.append({"label": "可执行开仓", "value": f"{float(open_pct):+.2f}%", "trend": "up"})
-        if is_short_window_scalp and scalp_net_pct is not None:
-            scalp_metric_val = f"{float(scalp_net_pct):+.2f}%"
-            if scalp_exp_4h is not None:
-                scalp_metric_val += f" (4h含息 {float(scalp_exp_4h):+.2f}%)"
-            card_metrics.append({
-                "label": "空窗净空间",
-                "value": scalp_metric_val,
-                "tone": "success" if float(scalp_net_pct) >= 0.80 else "warning",
-            })
-        elif net_pct is not None:
-            card_metrics.append({
-                "label": "参考档净边际",
-                "value": f"{float(net_pct):+.2f}%",
-                "tone": "success" if float(net_pct) > 0.2 else "warning",
-            })
-        if cap_usdt is not None:
-            card_metrics.append({"label": "正边际容量", "value": f"{float(cap_usdt):,.0f}U", "tone": "muted"})
-
-        fields = []
-        if delist_flag:
-            delist_val = str(delist_flag.get("detail") or delist_flag.get("title") or "该标的近期存在交易所下架公告")
-            fields.append({"label": "⚠️ 下架提醒", "value": delist_val[:160], "short": False, "tone": "danger"})
-        fields.append({"label": "路线", "value": f"买 {buy_label} → 卖 {sell_label}", "short": False})
-        if is_short_window_scalp:
-            win_txt = f"剩 {scalp_window_mins:.0f}m · <10m 自动撤旧" if scalp_window_mins is not None else "待结算空窗 · <10m 自动撤旧"
-            fields.append({"label": "结算空窗", "value": win_txt, "short": True, "tone": "warning"})
-        if funding_summary is not None:
-            fields.append(funding_summary["direction_field"])
-            if funding_summary["legs_field"] is not None:
-                fields.append(funding_summary["legs_field"])
-        score_val = _finite_float(sig.get("score"))
-        fields.extend([
-            {"label": "综合评分", "value": f"{(score_val if score_val is not None else 0.0):.0f}/100", "short": True},
-            {"label": "策略类型", "value": strategy_zh, "short": True},
-        ])
-        if first_info is not None:
-            fields.append({"label": "首报时间", "value": first_info["field_value"], "short": True})
-        if strategy == "SPREAD_REVERSION" and isinstance(alt_routes, list) and alt_routes:
-            alt0 = alt_routes[0] if isinstance(alt_routes[0], dict) else {}
-            if alt0:
-                alt_track_str = "[2·试跑]" if str(alt0.get("eval_track") or "") == EVAL_TRACK_TRIAL else "[1·标准]"
-                alt_pair = f"{alt0.get('buy_exchange') or '?'}→{alt0.get('sell_exchange') or '?'}"
-                alt_open = _finite_float(alt0.get("executable_open_pct"))
-                alt_open_txt = f"开 {alt_open:+.2f}%" if alt_open is not None else "开 —"
-                if alt0.get("short_window_scalp"):
-                    alt_win = _finite_float(alt0.get("scalp_window_minutes"))
-                    alt_tail_txt = f"空窗 {alt_win:.0f}m" if alt_win is not None else "短空窗"
-                else:
-                    alt_f4 = _finite_float(alt0.get("expected_4h_net_funding_pct"))
-                    alt_tail_txt = f"4h资费 {alt_f4:+.2f}%" if alt_f4 is not None else "常规"
-                fields.append({
-                    "label": "同币权衡备选",
-                    "value": f"{alt_track_str} {alt_pair} · {alt_open_txt} · {alt_tail_txt}"[:160],
-                    "short": False,
-                })
-        other_flags = [f for f in raw_flags if isinstance(f, dict) and f.get("code") != DELISTING_FLAG_CODE]
-        regime_code = str(metrics.get("regime_code") or "")
-        regime_label = str(metrics.get("regime_label") or "")
-        if regime_code in {"PREMIUM_COLLAPSE_LAG", "PREMIUM_SURGE_LAG", "FUNDING_INTERVAL_CHANGE"} and regime_label:
-            fields.append({
-                "label": "结构判定",
-                "value": regime_label[:80],
-                "short": True,
-                "tone": "success" if regime_code == "PREMIUM_COLLAPSE_LAG" else "warning",
-            })
-        if other_flags:
-            warn_titles = "、".join(str(f.get("title") or f.get("code")) for f in other_flags[:3])
-            fields.append({"label": "风险提醒", "value": warn_titles[:120], "short": False, "tone": "warning"})
-
+    if is_short_window_scalp:
+        win_txt = f"剩 {scalp_window_mins:.0f}m · <10m 自动撤旧" if scalp_window_mins is not None else "待结算空窗 · <10m 自动撤旧"
+        fields.append({"label": "结算空窗", "value": win_txt, "short": True, "tone": "warning"})
     eval_field: dict[str, Any] = {
         "label": "评估口径",
         "value": f"{eval_track_label}（{eval_track_reason}）"[:120],
@@ -3473,7 +3599,24 @@ def render_semi_signal_pingdeck_payload(
     if eval_track == EVAL_TRACK_TRIAL:
         eval_field["tone"] = "warning"
     fields.append(eval_field)
-
+    if strategy == "SPREAD_REVERSION" and isinstance(alt_routes, list) and alt_routes:
+        alt0 = alt_routes[0] if isinstance(alt_routes[0], dict) else {}
+        if alt0:
+            alt_track_str = "[2·试跑]" if str(alt0.get("eval_track") or "") == EVAL_TRACK_TRIAL else "[1·标准]"
+            alt_pair = f"{alt0.get('buy_exchange') or '?'}→{alt0.get('sell_exchange') or '?'}"
+            alt_open = _finite_float(alt0.get("executable_open_pct"))
+            alt_open_txt = f"开 {alt_open:+.2f}%" if alt_open is not None else "开 —"
+            if alt0.get("short_window_scalp"):
+                alt_win = _finite_float(alt0.get("scalp_window_minutes"))
+                alt_tail_txt = f"空窗 {alt_win:.0f}m" if alt_win is not None else "短空窗"
+            else:
+                alt_f4 = _finite_float(alt0.get("expected_4h_net_funding_pct"))
+                alt_tail_txt = f"4h资费 {alt_f4:+.2f}%" if alt_f4 is not None else "常规"
+            fields.append({
+                "label": "同币权衡备选",
+                "value": f"{alt_track_str} {alt_pair} · {alt_open_txt} · {alt_tail_txt}"[:160],
+                "short": False,
+            })
     actions: list[dict[str, Any]] = []
     triage_url = ""
     if web_base_url.strip():
@@ -3532,7 +3675,7 @@ def render_semi_signal_pingdeck_payload(
         "metrics": card_metrics,
         "fields": fields,
         "actions": actions,
-        "markdown": body,
+        "markdown": card_markdown,
     }
     if triage_url:
         card["link"] = {"url": triage_url, "label": "打开一屏研判台"}
@@ -6006,6 +6149,9 @@ class SemiSignalEngine:
         settle_chk: ImmediateSettlementCheck,
         fc_regime: ArbitrageRegimeReport,
         current: datetime,
+        *,
+        buy_market: MarketSnapshot | None = None,
+        sell_market: MarketSnapshot | None = None,
     ) -> tuple[dict[str, Any], float, tuple[str, ...]]:
         cons_pnl = (
             float(settle_chk.conservative_expected_pnl_pct)
@@ -6067,10 +6213,53 @@ class SemiSignalEngine:
             if b_hr is not None and s_hr is not None:
                 fc_hourly = s_hr - b_hr
         fc_next_t = _parse_utc_datetime(settle_chk.next_settlement_time)
+        fc_buy_prem = _extract_route_leg_premium_pct(
+            is_spot=fc_buy_is_spot,
+            regime_leg=fc_regime.buy_leg,
+            opp_fallback=buy_market.premium_index_pct if buy_market is not None else None,
+            side="buy",
+        )
+        fc_sell_prem = _extract_route_leg_premium_pct(
+            is_spot=fc_sell_is_spot,
+            regime_leg=fc_regime.sell_leg,
+            opp_fallback=sell_market.premium_index_pct if sell_market is not None else None,
+            side="sell",
+        )
+        fc_buy_idx: float | None = None
+        if buy_market is not None:
+            if fc_buy_is_spot and isfinite(buy_market.bid) and isfinite(buy_market.ask) and (buy_market.bid + buy_market.ask) > 0:
+                fc_buy_idx = (buy_market.bid + buy_market.ask) / 2.0
+            elif buy_market.index_price is not None and isfinite(buy_market.index_price) and buy_market.index_price > 0:
+                fc_buy_idx = float(buy_market.index_price)
+        fc_sell_idx: float | None = None
+        if sell_market is not None:
+            if fc_sell_is_spot and isfinite(sell_market.bid) and isfinite(sell_market.ask) and (sell_market.bid + sell_market.ask) > 0:
+                fc_sell_idx = (sell_market.bid + sell_market.ask) / 2.0
+            elif sell_market.index_price is not None and isfinite(sell_market.index_price) and sell_market.index_price > 0:
+                fc_sell_idx = float(sell_market.index_price)
+        fc_idx_diff = (
+            round(2.0 * (fc_sell_idx - fc_buy_idx) / (fc_sell_idx + fc_buy_idx) * 100.0, 4)
+            if (fc_buy_idx is not None and fc_sell_idx is not None and (fc_buy_idx + fc_sell_idx) > 0)
+            else None
+        )
         fc_metrics: dict[str, Any] = {
             "trigger_mode": SINGLE_CARRY_TRIGGER_MODE,
             "open_spread_pct": round(cand.entry_basis_pct, 4),
             "close_spread_pct": round(cand.exit_basis_pct, 4),
+            "book_width_pct": _book_width_from_spreads(cand.entry_basis_pct, cand.exit_basis_pct),
+            "buy_volume_24h_usdt": (
+                round(float(buy_market.volume_24h_usdt), 2)
+                if (buy_market is not None and _finite_float(buy_market.volume_24h_usdt) is not None)
+                else None
+            ),
+            "sell_volume_24h_usdt": (
+                round(float(sell_market.volume_24h_usdt), 2)
+                if (sell_market is not None and _finite_float(sell_market.volume_24h_usdt) is not None)
+                else None
+            ),
+            "buy_premium_pct": fc_buy_prem,
+            "sell_premium_pct": fc_sell_prem,
+            "buy_sell_index_diff_pct": fc_idx_diff,
             "net_edge_pct": round(cons_pnl, 4),
             "conservative_net_edge_pct": round(cons_pnl, 4),
             "immediate_settlement_net_cashflow_pct": settle_chk.immediate_net_cashflow_pct,
@@ -6444,7 +6633,14 @@ class SemiSignalEngine:
             if expires_ms <= now_ms:
                 continue
 
-            fc_metrics, score, _ = self._build_funding_carry_live_metrics(cand, settle_chk, fc_regime, current)
+            fc_metrics, score, _ = self._build_funding_carry_live_metrics(
+                cand,
+                settle_chk,
+                fc_regime,
+                current,
+                buy_market=long_mkt,
+                sell_market=short_mkt,
+            )
             signal_cand = SemiAutoSignalCandidate(
                 signal_id=uuid4().hex[:16],
                 signal_key=sig_key,
@@ -6629,6 +6825,17 @@ class SemiSignalEngine:
                 "executable_open_pct": round(exec_open_500_pct, 4) if exec_open_500_pct is not None else None,
                 "executable_close_pct": round(exec_close_500_pct, 4) if exec_close_500_pct is not None else None,
                 "book_width_500_pct": round(book_width_500_pct, 4),
+                "book_width_pct": round(book_width_500_pct, 4),
+                "buy_volume_24h_usdt": (
+                    round(float(opp.buy_volume_24h_usdt), 2)
+                    if _finite_float(opp.buy_volume_24h_usdt) is not None
+                    else None
+                ),
+                "sell_volume_24h_usdt": (
+                    round(float(opp.sell_volume_24h_usdt), 2)
+                    if _finite_float(opp.sell_volume_24h_usdt) is not None
+                    else None
+                ),
                 "round_trip_taker_fee_pct": round(round_trip_taker_fee_pct, 4),
                 "round_trip_friction_pct": round(round_trip_friction_pct, 4),
                 "breakeven_hours": round(breakeven_hours, 2) if (breakeven_hours is not None and isfinite(breakeven_hours)) else None,
@@ -8101,6 +8308,29 @@ class SemiSignalEngine:
                 "executable_open_pct": round(exec_open_500_pct, 4) if exec_open_500_pct is not None else None,
                 "executable_close_pct": round(exec_close_500_pct, 4) if exec_close_500_pct is not None else None,
                 "book_width_500_pct": round(book_width_500_pct, 4),
+                "book_width_pct": round(book_width_500_pct, 4),
+                "buy_volume_24h_usdt": (
+                    round(float(opp.buy_volume_24h_usdt), 2)
+                    if _finite_float(opp.buy_volume_24h_usdt) is not None
+                    else None
+                ),
+                "sell_volume_24h_usdt": (
+                    round(float(opp.sell_volume_24h_usdt), 2)
+                    if _finite_float(opp.sell_volume_24h_usdt) is not None
+                    else None
+                ),
+                "buy_premium_pct": _extract_route_leg_premium_pct(
+                    is_spot=opp.buy_market_type == MarketType.SPOT,
+                    regime_leg=regime.buy_leg,
+                    side="buy",
+                    opp_fallback=buy_mkt.premium_index_pct if buy_mkt is not None else opp.mark_index_diff_buy_pct,
+                ),
+                "sell_premium_pct": _extract_route_leg_premium_pct(
+                    is_spot=opp.sell_market_type == MarketType.SPOT,
+                    regime_leg=regime.sell_leg,
+                    side="sell",
+                    opp_fallback=sell_mkt.premium_index_pct if sell_mkt is not None else opp.mark_index_diff_sell_pct,
+                ),
                 "round_trip_taker_fee_pct": round(rt_fee_pct, 4),
                 "round_trip_friction_pct": round(rt_friction_pct, 4),
                 "conservative_net_edge_pct": round(net_edge_pct, 4),
@@ -10801,7 +11031,12 @@ class SemiSignalEngine:
                         )
                         live_settle = compute_immediate_settlement_check(live_cand, current)
                         live_metrics, live_score, unset_keys = self._build_funding_carry_live_metrics(
-                            live_cand, live_settle, live_fc_regime, current
+                            live_cand,
+                            live_settle,
+                            live_fc_regime,
+                            current,
+                            buy_market=long_mkt,
+                            sell_market=short_mkt,
                         )
 
                 min_pnl = float(self.thresholds.funding_min_conservative_pnl_pct)
@@ -11114,9 +11349,36 @@ class SemiSignalEngine:
         if same_interval_confirmed and buy_rate is not None and sell_rate is not None:
             same_interval_single_diff = sell_rate - buy_rate
 
+        sp_buy_prem = _extract_route_leg_premium_pct(
+            is_spot=buy_is_spot,
+            regime_leg=regime.buy_leg if regime is not None else None,
+            anchor=anchor,
+            side="buy",
+            opp_fallback=opp.mark_index_diff_buy_pct,
+        )
+        sp_sell_prem = _extract_route_leg_premium_pct(
+            is_spot=sell_is_spot,
+            regime_leg=regime.sell_leg if regime is not None else None,
+            anchor=anchor,
+            side="sell",
+            opp_fallback=opp.mark_index_diff_sell_pct,
+        )
         metrics: dict[str, Any] = {
             "open_spread_pct": round(opp.open_spread_pct, 4),
             "close_spread_pct": round(opp.close_spread_pct, 4),
+            "book_width_pct": _book_width_from_spreads(opp.open_spread_pct, opp.close_spread_pct),
+            "buy_volume_24h_usdt": (
+                round(float(opp.buy_volume_24h_usdt), 2)
+                if _finite_float(opp.buy_volume_24h_usdt) is not None
+                else None
+            ),
+            "sell_volume_24h_usdt": (
+                round(float(opp.sell_volume_24h_usdt), 2)
+                if _finite_float(opp.sell_volume_24h_usdt) is not None
+                else None
+            ),
+            "buy_premium_pct": sp_buy_prem,
+            "sell_premium_pct": sp_sell_prem,
             "fee_adjusted_open_pct": round(opp.fee_adjusted_open_pct, 4),
             "executable_open_pct": round(ref_tier.executable_open_pct, 4) if (ref_tier and ref_tier.executable_open_pct is not None) else None,
             "spread_net_edge_pct": round(spread_net, 4) if spread_net is not None else None,

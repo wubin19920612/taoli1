@@ -1120,10 +1120,15 @@ async def test_reconcile_confluence_branch_and_pingdeck_rendering() -> None:
         assert pd_active["card"]["theme"] == "green"
         tag_texts = [t["text"] for t in pd_active["card"]["tags"]]
         assert "双正共振" in tag_texts and "正基差+顺风息" in tag_texts
-        field_labels = {f["label"]: f["value"] for f in pd_active["card"]["fields"]}
-        assert "500U 基差与往返摩擦" in field_labels
-        assert "稳态净息与回本" in field_labels
-        assert "操作建议" in field_labels and "2x" in field_labels["操作建议"] and "不假设价差归零" in field_labels["操作建议"]
+        assert [m["label"] for m in pd_active["card"]["metrics"]] == [
+            "开仓价差",
+            "平仓价差",
+            "可吃深度",
+            "24h 成交额 (买 / 卖)",
+        ]
+        assert "| 方向 | 交易所 | 当前资费 | 周期 · 下次结算 | 溢价指数 |" in pd_active["card"]["markdown"]
+        assert "2x" in pd_active["card"]["markdown"] and "不假设价差归零" in pd_active["card"]["markdown"]
+        assert pd_active["card"]["markdown"] != pd_active["body"]
         assert pd_active["metadata"]["trigger_mode"] == CONFLUENCE_TRIGGER_MODE
 
         # 1) 健康巡检：单期净利 0.00% < 0.15% 绝不被单期规则误杀！
@@ -1720,7 +1725,7 @@ async def test_initusdt_live_replay_soft_gates_actionable_with_warnings_and_para
 
         pd_payload = render_semi_signal_pingdeck_payload(saved_conf, is_dismiss=False, now_ms=now_ms + 1000)
         assert pd_payload["title"].startswith("[双正共振] INITUSDT")
-        assert any(f["label"] == "风险提醒" for f in pd_payload["card"]["fields"])
+        assert "⚠ 风控：" in pd_payload["card"]["markdown"]
     finally:
         await db.close()
 

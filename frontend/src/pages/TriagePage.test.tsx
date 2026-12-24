@@ -2046,6 +2046,114 @@ describe("TriagePage & AstroDraftDrawer (Phase 2)", () => {
     });
   });
 
+  it("excludes spot and excluded_from_anchor rows from anchorBadge and renders badge inside card body (#T006)", async () => {
+    vi.mocked(getTriageDossier).mockResolvedValueOnce(
+      makeDossier({
+        venue_anchor: {
+          status: "ok",
+          fetched_at_ms: NOW_MS,
+          healthy_venue_count: 3,
+          reference_median_price: 0.185,
+          outlier_leg: "buy",
+          buy_dev_bps: -32.0,
+          sell_dev_bps: 18.0,
+          index_median_price: 0.1865,
+          index_max_gap_pct: 7.8,
+          buy_index_price: 0.17192,
+          sell_index_price: 0.1865,
+          buy_sell_index_diff_pct: 8.13,
+          ladder: [
+            {
+              exchange: "binance",
+              market_type: "spot",
+              raw_symbol: "TESTUSDT",
+              dex: null,
+              bid: 0.258,
+              ask: 0.26,
+              mid: 0.259,
+              index_price: 0.259,
+              premium_pct: 0.0,
+              age_ms: 100,
+              is_buy_leg: false,
+              is_sell_leg: false,
+              excluded_from_anchor: false,
+              dev_from_median_bps: 4000.0,
+              dev_from_median_pct: 40.0,
+              index_dev_from_median_pct: 39.2
+            },
+            {
+              exchange: "mexc",
+              market_type: "future",
+              raw_symbol: "TEST_USDT",
+              dex: null,
+              bid: 0.23,
+              ask: 0.232,
+              mid: 0.231,
+              index_price: 0.233,
+              premium_pct: -0.8,
+              age_ms: 120,
+              is_buy_leg: false,
+              is_sell_leg: false,
+              excluded_from_anchor: true,
+              dev_from_median_bps: 2500.0,
+              dev_from_median_pct: 25.0,
+              index_dev_from_median_pct: 25.1
+            },
+            {
+              exchange: "binance",
+              market_type: "future",
+              raw_symbol: "TESTUSDT",
+              dex: null,
+              bid: 0.17,
+              ask: 0.1705,
+              mid: 0.17025,
+              index_price: 0.17192,
+              premium_pct: -0.97,
+              age_ms: 110,
+              is_buy_leg: true,
+              is_sell_leg: false,
+              excluded_from_anchor: false,
+              dev_from_median_bps: -790.0,
+              dev_from_median_pct: -7.9,
+              index_dev_from_median_pct: -7.8
+            },
+            {
+              exchange: "bybit",
+              market_type: "future",
+              raw_symbol: "TESTUSDT",
+              dex: null,
+              bid: 0.186,
+              ask: 0.1866,
+              mid: 0.1863,
+              index_price: 0.1865,
+              premium_pct: -0.1,
+              age_ms: 110,
+              is_buy_leg: false,
+              is_sell_leg: true,
+              excluded_from_anchor: false,
+              dev_from_median_bps: 70.0,
+              dev_from_median_pct: 0.7,
+              index_dev_from_median_pct: 0.0
+            }
+          ]
+        }
+      })
+    );
+
+    const { container } = render(<TriagePage />);
+    const badge = await screen.findByText("binance 指数偏低 7.80%");
+    expect(badge).toBeTruthy();
+    expect(screen.queryByText(/指数偏高 39\.20%/)).toBeNull();
+    expect(screen.queryByText(/mexc 指数偏高 25\.10%/)).toBeNull();
+
+    // 确认状态徽章已移出拥挤的 Card title，渲染在卡片正文首行 KPI 区
+    const anchorCard = container.querySelector(".triage-anchor-card");
+    expect(anchorCard).toBeTruthy();
+    const headTitle = anchorCard?.querySelector(".ant-card-head-title");
+    expect(headTitle?.textContent?.trim()).toBe("各交易所报价与指数对比");
+    expect(anchorCard?.querySelector(".triage-block-kpis")?.textContent).toContain("binance 指数偏低 7.80%");
+  });
+
   it("redteam: handles positive-premium surge/collapse signs & leg span, suppresses blocked reverse strip, matches 1000PEPE alias snapshots, and prevents subscription switch race", async () => {
     // 1) 正溢价暴涨 (+0.5% -> +8.5%，delta=+8.0%，span=11m) 必须标「11m 溢价骤扩 +8.0%」而非「急收」，且不取另一腿 18m span
     //    反手被门禁阻断 (can_recommend=false) 时不得展示反手推荐条

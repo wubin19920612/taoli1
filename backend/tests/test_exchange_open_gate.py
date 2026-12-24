@@ -1086,8 +1086,8 @@ async def test_semi_signal_engine_prescreen_live_probe_pingdeck_priority_and_rec
             },
             is_dismiss=False,
         )
-        card_fields_text = " ".join(str(item.get("value") or "") for item in payload["card"]["fields"])
-        assert "限价" in card_fields_text or "贴近" in card_fields_text
+        card_md = str(payload["card"]["markdown"])
+        assert "限价" in card_md or "贴近" in card_md
 
         # 3) 标记活跃在位信号已送达，验证撤旧状态机
         await repo.record_delivery_outcome(

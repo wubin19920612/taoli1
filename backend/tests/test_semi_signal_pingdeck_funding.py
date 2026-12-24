@@ -247,23 +247,26 @@ async def test_spread_reversion_end_to_end_populates_and_renders_favorable_fundi
             web_base_url="https://taoli.example",
             now_ms=int(now.timestamp() * 1000),
         )
-        assert len(payload["card"]["metrics"]) == 3
+        assert len(payload["card"]["metrics"]) == 4
+        assert [m["label"] for m in payload["card"]["metrics"]] == [
+            "开仓价差",
+            "平仓价差",
+            "可吃深度",
+            "24h 成交额 (买 / 卖)",
+        ]
         assert "顺吃资费 +0.15%(+0.037%/h) [买-0.12%/4h 卖+0.03%/4h · 42m后结]" in payload["body"]
-        assert payload["card"]["markdown"] == payload["body"]
+        assert payload["card"]["markdown"] != payload["body"]
+        assert "| 方向 | 交易所 | 当前资费 | 周期 · 下次结算 | 溢价指数 |" in payload["card"]["markdown"]
+        assert "| 买 (多) | Bybit 合约 | -0.12% (收) | 4h · 20:00 (42m) |" in payload["card"]["markdown"]
+        assert "| 卖 (空) | Binance 合约 | +0.03% (收) | 4h · 20:00 (42m) |" in payload["card"]["markdown"]
 
         fields = payload["card"]["fields"]
-        assert fields[0]["label"] == "路线"
-        assert fields[1]["label"] == "资费方向"
-        assert fields[1]["tone"] == "success"
-        assert "顺吃资费" in fields[1]["value"]
-        assert "单次 +0.15%" in fields[1]["value"]
-        assert "+0.037%/h" in fields[1]["value"]
-        assert "20:00 剩42m" in fields[1]["value"]
-
-        assert fields[2]["label"] == "双腿资费"
-        assert "买 bybit -0.12%/4h(收)" in fields[2]["value"]
-        assert "卖 binance +0.03%/4h(收)" in fields[2]["value"]
-        assert "同结 20:00 剩42m" in fields[2]["value"]
+        assert all(f["short"] is True for f in fields)
+        net_f = _field_by_label(payload, "单次净资费")
+        assert net_f is not None
+        assert net_f["tone"] == "success"
+        assert "+0.15%（顺风收息）" == net_f["value"]
+        assert _field_by_label(payload, "两所指数差") is not None
 
         assert payload["card"]["tags"][-1] == {"text": "顺吃资费", "color": "green"}
     finally:
@@ -294,19 +297,12 @@ def test_pingdeck_mixed_interval_adverse_funding_shows_danger_and_per_leg_clocks
     payload = render_semi_signal_pingdeck_payload(sig, is_dismiss=False, now_ms=now_ms)
     assert "反手贴费 -0.59%/4h(-0.147%/h) [买+0.15%/1h 卖+0.01%/4h · 买18m后结]" in payload["body"]
 
-    dir_f = _field_by_label(payload, "资费方向")
-    legs_f = _field_by_label(payload, "双腿资费")
-    assert dir_f is not None and legs_f is not None
-    assert dir_f["tone"] == "danger"
-    assert "反手贴费 (1h vs 4h)" in dir_f["value"]
-    assert "-0.147%/h" in dir_f["value"]
-    assert "4h -0.59%" in dir_f["value"]
-    assert "近端 -0.15%" in dir_f["value"]
-    assert "买腿先结 17:00 剩18m" in dir_f["value"]
-    assert "单次" not in dir_f["value"]
-
-    assert "买 bybit +0.15%/1h(付, 17:00 剩18m)" in legs_f["value"]
-    assert "卖 binance +0.01%/4h(收, 20:00 剩3h18m)" in legs_f["value"]
+    net_f = _field_by_label(payload, "单次净资费")
+    assert net_f is not None
+    assert net_f["tone"] == "danger"
+    assert "-0.147%/h（反手贴费·1h vs 4h）" == net_f["value"]
+    assert "| 买 (多) | Bybit 合约 | +0.15% (付) | 1h · 17:00 (18m) |" in payload["card"]["markdown"]
+    assert "| 卖 (空) | Binance 合约 | +0.01% (收) | 4h · 20:00 (3h18m) |" in payload["card"]["markdown"]
     assert payload["card"]["tags"][-1] == {"text": "反手贴费", "color": "red"}
 
 
@@ -334,11 +330,10 @@ def test_pingdeck_near_term_adverse_even_when_4h_positive_never_falsely_favorabl
     assert "近端贴费 近端-0.07%(4h+0.08% · +0.020%/h)" in payload["body"]
     assert "顺吃资费" not in payload["body"]
 
-    dir_f = _field_by_label(payload, "资费方向")
-    assert dir_f is not None
-    assert dir_f["tone"] == "warning"
-    assert "近端贴费 (1h vs 4h)" in dir_f["value"]
-    assert "近端 -0.07%" in dir_f["value"]
+    net_f = _field_by_label(payload, "单次净资费")
+    assert net_f is not None
+    assert net_f["tone"] == "warning"
+    assert "近端-0.07%" in net_f["value"] and "近端贴费" in net_f["value"] and "1h vs 4h" in net_f["value"]
     assert payload["card"]["tags"][-1] == {"text": "近端贴费", "color": "orange"}
 
 
@@ -363,7 +358,7 @@ def test_pingdeck_8h_same_interval_outside_4h_window_and_neutral_zero_formatting
     )
     p_fav = render_semi_signal_pingdeck_payload(sig_fav, is_dismiss=False, now_ms=now_ms)
     assert "顺吃资费 +0.20%(+0.025%/h) [买-0.10%/8h 卖+0.10%/8h · 5h后结]" in p_fav["body"]
-    assert _field_by_label(p_fav, "资费方向")["tone"] == "success"  # type: ignore[index]
+    assert _field_by_label(p_fav, "单次净资费")["tone"] == "success"  # type: ignore[index]
 
     # 同周期资费中性 + 负零消除
     sig_neu = _mk_sig(
@@ -383,7 +378,7 @@ def test_pingdeck_8h_same_interval_outside_4h_window_and_neutral_zero_formatting
     assert "资费中性 0.00%(0.000%/h)" in p_neu["body"]
     assert "-0.000%/h" not in p_neu["body"]
     assert "-0.00%" not in p_neu["body"]
-    assert _field_by_label(p_neu, "资费方向")["tone"] == "muted"  # type: ignore[index]
+    assert _field_by_label(p_neu, "单次净资费")["tone"] == "muted"  # type: ignore[index]
     assert all(t["text"] not in {"顺吃资费", "反手贴费", "近端贴费"} for t in p_neu["card"]["tags"])
 
 
@@ -410,10 +405,8 @@ def test_pingdeck_sf_spot_leg_and_reset_suspected_marker() -> None:
     )
     p_adv = render_semi_signal_pingdeck_payload(sig_sf_adv, is_dismiss=False, now_ms=now_ms)
     assert "反手贴费 -0.20%(-0.200%/h) [买现货 卖-0.20%/1h · 25m后结]" in p_adv["body"]
-    legs_adv = _field_by_label(p_adv, "双腿资费")
-    assert legs_adv is not None
-    assert "买 binance 现货(免息)" in legs_adv["value"]
-    assert "卖 bybit -0.20%/1h(付·防抖, 20:00 剩25m)" in legs_adv["value"]
+    assert "| 买 (多) | Binance 现货 | 免息 | — | 现货 |" in p_adv["card"]["markdown"]
+    assert "| 卖 (空) | Bybit 合约 | -0.20% (付·防抖) | 1h · 20:00 (25m) |" in p_adv["card"]["markdown"]
 
     # SF 买现货卖正费率合约 -> 顺吃资费
     sig_sf_fav = _mk_sig(
@@ -431,7 +424,7 @@ def test_pingdeck_sf_spot_leg_and_reset_suspected_marker() -> None:
     )
     p_fav = render_semi_signal_pingdeck_payload(sig_sf_fav, is_dismiss=False, now_ms=now_ms)
     assert "顺吃资费 +0.18%(+0.045%/h) [买现货 卖+0.18%/4h · 25m后结]" in p_fav["body"]
-    assert _field_by_label(p_fav, "资费方向")["tone"] == "success"  # type: ignore[index]
+    assert _field_by_label(p_fav, "单次净资费")["tone"] == "success"  # type: ignore[index]
 
 
 @pytest.mark.asyncio
@@ -499,8 +492,8 @@ async def test_funding_carry_end_to_end_populates_and_renders_leg_funding() -> N
         assert "顺吃资费 近端+0.45%(+0.113%/h) [买-0.35%/4h 卖+0.10%/4h · 35m后结]" in payload["body"] or (
             "顺吃资费 近端+0.45%(+0.112%/h) [买-0.35%/4h 卖+0.10%/4h · 35m后结]" in payload["body"]
         )
-        assert "买 bybit -0.35%/4h(收)" in _field_by_label(payload, "双腿资费")["value"]  # type: ignore[index]
-        assert "卖 binance +0.10%/4h(收)" in _field_by_label(payload, "双腿资费")["value"]  # type: ignore[index]
+        assert "| 买 (多) | Bybit 合约 | -0.35% (收) | 4h · 20:00 (35m) |" in payload["card"]["markdown"]
+        assert "| 卖 (空) | Binance 合约 | +0.10% (收) | 4h · 20:00 (35m) |" in payload["card"]["markdown"]
     finally:
         await db.close()
 
@@ -512,16 +505,15 @@ def test_pingdeck_legacy_missing_delayed_delisting_and_dismiss_boundaries() -> N
     # 1) 仅有默认占位 funding_edge_pct=0.0 的旧信号 -> 不伪造资费中性
     sig_placeholder = _mk_sig(now_ms=now_ms, metrics={"funding_edge_pct": 0.0})
     p_placeholder = render_semi_signal_pingdeck_payload(sig_placeholder, is_dismiss=False, now_ms=now_ms)
-    assert _field_by_label(p_placeholder, "资费方向") is None
-    assert _field_by_label(p_placeholder, "双腿资费") is None
+    assert _field_by_label(p_placeholder, "单次净资费")["value"] == "—"  # type: ignore[index]
 
-    # 2) 旧信号仅有显著非零 funding_edge_pct -> 优雅展示方向但不造空双腿字段
+    # 2) 旧信号仅有显著非零 funding_edge_pct -> 优雅展示方向但不造空双腿费率
     sig_legacy = _mk_sig(now_ms=now_ms, metrics={"funding_edge_pct": -0.30})
     p_legacy = render_semi_signal_pingdeck_payload(sig_legacy, is_dismiss=False, now_ms=now_ms)
     assert "反手贴费 -0.30%" in p_legacy["body"]
-    dir_leg = _field_by_label(p_legacy, "资费方向")
+    dir_leg = _field_by_label(p_legacy, "单次净资费")
     assert dir_leg is not None and dir_leg["tone"] == "danger"
-    assert _field_by_label(p_legacy, "双腿资费") is None
+    assert "| 卖 (空) | Binance 合约 | — |" in p_legacy["card"]["markdown"]
 
     # 3) 单腿缺失费率 -> 不当成 0 算顺吃，标资费待补
     sig_partial = _mk_sig(
@@ -533,10 +525,9 @@ def test_pingdeck_legacy_missing_delayed_delisting_and_dismiss_boundaries() -> N
         },
     )
     p_partial = render_semi_signal_pingdeck_payload(sig_partial, is_dismiss=False, now_ms=now_ms)
-    dir_part = _field_by_label(p_partial, "资费方向")
-    legs_part = _field_by_label(p_partial, "双腿资费")
-    assert dir_part is not None and "资费待补" in dir_part["value"] and dir_part["tone"] == "muted"
-    assert legs_part is not None and "卖 binance 缺失/4h" in legs_part["value"]
+    dir_part = _field_by_label(p_partial, "单次净资费")
+    assert dir_part is not None and dir_part["value"] == "资费待补" and dir_part["tone"] == "muted"
+    assert "| 卖 (空) | Binance 合约 | — | 4h |" in p_partial["card"]["markdown"]
 
     # 4) 推送延迟越过旧 next_settlement_time -> 按周期推进到下一结算点，无负倒计时；且不破下架币 fields[0]/tags[0] 契约
     stale_t = datetime(2026, 12, 16, 12, 0, 0, tzinfo=UTC)  # 已过期 2m，4h 周期应推进至 16:00 UTC (00:00 UTC+8, 剩 3h58m)
@@ -556,12 +547,12 @@ def test_pingdeck_legacy_missing_delayed_delisting_and_dismiss_boundaries() -> N
     assert p_delist["card"]["fields"][0]["label"] == "⚠️ 下架提醒"
     assert p_delist["card"]["tags"][0] == {"text": "下架币", "color": "red"}
     assert "3h58m后结" in p_delist["body"]
-    assert "00:00 剩3h58m" in _field_by_label(p_delist, "双腿资费")["value"]  # type: ignore[index]
+    assert "4h · 00:00 (3h58m)" in p_delist["card"]["markdown"]
 
     # 5) 撤旧载荷不受影响
     p_dismiss = render_semi_signal_pingdeck_payload(sig_delist, is_dismiss=True, now_ms=now_ms)
     assert p_dismiss["dismiss"] is True
-    assert _field_by_label(p_dismiss, "资费方向") is None
+    assert _field_by_label(p_dismiss, "单次净资费") is None
 
 
 def test_audit_p1_1_single_leg_missing_rate_with_placeholder_funding_edge_never_neutral() -> None:
@@ -584,9 +575,9 @@ def test_audit_p1_1_single_leg_missing_rate_with_placeholder_funding_edge_never_
         },
     )
     p_same = render_semi_signal_pingdeck_payload(sig_same, is_dismiss=False, now_ms=now_ms)
-    dir_same = _field_by_label(p_same, "资费方向")
+    dir_same = _field_by_label(p_same, "单次净资费")
     assert dir_same is not None
-    assert "资费待补" in dir_same["value"]
+    assert dir_same["value"] == "资费待补"
     assert "资费中性" not in dir_same["value"]
     assert dir_same["tone"] == "muted"
 
@@ -603,9 +594,9 @@ def test_audit_p1_1_single_leg_missing_rate_with_placeholder_funding_edge_never_
         },
     )
     p_early = render_semi_signal_pingdeck_payload(sig_early, is_dismiss=False, now_ms=now_ms)
-    dir_early = _field_by_label(p_early, "资费方向")
+    dir_early = _field_by_label(p_early, "单次净资费")
     assert dir_early is not None
-    assert "资费待补" in dir_early["value"]
+    assert dir_early["value"] == "资费待补"
     assert "顺吃资费" not in p_early["body"]
     assert dir_early["tone"] == "muted"
 
@@ -636,11 +627,10 @@ def test_audit_p1_2_delayed_push_crossing_settlement_recomputes_immediate_and_4h
     payload = render_semi_signal_pingdeck_payload(sig, is_dismiss=False, now_ms=push_ms)
     assert "近端贴费 近端-0.15%(4h+0.15% · +0.037%/h)" in payload["body"]
     assert "顺吃资费" not in payload["body"]
-    dir_f = _field_by_label(payload, "资费方向")
+    dir_f = _field_by_label(payload, "单次净资费")
     assert dir_f is not None
     assert dir_f["tone"] == "warning"
-    assert "近端 -0.15%" in dir_f["value"]
-    assert "4h +0.15%" in dir_f["value"]
+    assert "近端-0.15%" in dir_f["value"] and "近端贴费" in dir_f["value"]
 
     # 无双腿明细但原 next_settlement_time 已过期 -> 废弃过期 immediate_net 与 exp_4h
     sig_expired_legacy = _mk_sig(
@@ -653,7 +643,7 @@ def test_audit_p1_2_delayed_push_crossing_settlement_recomputes_immediate_and_4h
         },
     )
     p_exp = render_semi_signal_pingdeck_payload(sig_expired_legacy, is_dismiss=False, now_ms=push_ms)
-    assert _field_by_label(p_exp, "资费方向") is None
+    assert _field_by_label(p_exp, "单次净资费")["value"] == "—"  # type: ignore[index]
 
 
 def test_audit_p1_3_missing_interval_ff_never_treats_raw_diff_or_lcm_as_single_cycle() -> None:
@@ -673,10 +663,9 @@ def test_audit_p1_3_missing_interval_ff_never_treats_raw_diff_or_lcm_as_single_c
         },
     )
     payload = render_semi_signal_pingdeck_payload(sig, is_dismiss=False, now_ms=now_ms)
-    dir_f = _field_by_label(payload, "资费方向")
+    dir_f = _field_by_label(payload, "单次净资费")
     assert dir_f is not None
-    assert "资费待补" in dir_f["value"]
-    assert "单次" not in dir_f["value"]
+    assert dir_f["value"] == "资费待补"
     assert "顺吃资费" not in payload["body"]
     assert dir_f["tone"] == "muted"
 
@@ -729,6 +718,78 @@ def test_audit_p2_dirty_inputs_and_legacy_funding_carry_without_leg_rates() -> N
     p_fc = render_semi_signal_pingdeck_payload(legacy_fc, is_dismiss=False, now_ms=now_ms)
     assert "顺吃资费 近端+0.25% [35m后结]" in p_fc["body"]
     assert "缺失" not in p_fc["body"]
-    assert _field_by_label(p_fc, "资费方向") is not None
-    assert _field_by_label(p_fc, "双腿资费") is None
+    assert _field_by_label(p_fc, "单次净资费") is not None
+    assert "4h · (35m)" in p_fc["card"]["markdown"] or "4h · 35m" in p_fc["card"]["markdown"] or "| 买 (多) | Bybit 合约 | — |" in p_fc["card"]["markdown"]
+
+
+def test_pingdeck_v3_all_four_types_kpis_table_and_risk_compaction() -> None:
+    """#T007 回归：覆盖价差脉冲/双正共振/周期加速/周期恢复 4 类卡片顶部 4 格硬指标、指数差红警、2x5 表与风控去数字复读。"""
+    now = datetime(2026, 12, 16, 12, 28, 0, tzinfo=UTC)  # 20:28 UTC+8
+    now_ms = int(now.timestamp() * 1000)
+    settle_t = datetime(2026, 12, 16, 13, 0, 0, tzinfo=UTC)  # 21:00 UTC+8 (32m)
+
+    common_metrics: dict[str, Any] = {
+        "executable_open_pct": 4.06,
+        "open_spread_pct": 4.06,
+        "close_spread_pct": 4.32,
+        "book_width_pct": 0.26,
+        "max_positive_edge_usdt": 577.0,
+        "baseline_p50_pct": 1.27,
+        "buy_volume_24h_usdt": 6_410_000.0,
+        "sell_volume_24h_usdt": 22_340_000.0,
+        "buy_funding_rate_pct": -0.88,
+        "sell_funding_rate_pct": -1.15,
+        "buy_funding_interval_hours": 1,
+        "sell_funding_interval_hours": 1,
+        "buy_next_settlement_time": settle_t.isoformat(),
+        "sell_next_settlement_time": settle_t.isoformat(),
+        "buy_premium_pct": -7.80,
+        "sell_premium_pct": -9.50,
+        "buy_sell_index_diff_pct": 0.62,
+        "first_triggered_at_ms": now_ms - 83 * 60_000,
+        "wave_trigger_count": 13,
+    }
+    cases = [
+        ("SPREAD_REVERSION", {}),
+        ("FUNDING_CARRY", {"trigger_mode": "BASIS_FUNDING_CONFLUENCE"}),
+        ("FUNDING_CARRY", {"trigger_mode": "INTERVAL_ACCEL_ARB", "transition_event_label": "Binance 4h→1h"}),
+        ("FUNDING_CARRY", {"trigger_mode": "INTERVAL_REVERT_ARB", "transition_event_label": "Bybit 1h→4h"}),
+    ]
+    flags = [
+        {"code": "DEEP_PREM_BUY", "severity": "warning", "title": "买腿 gate 深溢价易触发动态风控(-7.8%)"},
+        {"code": "DEEP_PREM_SELL", "severity": "warning", "title": "卖腿 bybit 深溢价易触发动态风控(-9.5%)"},
+        {"code": "INTERVAL_CHG", "severity": "warning", "title": "资费周期/上限切换"},
+    ]
+    for strat, extra in cases:
+        sig = _mk_sig(
+            strategy=strat,
+            buy_ex="gate",
+            sell_ex="bybit",
+            metrics={**common_metrics, **extra},
+            red_flags=flags,
+            now_ms=now_ms,
+        )
+        p = render_semi_signal_pingdeck_payload(sig, is_dismiss=False, now_ms=now_ms)
+        kpis = p["card"]["metrics"]
+        assert [m["label"] for m in kpis] == ["开仓价差", "平仓价差", "可吃深度", "24h 成交额 (买 / 卖)"]
+        assert kpis[0]["value"] == "+4.06%" and kpis[0]["delta"] == "买 Gate → 卖 Bybit"
+        assert kpis[1]["value"] == "+4.32%" and kpis[1]["delta"] == "盘口宽 0.26%"
+        assert kpis[2]["value"] == "577 U" and kpis[2]["delta"] == "24h 中位 +1.27%"
+        assert kpis[3]["value"] == "641万 / 2234万" and kpis[3]["unit"] == "U"
+
+        assert all(f["short"] is True for f in p["card"]["fields"])
+        idx_f = _field_by_label(p, "两所指数差")
+        assert idx_f is not None and idx_f["tone"] == "danger" and "0.62%" in idx_f["value"]
+        net_f = _field_by_label(p, "单次净资费")
+        assert net_f is not None and net_f["tone"] == "danger" and "-0.27%（反手贴费）" == net_f["value"]
+        assert _field_by_label(p, "首报时间") is not None
+
+        md = p["card"]["markdown"]
+        assert md != p["body"]
+        assert "可执行开仓 +4.06% |" not in md
+        assert "| 方向 | 交易所 | 当前资费 | 周期 · 下次结算 | 溢价指数 |" in md
+        assert "| 买 (多) | Gate 合约 | -0.88% (收) | 1h · 21:00 (32m) | -7.80% |" in md
+        assert "| 卖 (空) | Bybit 合约 | -1.15% (付) | 1h · 21:00 (32m) | -9.50% |" in md
+        assert "双腿深溢价风控" in md
+        assert "(-7.8%)" not in md and "(-9.5%)" not in md
 
