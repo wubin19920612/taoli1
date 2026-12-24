@@ -7,6 +7,9 @@ import {
   CheckOutlined,
   DownOutlined,
   ExclamationCircleOutlined,
+  ExportOutlined,
+  EyeInvisibleOutlined,
+  EyeOutlined,
   LineChartOutlined,
   PlusOutlined,
   QuestionCircleOutlined,
@@ -104,8 +107,103 @@ import {
 import { TriageSpreadChart } from "../components/triage/TriageSpreadChart";
 import { marketTypeText } from "../constants/marketLabels";
 import { astroCardsStore } from "../stores/astroCardsStore";
+import { FLOATING_WATCH_NAVIGATE_MESSAGE } from "../utils/floatingWatch";
 import { startAdaptivePoll } from "../utils/pageVisibility";
 import "./TriagePage.css";
+
+const TRIAGE_DETAIL_HIDDEN_STORAGE_KEY = "taoli1:triage-detail-hidden.v1";
+const TRIAGE_STEALTH_MODE_STORAGE_KEY = "taoli1:triage-stealth-mode.v1";
+
+function isQueueOnlyModeFromUrl(): boolean {
+  if (typeof window === "undefined") return false;
+  return new URLSearchParams(window.location.search).get("mode") === "queue";
+}
+
+function readBoolStorage(key: string, fallback: boolean): boolean {
+  if (typeof window === "undefined") return fallback;
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (raw === "1") return true;
+    if (raw === "0") return false;
+  } catch {
+    // 忽略存储不可用
+  }
+  return fallback;
+}
+
+function writeBoolStorage(key: string, value: boolean): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(key, value ? "1" : "0");
+  } catch {
+    // 忽略存储不可用
+  }
+}
+
+function formatStealthSymbol(symbol: string): string {
+  const cleaned = symbol.trim().toUpperCase().replace(/[-_/]?(USDT|USDC|USD)$/, "");
+  return cleaned || symbol.trim();
+}
+
+function buildFullTriageUrlForQuery(q: TriageDossierQuery | null): string {
+  const url = new URL("/", window.location.origin);
+  url.searchParams.set("page", "triage");
+  if (!q) return `${url.pathname}${url.search}`;
+  if (q.signal_id) url.searchParams.set("signal_id", q.signal_id);
+  if (q.draft_id) url.searchParams.set("draft_id", q.draft_id);
+  if (q.symbol) url.searchParams.set("symbol", q.symbol);
+  if (q.pair_type) url.searchParams.set("pair_type", q.pair_type);
+  if (q.buy_exchange) url.searchParams.set("buy_exchange", q.buy_exchange);
+  if (q.buy_market_type) url.searchParams.set("buy_market_type", q.buy_market_type);
+  if (q.sell_exchange) url.searchParams.set("sell_exchange", q.sell_exchange);
+  if (q.sell_market_type) url.searchParams.set("sell_market_type", q.sell_market_type);
+  if (q.buy_raw_symbol) url.searchParams.set("buy_raw_symbol", q.buy_raw_symbol);
+  if (q.sell_raw_symbol) url.searchParams.set("sell_raw_symbol", q.sell_raw_symbol);
+  if (q.buy_hl_dex) url.searchParams.set("buy_hl_dex", q.buy_hl_dex);
+  if (q.sell_hl_dex) url.searchParams.set("sell_hl_dex", q.sell_hl_dex);
+  if (q.strategy_type) url.searchParams.set("strategy_type", q.strategy_type);
+  if (q.trigger_mode) url.searchParams.set("trigger_mode", q.trigger_mode);
+  return `${url.pathname}${url.search}`;
+}
+
+function openFullTriageFromQueue(destination: string): void {
+  if (typeof window === "undefined") return;
+  try {
+    if (window.opener && !window.opener.closed) {
+      window.opener.postMessage(
+        { type: FLOATING_WATCH_NAVIGATE_MESSAGE, destination },
+        window.location.origin
+      );
+      window.opener.focus?.();
+      return;
+    }
+  } catch {
+    // 跨域或 opener 失效时回退新标签页打开
+  }
+  window.open(destination, "_blank", "noopener,noreferrer");
+}
+
+function popOutTriageQueueWindow(): void {
+  if (typeof window === "undefined") return;
+  const popup = window.open(
+    "/?page=triage&mode=queue",
+    "taoli1_triage_queue",
+    "width=360,height=680,resizable=yes,scrollbars=yes"
+  );
+  if (!popup) {
+    message.warning("独立小窗被浏览器拦截，请允许弹窗后重试");
+    return;
+  }
+  popup.focus?.();
+}
+
+function isEditableKeyboardTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+  if (target.isContentEditable) return true;
+  return Boolean(target.closest("[contenteditable='true']"));
+}
 
 type QueueTab = "actionable" | "watch" | "drafts";
 type StrategyFilter = "ALL" | "SPREAD_REVERSION" | "FUNDING_CARRY" | "EVENT_DRIVEN";
@@ -560,6 +658,10 @@ function renderEventIntelHealthTag(health: EventIntelHealth | null) {
 }
 
 export function TriagePage() {
+  const [queueOnlyMode, setQueueOnlyMode] = useState<boolean>(isQueueOnlyModeFromUrl);
+  const [detailHidden, setDetailHidden] = useState<boolean>(() => readBoolStorage(TRIAGE_DETAIL_HIDDEN_STORAGE_KEY, false));
+  const [stealthMode, setStealthMode] = useState<boolean>(() => readBoolStorage(TRIAGE_STEALTH_MODE_STORAGE_KEY, isQueueOnlyModeFromUrl()));
+  const hideDetail = queueOnlyMode || detailHidden;
   const [queueTab, setQueueTab] = useState<QueueTab>("actionable");
   const [strategyFilter, setStrategyFilter] = useState<StrategyFilter>("ALL");
   const [searchKeyword, setSearchKeyword] = useState("");
@@ -658,7 +760,7 @@ export function TriagePage() {
       const [sigResp, draftsResp, mutesResp] = await Promise.all([
         listTriageSignals({ active_only: true, include_watch: true, limit: 60 }, controller.signal),
         listAstroDrafts(25, controller.signal).catch(() => [] as AstroDraftRecord[]),
-        opts.skipMutes ? Promise.resolve(null) : listTriageMutes(controller.signal).catch(() => null)
+        opts.skipMutes || queueOnlyMode ? Promise.resolve(null) : listTriageMutes(controller.signal).catch(() => null)
       ]);
       if (seq !== signalsSeqRef.current) return;
       setIntelHealth(sigResp.event_intel_health);
@@ -690,7 +792,7 @@ export function TriagePage() {
         setSignalsLoading(false);
       }
     }
-  }, []);
+  }, [queueOnlyMode]);
 
   const loadDossier = useCallback(
     async (
@@ -764,8 +866,9 @@ export function TriagePage() {
     [hours]
   );
 
-  // 初始化拉取指数成分手动订阅清单与自动联动状态（静默容错）
+  // 初始化拉取指数成分手动订阅清单与自动联动状态（纯队列小窗跳过，静默容错）
   useEffect(() => {
+    if (queueOnlyMode) return undefined;
     let cancelled = false;
     void Promise.allSettled([listIndexComponentWatchlist(), getIndexComponentAutoWatch()]).then(
       ([manualRes, autoRes]) => {
@@ -781,7 +884,7 @@ export function TriagePage() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [queueOnlyMode]);
 
   const loadSentinels = useCallback(async () => {
     const seq = ++sentinelSeqRef.current;
@@ -807,11 +910,12 @@ export function TriagePage() {
   }, []);
 
   useEffect(() => {
+    if (queueOnlyMode) return undefined;
     void loadSentinels();
     return () => {
       sentinelAbortRef.current?.abort();
     };
-  }, [loadSentinels]);
+  }, [queueOnlyMode, loadSentinels]);
 
   // 控制台 Drawer 打开期间按 8s 自适应刷新只读运行态（不影响 Drawer 内未保存表单草稿）
   useEffect(() => {
@@ -1092,18 +1196,50 @@ export function TriagePage() {
     setIndexChanges(exactChanges);
   }, []);
 
-  // 切换标的时拉取该标的的 5 所指数成分快照与近期变更
+  const toggleDetailHidden = useCallback(() => {
+    setDetailHidden((prev) => {
+      const next = !prev;
+      writeBoolStorage(TRIAGE_DETAIL_HIDDEN_STORAGE_KEY, next);
+      return next;
+    });
+  }, []);
+
+  const toggleStealthMode = useCallback(() => {
+    setStealthMode((prev) => {
+      const next = !prev;
+      writeBoolStorage(TRIAGE_STEALTH_MODE_STORAGE_KEY, next);
+      return next;
+    });
+  }, []);
+
+  // 非输入态快捷键：] 或 Ctrl+Shift+H 一键切换隐藏/展开右侧详情（老板键）
+  useEffect(() => {
+    if (queueOnlyMode) return undefined;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (isEditableKeyboardTarget(event.target)) return;
+      const isCtrlShiftH = (event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === "h";
+      const isPlainBracket = event.key === "]" && !event.ctrlKey && !event.metaKey && !event.altKey;
+      if (!isCtrlShiftH && !isPlainBracket) return;
+      event.preventDefault();
+      toggleDetailHidden();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [queueOnlyMode, toggleDetailHidden]);
+
+  // 切换标的时拉取该标的的 5 所指数成分快照与近期变更（隐藏详情或纯队列模式跳过）
   useEffect(() => {
     setIndexSnapshots([]);
     setIndexChanges([]);
     setIndexCompOpen(false);
-    if (!currentWatchSymbol) return;
+    if (hideDetail || !currentWatchSymbol) return;
     void loadSymbolIndexComponents(currentWatchSymbol, routeIndexMatchSymbols);
-  }, [currentWatchSymbol, routeIndexMatchKey, loadSymbolIndexComponents]);
+  }, [hideDetail, currentWatchSymbol, routeIndexMatchKey, loadSymbolIndexComponents]);
 
   // 监听 URL 变化（PingDeck 深链 / 机会表跳转 / 浏览器前进后退）
   useEffect(() => {
     const syncFromUrl = () => {
+      setQueueOnlyMode(isQueueOnlyModeFromUrl());
       const q = readTriageQueryFromUrl();
       if (q) setActiveQuery(q);
     };
@@ -1131,18 +1267,24 @@ export function TriagePage() {
     };
   }, [loadSignals]);
 
-  // 选中路由或时间窗变化时加载研判单
+  // 选中路由或时间窗变化时加载研判单（隐藏右侧详情或纯队列小窗时暂停重型 dossier 请求）
   useEffect(() => {
+    if (hideDetail) {
+      dossierInFlightRef.current = false;
+      dossierAbortRef.current?.abort();
+      setDossierLoading(false);
+      return undefined;
+    }
     void loadDossier(activeQuery, { hoursOverride: hours });
     return () => {
       dossierInFlightRef.current = false;
       dossierAbortRef.current?.abort();
     };
-  }, [activeQuery, hours, loadDossier]);
+  }, [hideDetail, activeQuery, hours, loadDossier]);
 
-  // 可选详情页 10s 自动刷新（默认关闭；页面隐藏零唤醒、失焦降频 30s；建卡/黑名单/哨兵抽屉或原地改卡弹窗打开时自动暂停）
+  // 可选详情页 10s 自动刷新（默认关闭；隐藏详情/纯队列小窗/页面隐藏零唤醒、失焦降频 30s；抽屉或改卡弹窗打开时自动暂停）
   useEffect(() => {
-    if (!dossierAutoRefresh || !activeQuery || drawerOpen || mutesDrawerOpen || sentinelDrawerOpen || inlineCardModalActive) return;
+    if (hideDetail || !dossierAutoRefresh || !activeQuery || drawerOpen || mutesDrawerOpen || sentinelDrawerOpen || inlineCardModalActive) return;
     const stop = startAdaptivePoll(
       () => {
         if (dossierInFlightRef.current) return;
@@ -1155,7 +1297,7 @@ export function TriagePage() {
     return () => {
       stop();
     };
-  }, [dossierAutoRefresh, activeQuery, drawerOpen, mutesDrawerOpen, sentinelDrawerOpen, inlineCardModalActive, hours, loadDossier]);
+  }, [hideDetail, dossierAutoRefresh, activeQuery, drawerOpen, mutesDrawerOpen, sentinelDrawerOpen, inlineCardModalActive, hours, loadDossier]);
 
   // P1-4：切换反手或同币多所路线时构造纯路由查询，显式清空 signal_id / draft_id / selectedDraft 防止被旧信号劫持
   const selectPureRoute = useCallback((target: TriageEquilibriumReverseTarget) => {
@@ -1192,28 +1334,20 @@ export function TriagePage() {
     window.history.replaceState({}, "", `${url.pathname}${url.search}`);
   }, []);
 
-  const selectSignal = (sig: TriageSignalItem) => {
+  const selectSignal = (sig: TriageSignalItem, opts?: { revealDetail?: boolean }) => {
     const next = buildSignalDossierQuery(sig);
     setActiveQuery(next);
     setSelectedDraft(null);
-    const url = new URL("/", window.location.origin);
-    url.searchParams.set("page", "triage");
-    url.searchParams.set("signal_id", sig.signal_id);
-    if (next.symbol && next.buy_exchange && next.sell_exchange) {
-      url.searchParams.set("symbol", next.symbol);
-      url.searchParams.set("pair_type", next.pair_type || "FF");
-      url.searchParams.set("buy_exchange", next.buy_exchange);
-      url.searchParams.set("buy_market_type", next.buy_market_type || "future");
-      url.searchParams.set("sell_exchange", next.sell_exchange);
-      url.searchParams.set("sell_market_type", next.sell_market_type || "future");
-      if (next.buy_raw_symbol) url.searchParams.set("buy_raw_symbol", next.buy_raw_symbol);
-      if (next.sell_raw_symbol) url.searchParams.set("sell_raw_symbol", next.sell_raw_symbol);
-      if (next.buy_hl_dex) url.searchParams.set("buy_hl_dex", next.buy_hl_dex);
-      if (next.sell_hl_dex) url.searchParams.set("sell_hl_dex", next.sell_hl_dex);
-      if (next.strategy_type) url.searchParams.set("strategy_type", next.strategy_type);
-      if (next.trigger_mode) url.searchParams.set("trigger_mode", next.trigger_mode);
+    const destination = buildFullTriageUrlForQuery(next);
+    if (queueOnlyMode) {
+      openFullTriageFromQueue(destination);
+      return;
     }
-    window.history.replaceState({}, "", `${url.pathname}${url.search}`);
+    if (opts?.revealDetail && detailHidden) {
+      setDetailHidden(false);
+      writeBoolStorage(TRIAGE_DETAIL_HIDDEN_STORAGE_KEY, false);
+    }
+    window.history.replaceState({}, "", destination);
   };
 
   const selectAltRoute = (sig: TriageSignalItem, alt: TriageAltRoute) => {
@@ -1233,31 +1367,28 @@ export function TriagePage() {
     };
     setActiveQuery(next);
     setSelectedDraft(null);
-    const url = new URL("/", window.location.origin);
-    url.searchParams.set("page", "triage");
-    url.searchParams.set("symbol", next.symbol || sig.symbol);
-    url.searchParams.set("pair_type", next.pair_type || sig.pair_type);
-    url.searchParams.set("buy_exchange", next.buy_exchange || alt.buy_exchange);
-    url.searchParams.set("buy_market_type", next.buy_market_type || "future");
-    url.searchParams.set("sell_exchange", next.sell_exchange || alt.sell_exchange);
-    url.searchParams.set("sell_market_type", next.sell_market_type || "future");
-    if (next.buy_raw_symbol) url.searchParams.set("buy_raw_symbol", next.buy_raw_symbol);
-    if (next.sell_raw_symbol) url.searchParams.set("sell_raw_symbol", next.sell_raw_symbol);
-    if (next.buy_hl_dex) url.searchParams.set("buy_hl_dex", next.buy_hl_dex);
-    if (next.sell_hl_dex) url.searchParams.set("sell_hl_dex", next.sell_hl_dex);
-    if (next.strategy_type) url.searchParams.set("strategy_type", next.strategy_type);
-    if (next.trigger_mode) url.searchParams.set("trigger_mode", next.trigger_mode);
-    window.history.replaceState({}, "", `${url.pathname}${url.search}`);
+    const destination = buildFullTriageUrlForQuery(next);
+    if (queueOnlyMode) {
+      openFullTriageFromQueue(destination);
+      return;
+    }
+    window.history.replaceState({}, "", destination);
   };
 
-  const selectDraft = (draft: AstroDraftRecord) => {
+  const selectDraft = (draft: AstroDraftRecord, opts?: { revealDetail?: boolean }) => {
     const next: TriageDossierQuery = { draft_id: draft.draft_id };
     setActiveQuery(next);
     setSelectedDraft(draft);
-    const url = new URL("/", window.location.origin);
-    url.searchParams.set("page", "triage");
-    url.searchParams.set("draft_id", draft.draft_id);
-    window.history.replaceState({}, "", `${url.pathname}${url.search}`);
+    const destination = buildFullTriageUrlForQuery(next);
+    if (queueOnlyMode) {
+      openFullTriageFromQueue(destination);
+      return;
+    }
+    if (opts?.revealDetail && detailHidden) {
+      setDetailHidden(false);
+      writeBoolStorage(TRIAGE_DETAIL_HIDDEN_STORAGE_KEY, false);
+    }
+    window.history.replaceState({}, "", destination);
   };
 
   const manualIndexWatchItem = useMemo(() => {
@@ -2187,16 +2318,25 @@ export function TriagePage() {
       : null;
   }, [dossier]);
 
+  const pageClassName = [
+    "page",
+    "triage-page",
+    stealthMode ? "is-stealth" : "",
+    hideDetail ? "is-detail-hidden" : "",
+    queueOnlyMode ? "is-queue-only" : ""
+  ].filter(Boolean).join(" ");
+
   return (
-    <div className="page triage-page">
+    <div className={pageClassName} data-queue-only={queueOnlyMode ? "true" : "false"} data-stealth={stealthMode ? "true" : "false"}>
+      {!queueOnlyMode ? (
       <header className="triage-topbar">
         <div className="triage-topbar-left">
           <Typography.Title level={4} style={{ margin: 0 }}>
             <RadarChartOutlined style={{ marginRight: 8 }} />
-            半自动套利 · 一屏研判台
+            {stealthMode ? "Monitor Console" : "半自动套利 · 一屏研判台"}
           </Typography.Title>
           {renderEventIntelHealthTag(intelHealth)}
-          <Tag color="blue">执行端：Astro 安全暂停卡（不自动开仓）</Tag>
+          <Tag color={stealthMode ? "default" : "blue"}>执行端：Astro 安全暂停卡（不自动开仓）</Tag>
           {activeSentinels.length > 0 ? (
             <button
               type="button"
@@ -2234,7 +2374,7 @@ export function TriagePage() {
           >
             刷新队列
           </Button>
-          {dossier ? (
+          {!hideDetail && dossier ? (
             <>
               <Tooltip title="开启后每 10 秒静默刷新当前研判盘口与资费溢价（打开建卡抽屉或切到后台时自动暂停）">
                 <Space size={6} align="center" style={{ padding: "0 4px" }}>
@@ -2260,12 +2400,79 @@ export function TriagePage() {
           ) : null}
         </div>
       </header>
+      ) : null}
 
       {signalsError ? <Alert type="warning" showIcon message={`信号队列刷新异常：${signalsError}`} /> : null}
 
-      <div className="triage-layout">
+      <div className={`triage-layout${hideDetail ? " is-detail-hidden" : ""}`}>
         {/* 左侧：活跃机会队列 / 观察池 / 近期草案 */}
-        <Card className="triage-queue-card" size="small" title="机会与草案队列">
+        <Card
+          className="triage-queue-card"
+          size="small"
+          title={
+            queueOnlyMode
+              ? (stealthMode ? "Monitor Queue" : "机会队列")
+              : (stealthMode ? "Monitor Queue" : "机会与草案队列")
+          }
+          extra={
+            <div className="triage-queue-actions">
+              <button
+                type="button"
+                className={`triage-queue-tool-btn${stealthMode ? " is-active" : ""}`}
+                data-testid="triage-stealth-toggle"
+                aria-pressed={stealthMode}
+                title="切换素色低调模式（灰黑等宽紧凑排版，持久化保存）"
+                onClick={toggleStealthMode}
+              >
+                {stealthMode ? "素色" : "彩标"}
+              </button>
+              {queueOnlyMode ? (
+                <>
+                  <button
+                    type="button"
+                    className="triage-queue-tool-btn"
+                    title="刷新队列"
+                    aria-label="刷新队列"
+                    onClick={() => void loadSignals()}
+                  >
+                    <ReloadOutlined />
+                  </button>
+                  <button
+                    type="button"
+                    className="triage-queue-tool-btn"
+                    data-testid="triage-open-full-btn"
+                    title="在主窗口或新标签页打开完整研判"
+                    onClick={() => openFullTriageFromQueue(buildFullTriageUrlForQuery(activeQuery))}
+                  >
+                    ↗ 完整页
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    className="triage-queue-tool-btn"
+                    data-testid="triage-popout-queue-btn"
+                    title="弹出 360px 独立纯队列小窗贴边盯盘"
+                    onClick={popOutTriageQueueWindow}
+                  >
+                    <ExportOutlined /> 独立小窗
+                  </button>
+                  <button
+                    type="button"
+                    className={`triage-queue-tool-btn${detailHidden ? " is-active" : ""}`}
+                    data-testid="triage-toggle-detail-btn"
+                    aria-pressed={detailHidden}
+                    title="快捷键：] 或 Ctrl+Shift+H（隐藏后暂停右侧详情轮询）"
+                    onClick={toggleDetailHidden}
+                  >
+                    {detailHidden ? <><EyeOutlined /> 展开详情</> : <><EyeInvisibleOutlined /> 隐藏详情</>}
+                  </button>
+                </>
+              )}
+            </div>
+          }
+        >
           <Segmented
             block
             value={queueTab}
@@ -2275,7 +2482,7 @@ export function TriagePage() {
                 label: (
                   <Space size={4}>
                     <span>待判</span>
-                    <Badge count={actionable.length} size="small" color="#10b981" showZero />
+                    <Badge count={actionable.length} size="small" color={stealthMode ? "#6b7280" : "#10b981"} showZero />
                   </Space>
                 ),
                 value: "actionable"
@@ -2284,7 +2491,7 @@ export function TriagePage() {
                 label: (
                   <Space size={4}>
                     <span>观察</span>
-                    <Badge count={watchQueue.length} size="small" color="#f59e0b" showZero />
+                    <Badge count={watchQueue.length} size="small" color={stealthMode ? "#9ca3af" : "#f59e0b"} showZero />
                   </Space>
                 ),
                 value: "watch"
@@ -2293,7 +2500,7 @@ export function TriagePage() {
                 label: (
                   <Space size={4}>
                     <span>草案</span>
-                    <Badge count={recentDrafts.length} size="small" color="#3b82f6" showZero />
+                    <Badge count={recentDrafts.length} size="small" color={stealthMode ? "#64748b" : "#3b82f6"} showZero />
                   </Space>
                 ),
                 value: "drafts"
@@ -2302,7 +2509,7 @@ export function TriagePage() {
           />
 
           {queueTab !== "drafts" ? (
-            <Space.Compact style={{ width: "100%" }}>
+            <div className="triage-queue-filter-row">
               <Input
                 allowClear
                 size="small"
@@ -2312,7 +2519,7 @@ export function TriagePage() {
               />
               <Select
                 size="small"
-                style={{ width: 118 }}
+                className="triage-queue-strategy-select"
                 value={strategyFilter}
                 onChange={(v) => setStrategyFilter(v as StrategyFilter)}
                 options={[
@@ -2322,7 +2529,7 @@ export function TriagePage() {
                   { label: "事件驱动", value: "EVENT_DRIVEN" }
                 ]}
               />
-            </Space.Compact>
+            </div>
           ) : null}
 
           <div className="triage-queue-list">
@@ -2333,34 +2540,66 @@ export function TriagePage() {
                 recentDrafts.map((d) => {
                   const selected = activeQuery?.draft_id === d.draft_id;
                   return (
-                    <button
-                      key={d.draft_id}
-                      type="button"
-                      className={`triage-signal-item${selected ? " is-selected" : ""}`}
-                      onClick={() => selectDraft(d)}
-                    >
-                      <div className="triage-signal-head">
-                        <Space size={4}>
-                          <strong>{d.pair_name}</strong>
-                          <Tag>{d.pair_type}</Tag>
-                        </Space>
-                        <Tag color={d.status === "confirmed" ? "green" : d.status === "unknown" ? "red" : "blue"}>
-                          {d.status}
-                        </Tag>
-                      </div>
-                      <div className="triage-signal-route">
-                        {String(d.authoritative_pair.buyEx ?? "")} → {String(d.authoritative_pair.sellEx ?? "")} ·{" "}
-                        {d.expected_action === "UPDATE_PAUSED_EMPTY" ? "原地更新" : "新建暂停"}
-                      </div>
-                      <div className="triage-signal-foot">
-                        <Typography.Text type="secondary" style={{ fontSize: 11 }}>
-                          开 {d.open_spread_pct}% / 平 {d.close_spread_pct}%
-                        </Typography.Text>
-                        <Typography.Text type="secondary" style={{ fontSize: 11 }}>
-                          {d.source}
-                        </Typography.Text>
-                      </div>
-                    </button>
+                    <div key={d.draft_id} className="triage-signal-card-wrap">
+                      <button
+                        type="button"
+                        className={`triage-signal-item${selected ? " is-selected" : ""}${stealthMode ? " is-stealth" : ""}`}
+                        onClick={() => selectDraft(d)}
+                      >
+                        {stealthMode ? (
+                          <>
+                            <div className="triage-stealth-row">
+                              <div className="triage-stealth-left">
+                                <span className="triage-stealth-sym">{formatStealthSymbol(d.pair_name)}</span>
+                                <span className="triage-stealth-route">
+                                  {String(d.authoritative_pair.buyEx ?? "")}→{String(d.authoritative_pair.sellEx ?? "")}
+                                </span>
+                              </div>
+                              <span className="triage-stealth-score">{d.status}</span>
+                            </div>
+                            <div className="triage-stealth-row triage-stealth-sub">
+                              <span>开 {d.open_spread_pct}% · 平 {d.close_spread_pct}%</span>
+                              <span className="triage-stealth-age">{d.pair_type}</span>
+                            </div>
+                          </>
+                        ) : (
+                          <>
+                            <div className="triage-signal-head">
+                              <Space size={4}>
+                                <strong>{d.pair_name}</strong>
+                                <Tag>{d.pair_type}</Tag>
+                              </Space>
+                              <Tag color={d.status === "confirmed" ? "green" : d.status === "unknown" ? "red" : "blue"}>
+                                {d.status}
+                              </Tag>
+                            </div>
+                            <div className="triage-signal-route">
+                              {String(d.authoritative_pair.buyEx ?? "")} → {String(d.authoritative_pair.sellEx ?? "")} ·{" "}
+                              {d.expected_action === "UPDATE_PAUSED_EMPTY" ? "原地更新" : "新建暂停"}
+                            </div>
+                            <div className="triage-signal-foot">
+                              <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                                开 {d.open_spread_pct}% / 平 {d.close_spread_pct}%
+                              </Typography.Text>
+                              <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                                {d.source}
+                              </Typography.Text>
+                            </div>
+                          </>
+                        )}
+                      </button>
+                      {detailHidden && !queueOnlyMode ? (
+                        <button
+                          type="button"
+                          className="triage-queue-peek-btn"
+                          title="展开右侧详情查看此草案"
+                          aria-label={`展开查看 ${d.pair_name}`}
+                          onClick={() => selectDraft(d, { revealDetail: true })}
+                        >
+                          ↗
+                        </button>
+                      ) : null}
+                    </div>
                   );
                 })
               )
@@ -2391,75 +2630,114 @@ export function TriagePage() {
                   <div key={sig.signal_id} className="triage-signal-card-wrap">
                     <button
                       type="button"
-                      className={`triage-signal-item${selected ? " is-selected" : ""}`}
+                      className={`triage-signal-item${selected ? " is-selected" : ""}${stealthMode ? " is-stealth" : ""}`}
                       onClick={() => selectSignal(sig)}
                     >
-                      <div className="triage-signal-head">
-                        <Space size={4} wrap>
-                          <strong>{sig.symbol}</strong>
-                          {delistFlag ? <Tag color="red">下架币</Tag> : null}
-                          <Tag color={sigBadge.color}>
-                            {sigBadge.label}
-                          </Tag>
-                        </Space>
-                        <Space size={4}>
-                          {remainSec !== null ? (
-                            <Typography.Text
-                              type={remainSec <= 30 ? "danger" : "secondary"}
-                              style={{ fontSize: 11 }}
-                              className="triage-mono"
-                            >
-                              {remainSec > 0 ? `${remainSec}s` : "到期"}
+                      {stealthMode ? (
+                        <>
+                          <div className="triage-stealth-row">
+                            <div className="triage-stealth-left">
+                              <span className="triage-stealth-sym">{formatStealthSymbol(sig.symbol)}</span>
+                              <span className="triage-stealth-route">
+                                {sig.route.buy_exchange}→{sig.route.sell_exchange}
+                              </span>
+                            </div>
+                            <span className="triage-stealth-score">
+                              {hasHard || delistFlag ? "! " : ""}
+                              {sig.score.toFixed(0)}
+                            </span>
+                          </div>
+                          <div className="triage-stealth-row triage-stealth-sub">
+                            <span className="triage-stealth-metrics">
+                              Δ {fmtSignedPct(execOpen)} · 净 {fmtSignedPct(netEdge)}
+                              {capUsdt !== null ? ` · ${fmtUsd(capUsdt)}` : ""}
+                            </span>
+                            {remainSec !== null ? (
+                              <span className="triage-stealth-age">{remainSec > 0 ? `${remainSec}s` : "exp"}</span>
+                            ) : null}
+                          </div>
+                        </>
+                      ) : (
+                        <>
+                          <div className="triage-signal-head">
+                            <Space size={4} wrap>
+                              <strong>{sig.symbol}</strong>
+                              {delistFlag ? <Tag color="red">下架币</Tag> : null}
+                              <Tag color={sigBadge.color}>
+                                {sigBadge.label}
+                              </Tag>
+                            </Space>
+                            <Space size={4}>
+                              {remainSec !== null ? (
+                                <Typography.Text
+                                  type={remainSec <= 30 ? "danger" : "secondary"}
+                                  style={{ fontSize: 11 }}
+                                  className="triage-mono"
+                                >
+                                  {remainSec > 0 ? `${remainSec}s` : "到期"}
+                                </Typography.Text>
+                              ) : null}
+                              <Tag>{sig.score.toFixed(0)}分</Tag>
+                            </Space>
+                          </div>
+                          <div className="triage-signal-route">
+                            买 {sig.route.buy_exchange}({sig.route.buy_market_type}) → 卖 {sig.route.sell_exchange}({sig.route.sell_market_type})
+                          </div>
+                          {transitionLabel ? (
+                            <Typography.Text type="secondary" style={{ fontSize: 11, display: "block", marginBottom: 4 }}>
+                              {transitionLabel}
                             </Typography.Text>
                           ) : null}
-                          <Tag>{sig.score.toFixed(0)}分</Tag>
-                        </Space>
-                      </div>
-                      <div className="triage-signal-route">
-                        买 {sig.route.buy_exchange}({sig.route.buy_market_type}) → 卖 {sig.route.sell_exchange}({sig.route.sell_market_type})
-                      </div>
-                      {transitionLabel ? (
-                        <Typography.Text type="secondary" style={{ fontSize: 11, display: "block", marginBottom: 4 }}>
-                          {transitionLabel}
-                        </Typography.Text>
-                      ) : null}
-                      {delistFlag ? (
-                        <Tooltip title={delistFlag.detail}>
-                          <div
-                            style={{
-                              color: "#dc2626",
-                              fontSize: 12,
-                              fontWeight: 600,
-                              lineHeight: 1.35,
-                              marginBottom: 4
-                            }}
-                          >
-                            ⚠️ {delistFlag.title}
-                          </div>
-                        </Tooltip>
-                      ) : null}
-                      <div className="triage-signal-metrics">
-                        <span>开 <strong>{fmtSignedPct(execOpen)}</strong></span>
-                        <span>
-                          净 <strong style={{ color: (netEdge ?? 0) > 0 ? "#10b981" : "#ef4444" }}>{fmtSignedPct(netEdge)}</strong>
-                        </span>
-                        {capUsdt !== null ? <span>容 <strong>{fmtUsd(capUsdt)}</strong></span> : null}
-                        {hasHard ? <Tag color="red">红灯</Tag> : null}
-                      </div>
-                      {(volUsdt !== null || altRoutes.length > 0) ? (
-                        <div className="triage-signal-foot">
-                          <Typography.Text type="secondary" style={{ fontSize: 11 }} className="triage-mono">
-                            {volUsdt !== null ? `24h ${fmtUsd(volUsdt)}` : ""}
-                          </Typography.Text>
-                          {altRoutes.length > 0 ? (
-                            <Tag color="geekblue" style={{ marginInlineEnd: 0, fontSize: 11 }}>
-                              +{altRoutes.length} 备选路线
-                            </Tag>
+                          {delistFlag ? (
+                            <Tooltip title={delistFlag.detail}>
+                              <div
+                                style={{
+                                  color: "#dc2626",
+                                  fontSize: 12,
+                                  fontWeight: 600,
+                                  lineHeight: 1.35,
+                                  marginBottom: 4
+                                }}
+                              >
+                                ⚠️ {delistFlag.title}
+                              </div>
+                            </Tooltip>
                           ) : null}
-                        </div>
-                      ) : null}
+                          <div className="triage-signal-metrics">
+                            <span>开 <strong>{fmtSignedPct(execOpen)}</strong></span>
+                            <span>
+                              净 <strong style={{ color: (netEdge ?? 0) > 0 ? "#10b981" : "#ef4444" }}>{fmtSignedPct(netEdge)}</strong>
+                            </span>
+                            {capUsdt !== null ? <span>容 <strong>{fmtUsd(capUsdt)}</strong></span> : null}
+                            {hasHard ? <Tag color="red">红灯</Tag> : null}
+                          </div>
+                          {(volUsdt !== null || altRoutes.length > 0) ? (
+                            <div className="triage-signal-foot">
+                              <Typography.Text type="secondary" style={{ fontSize: 11 }} className="triage-mono">
+                                {volUsdt !== null ? `24h ${fmtUsd(volUsdt)}` : ""}
+                              </Typography.Text>
+                              {altRoutes.length > 0 ? (
+                                <Tag color="geekblue" style={{ marginInlineEnd: 0, fontSize: 11 }}>
+                                  +{altRoutes.length} 备选路线
+                                </Tag>
+                              ) : null}
+                            </div>
+                          ) : null}
+                        </>
+                      )}
                     </button>
-                    {altRoutes.length > 0 ? (
+                    {detailHidden && !queueOnlyMode ? (
+                      <button
+                        type="button"
+                        className="triage-queue-peek-btn"
+                        title="展开右侧详情查看此机会"
+                        aria-label={`展开查看 ${sig.symbol}`}
+                        onClick={() => selectSignal(sig, { revealDetail: true })}
+                      >
+                        ↗
+                      </button>
+                    ) : null}
+                    {!stealthMode && altRoutes.length > 0 ? (
                       <div className="triage-alt-routes-row">
                         {altRoutes.map((alt, idx) => (
                           <Button
@@ -2480,7 +2758,8 @@ export function TriagePage() {
           </div>
         </Card>
 
-        {/* 右侧：极简大白话 5 区块一屏研判工作区 */}
+        {/* 右侧：极简大白话 5 区块一屏研判工作区（隐藏详情或纯队列小窗时卸载并停止轮询） */}
+        {!hideDetail ? (
         <main className="triage-dossier-col">
           {dossierError ? (
             <Alert
@@ -2632,6 +2911,15 @@ export function TriagePage() {
                       onClick={() => openPairMonitorFromDossier(dossier)}
                     >
                       价差曲线
+                    </Button>
+                    <Button
+                      size="small"
+                      icon={<EyeInvisibleOutlined />}
+                      data-testid="triage-hero-hide-detail-btn"
+                      title="快捷键：] 或 Ctrl+Shift+H"
+                      onClick={toggleDetailHidden}
+                    >
+                      收起详情
                     </Button>
                     <Dropdown
                       trigger={["click"]}
@@ -3671,8 +3959,11 @@ export function TriagePage() {
             </>
           )}
         </main>
+        ) : null}
       </div>
 
+      {!queueOnlyMode ? (
+        <>
       <Drawer
         title={`屏蔽与黑名单管理（共 ${mutes.length} 项）`}
         open={mutesDrawerOpen}
@@ -3905,6 +4196,8 @@ export function TriagePage() {
           void loadDossier(activeQuery, { forceRefresh: true });
         }}
       />
+        </>
+      ) : null}
     </div>
   );
 }

@@ -1964,6 +1964,7 @@ def analyze_arb_regime(
     if has_future_leg and buy_proj is not None and sell_proj is not None:
         from app.services.triage_equilibrium import (
             _notional_weights,
+            check_same_sign_cap_symmetry,
             simulate_transition_aware_timeline,
         )
 
@@ -1973,6 +1974,16 @@ def analyze_arb_regime(
             w_b, w_s = 1.0, 1.0
         buy_proj_w = replace(buy_proj, notional_weight=w_b)
         sell_proj_w = replace(sell_proj, notional_weight=w_s)
+        sym_common_mode = (
+            check_same_sign_cap_symmetry(
+                buy_proj_w,
+                sell_proj_w,
+                buy_transition=buy_transition,
+                sell_transition=sell_transition,
+                max_bound_pct=2.5,
+            )
+            and (-buy_proj_w.steady_rate_pct + sell_proj_w.steady_rate_pct) > 0.0
+        )
         events_4h = simulate_transition_aware_timeline(
             buy_proj_w,
             sell_proj_w,
@@ -1982,6 +1993,7 @@ def analyze_arb_regime(
             buy_transition=buy_transition,
             sell_transition=sell_transition,
             horizon_hours=4,
+            symmetric_common_mode_decay=sym_common_mode,
         )
         if not events_4h:
             projected_4h = 0.0

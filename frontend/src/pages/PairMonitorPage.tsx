@@ -269,6 +269,14 @@ const intervalOptions = [
 const CUSTOM_INTERVAL_VALUE = -1;
 const DEFAULT_PAIR_INTERVAL_SECONDS = 5;
 const HYPERLIQUID_MAIN_DEX = "main";
+const CHART_RANGE_PRESETS: ReadonlyArray<{ label: string; hours: number; intervalSeconds: number }> = [
+  { label: "1h", hours: 1, intervalSeconds: 60 },
+  { label: "4h", hours: 4, intervalSeconds: 60 },
+  { label: "12h", hours: 12, intervalSeconds: 300 },
+  { label: "24h", hours: 24, intervalSeconds: 300 },
+  { label: "72h", hours: 72, intervalSeconds: 900 },
+  { label: "7d", hours: 168, intervalSeconds: 3_600 }
+];
 
 const marketTypeOptions: Array<{ label: string; value: MarketType }> = [
   { label: "合约", value: "future" },
@@ -6240,6 +6248,29 @@ export function PairMonitorPage() {
     showPremiumCompare
   ]);
 
+  const [rangeResetSeq, setRangeResetSeq] = useState(0);
+  const handleQuickRangeHours = useCallback((nextHours: number, suggestedIntervalSeconds: number) => {
+    const clamped = Math.min(MAX_CHART_HOURS, clampHours(nextHours));
+    setHours(clamped);
+    setRangeResetSeq((prev) => prev + 1);
+    if (result) {
+      const nextValues = pairFormFromResult(result);
+      void runQuery({
+        hours: clamped,
+        intervalSeconds: suggestedIntervalSeconds,
+        preserveInterval: false,
+        values: nextValues,
+        symbolMode: pairSymbolModeFromValues(nextValues)
+      });
+    } else {
+      void runQuery({
+        hours: clamped,
+        intervalSeconds: suggestedIntervalSeconds,
+        preserveInterval: false
+      });
+    }
+  }, [result, runQuery]);
+
   const switchTemplateDex = useCallback((dexes: TemplateDexSelection) => {
     if (!result || loading) return;
     const values = pairFormFromResult(result);
@@ -7176,22 +7207,46 @@ export function PairMonitorPage() {
             </Tag>
           ) : null}
         </div>
-        <Segmented value={chartVersion} options={[{ label: "新版图表", value: "v2" }, { label: "原版", value: "v1" }]}
-          onChange={(value) => {
-            const nextVersion = value as ChartVersion;
-            setChartVersion(nextVersion);
-            writeVersion(nextVersion);
-            if (nextVersion === "v2" && !hasStoredPremiumComparePreference() && !showPremiumCompare) {
-              showPremiumCompareRef.current = true;
-              setShowPremiumCompare(true);
-              if (result && premiumCompare?.pairKey !== fundingPairKey) {
-                void loadPremiumCompare(result);
+        <div className="pair-chart-toolbar">
+          <Segmented value={chartVersion} options={[{ label: "新版图表", value: "v2" }, { label: "原版", value: "v1" }]}
+            onChange={(value) => {
+              const nextVersion = value as ChartVersion;
+              setChartVersion(nextVersion);
+              writeVersion(nextVersion);
+              if (nextVersion === "v2" && !hasStoredPremiumComparePreference() && !showPremiumCompare) {
+                showPremiumCompareRef.current = true;
+                setShowPremiumCompare(true);
+                if (result && premiumCompare?.pairKey !== fundingPairKey) {
+                  void loadPremiumCompare(result);
+                }
               }
-            }
-          }} />
+            }} />
+          <div className="pair-chart-range-group" role="group" aria-label="快捷时间范围">
+            {CHART_RANGE_PRESETS.map((preset) => {
+              const active = hours === preset.hours;
+              return (
+                <Button
+                  key={preset.label}
+                  size="small"
+                  type={active ? "primary" : "default"}
+                  aria-pressed={active}
+                  loading={loading && active}
+                  disabled={loading}
+                  data-testid={`chart-range-${preset.label}`}
+                  onClick={() => handleQuickRangeHours(preset.hours, preset.intervalSeconds)}
+                >
+                  {preset.label}
+                </Button>
+              );
+            })}
+            {!CHART_RANGE_PRESETS.some((p) => p.hours === hours) ? (
+              <span className="pair-chart-range-custom">{hours}h</span>
+            ) : null}
+          </div>
+        </div>
         <PairSpreadBacktest
           templateLines={templateLines}
-          key={JSON.stringify([chartVersion, result?.leg1, result?.leg2, result?.leg2_multiplier])}
+          key={JSON.stringify([chartVersion, result?.leg1, result?.leg2, result?.leg2_multiplier, rangeResetSeq])}
           result={result}
           v1Overlay={{
             premiumEnabled: showPremiumCompare,

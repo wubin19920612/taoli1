@@ -159,4 +159,35 @@ describe("PairMonitorPage v2 integration", () => {
     expect(requests.filter((r) => r.pathname.endsWith("/premium-index/query"))).toHaveLength(0);
     expect(localStorage.getItem("pair-chart-premium-compare")).toBe("false");
   });
+
+  it("switches quick range presets (12h/24h/72h/7d) in both v2 and v1 with adaptive interval and URL/form sync (#T013)", async () => {
+    render(<PairMonitorPage />);
+    await waitFor(() => expect(screen.getByTestId("chart-range-12h").hasAttribute("disabled")).toBe(false));
+
+    // V2 点击 12h -> 300s 粒度
+    fireEvent.click(screen.getByTestId("chart-range-12h"));
+    await waitFor(() => expect(latestQuery().searchParams.get("hours")).toBe("12"));
+    expect(latestQuery().searchParams.get("interval_seconds")).toBe("300");
+    await waitFor(() => expect(window.location.search).toContain("hours=12"));
+
+    // 切至 72h -> 900s 粒度
+    await waitFor(() => expect(screen.getByTestId("chart-range-72h").hasAttribute("disabled")).toBe(false));
+    fireEvent.click(screen.getByTestId("chart-range-72h"));
+    await waitFor(() => expect(latestQuery().searchParams.get("hours")).toBe("72"));
+    expect(latestQuery().searchParams.get("interval_seconds")).toBe("900");
+
+    // 切回原版 V1 点击 24h -> 300s 粒度，再点 7d -> 3600s 粒度
+    fireEvent.click(screen.getByText("原版", { exact: true }));
+    await waitFor(() => expect(document.querySelector(".pair-spread-chart")).toBeTruthy());
+    await waitFor(() => expect(screen.getByTestId("chart-range-24h").hasAttribute("disabled")).toBe(false));
+    fireEvent.click(screen.getByTestId("chart-range-24h"));
+    await waitFor(() => expect(latestQuery().searchParams.get("hours")).toBe("24"));
+    expect(latestQuery().searchParams.get("interval_seconds")).toBe("300");
+
+    await waitFor(() => expect(screen.getByTestId("chart-range-7d").hasAttribute("disabled")).toBe(false));
+    fireEvent.click(screen.getByTestId("chart-range-7d"));
+    await waitFor(() => expect(latestQuery().searchParams.get("hours")).toBe("168"));
+    expect(latestQuery().searchParams.get("interval_seconds")).toBe("3600");
+    expect((screen.getByRole("spinbutton", { name: "查询小时" }) as HTMLInputElement).value).toBe("168");
+  });
 });

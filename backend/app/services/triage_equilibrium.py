@@ -899,6 +899,71 @@ def _future_leg_rate_at_hours(
     return _clamp(base_steady * gamma, floor_pct, cap_pct)
 
 
+def check_same_sign_cap_symmetry(
+    buy_proj: LegFundingProjection,
+    sell_proj: LegFundingProjection,
+    *,
+    buy_transition: Any = None,
+    sell_transition: Any = None,
+    max_bound_pct: float | None = 2.5,
+) -> bool:
+    """判定双永续腿是否处于同周期、同相、实源上限、同号且付息侧封顶不更宽的对称状态。"""
+    if (
+        buy_proj.market_type != MarketType.FUTURE.value
+        or sell_proj.market_type != MarketType.FUTURE.value
+    ):
+        return False
+    if (
+        not buy_proj.interval_hours
+        or not sell_proj.interval_hours
+        or int(buy_proj.interval_hours) <= 0
+        or int(buy_proj.interval_hours) != int(sell_proj.interval_hours)
+    ):
+        return False
+    if buy_proj.next_settlement_at is None or sell_proj.next_settlement_at is None:
+        return False
+    if abs((_as_utc(buy_proj.next_settlement_at) - _as_utc(sell_proj.next_settlement_at)).total_seconds()) > 300.0:
+        return False
+    real_cap_sources = {"exchange", "protocol_default"}
+    if buy_proj.cap_source not in real_cap_sources or sell_proj.cap_source not in real_cap_sources:
+        return False
+    b_steady = float(buy_proj.steady_rate_pct)
+    s_steady = float(sell_proj.steady_rate_pct)
+    if not (isfinite(b_steady) and isfinite(s_steady)) or (b_steady * s_steady <= 0.0):
+        return False
+
+    if b_steady < 0.0:
+        if buy_proj.floor_pct is None or sell_proj.floor_pct is None:
+            return False
+        b_bound = abs(float(buy_proj.floor_pct))
+        s_bound = abs(float(sell_proj.floor_pct))
+        pay_bound, recv_bound = s_bound, b_bound
+        pay_tr = sell_transition
+    else:
+        if buy_proj.cap_pct is None or sell_proj.cap_pct is None:
+            return False
+        b_bound = abs(float(buy_proj.cap_pct))
+        s_bound = abs(float(sell_proj.cap_pct))
+        pay_bound, recv_bound = b_bound, s_bound
+        pay_tr = buy_transition
+
+    if not (isfinite(b_bound) and isfinite(s_bound) and b_bound > 0.0 and s_bound > 0.0):
+        return False
+    if pay_bound > recv_bound + 0.05:
+        return False
+    if max_bound_pct is not None and max(b_bound, s_bound) > float(max_bound_pct) + 1e-9:
+        return False
+
+    if pay_tr is not None:
+        phase = str(getattr(pay_tr, "phase", "") or "")
+        urgency = str(getattr(pay_tr, "urgency", "") or "")
+        if phase in {"JUST_ESCALATED", "CAP_EXPANDED"}:
+            return False
+        if phase == "ESCALATING" and urgency in {"imminent", "locked_imminent"}:
+            return False
+    return True
+
+
 def simulate_funding_timeline(
     buy_proj: LegFundingProjection,
     sell_proj: LegFundingProjection,
@@ -907,11 +972,48 @@ def simulate_funding_timeline(
     *,
     now: datetime,
     horizon_hours: int = TIMELINE_HORIZON_HOURS,
+    symmetric_common_mode_decay: bool = False,
 ) -> tuple[SettlementEvent, ...]:
     """生成未来 [now, now + horizon_hours] 内所有离散双腿结算事件（精确时间戳合并 + 名义加权）。"""
     now_u = _as_utc(now)
     end_u = now_u + timedelta(hours=horizon_hours)
     raw_events: list[tuple[datetime, str, float, float]] = []  # (at, leg_side, rate_pct, weighted_cf)
+
+    steady_net_cf = (
+        _cashflow_for_side(buy_proj.steady_rate_pct, buy_proj.side) * buy_proj.notional_weight
+        + _cashflow_for_side(sell_proj.steady_rate_pct, sell_proj.side) * sell_proj.notional_weight
+    )
+    use_sym_decay = bool(
+        symmetric_common_mode_decay
+        and buy_proj.market_type == MarketType.FUTURE.value
+        and sell_proj.market_type == MarketType.FUTURE.value
+        and buy_proj.next_settlement_at is not None
+        and sell_proj.next_settlement_at is not None
+        and buy_proj.interval_hours is not None
+        and sell_proj.interval_hours is not None
+        and int(buy_proj.interval_hours) > 0
+        and int(buy_proj.interval_hours) == int(sell_proj.interval_hours)
+        and isfinite(steady_net_cf)
+        and steady_net_cf > 0.0
+        and (buy_proj.steady_rate_pct * sell_proj.steady_rate_pct > 0.0)
+    )
+    okx_idx1_locked = False
+    if use_sym_decay:
+        for p_chk, l_chk in ((buy_proj, buy_leg), (sell_proj, sell_leg)):
+            if (
+                p_chk.current_locked
+                and l_chk is not None
+                and l_chk.funding_next_rate_pct is not None
+                and isfinite(l_chk.funding_next_rate_pct)
+            ):
+                okx_idx1_locked = True
+                break
+    sym_start_idx = 2 if okx_idx1_locked else 1
+    shared_anchor_t = (
+        min(_as_utc(buy_proj.next_settlement_at), _as_utc(sell_proj.next_settlement_at))
+        if (use_sym_decay and buy_proj.next_settlement_at is not None and sell_proj.next_settlement_at is not None)
+        else None
+    )
 
     for leg_side, proj, leg in (("buy", buy_proj, buy_leg), ("sell", sell_proj, sell_leg)):
         if proj.market_type == MarketType.SPOT.value or proj.next_settlement_at is None or not proj.interval_hours:
@@ -920,7 +1022,16 @@ def simulate_funding_timeline(
         idx = 0
         while t <= end_u + timedelta(seconds=1):
             dh = max(0.0, (t - now_u).total_seconds() / 3600.0)
-            rate = _future_leg_rate_at_hours(proj, leg, delta_hours=dh, settlement_index=idx)
+            if use_sym_decay and idx >= sym_start_idx and shared_anchor_t is not None:
+                shared_t = shared_anchor_t + timedelta(hours=int(proj.interval_hours) * idx)
+                dh_common = max(0.0, (shared_t - now_u).total_seconds() / 3600.0)
+                gamma_common = max(0.25, 1.0 - 0.18 * max(0.0, dh_common - 1.0))
+                floor_pct = proj.floor_pct if proj.floor_pct is not None else -2.0
+                cap_pct = proj.cap_pct if proj.cap_pct is not None else 2.0
+                base_steady = _clamp(float(proj.steady_rate_pct), floor_pct, cap_pct)
+                rate = base_steady * gamma_common
+            else:
+                rate = _future_leg_rate_at_hours(proj, leg, delta_hours=dh, settlement_index=idx)
             cf = _cashflow_for_side(rate, proj.side) * proj.notional_weight
             raw_events.append((t, leg_side, rate, cf))
             t = t + timedelta(hours=proj.interval_hours)
@@ -1096,6 +1207,7 @@ def simulate_transition_aware_timeline(
     buy_transition: Any = None,
     sell_transition: Any = None,
     horizon_hours: int = TIMELINE_HORIZON_HOURS,
+    symmetric_common_mode_decay: bool = False,
 ) -> tuple[SettlementEvent, ...]:
     """在保持 simulate_funding_timeline 100% 不变基础上，按高置信周期切换时刻动态切网格与费率公式。"""
     now_u = _as_utc(now)
@@ -1116,7 +1228,13 @@ def simulate_transition_aware_timeline(
     )
     if b_spec is None and s_spec is None:
         return simulate_funding_timeline(
-            buy_proj, sell_proj, buy_leg, sell_leg, now=now_u, horizon_hours=horizon_hours
+            buy_proj,
+            sell_proj,
+            buy_leg,
+            sell_leg,
+            now=now_u,
+            horizon_hours=horizon_hours,
+            symmetric_common_mode_decay=symmetric_common_mode_decay,
         )
 
     raw_events: list[tuple[datetime, str, float, float]] = []

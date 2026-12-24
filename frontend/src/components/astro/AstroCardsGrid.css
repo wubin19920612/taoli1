@@ -449,6 +449,49 @@
   color: var(--ac-primary, #2563eb);
 }
 
+.astro-triage-link {
+  margin-left: auto;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--ac-divider, #bfdbfe);
+  background: var(--ac-pill-bg, rgba(37, 99, 235, 0.08));
+  color: var(--ac-primary, #1d4ed8);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.35;
+  white-space: nowrap;
+  text-decoration: none;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.astro-triage-link:hover {
+  border-color: var(--ac-primary, #2563eb);
+  background: rgba(37, 99, 235, 0.14);
+  color: var(--ac-primary, #1e40af);
+}
+
+.astro-cards-grid[data-theme="dark"] .astro-triage-link {
+  border-color: rgba(56, 189, 248, 0.35);
+  background: rgba(56, 189, 248, 0.12);
+  color: #7dd3fc;
+}
+
+.astro-cards-grid[data-theme="dark"] .astro-triage-link:hover {
+  border-color: rgba(56, 189, 248, 0.65);
+  background: rgba(56, 189, 248, 0.22);
+  color: #bae6fd;
+}
+
+.astro-cards-grid[data-density="dense"] .astro-triage-link,
+.astro-cards-grid[data-cols="6"] .astro-triage-link {
+  padding: 0 4px;
+  font-size: 10px;
+}
+
 .astro-card-header-actions {
   display: inline-flex;
   align-items: center;

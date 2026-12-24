@@ -548,7 +548,7 @@ async def test_q3_twap_tail_lag_and_q4_ex_settlement_parity_drop() -> None:
 async def test_y2_cross_interval_trough_extreme_negative_capped_and_interval_jump() -> None:
     now = datetime(2026, 12, 21, 10, 15, 0, tzinfo=UTC)
 
-    # 1) 卖腿极端负费率逼空（CPUSDT 式卖腿 <= -0.05%/h）-> 拦截
+    # 1) 卖腿非对称宽封顶 + 极端负费率逼空（CPUSDT 式卖腿 <= -0.05%/h，非对称 ±2% vs ±5%）-> 拦截
     cp_b, cp_s, cp_opp = _make_healthy_init_pair(
         now,
         buy_prem=-1.50,
@@ -558,6 +558,7 @@ async def test_y2_cross_interval_trough_extreme_negative_capped_and_interval_jum
         buy_iv=4,
         sell_iv=4,
     )
+    cp_s = cp_s.model_copy(update={"funding_floor_pct": -5.0, "funding_cap_pct": 5.0})
     mem_cp = RollingPremiumFundingMemory()
     _seed_pf_memory(mem_cp, cp_b, cp_s, now=now, buckets=22)
     engine = SemiSignalEngine(

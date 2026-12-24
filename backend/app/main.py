@@ -1488,6 +1488,7 @@ def create_app(
             semi_confluence_mode=app_settings.semi_confluence_mode,
             interval_transition_tracker=app.state.interval_transition_tracker,
             semi_interval_transition_mode=app_settings.semi_interval_transition_mode,
+            semi_relaxed_trial_enabled=app_settings.semi_relaxed_trial_enabled,
         )
         app.state.alert_rule_repo = AlertRuleRepository(db)
         app.state.alert_event_repo = AlertEventRepository(db)

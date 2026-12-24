@@ -2789,4 +2789,65 @@ describe("AstroCardsStore & AstroCardsPage", () => {
       expect(screen.queryByTestId("astro-drawer-interval-transition")).toBeNull();
     });
   });
+
+  it("renders direct native triage links on grid cards and table actions (#T010)", async () => {
+    const gcCard = makeCard({
+      id: "c-gc-init",
+      name: "INIT-GC",
+      type: "FR",
+      route_variant: "gc",
+      buy_ex: "gc-binance",
+      sell_ex: "gc-gate",
+      venue_a: "gc-binance",
+      venue_b: "gc-gate",
+      symbol_a: "INITUSDT",
+      symbol_b: "INITUSDT",
+      raw_symbol_a: "INITUSDT",
+      raw_symbol_b: "INITUSDT",
+    });
+    vi.mocked(fetchWebAstroCards).mockResolvedValue({
+      cards: [gcCard],
+      total_count: 1,
+      filtered_count: 1,
+      fetched_at_ms: Date.now(),
+      cache_age_ms: 10,
+      switch: makeSwitch(),
+      unknown_card_ids: [],
+    });
+
+    render(<AstroCardsPage />);
+    const gridLink = (await screen.findByTestId("astro-triage-link-c-gc-init")) as HTMLAnchorElement;
+    expect(gridLink.tagName).toBe("A");
+    expect(gridLink.getAttribute("href")).toContain("page=triage");
+    expect(gridLink.getAttribute("href")).toContain("symbol=INITUSDT");
+    expect(gridLink.getAttribute("href")).toContain("buy_exchange=binance");
+    expect(gridLink.getAttribute("href")).toContain("sell_exchange=gate");
+    expect(gridLink.getAttribute("href")).not.toContain("gc-binance");
+    expect(gridLink.getAttribute("href")).not.toContain("gc-gate");
+
+    // 普通左键走 SPA 导航（拦截默认跳转 + 派发 taoli1:navigate）
+    let navigated = 0;
+    const onNav = () => {
+      navigated += 1;
+    };
+    window.addEventListener("taoli1:navigate", onNav);
+    const leftClick = new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 });
+    gridLink.dispatchEvent(leftClick);
+    expect(leftClick.defaultPrevented).toBe(true);
+    expect(navigated).toBe(1);
+
+    // Ctrl+左键不拦截默认新标签页打开
+    const ctrlClick = new MouseEvent("click", { bubbles: true, cancelable: true, button: 0, ctrlKey: true });
+    gridLink.dispatchEvent(ctrlClick);
+    expect(ctrlClick.defaultPrevented).toBe(false);
+    expect(navigated).toBe(1);
+
+    // 表格视图操作列同样直出研判链接
+    fireEvent.click(screen.getByText("表格"));
+    const tableLink = (await screen.findByTestId("astro-table-triage-link-c-gc-init")) as HTMLAnchorElement;
+    expect(tableLink.tagName).toBe("A");
+    expect(tableLink.getAttribute("href")).toContain("buy_exchange=binance");
+    expect(tableLink.getAttribute("href")).toContain("sell_exchange=gate");
+    window.removeEventListener("taoli1:navigate", onNav);
+  });
 });

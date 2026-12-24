@@ -648,6 +648,25 @@ export const AstroCardItem = memo(function AstroCardItem({
         >
           {displayTitle}
         </button>
+        {triageUrl ? (
+          <a
+            href={triageUrl}
+            className="astro-triage-link"
+            data-testid={`astro-triage-link-${card.id ?? card.name}`}
+            aria-label={`一屏研判 ${card.name}`}
+            title="去一屏研判查看该路线（Ctrl+点击或中键新标签页打开）"
+            onClick={(e) => {
+              if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) {
+                return;
+              }
+              e.preventDefault();
+              window.history.pushState({}, "", triageUrl);
+              window.dispatchEvent(new Event("taoli1:navigate"));
+            }}
+          >
+            ↗ 研判
+          </a>
+        ) : null}
       </div>
 
       {/* 仅异常时出现的微警徽条 */}

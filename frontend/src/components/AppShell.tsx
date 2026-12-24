@@ -345,6 +345,13 @@ function isStandaloneFloatingWatchWindow(): boolean {
   return new URLSearchParams(window.location.search).get(standaloneFloatingWatchParam) === "standalone";
 }
 
+function isStandaloneTriageQueueWindow(): boolean {
+  if (typeof window === "undefined") {
+    return false;
+  }
+  return pageFromUrl() === "triage" && new URLSearchParams(window.location.search).get("mode") === "queue";
+}
+
 function pushPageToUrl(page: PageKey): void {
   if (typeof window === "undefined") {
     return;
@@ -366,6 +373,7 @@ export function AppShell() {
   const [disabledFeatures, setDisabledFeatures] = useState<OptionalFeature[]>([]);
   const [featuresLoaded, setFeaturesLoaded] = useState(false);
   const [standaloneFloatingWatch, setStandaloneFloatingWatch] = useState(isStandaloneFloatingWatchWindow);
+  const [standaloneTriageQueue, setStandaloneTriageQueue] = useState(isStandaloneTriageQueueWindow);
   const [page, setPage] = useState<PageKey>(() => pageFromUrl() ?? "dashboard");
   const [appearanceMode, setAppearanceMode] = useState<AppearanceMode>(initialAppearanceMode);
   const [navigationOrder, setNavigationOrder] = useState<PageKey[]>(initialNavigationOrder);
@@ -421,13 +429,13 @@ export function AppShell() {
   };
 
   useEffect(() => {
-    if (standaloneFloatingWatch) return;
+    if (standaloneFloatingWatch || standaloneTriageQueue) return;
     try {
       window.localStorage.setItem(appearanceModeStorageKey, appearanceMode);
     } catch {
       // The selected mode still applies for this session when storage is unavailable.
     }
-  }, [appearanceMode, standaloneFloatingWatch]);
+  }, [appearanceMode, standaloneFloatingWatch, standaloneTriageQueue]);
 
   useEffect(() => {
     try {
@@ -439,6 +447,8 @@ export function AppShell() {
 
   useEffect(() => {
     const syncPageFromUrl = () => {
+      setStandaloneFloatingWatch(isStandaloneFloatingWatchWindow());
+      setStandaloneTriageQueue(isStandaloneTriageQueueWindow());
       setPage(pageFromUrl() ?? "dashboard");
     };
     window.addEventListener("popstate", syncPageFromUrl);
@@ -450,6 +460,7 @@ export function AppShell() {
   }, []);
 
   useEffect(() => {
+    if (standaloneFloatingWatch || standaloneTriageQueue) return undefined;
     const navigateFromFloatingWatch = (event: MessageEvent) => {
       if (event.origin !== window.location.origin) return;
       const data = event.data as { type?: unknown; destination?: unknown } | null;
@@ -467,20 +478,20 @@ export function AppShell() {
     };
     window.addEventListener("message", navigateFromFloatingWatch);
     return () => window.removeEventListener("message", navigateFromFloatingWatch);
-  }, []);
+  }, [standaloneFloatingWatch, standaloneTriageQueue]);
 
   useEffect(() => {
-    if (standaloneFloatingWatch) return undefined;
+    if (standaloneFloatingWatch || standaloneTriageQueue) return undefined;
     const showFloatingWatch = () => {
       setFloatingWatchVisible(true);
       window.localStorage.setItem(floatingWatchVisibleStorageKey, "1");
     };
     window.addEventListener(FLOATING_WATCH_UPDATED_EVENT, showFloatingWatch);
     return () => window.removeEventListener(FLOATING_WATCH_UPDATED_EVENT, showFloatingWatch);
-  }, [standaloneFloatingWatch]);
+  }, [standaloneFloatingWatch, standaloneTriageQueue]);
 
   useEffect(() => {
-    if (standaloneFloatingWatch) return;
+    if (standaloneFloatingWatch || standaloneTriageQueue) return;
     if (window.localStorage.getItem(floatingWatchVisibleStorageKey) !== null) return;
     let cancelled = false;
     void getFloatingWatchSettings()
@@ -500,7 +511,7 @@ export function AppShell() {
     return () => {
       cancelled = true;
     };
-  }, [standaloneFloatingWatch]);
+  }, [standaloneFloatingWatch, standaloneTriageQueue]);
 
   useEffect(() => {
     const hudActive = standaloneFloatingWatch && isHudStandaloneContext();
@@ -558,6 +569,21 @@ export function AppShell() {
             hudMode={hudMode}
             onClose={closeStandaloneWindow}
           />
+        </main>
+      </ConfigProvider>
+    );
+  }
+
+  if (standaloneTriageQueue) {
+    const TriageQueuePage = lazyPages.triage;
+    return (
+      <ConfigProvider theme={darkMode ? darkTheme : quietMode ? quietTheme : undefined}>
+        <main className={`triage-queue-standalone-shell app-shell-${appearanceMode}`}>
+          <PageErrorBoundary resetKey="triage-queue">
+            <Suspense fallback={<div className="page-loading"><Spin size="large" /></div>}>
+              <TriageQueuePage />
+            </Suspense>
+          </PageErrorBoundary>
         </main>
       </ConfigProvider>
     );

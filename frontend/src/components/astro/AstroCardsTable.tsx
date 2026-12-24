@@ -19,6 +19,7 @@ import {
 import { AstroCardConfirmModal } from "./AstroCardConfirmModal";
 import {
   adlLevelMeta,
+  buildTriageUrlForCard,
   cardTypeMeta,
   formatAstroFundingCap,
   formatAstroIntervalTransitionCompact,
@@ -787,37 +788,60 @@ export const AstroCardsTable = memo(function AstroCardsTable({
     {
       title: "操作",
       key: "actions",
-      width: compact ? 132 : 148,
+      width: compact ? 182 : 204,
       fixed: compact ? undefined : "right",
-      render: (_, card) => (
-        <Space size={4} wrap>
-          {card.has_unresolved_op && card.unresolved_op_id ? (
-            <Button
-              size="small"
-              danger
-              icon={<SyncOutlined />}
-              loading={busyKey === `rec:${card.id}`}
-              onClick={() => void handleReconcile(card)}
-            >
-              同步对账
-            </Button>
-          ) : (
-            <Tooltip title={effectiveWritable || previewOnlyDryRun ? "修改卡片参数" : disabledReason}>
+      render: (_, card) => {
+        const triageUrl = buildTriageUrlForCard(card);
+        return (
+          <Space size={4} wrap>
+            {card.has_unresolved_op && card.unresolved_op_id ? (
               <Button
                 size="small"
-                type="primary"
-                ghost
-                icon={<EditOutlined />}
-                disabled={(!effectiveWritable && !previewOnlyDryRun) || !card.id}
-                onClick={() => onEditCard(card)}
+                danger
+                icon={<SyncOutlined />}
+                loading={busyKey === `rec:${card.id}`}
+                onClick={() => void handleReconcile(card)}
               >
-                改参数
+                同步对账
               </Button>
-            </Tooltip>
-          )}
-          <Button size="small" icon={<EyeOutlined />} onClick={() => onInspectCard(card)} aria-label={`详情-${card.name}`} />
-        </Space>
-      ),
+            ) : (
+              <Tooltip title={effectiveWritable || previewOnlyDryRun ? "修改卡片参数" : disabledReason}>
+                <Button
+                  size="small"
+                  type="primary"
+                  ghost
+                  icon={<EditOutlined />}
+                  disabled={(!effectiveWritable && !previewOnlyDryRun) || !card.id}
+                  onClick={() => onEditCard(card)}
+                >
+                  改参数
+                </Button>
+              </Tooltip>
+            )}
+            {triageUrl ? (
+              <a
+                href={triageUrl}
+                className="ant-btn ant-btn-sm ant-btn-default"
+                data-testid={`astro-table-triage-link-${card.id ?? card.name}`}
+                aria-label={`研判-${card.name}`}
+                title="去一屏研判查看该路线（Ctrl+点击或中键新标签页打开）"
+                style={{ display: "inline-flex", alignItems: "center", paddingInline: 6, height: 24, lineHeight: "22px", textDecoration: "none" }}
+                onClick={(e) => {
+                  if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) {
+                    return;
+                  }
+                  e.preventDefault();
+                  window.history.pushState({}, "", triageUrl);
+                  window.dispatchEvent(new Event("taoli1:navigate"));
+                }}
+              >
+                ↗ 研判
+              </a>
+            ) : null}
+            <Button size="small" icon={<EyeOutlined />} onClick={() => onInspectCard(card)} aria-label={`详情-${card.name}`} />
+          </Space>
+        );
+      },
     },
   ], [
     compact,

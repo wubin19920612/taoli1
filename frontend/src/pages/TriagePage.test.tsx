@@ -4268,4 +4268,76 @@ describe("TriagePage & AstroDraftDrawer (Phase 2)", () => {
     expect(screen.getByTestId("triage-review-box").className).toContain("is-danger");
     expect(screen.getByTestId("triage-hero-review-pill").className).toContain("is-danger");
   });
+
+  it("supports hiding right detail (pausing dossier fetches), shortcut guards, stealth mode, and standalone queue mode (#T011)", async () => {
+    window.history.replaceState({}, "", "/?page=triage");
+    localStorage.removeItem("taoli1:triage-detail-hidden.v1");
+    localStorage.removeItem("taoli1:triage-stealth-mode.v1");
+
+    vi.mocked(listTriageSignals).mockResolvedValue(makeSignalsResp());
+    vi.mocked(getTriageDossier).mockResolvedValue(makeDossier());
+
+    const { unmount } = render(<TriagePage />);
+    await screen.findByTestId("triage-toggle-detail-btn");
+    await waitFor(() => expect(vi.mocked(getTriageDossier).mock.calls.length).toBeGreaterThanOrEqual(1));
+
+    // 点击「隐藏详情」：卸载右侧、持久化并暂停 dossier 请求
+    const beforeHideCalls = vi.mocked(getTriageDossier).mock.calls.length;
+    fireEvent.click(screen.getByTestId("triage-toggle-detail-btn"));
+    expect(localStorage.getItem("taoli1:triage-detail-hidden.v1")).toBe("1");
+    expect(document.querySelector(".triage-dossier-col")).toBeNull();
+
+    // 搜索框聚焦时按 ] 不误触展开
+    const searchInput = screen.getByPlaceholderText("搜币种 / 交易所");
+    fireEvent.keyDown(searchInput, { key: "]" });
+    expect(document.querySelector(".triage-dossier-col")).toBeNull();
+
+    // 点击素色低调开关：缩写币名并转单色等宽模式
+    fireEvent.click(screen.getByTestId("triage-stealth-toggle"));
+    expect(localStorage.getItem("taoli1:triage-stealth-mode.v1")).toBe("1");
+    expect(document.querySelector(".triage-page.is-stealth")).toBeTruthy();
+    expect(document.querySelector(".triage-stealth-sym")?.textContent).toBe("SOL");
+    expect(vi.mocked(getTriageDossier).mock.calls.length).toBe(beforeHideCalls);
+
+    // 非输入态按 ] 重新展开详情并恢复拉取 dossier
+    fireEvent.keyDown(window, { key: "]" });
+    await waitFor(() => expect(document.querySelector(".triage-dossier-col")).toBeTruthy());
+    await waitFor(() => expect(vi.mocked(getTriageDossier).mock.calls.length).toBeGreaterThan(beforeHideCalls));
+    unmount();
+
+    // 独立纯队列小窗 mode=queue：不拉 dossier，点击卡片通过 window.opener.postMessage 联动主窗
+    vi.mocked(getTriageDossier).mockClear();
+    window.history.replaceState({}, "", "/?page=triage&mode=queue");
+    const openerPostMessage = vi.fn();
+    const openerFocus = vi.fn();
+    const origOpener = window.opener;
+    Object.defineProperty(window, "opener", {
+      configurable: true,
+      value: { closed: false, postMessage: openerPostMessage, focus: openerFocus },
+    });
+    try {
+      render(<TriagePage />);
+      const openFullBtn = await screen.findByTestId("triage-open-full-btn");
+      expect(openFullBtn).toBeTruthy();
+      expect(document.querySelector(".triage-topbar")).toBeNull();
+      expect(document.querySelector(".triage-dossier-col")).toBeNull();
+      await waitFor(() => expect(document.querySelector(".triage-signal-item")).toBeTruthy());
+      expect(vi.mocked(getTriageDossier)).not.toHaveBeenCalled();
+
+      fireEvent.click(document.querySelector(".triage-signal-item")!);
+      expect(openerPostMessage).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: "taoli1:floating-watch-navigate",
+          destination: expect.stringContaining("page=triage"),
+        }),
+        window.location.origin
+      );
+      expect(openerPostMessage.mock.calls[0][0].destination).not.toContain("mode=queue");
+      expect(openerFocus).toHaveBeenCalled();
+    } finally {
+      Object.defineProperty(window, "opener", { configurable: true, value: origOpener });
+      localStorage.removeItem("taoli1:triage-detail-hidden.v1");
+      localStorage.removeItem("taoli1:triage-stealth-mode.v1");
+    }
+  });
 });

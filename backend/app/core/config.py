@@ -135,6 +135,7 @@ class Settings:
     semi_signal_supersede_legacy_spread_push: bool = False
     semi_confluence_mode: Literal["off", "watch_only", "active"] = "watch_only"
     semi_interval_transition_mode: Literal["off", "watch_only", "active"] = "watch_only"
+    semi_relaxed_trial_enabled: bool = True
     interval_transition_tracker_enabled: bool = True
     event_intel_export_dir: str = ""
     event_intel_stale_seconds: float = 30.0
@@ -577,6 +578,7 @@ def get_settings() -> Settings:
         ),
         semi_confluence_mode=(os.getenv("SEMI_CONFLUENCE_MODE") or "watch_only").strip().lower(),
         semi_interval_transition_mode=(os.getenv("SEMI_INTERVAL_TRANSITION_MODE") or "watch_only").strip().lower(),
+        semi_relaxed_trial_enabled=bool_env("SEMI_RELAXED_TRIAL_ENABLED", True),
         interval_transition_tracker_enabled=bool_env("INTERVAL_TRANSITION_TRACKER_ENABLED", True),
         event_intel_export_dir=os.getenv("EVENT_INTEL_EXPORT_DIR", "").strip(),
         event_intel_stale_seconds=float(os.getenv("EVENT_INTEL_STALE_SECONDS", "30")),
