@@ -366,7 +366,17 @@ async def test_baseline_backfill_impulse_vs_frozen_and_funding_immediate_cashflo
         assert stored is not None
         payload = render_semi_signal_pingdeck_payload(stored, is_dismiss=False, web_base_url="https://taoli.example")
         assert payload["expires_at"] == int(stored["expires_at_ms"] // 1000)
-        assert payload["card"]["link"]["url"].startswith("https://taoli.example/triage?signal_id=")
+        assert "link" not in payload["card"]
+        assert payload["card"]["actions"] == [
+            {
+                "id": "open_triage",
+                "type": "open_url",
+                "label": "一屏研判",
+                "url": payload["card"]["actions"][0]["url"],
+                "style": "primary",
+            }
+        ]
+        assert payload["card"]["actions"][0]["url"].startswith("https://taoli.example/triage?signal_id=")
 
         # 模拟先 200 推送 -> 再标撤旧 -> 第一次 429 失败 -> 重试 200 成功
         await sig_repo.upsert_actionable(act[0], now_ms=int(now.timestamp() * 1000))

@@ -118,6 +118,7 @@ MAX_ALERT_BODY_CHARS = 1800
 MAX_ALERT_TITLE_CHARS = 160
 MAX_KV_KEY_CHARS = 18
 MAX_KV_VALUE_CHARS = 36
+MAX_COMP_CHIPS = 12
 
 
 def _as_utc(dt: datetime) -> datetime:
@@ -313,6 +314,7 @@ class SentinelAlertEvent:
     level: str  # "urgent" (P0) | "normal" (P1)
     commit: Callable[[], None] | None = None
     custom_kvs: tuple[tuple[str, str], ...] = ()
+    trigger_exchange: str | None = None
 
 
 @dataclass(slots=True)
@@ -634,30 +636,50 @@ def format_sentinel_alert_text(
 
     # 第 6 行起：触发详情 + 成分/充提/费率速览 + 行动指引
     body_lines: list[str] = [f"触发详情：{ev.detail}"]
-    show_full_comp = bool(
-        item_cfg is not None and (item_cfg.watch_exchanges or item_cfg.watch_constituents)
-    )
-    scoped_comp_exchanges = (
+    triggered_exchanges: set[str] = set()
+    if ev.trigger_exchange:
+        triggered_exchanges.add(ev.trigger_exchange.strip().lower())
+    else:
+        code_lower = (ev.code or "").strip().lower()
+        for cand_ex in TRIAGE_TRANSFER_EXCHANGES:
+            if code_lower.endswith(f"_{cand_ex}"):
+                triggered_exchanges.add(cand_ex)
+                break
+    watched_zero_exchanges = (
         item_cfg.effective_exchanges()
-        if (item_cfg is not None and item_cfg.watch_exchanges)
-        else None
+        if (item_cfg is not None and (item_cfg.watch_exchanges or item_cfg.watch_constituents))
+        else frozenset()
     )
     comp_parts: list[str] = []
     for ex in TRIAGE_TRANSFER_EXCHANGES:
-        if scoped_comp_exchanges is not None and ex not in scoped_comp_exchanges:
-            continue
         q = view.perps.get(ex)
         cmap = (
             q.constituents
             if (q and q.constituents)
             else (state.latest_constituents.get(ex) if state is not None else None)
         )
-        if cmap:
-            if show_full_comp:
-                ordered_c = sorted(cmap.items(), key=lambda x: (-x[1], x[0]))
-            else:
-                ordered_c = sorted(cmap.items(), key=lambda x: x[1], reverse=True)[:3]
-            comp_parts.append(f"{_ex_short(ex)}(" + "/".join(f"{k}:{v:.0f}%" for k, v in ordered_c) + ")")
+        if not cmap:
+            continue
+        keep_zero = (ex in triggered_exchanges) or (ex in watched_zero_exchanges)
+        pos_items = sorted(
+            ((k, float(v)) for k, v in cmap.items() if isfinite(v) and v > 0.0),
+            key=lambda x: (-x[1], x[0]),
+        )
+        if keep_zero:
+            zero_items = sorted(
+                ((k, 0.0) for k, v in cmap.items() if isfinite(v) and v == 0.0),
+                key=lambda x: x[0],
+            )
+            ordered_c = [*pos_items, *zero_items]
+        else:
+            ordered_c = pos_items
+        if not ordered_c:
+            continue
+        if len(ordered_c) > MAX_COMP_CHIPS:
+            head = ordered_c[: MAX_COMP_CHIPS - 1]
+            rest = sum(v for _, v in ordered_c[MAX_COMP_CHIPS - 1 :])
+            ordered_c = [*head, ("其他", rest)]
+        comp_parts.append(f"{_ex_short(ex)}(" + "/".join(f"{k}:{v:.0f}%" for k, v in ordered_c) + ")")
     if comp_parts:
         body_lines.append("指数成分：" + " | ".join(comp_parts))
 
@@ -2542,6 +2564,7 @@ class ArbSentinelService:
             level=plan.level,
             commit=plan.commit,
             custom_kvs=plan.custom_kvs,
+            trigger_exchange=plan.exchange,
         )
         text = format_sentinel_alert_text(ev, view, manual_state)
         delivered = await notifier.send_text_confirmed(

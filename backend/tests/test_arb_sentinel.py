@@ -2152,3 +2152,98 @@ def test_t016_s1_true_regression_and_adverse_deanchor_samples() -> None:
     assert "立刻点启" not in evs_adv[0].action
     assert "反向偏离" in evs_adv[0].action
 
+
+def test_format_sentinel_alert_text_full_comp_scoped_zero_and_cap_12() -> None:
+    """#T019：去 [:3] 补齐 100%、定所模式保留其他所已有成分且异动/监控所留 0%、超 12 源聚尾为 其他:X%。"""
+    # 1) 4 源 (25%x4) 与 6 源常规模式完整输出凑齐 100%，非异动非监控所隐藏 0%
+    st = SymbolSentinelState(symbol="INIT")
+    st.latest_constituents["okx"] = {
+        "binance_future": 20.0,
+        "bybit_future": 20.0,
+        "okx_future": 18.0,
+        "bitget_future": 16.0,
+        "gate_future": 14.0,
+        "htx_future": 12.0,
+        "mexc_future": 0.0,
+    }
+    view = _mk_view(
+        "INIT",
+        ts=100.0,
+        perps={
+            "binance": SentinelPerpQuote(
+                "binance", "INITUSDT", bid=0.17, ask=0.171, index=0.171,
+                constituents={"binance": 25.0, "okx": 25.0, "bybit": 25.0, "gate": 25.0, "bitget": 0.0},
+            ),
+            "gate": SentinelPerpQuote(
+                "gate", "INIT_USDT", bid=0.188, ask=0.189, index=0.186,
+                constituents={"bybit_future": 40.0, "okx_future": 30.0, "gate_future": 30.0, "binance_future": 0.0},
+            ),
+            "okx": SentinelPerpQuote("okx", "INIT-USDT-SWAP", bid=0.175, ask=0.176, index=0.175),
+        },
+    )
+    ev_gate = SentinelAlertEvent(
+        code="S1_COMP_GATE",
+        title="🚨【P0 变盘】[INIT] Gate 指数成分异动",
+        priority="critical",
+        detail="Gate 成分变化",
+        action="观望",
+        kind="arb_sentinel",
+        level="urgent",
+    )
+    text_reg = format_sentinel_alert_text(ev_gate, view, st)
+    comp_line = next(ln for ln in text_reg.splitlines() if ln.startswith("指数成分："))
+    assert "BN(binance:25%/bybit:25%/gate:25%/okx:25%)" in comp_line
+    assert "bitget:0%" not in comp_line
+    assert "OKX(binance_future:20%/bybit_future:20%/okx_future:18%/bitget_future:16%/gate_future:14%/htx_future:12%)" in comp_line
+    assert "mexc_future:0%" not in comp_line
+    assert "Gate(bybit_future:40%/gate_future:30%/okx_future:30%/binance_future:0%)" in comp_line
+
+    # 2) 定所模式（watch_exchanges=["gate"]）不得抹除 BN/OKX 已有成分，仅监控所/异动所保留 0%
+    scoped_cfg = ArbSentinelConfig(watch_exchanges=["gate"], watch_signals=["S1"], watch_constituents=["binance_future"])
+    ev_startup = SentinelAlertEvent(
+        code="STARTUP",
+        title="✅ [INIT] 定向变盘哨兵已上线",
+        priority="high",
+        detail="上线",
+        action="等待",
+        kind="price_watch",
+        level="normal",
+    )
+    text_scoped = format_sentinel_alert_text(ev_startup, view, st, item_cfg=scoped_cfg)
+    comp_scoped = next(ln for ln in text_scoped.splitlines() if ln.startswith("指数成分："))
+    assert "BN(binance:25%/bybit:25%/gate:25%/okx:25%)" in comp_scoped
+    assert "bitget:0%" not in comp_scoped
+    assert "OKX(binance_future:20%/bybit_future:20%/okx_future:18%/bitget_future:16%/gate_future:14%/htx_future:12%)" in comp_scoped
+    assert "Gate(bybit_future:40%/gate_future:30%/okx_future:30%/binance_future:0%)" in comp_scoped
+
+    # 3) 超 12 源聚尾为 其他:X%，且正权重优先、总项严格 <= 12
+    many_comps = {f"s{i:02d}": 7.0 for i in range(1, 15)}
+    many_comps["z_a"] = 0.0
+    many_comps["z_b"] = 0.0
+    many_comps["s15"] = 2.0
+    view_many = _mk_view(
+        "INIT",
+        ts=100.0,
+        perps={
+            "binance": SentinelPerpQuote("binance", "INITUSDT", bid=0.17, ask=0.171, index=0.171, constituents=many_comps),
+        },
+    )
+    ev_radar = SentinelAlertEvent(
+        code="RADAR_COMP",
+        title="【P0 改表雷达】[INIT] BN 指数骤变",
+        priority="critical",
+        detail="雷达触发",
+        action="观察",
+        kind="arb_sentinel",
+        level="urgent",
+        trigger_exchange="binance",
+    )
+    text_many = format_sentinel_alert_text(ev_radar, view_many, None)
+    comp_many = next(ln for ln in text_many.splitlines() if ln.startswith("指数成分："))
+    inner = comp_many.split("BN(", 1)[1].split(")", 1)[0]
+    parts = inner.split("/")
+    assert len(parts) == 12
+    assert parts[-1] == "其他:23%"  # 3 * 7% + 2% = 23%
+    assert all(not p.endswith(":0%") for p in parts[:-1])
+
+

@@ -3677,8 +3677,6 @@ def render_semi_signal_pingdeck_payload(
         "actions": actions,
         "markdown": card_markdown,
     }
-    if triage_url:
-        card["link"] = {"url": triage_url, "label": "打开一屏研判台"}
 
     active_metadata: dict[str, Any] = {
         "signal_id": sig_id,
