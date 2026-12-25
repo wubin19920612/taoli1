@@ -195,7 +195,7 @@ describe("#T032 Astro cards time sort & zero-occlusion touch row", () => {
     });
 
     render(<AstroCardsPage />);
-    await screen.findByText("BTW_EDITED");
+    await screen.findAllByText("BTW_EDITED");
 
     const timePill = screen.getByTestId("astro-time-sort-pill");
     expect(timePill.textContent).toContain("按时间 ↓");

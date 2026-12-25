@@ -1,5 +1,28 @@
 import type { WebAstroCard } from "../../api/astroCards";
-import { cardTimeSortKey, formatCardDisplayTitle } from "./AstroCardFormatters";
+import { cardTimeSortKey } from "./AstroCardFormatters";
+
+/** 纯本地卡名折叠（如 XDP-XDP -> XDP），仅用于标的栏 aliasSummary 提示，避免重复触发卡片渲染路径。 */
+function foldCardDisplayName(rawName: string | null | undefined): string {
+  const raw = (rawName || "").trim();
+  if (!raw) return "(未命名)";
+  const hyphenIdx = raw.indexOf("-");
+  if (hyphenIdx > 0) {
+    const mid = Math.floor(raw.length / 2);
+    if (raw.length % 2 === 1 && raw[mid] === "-") {
+      const leftHalf = raw.slice(0, mid).trim();
+      const rightHalf = raw.slice(mid + 1).trim();
+      if (leftHalf && rightHalf && leftHalf.toUpperCase() === rightHalf.toUpperCase()) {
+        return leftHalf;
+      }
+    }
+    const left = raw.slice(0, hyphenIdx).trim();
+    const right = raw.slice(hyphenIdx + 1).trim();
+    if (left && right && left.toUpperCase() === right.toUpperCase()) {
+      return left;
+    }
+  }
+  return raw;
+}
 
 export interface AstroSymbolGroup {
   key: string;
@@ -184,7 +207,7 @@ export function buildAstroSymbolGroups(
     for (const tok of tokens) {
       bucket.tokens.set(tok, (bucket.tokens.get(tok) ?? 0) + 1);
     }
-    const dispTitle = formatCardDisplayTitle(card);
+    const dispTitle = foldCardDisplayName(card.name);
     bucket.displayCounts.set(dispTitle, (bucket.displayCounts.get(dispTitle) ?? 0) + 1);
 
     bucket.totalCount += 1;
