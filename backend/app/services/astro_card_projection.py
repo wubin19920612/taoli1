@@ -23,6 +23,7 @@ from app.models.market import MarketSnapshot, MarketType
 from app.models.settings import FeeSettings
 from app.models.web_astro_cards import (
     AdlLevel,
+    AstroStepTier,
     LiqLegSource,
     LiqLevel,
     PremiumSource,
@@ -64,6 +65,7 @@ from app.services.mobile_summary import (
     number,
     positive,
     ratio_mode,
+    resolve_step_conditions,
     spread_pct,
     text_field,
 )
@@ -1176,8 +1178,17 @@ def project_web_astro_card(
 
     raw_open = pair.get("openPosition")
     raw_close = pair.get("closePosition")
-    open_cond = None if is_infinity_raw(raw_open) else condition(pair, "openPosition")
-    close_cond = None if is_infinity_raw(raw_close) else condition(pair, "closePosition")
+    step_info = resolve_step_conditions(pair, max_single_leg_cost)
+    open_cond = (
+        step_info["open_pct"]
+        if step_info["has_step_open"]
+        else (None if is_infinity_raw(raw_open) else condition(pair, "openPosition"))
+    )
+    close_cond = (
+        step_info["close_pct"]
+        if step_info["has_step_close"]
+        else (None if is_infinity_raw(raw_close) else condition(pair, "closePosition"))
+    )
     open_auto = open_cond is not None and abs(open_cond) < 100
     close_auto = close_cond is not None and abs(close_cond) < 100
 
@@ -1433,6 +1444,28 @@ def project_web_astro_card(
         regression_value=None if pair.get("regressionValue") is None else str(pair.get("regressionValue")),
         rate_multiply=None if pair.get("rateMultiply") is None else str(pair.get("rateMultiply")),
         effective_ratio_scale=str(scale_dec) if scale_dec is not None else None,
+        has_step_open=step_info["has_step_open"],
+        has_step_close=step_info["has_step_close"],
+        step_open_tiers=[
+            AstroStepTier(
+                position_raw=t["position_raw"],
+                pct=round(t["pct"], 4) if t["pct"] is not None else None,
+                limit_usdt=t["limit_usdt"],
+                is_active=t["is_active"],
+            )
+            for t in step_info["step_open_tiers"]
+        ],
+        step_close_tiers=[
+            AstroStepTier(
+                position_raw=t["position_raw"],
+                pct=round(t["pct"], 4) if t["pct"] is not None else None,
+                limit_usdt=t["limit_usdt"],
+                is_active=t["is_active"],
+            )
+            for t in step_info["step_close_tiers"]
+        ],
+        step_open_limit_usdt=step_info["step_open_limit_usdt"],
+        step_open_capped=step_info["step_open_capped"],
         open_spread_now=open_now,
         close_spread_now=close_now,
         gap_to_open=round(difference(open_now, open_cond), 4)

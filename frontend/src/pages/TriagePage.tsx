@@ -3955,7 +3955,11 @@ export function TriagePage() {
                   (queueTab === "actionable" || queueTab === "watch") &&
                   unackedNewAlerts[sig.symbol.trim().toUpperCase()]?.pool === queueTab;
                 return (
-                  <div key={`${queueTab}-${sig.signal_id}`} className="triage-signal-card-wrap">
+                  <div
+                    key={`${queueTab}-${sig.signal_id}`}
+                    className={`triage-signal-card-wrap${selected ? " is-selected" : ""}${queueTab === "pinned" && isPinned ? " is-pinned-card" : ""}${isNewCard ? ` is-new-card is-${queueTab}` : ""}${stealthMode ? " is-stealth" : ""}`}
+                  >
+                    <div className="triage-signal-main-zone">
                     <button
                       type="button"
                       className={`triage-signal-item triage-signal-2a${selected ? " is-selected" : ""}${queueTab === "pinned" && isPinned ? " is-pinned-card" : ""}${isNewCard ? ` is-new-card is-${queueTab}` : ""}${stealthMode ? " is-stealth" : ""}`}
@@ -4186,78 +4190,83 @@ export function TriagePage() {
                       >
                         {mainCreateBusy ? "…" : stealthMode ? "建卡" : "＋ 建卡"}
                       </button>
+                      {detailHidden && !queueOnlyMode ? (
+                        <button
+                          type="button"
+                          className="triage-queue-peek-btn"
+                          title="展开右侧详情查看此机会"
+                          aria-label={`展开查看 ${sig.symbol}`}
+                          onClick={() => selectSignal(sig, { revealDetail: true })}
+                        >
+                          ↗
+                        </button>
+                      ) : null}
                     </div>
-                    {detailHidden && !queueOnlyMode ? (
-                      <button
-                        type="button"
-                        className="triage-queue-peek-btn"
-                        title="展开右侧详情查看此机会"
-                        aria-label={`展开查看 ${sig.symbol}`}
-                        onClick={() => selectSignal(sig, { revealDetail: true })}
-                      >
-                        ↗
-                      </button>
-                    ) : null}
+                    </div>
                     {!stealthMode && altRoutes.length > 0 ? (
                       <div className="triage-alt-routes-row">
                         {altRoutes.map((alt, idx) => {
                           const altKey =
                             alt.signal_key ||
                             `${sig.strategy_type}:${alt.pair_type || sig.pair_type}:${sig.symbol}:${alt.buy_exchange}:${alt.buy_market_type}->${alt.sell_exchange}:${alt.sell_market_type}`;
+                          const altCreateKey = `alt:${sig.signal_id}:${alt.buy_exchange}:${alt.sell_exchange}:${alt.buy_raw_symbol ?? ""}:${alt.sell_hl_dex ?? ""}`;
+                          const altBusy = quickDraftLoadingKey === altCreateKey;
+                          const altLabel = alt.pareto_uncertain
+                            ? `${alt.style_tag ? `${alt.style_tag} · ` : ""}${alt.buy_exchange}→${alt.sell_exchange}${
+                                isFiniteNum(alt.executable_open_pct)
+                                  ? ` · 开${fmtSignedPct(alt.executable_open_pct)}`
+                                  : ""
+                              }${
+                                isFiniteNum(alt.expected_4h_net_funding_pct)
+                                  ? ` · 4h${fmtSignedPct(alt.expected_4h_net_funding_pct)}`
+                                  : ""
+                              }`
+                            : `切至 ${alt.buy_exchange}→${alt.sell_exchange} (${fmtSignedPct(alt.net_edge_pct)})`;
                           return (
-                            <span key={`${sig.signal_id}-alt-${idx}`} className="triage-alt-route-item">
-                              <Button
-                                size="small"
-                                type="dashed"
-                                title={alt.cap_summary ? `封顶摘要: ${alt.cap_summary}` : undefined}
-                                onClick={() => selectAltRoute(sig, alt)}
-                              >
-                                {alt.pareto_uncertain
-                                  ? `${alt.style_tag ? `${alt.style_tag} · ` : ""}${alt.buy_exchange}→${alt.sell_exchange}${
-                                      isFiniteNum(alt.executable_open_pct)
-                                        ? ` · 开${fmtSignedPct(alt.executable_open_pct)}`
-                                        : ""
-                                    }${
-                                      isFiniteNum(alt.expected_4h_net_funding_pct)
-                                        ? ` · 4h${fmtSignedPct(alt.expected_4h_net_funding_pct)}`
-                                        : ""
-                                    }`
-                                  : `切至 ${alt.buy_exchange}→${alt.sell_exchange} (${fmtSignedPct(alt.net_edge_pct)})`}
-                              </Button>
-                              <button
-                                type="button"
-                                className="triage-2a-fb-btn"
-                                title="标注更偏好这条备选路线"
-                                disabled={feedbackBusyKey === `${sig.signal_id}:PREFER:${altKey}`}
-                                onClick={() =>
-                                  void handleSubmitFeedback(sig, "PREFER", {
-                                    preferredRouteKey: altKey,
-                                    preferredOver: [sig.signal_key]
-                                  })
-                                }
-                              >
-                                ⭐ 选这条
-                              </button>
-                              <button
-                                type="button"
-                                data-testid="triage-alt-create-btn"
-                                className="triage-2a-create-btn"
-                                disabled={
-                                  quickDraftLoadingKey ===
-                                  `alt:${sig.signal_id}:${alt.buy_exchange}:${alt.sell_exchange}:${alt.buy_raw_symbol ?? ""}:${alt.sell_hl_dex ?? ""}`
-                                }
-                                title="原地为这条备选路线打开安全暂停卡抽屉"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  void handleQuickCreateDraft(sig, alt);
-                                }}
-                              >
-                                {quickDraftLoadingKey ===
-                                `alt:${sig.signal_id}:${alt.buy_exchange}:${alt.sell_exchange}:${alt.buy_raw_symbol ?? ""}:${alt.sell_hl_dex ?? ""}`
-                                  ? "…"
-                                  : "＋ 建卡"}
-                              </button>
-                            </span>
+                            <div key={`${sig.signal_id}-alt-${idx}`} className="triage-alt-route-item">
+                              <div className="triage-alt-route-summary">
+                                <span className="triage-alt-route-prefix">
+                                  ↳ 备选{altRoutes.length > 1 ? ` ${idx + 1}` : ""}
+                                </span>
+                                <button
+                                  type="button"
+                                  className="triage-alt-route-link"
+                                  title={alt.cap_summary ? `${altLabel} ｜ 封顶摘要: ${alt.cap_summary}` : altLabel}
+                                  onClick={() => selectAltRoute(sig, alt)}
+                                >
+                                  {altLabel}
+                                </button>
+                              </div>
+                              <div className="triage-alt-route-actions">
+                                <button
+                                  type="button"
+                                  className="triage-2a-fb-btn"
+                                  title="标注更偏好这条备选路线"
+                                  disabled={feedbackBusyKey === `${sig.signal_id}:PREFER:${altKey}`}
+                                  onClick={() =>
+                                    void handleSubmitFeedback(sig, "PREFER", {
+                                      preferredRouteKey: altKey,
+                                      preferredOver: [sig.signal_key]
+                                    })
+                                  }
+                                >
+                                  ⭐ 选这条
+                                </button>
+                                <button
+                                  type="button"
+                                  data-testid="triage-alt-create-btn"
+                                  className="triage-2a-create-btn is-alt"
+                                  disabled={altBusy}
+                                  title="原地为这条备选路线打开安全暂停卡抽屉"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void handleQuickCreateDraft(sig, alt);
+                                  }}
+                                >
+                                  {altBusy ? "…" : "＋ 建备选卡"}
+                                </button>
+                              </div>
+                            </div>
                           );
                         })}
                       </div>

@@ -273,6 +273,13 @@ export interface WebAstroGuardianDossier {
   evaluated_at_ms: number;
 }
 
+export interface AstroStepTier {
+  position_raw: string;
+  pct: number | null;
+  limit_usdt: number;
+  is_active: boolean;
+}
+
 export interface WebAstroCard {
   id: string | null;
   name: string;
@@ -306,6 +313,12 @@ export interface WebAstroCard {
   regression_value: string | null;
   rate_multiply: string | null;
   effective_ratio_scale: string | null;
+  has_step_open?: boolean;
+  has_step_close?: boolean;
+  step_open_tiers?: AstroStepTier[];
+  step_close_tiers?: AstroStepTier[];
+  step_open_limit_usdt?: number | null;
+  step_open_capped?: boolean;
 
   open_spread_now: number | null;
   close_spread_now: number | null;

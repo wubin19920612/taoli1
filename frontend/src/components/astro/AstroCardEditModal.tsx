@@ -103,30 +103,38 @@ export function AstroCardEditModal({
   const maxLev = switchStatus?.max_leverage ?? 10;
   const canWrite = Boolean(switchStatus?.effective);
   const isDryRun = Boolean(switchStatus?.dry_run_only);
+  const hasStepOpen = Boolean(card.has_step_open || latest.has_step_open);
+  const hasStepClose = Boolean(card.has_step_close || latest.has_step_close);
 
   const buildChanges = (): WebAstroCardParamChangesInput | null => {
     const refCard = baseCardRef.current ?? card;
     const next: WebAstroCardParamChangesInput = {};
-    // 开仓条件
-    const origOpen: ConditionInput | null = refCard.open_auto ? refCard.open_condition_pct : "Infinity";
-    const targetOpen: ConditionInput | null = openAuto ? openPct : "Infinity";
-    if (targetOpen === null) {
-      setLocalError("请填写开仓条件百分比，或切换为「不自动」");
-      return null;
-    }
-    if (targetOpen !== origOpen) {
-      next.open_condition_pct = targetOpen;
+    let targetOpen: ConditionInput | null = null;
+    if (!hasStepOpen) {
+      // 开仓条件（仅非梯度卡允许改写，防止误覆盖 Astro 占位值 0/10/Infinity）
+      const origOpen: ConditionInput | null = refCard.open_auto ? refCard.open_condition_pct : "Infinity";
+      targetOpen = openAuto ? openPct : "Infinity";
+      if (targetOpen === null) {
+        setLocalError("请填写开仓条件百分比，或切换为「不自动」");
+        return null;
+      }
+      if (targetOpen !== origOpen) {
+        next.open_condition_pct = targetOpen;
+      }
     }
 
-    // 清仓条件
-    const origClose: ConditionInput | null = refCard.close_auto ? refCard.close_condition_pct : "Infinity";
-    const targetClose: ConditionInput | null = closeAuto ? closePct : "Infinity";
-    if (targetClose === null) {
-      setLocalError("请填写清仓条件百分比，或切换为「不自动」");
-      return null;
-    }
-    if (targetClose !== origClose) {
-      next.close_condition_pct = targetClose;
+    let targetClose: ConditionInput | null = null;
+    if (!hasStepClose) {
+      // 清仓条件（仅非梯度卡允许改写）
+      const origClose: ConditionInput | null = refCard.close_auto ? refCard.close_condition_pct : "Infinity";
+      targetClose = closeAuto ? closePct : "Infinity";
+      if (targetClose === null) {
+        setLocalError("请填写清仓条件百分比，或切换为「不自动」");
+        return null;
+      }
+      if (targetClose !== origClose) {
+        next.close_condition_pct = targetClose;
+      }
     }
 
     if (maxTradeUsdt !== null && maxTradeUsdt !== refCard.max_trade_usdt) {
@@ -146,10 +154,16 @@ export function AstroCardEditModal({
       setLocalError("尚未修改任何参数");
       return null;
     }
+    const effectiveOpenForCheck: ConditionInput | null = hasStepOpen
+      ? (refCard.open_condition_pct ?? null)
+      : targetOpen;
+    const effectiveCloseForCheck: ConditionInput | null = hasStepClose
+      ? (refCard.close_condition_pct ?? null)
+      : targetClose;
     if (
-      typeof targetOpen === "number" &&
-      typeof targetClose === "number" &&
-      targetOpen <= targetClose
+      typeof effectiveOpenForCheck === "number" &&
+      typeof effectiveCloseForCheck === "number" &&
+      effectiveOpenForCheck <= effectiveCloseForCheck
     ) {
       setLocalError("开仓条件必须大于清仓条件");
       return null;
@@ -240,6 +254,16 @@ export function AstroCardEditModal({
             />
           ) : null}
 
+          {hasStepOpen || hasStepClose ? (
+            <Alert
+              type="info"
+              showIcon
+              data-testid="astro-edit-step-warning"
+              message="当前卡片已启用 Astro 梯度开清，基础阈值由梯度接管，请前往 Astro 后台调整梯档"
+              description={`已锁定：${[hasStepOpen ? "开仓条件" : "", hasStepClose ? "清仓条件" : ""].filter(Boolean).join(" / ")}（保留原始配置不覆盖，其余限额/杠杆仍可安全微调）。`}
+            />
+          ) : null}
+
           {referenceParams ? (
             <div
               style={{
@@ -269,7 +293,10 @@ export function AstroCardEditModal({
             <Col span={12}>
               <Space direction="vertical" size={4} style={{ width: "100%" }}>
                 <Space style={{ justifyContent: "space-between", width: "100%" }}>
-                  <Typography.Text strong>开仓条件 (%)</Typography.Text>
+                  <Space size={4}>
+                    <Typography.Text strong>开仓条件 (%)</Typography.Text>
+                    {hasStepOpen ? <Tag color="blue" style={{ margin: 0, fontSize: 10 }}>梯</Tag> : null}
+                  </Space>
                   <Space size={4}>
                     <Typography.Text type="secondary" style={{ fontSize: 12 }}>
                       自动开仓
@@ -277,6 +304,7 @@ export function AstroCardEditModal({
                     <Switch
                       size="small"
                       checked={openAuto}
+                      disabled={hasStepOpen}
                       onChange={(checked) => {
                         setOpenAuto(checked);
                         if (checked && openPct === null) setOpenPct(1.0);
@@ -292,6 +320,7 @@ export function AstroCardEditModal({
                     step={0.05}
                     precision={4}
                     addonAfter="%"
+                    disabled={hasStepOpen}
                     value={openPct}
                     onChange={(v) => setOpenPct(typeof v === "number" ? v : null)}
                   />
@@ -308,7 +337,10 @@ export function AstroCardEditModal({
             <Col span={12}>
               <Space direction="vertical" size={4} style={{ width: "100%" }}>
                 <Space style={{ justifyContent: "space-between", width: "100%" }}>
-                  <Typography.Text strong>清仓条件 (%)</Typography.Text>
+                  <Space size={4}>
+                    <Typography.Text strong>清仓条件 (%)</Typography.Text>
+                    {hasStepClose ? <Tag color="blue" style={{ margin: 0, fontSize: 10 }}>梯</Tag> : null}
+                  </Space>
                   <Space size={4}>
                     <Typography.Text type="secondary" style={{ fontSize: 12 }}>
                       自动清仓
@@ -316,6 +348,7 @@ export function AstroCardEditModal({
                     <Switch
                       size="small"
                       checked={closeAuto}
+                      disabled={hasStepClose}
                       onChange={(checked) => {
                         setCloseAuto(checked);
                         if (checked && closePct === null) setClosePct(0.1);
@@ -331,6 +364,7 @@ export function AstroCardEditModal({
                     step={0.05}
                     precision={4}
                     addonAfter="%"
+                    disabled={hasStepClose}
                     value={closePct}
                     onChange={(v) => setClosePct(typeof v === "number" ? v : null)}
                   />

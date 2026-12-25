@@ -336,3 +336,222 @@ def test_infinity_close_sentinel_is_not_malformed():
     assert malformed("abc") is True
     assert malformed("NaN") is True
     assert malformed(True) is True
+
+
+async def test_t042_step_open_and_step_close_fr_and_sf_projection_and_safety():
+    """#T042: 精确解析 FR/SF 梯度开清档位、推进仓位切换生效档位、保留原始字段与 fingerprint，并拦截 stepClose 安全平仓。"""
+    from app.services.astro_card_core import check_safe_close_eligibility, config_fingerprint, normalize_astro_update_payload
+    from app.services.astro_card_projection import project_web_astro_card
+    from app.services.mobile_summary import market_lookup
+
+    now = datetime.now(UTC)
+    fr_step_pair = {
+        "id": "jbfybcxBYY",
+        "name": "OPENAI-OAI",
+        "type": "FR",
+        "status": True,
+        "buyEx": "gc-gate",
+        "sellEx": "hl",
+        "openPosition": "0",
+        "closePosition": "Infinity",
+        "regressionValue": "1",
+        "rateMultiply": "1",
+        "maxTradeUSDT": 25000,
+        "leverage": 3,
+        "stepOpen": [
+            {"position": 0.937608990506, "limit": 5000},
+            {"position": 0.92, "limit": 10000},
+            {"position": 0.90, "limit": 15000},
+            {"position": 0.88, "limit": 25000},
+        ],
+        "stepClose": [
+            {"position": 0.950743721044, "limit": 0},
+        ],
+        "aExPosition": 0,
+        "bExPosition": 0,
+    }
+    rows = [
+        market("gate", 100, 100.1, base="OPENAI"),
+        market("hyperliquid", 94, 94.1, base="OAI"),
+    ]
+    req = request_for(rows)
+    res_empty = await summary(req, [fr_step_pair])
+    (mob_card,) = res_empty.cards
+    assert mob_card.has_step_open is True and mob_card.has_step_close is True
+    assert mob_card.open_condition == pytest.approx(6.44, abs=0.01)
+    assert mob_card.close_condition == pytest.approx(5.05, abs=0.01)
+    assert mob_card.step_open_limit_usdt == 5000.0
+    assert mob_card.step_open_capped is False
+    assert mob_card.open_auto is True and mob_card.close_auto is True
+    assert mob_card.ratio_mode is True
+
+    # Web 投影同步验证：保留原始占位值且不破坏 fingerprint / payload
+    from app.models.settings import RiskSettings
+    lookup = market_lookup(req, RiskSettings())
+    web_card = project_web_astro_card(fr_step_pair, lookup, now=now, stale_after=120.0)
+    assert web_card.has_step_open is True and web_card.has_step_close is True
+    assert web_card.open_condition_pct == pytest.approx(6.44, abs=0.01)
+    assert web_card.close_condition_pct == pytest.approx(5.05, abs=0.01)
+    assert web_card.step_open_limit_usdt == 5000.0
+    assert web_card.raw_open_position == "0"
+    assert web_card.raw_close_position == "Infinity"
+    assert web_card.config_fingerprint == config_fingerprint(fr_step_pair)
+    normalized = normalize_astro_update_payload(fr_step_pair)
+    assert normalized["stepOpen"] == fr_step_pair["stepOpen"]
+    assert normalized["stepClose"] == fr_step_pair["stepClose"]
+
+    # 持仓 7500U 单腿时自动推进到第 2 档 10000U
+    holding_pair = dict(fr_step_pair, aExPosition=75, avgOpenAExPrice=100, bExPosition=75, avgOpenBExPrice=100)
+    web_holding = project_web_astro_card(holding_pair, lookup, now=now, stale_after=120.0)
+    assert web_holding.step_open_limit_usdt == 10000.0
+    assert web_holding.step_open_tiers[1].is_active is True
+
+    # safe_close 遇 stepClose 必须硬拦截，遇仅 stepOpen 允许继续
+    ok_sc, code_sc, _msg, _imb = check_safe_close_eligibility(holding_pair)
+    assert ok_sc is False and code_sc == "STEP_CLOSE_UNSUPPORTED"
+    only_step_open = dict(holding_pair, stepClose=[])
+    ok_so, _code_so, _msg_so, _imb_so = check_safe_close_eligibility(only_step_open)
+    assert ok_so is True
+
+    # SF/FF 梯度卡占位 "10" / "-10" 严禁误显 1000% / -1000%
+    sf_step_pair = {
+        "id": "nQPXmS6KVw",
+        "name": "OPENAI",
+        "type": "SF",
+        "status": True,
+        "buyEx": "bitget",
+        "sellEx": "rh-lighter",
+        "openPosition": "10",
+        "closePosition": "-10",
+        "maxTradeUSDT": 40000,
+        "stepOpen": [{"position": 0.076, "limit": 20000}, {"position": 0.088, "limit": 40000}],
+        "stepClose": [{"position": 0.0596, "limit": 0}],
+        "aExPosition": 0,
+        "bExPosition": 0,
+    }
+    web_sf = project_web_astro_card(sf_step_pair, lookup, now=now, stale_after=120.0)
+    assert web_sf.open_condition_pct == pytest.approx(7.60, abs=0.01)
+    assert web_sf.close_condition_pct == pytest.approx(5.96, abs=0.01)
+    assert web_sf.step_open_limit_usdt == 20000.0
+    assert web_sf.raw_open_position == "10"
+    assert web_sf.raw_close_position == "-10"
+
+    # 非梯度普通卡保持 100% 不变
+    web_ff = project_web_astro_card(FF, lookup, now=now, stale_after=120.0)
+    assert web_ff.has_step_open is False and web_ff.has_step_close is False
+    assert web_ff.open_condition_pct == pytest.approx(0.30)
+    assert web_ff.close_condition_pct == pytest.approx(-0.15)
+    assert web_ff.step_open_limit_usdt is None
+
+    # 红队复核修复：梯度卡 is_live_openable、L3 风险评估、IMMEDIATE_EXEC 与服务端 422 拦截
+    from fastapi import HTTPException
+    from app.models.mobile import CardParamsUpdate
+    from app.models.web_astro_cards import WebAstroCardParamChangesInput
+    from app.services.astro_card_core import evaluate_web_risk, is_live_openable, prepare_web_mutation
+    from app.services.mobile_card_control import _prepare_params
+
+    # 1) 空仓运行态 FR stepOpen 卡（占位 openPosition="0"）应判为可开仓，放大额度升 L3 且触发 IMMEDIATE_EXEC
+    assert is_live_openable(fr_step_pair) is True
+    assert is_live_openable(dict(fr_step_pair, disableOpen=True)) is False
+    updated_scale, diff_scale, _w = prepare_web_mutation(
+        fr_step_pair,
+        "params",
+        changes=WebAstroCardParamChangesInput(max_trade_usdt=30000),
+        max_leverage=10,
+    )
+    proj_scale = web_card.model_copy(update={"open_spread_now": 7.0})
+    risk_scale = evaluate_web_risk(
+        fr_step_pair, updated_scale, proj_scale, "params", diff_scale, large_cap_usdt=50000.0
+    )
+    assert risk_scale.risk_level == "L3"
+    assert "RUNNING_LOOSEN_OR_SCALE" in risk_scale.risk_flag_codes
+    assert "IMMEDIATE_EXEC" in risk_scale.risk_flag_codes
+
+    # 2) Web 与手机服务端写入口硬拒梯度侧阈值修改（422），但允许改杠杆/额度且不受占位 "0"/"0" 误拦
+    with pytest.raises(HTTPException) as exc_open:
+        prepare_web_mutation(fr_step_pair, "params", changes=WebAstroCardParamChangesInput(open_condition_pct=7.0), max_leverage=10)
+    assert exc_open.value.status_code == 422
+    with pytest.raises(HTTPException) as exc_close:
+        prepare_web_mutation(fr_step_pair, "params", changes=WebAstroCardParamChangesInput(close_condition_pct=4.0), max_leverage=10)
+    assert exc_close.value.status_code == 422
+
+    # 仅启用 stepOpen 时，修改 close_condition_pct >= 生效梯档开仓值（6.44%）必须拦截（422）
+    only_step_open_empty = dict(fr_step_pair, stepClose=[], closePosition="0.04")
+    with pytest.raises(HTTPException) as exc_inv:
+        prepare_web_mutation(only_step_open_empty, "params", changes=WebAstroCardParamChangesInput(close_condition_pct=6.5), max_leverage=10)
+    assert exc_inv.value.status_code == 422
+
+    # 手机端 _prepare_params 同步拦截梯度侧阈值修改并放行非占位字段（如杠杆）
+    mob_cur = {"open_condition_pct": 0.0, "close_condition_pct": 0.0, "leverage": 3}
+    with pytest.raises(HTTPException) as exc_mob_open:
+        _prepare_params(
+            fr_step_pair,
+            mob_cur,
+            CardParamsUpdate(card_id="jbfybcxBYY", changes={"open_condition_pct": 7.0}, expected={"open_condition_pct": 0.0}),
+            10,
+        )
+    assert exc_mob_open.value.status_code == 422
+    with pytest.raises(HTTPException) as exc_mob_close:
+        _prepare_params(
+            fr_step_pair,
+            mob_cur,
+            CardParamsUpdate(card_id="jbfybcxBYY", changes={"close_condition_pct": 4.0}, expected={"close_condition_pct": 0.0}),
+            10,
+        )
+    assert exc_mob_close.value.status_code == 422
+    updated_mob, changed_mob = _prepare_params(
+        dict(fr_step_pair, leverage=2),
+        {"open_condition_pct": 0.0, "close_condition_pct": 0.0, "leverage": 2},
+        CardParamsUpdate(card_id="jbfybcxBYY", changes={"leverage": 3}, expected={"leverage": 2}),
+        10,
+    )
+    assert changed_mob == ["leverage"] and updated_mob["leverage"] == "3"
+
+    # 3) 仅启用 stepOpen 卡执行 safe_close（逆向止损 target_close_pct >= stepOpen）不应被 422 误拦；
+    #    但平仓后经开关重新解除 disableOpen 进入可开仓态时，若 stepOpen <= closePosition 必须抛 422 防开平循环
+    from app.models.web_astro_cards import WebAstroCardToggleInput
+    sc_updated, _sc_diff, _sc_w = prepare_web_mutation(
+        only_step_open_empty,
+        "safe_close",
+        target_close_pct=8.0,
+        max_leverage=10,
+    )
+    assert sc_updated["disableOpen"] is True
+    with pytest.raises(HTTPException) as exc_reopen:
+        prepare_web_mutation(
+            sc_updated,
+            "control",
+            toggle=WebAstroCardToggleInput(field="disableOpen", value=False),
+            max_leverage=10,
+        )
+    assert exc_reopen.value.status_code == 422
+
+    # 4) 旧版 APP 携带投影后的 expected=6.44 提交 update_params 时，必须前置返回 422（绝不能先撞 409 CAS 死循环）
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+    from app.models.mobile import CardControlUpdate
+    from app.services.mobile_card_control import MobileCardControl
+
+    ctrl = MobileCardControl(None, SimpleNamespace(settings=SimpleNamespace(mobile_max_leverage=10)))
+    fake_client = SimpleNamespace(update_pair=None)
+
+    @asynccontextmanager
+    async def _fake_lock(_session, _change, active_pair):
+        yield fake_client, active_pair, "stub"
+
+    ctrl._locked_card = lambda s, c: _fake_lock(s, c, fr_step_pair)
+    with pytest.raises(HTTPException) as exc_old_app:
+        await ctrl.update_params(
+            req,
+            "sess",
+            CardParamsUpdate(card_id="jbfybcxBYY", changes={"open_condition_pct": 7.0}, expected={"open_condition_pct": 6.44}),
+        )
+    assert exc_old_app.value.status_code == 422
+
+    ctrl._locked_card = lambda s, c: _fake_lock(s, c, sc_updated)
+    with pytest.raises(HTTPException) as exc_mob_reopen:
+        await ctrl.control(
+            "sess",
+            CardControlUpdate(card_id="jbfybcxBYY", field="disable_open", value=False, expected=True),
+        )
+    assert exc_mob_reopen.value.status_code == 422

@@ -5428,4 +5428,54 @@ describe("TriagePage & AstroDraftDrawer (Phase 2)", () => {
     expect(await screen.findByTestId("triage-card-create-btn")).toBeTruthy();
     window.history.pushState({}, "", "/");
   });
+
+  it("#T041: encloses main feedback row, create button, and alt-route drawer inside .triage-signal-card-wrap", async () => {
+    localStorage.setItem("taoli1:triage-stealth-mode.v1", "0");
+    window.history.pushState({}, "", "/?page=triage&mode=queue");
+    const baseResp = makeSignalsResp();
+    const baseSig = baseResp.actionable[0];
+    const sigWithAlt = {
+      ...baseSig,
+      signal_id: "sig-t041",
+      symbol: "NVDUSDT",
+      metrics: {
+        ...baseSig.metrics,
+        alt_routes: [
+          {
+            signal_key: "SPREAD_REVERSION:FF:NVDUSDT:binance:future->bitget:future",
+            buy_exchange: "binance",
+            buy_market_type: "future",
+            sell_exchange: "bitget",
+            sell_market_type: "future",
+            executable_open_pct: 4.98,
+            expected_4h_net_funding_pct: 0.04,
+            net_edge_pct: 4.5,
+            pareto_uncertain: true,
+            style_tag: "顺风吃息",
+          },
+        ],
+      },
+    };
+    vi.mocked(listTriageSignals).mockResolvedValue({
+      ...baseResp,
+      actionable: [sigWithAlt],
+      watch: [],
+      pinned: [],
+    });
+    render(<TriagePage />);
+    const mainBtn = await screen.findByTestId("triage-card-create-btn");
+    const wrap = mainBtn.closest(".triage-signal-card-wrap");
+    expect(wrap).toBeTruthy();
+    expect(wrap!.querySelector(".triage-signal-main-zone")).toBeTruthy();
+    expect(wrap!.querySelector(".triage-2a-feedback-row")).toBeTruthy();
+    // 备选路线在方案 B 下位于同一个外框容器内且以通栏底仓展示
+    const altBtn = wrap!.querySelector('[data-testid="triage-alt-create-btn"]');
+    expect(altBtn).toBeTruthy();
+    expect(altBtn!.textContent?.trim()).toBe("＋ 建备选卡");
+    expect(wrap!.querySelector(".triage-alt-route-prefix")?.textContent).toContain("↳ 备选");
+    // 主卡与备选路线之间不得再出现旧版 AntD 虚线按钮嵌套双框
+    expect(wrap!.querySelector(".ant-btn-dashed")).toBeNull();
+    localStorage.removeItem("taoli1:triage-stealth-mode.v1");
+    window.history.pushState({}, "", "/");
+  });
 });

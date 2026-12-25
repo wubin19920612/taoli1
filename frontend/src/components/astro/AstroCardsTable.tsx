@@ -20,9 +20,11 @@ import {
 import { AstroCardConfirmModal } from "./AstroCardConfirmModal";
 import {
   adlLevelMeta,
+  buildPairMonitorUrlForCard,
   buildTriageUrlForCard,
   cardTimeSortKey,
   cardTypeMeta,
+  formatAstroAmount,
   formatAstroFunding,
   formatAstroFundingCapDetail,
   formatAstroFundingCapInline,
@@ -36,6 +38,7 @@ import {
   formatCompactNum,
   formatFundingIntervalLabel,
   formatPct,
+  formatStepTiersTooltip,
   formatUsdt,
   isL0Toggle,
   isNearFundingCap,
@@ -568,20 +571,29 @@ export const AstroCardsTable = memo(function AstroCardsTable({
       title: "开清条件 vs 实开实清",
       key: "spreads",
       width: compact ? 165 : 185,
-      render: (_, card) => (
-        <Space direction="vertical" size={2}>
-          <Tooltip
-            title={
-              card.ratio_mode
-                ? `比值卡换算链：基准 ${card.regression_value ?? "—"} / 倍率 ${card.rate_multiply ?? "1"} / 原始开=${card.raw_open_position ?? "—"} 清=${card.raw_close_position ?? "—"}`
-                : `原始值：开=${card.raw_open_position ?? "—"} / 清=${card.raw_close_position ?? "—"}`
-            }
-          >
-            <div style={{ fontSize: 12 }}>
-              条件：<strong>{card.open_auto ? formatPct(card.open_condition_pct) : "不自动"}</strong> /{" "}
-              <strong>{card.close_auto ? formatPct(card.close_condition_pct) : "不自动"}</strong>
-            </div>
-          </Tooltip>
+      render: (_, card) => {
+        const hasStepOpen = Boolean(card.has_step_open);
+        const hasStepClose = Boolean(card.has_step_close);
+        const tip =
+          hasStepOpen || hasStepClose
+            ? [
+                hasStepOpen ? formatStepTiersTooltip("梯度开仓", card.step_open_tiers, { capped: Boolean(card.step_open_capped) }) : "",
+                hasStepClose ? formatStepTiersTooltip("梯度清仓", card.step_close_tiers) : "",
+              ].filter(Boolean).join(" ｜ ")
+            : card.ratio_mode
+              ? `比值卡换算链：基准 ${card.regression_value ?? "—"} / 倍率 ${card.rate_multiply ?? "1"} / 原始开=${card.raw_open_position ?? "—"} 清=${card.raw_close_position ?? "—"}`
+              : `原始值：开=${card.raw_open_position ?? "—"} / 清=${card.raw_close_position ?? "—"}`;
+        return (
+          <Space direction="vertical" size={2}>
+            <Tooltip title={tip}>
+              <div style={{ fontSize: 12 }}>
+                条件：<strong>{card.open_auto ? formatPct(card.open_condition_pct) : "不自动"}</strong>
+                {hasStepOpen ? <Tag color="blue" style={{ marginLeft: 3, marginRight: 0, fontSize: 10, lineHeight: "14px", paddingInline: 3 }}>梯</Tag> : null}
+                {" / "}
+                <strong>{card.close_auto ? formatPct(card.close_condition_pct) : "不自动"}</strong>
+                {hasStepClose ? <Tag color="blue" style={{ marginLeft: 3, marginRight: 0, fontSize: 10, lineHeight: "14px", paddingInline: 3 }}>梯</Tag> : null}
+              </div>
+            </Tooltip>
           <div style={{ fontSize: 12 }}>
             实盘：
             <Typography.Text
@@ -602,16 +614,25 @@ export const AstroCardsTable = memo(function AstroCardsTable({
             </Typography.Text>
           ) : null}
         </Space>
-      ),
+        );
+      },
     },
     {
       title: "上限 / 单笔 / 杠杆",
       key: "limits",
-      width: 150,
+      width: 155,
       render: (_, card) => (
         <Space direction="vertical" size={2}>
           <div style={{ fontSize: 12 }}>
-            总上限：<strong>{formatUsdt(card.max_trade_usdt, 0)}</strong>
+            总上限：
+            {card.has_step_open && card.step_open_limit_usdt != null ? (
+              <>
+                <strong>{formatAstroAmount(card.step_open_limit_usdt)} / {formatAstroAmount(card.max_trade_usdt)} U</strong>
+                <Tag color="blue" style={{ marginLeft: 3, marginRight: 0, fontSize: 10, lineHeight: "14px", paddingInline: 3 }}>梯</Tag>
+              </>
+            ) : (
+              <strong>{formatUsdt(card.max_trade_usdt, 0)}</strong>
+            )}
           </div>
           <Typography.Text type="secondary" style={{ fontSize: 11 }}>
             单笔：{formatCompactNum(card.min_notional, 0)}~{formatCompactNum(card.max_notional, 0)} U
@@ -944,9 +965,10 @@ export const AstroCardsTable = memo(function AstroCardsTable({
     {
       title: "操作",
       key: "actions",
-      width: compact ? 182 : 204,
+      width: compact ? 236 : 262,
       fixed: compact ? undefined : "right",
       render: (_, card) => {
+        const spreadUrl = buildPairMonitorUrlForCard(card);
         const triageUrl = buildTriageUrlForCard(card);
         return (
           <Space size={4} wrap>
@@ -974,6 +996,51 @@ export const AstroCardsTable = memo(function AstroCardsTable({
                 </Button>
               </Tooltip>
             )}
+            {spreadUrl ? (
+              <a
+                href={spreadUrl}
+                className="ant-btn ant-btn-sm ant-btn-default"
+                data-testid={`astro-table-spread-link-${card.id ?? card.name}`}
+                aria-label={`价差-${card.name}`}
+                title="直接打开价差查询历史曲线（Ctrl+点击或中键新标签页打开）"
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 3,
+                  paddingInline: 6,
+                  height: 24,
+                  lineHeight: "22px",
+                  textDecoration: "none",
+                  borderColor: "rgba(16, 185, 129, 0.42)",
+                  color: "#059669",
+                  background: "rgba(16, 185, 129, 0.1)",
+                }}
+                onClick={(e) => {
+                  if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) {
+                    return;
+                  }
+                  e.preventDefault();
+                  window.history.pushState({}, "", spreadUrl);
+                  window.dispatchEvent(new Event("taoli1:navigate"));
+                }}
+              >
+                <svg
+                  width="11"
+                  height="11"
+                  viewBox="0 0 16 16"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.9"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <polyline points="1.5,11.5 5.5,7.5 9,9.8 14.5,3.5" />
+                  <polyline points="11,3.5 14.5,3.5 14.5,7" />
+                </svg>
+                价差
+              </a>
+            ) : null}
             {triageUrl ? (
               <a
                 href={triageUrl}

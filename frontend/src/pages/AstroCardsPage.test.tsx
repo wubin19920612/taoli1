@@ -36,6 +36,7 @@ import { AppShell } from "../components/AppShell";
 import { AstroCardConfirmModal } from "../components/astro/AstroCardConfirmModal";
 import { AstroCardOpsDrawer } from "../components/astro/AstroCardOpsDrawer";
 import {
+  buildPairMonitorUrlForCard,
   buildTriageUrlForCard,
   cardTypeMeta,
   computeRealOpenSpreadPct,
@@ -3576,5 +3577,127 @@ describe("AstroCardsStore & AstroCardsPage", () => {
     await waitFor(() => {
       expect(screen.queryByText("当前「状态 + 标的(BTW)」组合下无匹配卡片")).toBeNull();
     });
+  });
+
+  it("#T042 & #T043: renders stepOpen/stepClose badges, locks step editing, and exposes pair-spread jump links across views", async () => {
+    const frStepCard = makeCard({
+      id: "jbfybcxBYY",
+      name: "OPENAI-OAI",
+      type: "FR",
+      buy_ex: "gc-gate",
+      sell_ex: "gc-hl",
+      venue_a: "gate",
+      venue_b: "hyperliquid",
+      symbol_a: "OPENAIUSDT",
+      symbol_b: "OAIUSDT",
+      raw_symbol_a: "OPENAI_USDT",
+      raw_symbol_b: "io:OAI",
+      dex_b: "io",
+      ratio_mode: true,
+      effective_ratio_scale: "0.5",
+      open_condition_pct: 6.44,
+      close_condition_pct: 5.05,
+      open_auto: true,
+      close_auto: true,
+      raw_open_position: "0",
+      raw_close_position: "Infinity",
+      max_trade_usdt: 25000,
+      has_step_open: true,
+      has_step_close: true,
+      step_open_limit_usdt: 5000,
+      step_open_capped: false,
+      step_open_tiers: [
+        { position_raw: "0.937608990506", pct: 6.44, limit_usdt: 5000, is_active: true },
+        { position_raw: "0.92", pct: 8.33, limit_usdt: 10000, is_active: false },
+      ],
+      step_close_tiers: [
+        { position_raw: "0.950743721044", pct: 5.05, limit_usdt: 0, is_active: true },
+      ],
+      status: true,
+      disable_open: false,
+      state: "running",
+    });
+
+    // 1) URL 构造器纯函数全边界校验
+    const frUrl = buildPairMonitorUrlForCard(frStepCard);
+    expect(frUrl).toBeTruthy();
+    const sp = new URL(frUrl!, "https://example.com").searchParams;
+    expect(sp.get("page")).toBe("pair-monitor");
+    expect(sp.get("leg1_exchange")).toBe("gate");
+    expect(sp.get("leg1_symbol")).toBe("OPENAI_USDT");
+    expect(sp.get("leg1_market_type")).toBe("future");
+    expect(sp.get("leg2_exchange")).toBe("hyperliquid");
+    expect(sp.get("leg2_symbol")).toBe("OAI");
+    expect(sp.get("leg2_dex")).toBe("io");
+    expect(sp.get("leg2_multiplier")).toBe("2");
+
+    const ssCard = makeCard({
+      id: "ss-1",
+      name: "BTC",
+      type: "SS",
+      buy_ex: "binance_alpha",
+      sell_ex: "gate",
+      symbol_a: "ALPHA_1USDT",
+      symbol_b: "BTCUSDT",
+      ratio_mode: false,
+    });
+    expect(buildPairMonitorUrlForCard(ssCard)).toBeTruthy();
+    expect(buildPairMonitorUrlForCard(makeCard({ type: "FF", buy_ex: "binance_alpha", sell_ex: "gate" }))).toBeNull();
+    expect(buildPairMonitorUrlForCard(makeCard({ type: "SF", buy_ex: "arcus", sell_ex: "gate" }))).toBeNull();
+    expect(buildPairMonitorUrlForCard(makeCard({ type: "SF", buy_ex: "hyperliquid", sell_ex: "gate" }))).toBeNull();
+    expect(buildPairMonitorUrlForCard(makeCard({ type: "SF", buy_ex: "aster", sell_ex: "gate" }))).toBeNull();
+    expect(buildPairMonitorUrlForCard(makeCard({ type: "FF", buy_ex: "unknown_ex", sell_ex: "gate" }))).toBeNull();
+    expect(buildPairMonitorUrlForCard(makeCard({ type: "FR", ratio_mode: true, effective_ratio_scale: "0" }))).toBeNull();
+    const lighterSpotUrl = buildPairMonitorUrlForCard(makeCard({
+      type: "SF",
+      buy_ex: "lighter",
+      sell_ex: "rh-lighter",
+      raw_symbol_a: "ETH/USDC",
+      raw_symbol_b: "ETHUSDT",
+    }));
+    const rhLighterSpotUrl = buildPairMonitorUrlForCard(makeCard({
+      type: "SS",
+      buy_ex: "lighter",
+      sell_ex: "rh-lighter",
+      raw_symbol_a: "ETH/USDC",
+      raw_symbol_b: "ETH/USDG",
+    }));
+    expect(new URL(lighterSpotUrl!, "https://example.com").searchParams.get("leg1_symbol")).toBe("ETHUSDT");
+    expect(new URL(rhLighterSpotUrl!, "https://example.com").searchParams.get("leg2_symbol")).toBe("ETHUSDT");
+
+    // 2) 页面渲染校验：[梯] 标、5000 / 25000、禁用快捷 (-)(+)、[📈 价差] 胶囊、抽屉梯档表与编辑弹窗提示
+    vi.mocked(fetchWebAstroCards).mockResolvedValue({
+      switch: makeSwitch({ effective: true }),
+      total_count: 1,
+      filtered_count: 1,
+      fetched_at_ms: Date.now(),
+      cache_age_ms: 0,
+      unknown_card_ids: [],
+      cards: [frStepCard],
+    });
+    vi.mocked(fetchWebAstroOps).mockResolvedValue({ ops: [], total_returned: 0 });
+
+    render(<AstroCardsPage />);
+    const spreadLink = await screen.findByTestId("astro-spread-link-jbfybcxBYY");
+    expect(spreadLink.getAttribute("href")).toBe(frUrl);
+    expect(await screen.findByTestId("astro-step-open-badge-jbfybcxBYY")).toBeTruthy();
+    expect(await screen.findByTestId("astro-step-limit-badge-jbfybcxBYY")).toBeTruthy();
+    expect(screen.getByText(/5000 \/ 25000/)).toBeTruthy();
+    expect((screen.getByLabelText("下调开清条件 OPENAI-OAI") as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByLabelText("调小仓位限额 OPENAI-OAI") as HTMLButtonElement).disabled).toBe(true);
+
+    // 打开编辑弹窗：展示梯度接管警告
+    fireEvent.click(screen.getByLabelText("改参数 OPENAI-OAI"));
+    expect(await screen.findByTestId("astro-edit-step-warning")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /关\s*闭/ }));
+
+    // 打开详情抽屉：展示梯档表 + 价差图按钮点击后先关抽屉再导航
+    fireEvent.click(screen.getByLabelText("查看详情 OPENAI-OAI"));
+    expect(await screen.findByTestId("astro-drawer-step-tiers")).toBeTruthy();
+    fireEvent.click(await screen.findByTestId("astro-drawer-open-spread"));
+    await waitFor(() => {
+      expect(window.location.search).toContain("page=pair-monitor");
+    });
+    window.history.pushState({}, "", "/");
   });
 });

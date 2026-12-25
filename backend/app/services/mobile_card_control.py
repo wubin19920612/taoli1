@@ -32,6 +32,7 @@ from app.models.mobile import (
 from app.services.astro_card_core import (
     config_fingerprint,
     find_astro_update_mismatches,
+    is_live_openable,
     normalize_astro_update_payload,
 )
 from app.services.astro_client import AstroClientError
@@ -48,8 +49,11 @@ from app.services.mobile_summary import (
     card_params_version,
     condition,
     decimal_number,
+    has_active_step_tiers,
     number,
+    positive,
     ratio_mode,
+    resolve_step_conditions,
     summary,
 )
 
@@ -163,12 +167,45 @@ def _encode_param(pair, key, value, max_leverage) -> str:
     return _compact_number(value)
 
 
-def _validate_final_params(pair, changes):
-    opening, closing = (changes[key] if key in changes else condition(pair, CONDITION_FIELDS[key])
-                        for key in ("open_condition_pct", "close_condition_pct"))
+def _reject_step_condition_changes(pair: dict, changes: dict) -> None:
+    if "open_condition_pct" in changes and has_active_step_tiers(pair, "stepOpen"):
+        raise HTTPException(422, "当前卡片已启用梯度开仓（stepOpen），请在 Astro 后台调整梯档")
+    if "close_condition_pct" in changes and has_active_step_tiers(pair, "stepClose"):
+        raise HTTPException(422, "当前卡片已启用梯度清仓（stepClose），请在 Astro 后台调整梯档")
+
+
+def _check_spread_order(pair: dict, changes: dict) -> None:
+    qty_a = abs(number(pair.get("aExPosition")) or 0.0)
+    qty_b = abs(number(pair.get("bExPosition")) or 0.0)
+    avg_a = positive(pair.get("avgOpenAExPrice"))
+    avg_b = positive(pair.get("avgOpenBExPrice"))
+    cur_ntl = max(qty_a * avg_a if avg_a is not None else 0.0, qty_b * avg_b if avg_b is not None else 0.0)
+    step_info = resolve_step_conditions(pair, cur_ntl)
+    opening = (
+        changes["open_condition_pct"]
+        if "open_condition_pct" in changes
+        else (
+            step_info["open_pct"]
+            if step_info["has_step_open"]
+            else condition(pair, CONDITION_FIELDS["open_condition_pct"])
+        )
+    )
+    closing = (
+        changes["close_condition_pct"]
+        if "close_condition_pct" in changes
+        else (
+            step_info["close_pct"]
+            if step_info["has_step_close"]
+            else condition(pair, CONDITION_FIELDS["close_condition_pct"])
+        )
+    )
     if (opening is not None and abs(opening) < 100 and closing is not None and abs(closing) < 100
             and opening <= closing):
         raise HTTPException(422, "开仓条件必须大于清仓条件")
+
+
+def _validate_final_params(pair, changes):
+    _check_spread_order(pair, changes)
     amounts = {key: decimal_number(changes.get(key, pair.get(field))) for key, field in AMOUNT_FIELDS.items()}
     for key, value in amounts.items():
         if value is not None and value <= 0:
@@ -180,6 +217,7 @@ def _validate_final_params(pair, changes):
 
 
 def _prepare_params(pair: dict, current: dict, change: CardParamsUpdate, max_leverage: int):
+    _reject_step_condition_changes(pair, change.changes)
     updates, changed = {}, []
     for key, value in change.changes.items():
         field = PARAM_FIELDS[key]
@@ -539,6 +577,8 @@ class MobileCardControl:
             if change.expected is change.value:
                 return dict(result, changed=False)
             updated = dict(pair, **{field: change.value})
+            if is_live_openable(updated) and (not is_live_openable(pair)):
+                _check_spread_order(updated, {})
             await client.update_pair(normalize_astro_update_payload(updated))
             remote_pair, recheck_err = await _recheck_latest_pair(client, change.card_id)
             if remote_pair is None:
@@ -610,6 +650,7 @@ class MobileCardControl:
         anomaly_response: JSONResponse | None = None
         anomaly_notice: tuple[str, str, str] | None = None
         async with self._locked_card(session, change) as (client, pair, _):
+            _reject_step_condition_changes(pair, change.changes)
             current = _param_values(pair)
             current_version = card_params_version(pair)
             expected_changed = any(not _param_matches(key, current[key], old) for key, old in change.expected.items())

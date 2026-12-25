@@ -449,8 +449,51 @@
   color: var(--ac-primary, #2563eb);
 }
 
-.astro-triage-link {
+.astro-title-links {
   margin-left: auto;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.astro-spread-link {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 2.5px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  border: 1px solid rgba(16, 185, 129, 0.42);
+  background: rgba(16, 185, 129, 0.12);
+  color: #059669;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.35;
+  white-space: nowrap;
+  text-decoration: none;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.astro-spread-link:hover {
+  border-color: #10b981;
+  background: rgba(16, 185, 129, 0.22);
+  color: #047857;
+}
+
+.astro-cards-grid[data-theme="dark"] .astro-spread-link {
+  border-color: rgba(52, 211, 153, 0.4);
+  background: rgba(16, 185, 129, 0.16);
+  color: #34d399;
+}
+
+.astro-cards-grid[data-theme="dark"] .astro-spread-link:hover {
+  border-color: rgba(52, 211, 153, 0.72);
+  background: rgba(16, 211, 153, 0.24);
+  color: #6ee7b7;
+}
+
+.astro-triage-link {
   flex-shrink: 0;
   display: inline-flex;
   align-items: center;
@@ -486,10 +529,47 @@
   color: #bae6fd;
 }
 
+.astro-cards-grid[data-density="dense"] .astro-title-links,
+.astro-cards-grid[data-cols="6"] .astro-title-links {
+  gap: 2.5px;
+}
+
 .astro-cards-grid[data-density="dense"] .astro-triage-link,
-.astro-cards-grid[data-cols="6"] .astro-triage-link {
+.astro-cards-grid[data-cols="6"] .astro-triage-link,
+.astro-cards-grid[data-density="dense"] .astro-spread-link,
+.astro-cards-grid[data-cols="6"] .astro-spread-link {
   padding: 0 4px;
   font-size: 10px;
+}
+
+.astro-step-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 3.5px;
+  margin-left: 3px;
+  height: 15px;
+  border-radius: 3.5px;
+  border: 1px solid rgba(37, 99, 235, 0.35);
+  background: rgba(37, 99, 235, 0.11);
+  color: #1d4ed8;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+  vertical-align: middle;
+  cursor: help;
+  flex-shrink: 0;
+}
+
+.astro-cards-grid[data-theme="dark"] .astro-step-badge {
+  border-color: rgba(96, 165, 250, 0.42);
+  background: rgba(59, 130, 246, 0.2);
+  color: #93c5fd;
+}
+
+.astro-step-btn:disabled {
+  opacity: 0.32;
+  cursor: not-allowed;
 }
 
 .astro-card-header-actions {

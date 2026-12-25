@@ -32,9 +32,11 @@ from app.services.mobile_summary import (
     _compact_number,
     condition,
     decimal_number,
+    has_active_step_tiers,
     number,
     positive,
     ratio_mode,
+    resolve_step_conditions,
 )
 
 # 权威 Web 语义标签（与 astro_drafts.py / semi_param_recommender.py 对齐）
@@ -350,6 +352,14 @@ def check_safe_close_eligibility(
     if not isinstance(card_name, str) or not card_name.strip():
         return False, "INVALID_CARD_NAME", "卡片名称缺失或无效，无法执行一键安全平仓", False
 
+    if has_active_step_tiers(pair, "stepClose"):
+        return (
+            False,
+            "STEP_CLOSE_UNSUPPORTED",
+            "当前卡片已启用 Astro 梯度清仓（stepClose），一键安全平仓写入基础 closePosition 可能不生效，请前往 Astro 后台调整梯档或手工平仓",
+            False,
+        )
+
     decs: list[Decimal] = []
     for pos_key in ("aExPosition", "bExPosition"):
         if pos_key not in pair:
@@ -473,10 +483,24 @@ def is_live_switches_open(pair: dict[str, Any]) -> bool:
     return bool(pair.get("status")) and not bool(pair.get("disableOpen"))
 
 
+def _max_single_leg_cost(pair: dict[str, Any]) -> float:
+    qty_a = abs(number(pair.get("aExPosition")) or 0.0)
+    qty_b = abs(number(pair.get("bExPosition")) or 0.0)
+    avg_a = positive(pair.get("avgOpenAExPrice"))
+    avg_b = positive(pair.get("avgOpenBExPrice"))
+    leg_a = qty_a * avg_a if avg_a is not None else 0.0
+    leg_b = qty_b * avg_b if avg_b is not None else 0.0
+    return max(leg_a, leg_b)
+
+
 def is_live_openable(pair: dict[str, Any]) -> bool:
     """卡片当前是否处于实际允许自动新开仓的实盘态（开关可开 且 开仓条件为有限有效阈值）。"""
     if not is_live_switches_open(pair):
         return False
+    if has_active_step_tiers(pair, "stepOpen"):
+        step_info = resolve_step_conditions(pair, _max_single_leg_cost(pair))
+        pct = step_info["open_pct"]
+        return pct is not None and abs(pct) < 100
     raw_open = pair.get("openPosition")
     if is_infinity_raw(raw_open):
         return False
@@ -566,21 +590,35 @@ def encode_web_param(pair: dict[str, Any], key: str, value: Any, max_leverage: i
     return _compact_number(value)
 
 
-def validate_web_final_params(updated: dict[str, Any]) -> list[str]:
+def validate_web_final_params(
+    updated: dict[str, Any],
+    *,
+    check_spread_order: bool = True,
+) -> list[str]:
     """校验合并后的最终卡片参数，返回温和提醒列表（违规直接抛 422）。"""
     warnings: list[str] = []
-    open_raw = updated.get("openPosition")
-    close_raw = updated.get("closePosition")
-    open_pct = None if is_infinity_raw(open_raw) else condition(updated, "openPosition")
-    close_pct = None if is_infinity_raw(close_raw) else condition(updated, "closePosition")
-    if (
-        open_pct is not None
-        and abs(open_pct) < 100
-        and close_pct is not None
-        and abs(close_pct) < 100
-        and open_pct <= close_pct
-    ):
-        raise HTTPException(422, "开仓条件必须大于清仓条件")
+    if check_spread_order:
+        step_info = resolve_step_conditions(updated, _max_single_leg_cost(updated))
+        open_raw = updated.get("openPosition")
+        close_raw = updated.get("closePosition")
+        open_pct = (
+            step_info["open_pct"]
+            if step_info["has_step_open"]
+            else (None if is_infinity_raw(open_raw) else condition(updated, "openPosition"))
+        )
+        close_pct = (
+            step_info["close_pct"]
+            if step_info["has_step_close"]
+            else (None if is_infinity_raw(close_raw) else condition(updated, "closePosition"))
+        )
+        if (
+            open_pct is not None
+            and abs(open_pct) < 100
+            and close_pct is not None
+            and abs(close_pct) < 100
+            and open_pct <= close_pct
+        ):
+            raise HTTPException(422, "开仓条件必须大于清仓条件")
 
     amounts = {k: decimal_number(updated.get(f)) for k, f in AMOUNT_FIELDS.items()}
     for key, val in amounts.items():
@@ -732,7 +770,7 @@ def prepare_web_mutation(
                 ),
             ]
         )
-        warnings = validate_web_final_params(updated)
+        warnings = validate_web_final_params(updated, check_spread_order=False)
         return updated, diff, warnings
 
     if kind == "control":
@@ -741,6 +779,8 @@ def prepare_web_mutation(
         cur_val = bool(pair.get(toggle.field))
         if cur_val != toggle.value:
             updated[toggle.field] = toggle.value
+            if is_live_openable(updated) and (not is_live_openable(pair)):
+                validate_web_final_params(updated)
             direction: Any = "enable" if toggle.value else "disable"
             if toggle.field == "disableOpen":
                 direction = "tighten" if toggle.value else "loosen"
@@ -768,6 +808,10 @@ def prepare_web_mutation(
         raise HTTPException(422, "未提供任何待修改参数")
 
     for key, value in req_changes.items():
+        if key == "open_condition_pct" and has_active_step_tiers(pair, "stepOpen"):
+            raise HTTPException(422, "当前卡片已启用梯度开仓（stepOpen），基础开仓阈值由梯度接管，请前往 Astro 后台调整梯档")
+        if key == "close_condition_pct" and has_active_step_tiers(pair, "stepClose"):
+            raise HTTPException(422, "当前卡片已启用梯度清仓（stepClose），基础清仓阈值由梯度接管，请前往 Astro 后台调整梯档")
         astro_key = PARAM_FIELDS[key]
         raw_before_val = pair.get(astro_key)
         raw_before_str = None if raw_before_val is None else str(raw_before_val)
@@ -1070,10 +1114,15 @@ def evaluate_web_risk(
             f"当前理论强平缓冲仅 {worst_liq:.2f}%（<5%），禁止低门槛放大或开启新仓",
         )
 
-    # 5. 立即成交预警：变更后处于可开仓态，且当前实开价差 >= 新开仓条件
+    # 5. 立即成交预警：变更后处于可开仓态，且当前实开价差 >= 新开仓条件（梯度卡使用生效档位）
     immediate_warning: str | None = None
+    step_after = resolve_step_conditions(updated, _max_single_leg_cost(updated))
     new_open_raw = updated.get("openPosition")
-    new_open_pct = None if is_infinity_raw(new_open_raw) else condition(updated, "openPosition")
+    new_open_pct = (
+        step_after["open_pct"]
+        if step_after["has_step_open"]
+        else (None if is_infinity_raw(new_open_raw) else condition(updated, "openPosition"))
+    )
     if (
         will_live
         and new_open_pct is not None

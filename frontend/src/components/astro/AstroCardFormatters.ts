@@ -1,5 +1,6 @@
 import type {
   AdlLevel,
+  AstroStepTier,
   CardRiskLevel,
   CardState,
   CardToggleField,
@@ -487,6 +488,162 @@ const TRIAGE_EXCHANGE_ALIASES: Record<string, string> = {
 export function normalizeExchangeForTriage(rawEx: string | null | undefined): string {
   const cleaned = (rawEx ?? "").trim().toLowerCase().replace(/^gc-/, "");
   return TRIAGE_EXCHANGE_ALIASES[cleaned] ?? cleaned;
+}
+
+const PAIR_SPREAD_EXCHANGE_ALIASES: Record<string, string> = {
+  bn: "binance",
+  binance: "binance",
+  binance_alpha: "binance_alpha",
+  by: "bybit",
+  bybit: "bybit",
+  ok: "okx",
+  okx: "okx",
+  okex: "okx",
+  bg: "bitget",
+  bitget: "bitget",
+  bitgetr: "bitget",
+  gt: "gate",
+  gate: "gate",
+  gateio: "gate",
+  hl: "hyperliquid",
+  hyperliquid: "hyperliquid",
+  lighter: "lighter",
+  "rh-lighter": "rh-lighter",
+  aster: "aster",
+  arcus: "arcus",
+};
+
+const SUPPORTED_PAIR_SPREAD_EXCHANGES = new Set<string>([
+  "binance",
+  "binance_alpha",
+  "okx",
+  "bybit",
+  "gate",
+  "bitget",
+  "aster",
+  "hyperliquid",
+  "lighter",
+  "rh-lighter",
+  "arcus",
+]);
+
+function normalizeExchangeForPairSpread(rawEx: string | null | undefined): string {
+  const cleaned = (rawEx ?? "").trim().toLowerCase().replace(/^gc-/, "");
+  return PAIR_SPREAD_EXCHANGE_ALIASES[cleaned] ?? cleaned;
+}
+
+function isPairSpreadLegSupported(exchange: string, marketType: "spot" | "future"): boolean {
+  if (!SUPPORTED_PAIR_SPREAD_EXCHANGES.has(exchange)) return false;
+  if (exchange === "binance_alpha" && marketType !== "spot") return false;
+  if (exchange === "arcus" && marketType !== "future") return false;
+  if ((exchange === "hyperliquid" || exchange === "aster") && marketType !== "future") return false;
+  return true;
+}
+
+function splitLegSymbolAndDex(
+  exchange: string,
+  marketType: "spot" | "future",
+  rawSymbol: string | null | undefined,
+  fallbackSymbol: string | null | undefined,
+  explicitDex: string | null | undefined
+): { symbol: string; dex: string | null } | null {
+  const candidate = (rawSymbol?.trim() || fallbackSymbol?.trim() || "").toUpperCase();
+  if (!candidate) return null;
+  if (exchange === "hyperliquid" && marketType === "future") {
+    const colonIdx = candidate.indexOf(":");
+    if (colonIdx > 0 && colonIdx < candidate.length - 1) {
+      const prefixDex = candidate.slice(0, colonIdx).trim().toLowerCase();
+      const pureSym = candidate.slice(colonIdx + 1).trim();
+      if (!pureSym) return null;
+      return { symbol: pureSym, dex: (explicitDex?.trim().toLowerCase() || prefixDex) || null };
+    }
+    const cleanDex = explicitDex?.trim().toLowerCase() || null;
+    return { symbol: candidate, dex: cleanDex };
+  }
+  const colonIdx = candidate.indexOf(":");
+  let pureSym = colonIdx > 0 ? candidate.slice(colonIdx + 1).trim() : candidate;
+  if (!pureSym) return null;
+  if (marketType === "spot") {
+    if (exchange === "lighter" && pureSym.length > 5 && pureSym.endsWith("/USDC")) {
+      pureSym = `${pureSym.slice(0, -5)}USDT`;
+    } else if (exchange === "rh-lighter" && pureSym.length > 5 && pureSym.endsWith("/USDG")) {
+      pureSym = `${pureSym.slice(0, -5)}USDT`;
+    }
+  }
+  return { symbol: pureSym, dex: null };
+}
+
+function formatCleanMultiplier(val: number): string {
+  if (!Number.isFinite(val) || val <= 0) return "1";
+  const rounded = Number(val.toPrecision(10));
+  const fixed = rounded.toFixed(10).replace(/0+$/, "").replace(/\.$/, "");
+  return fixed || String(rounded);
+}
+
+/**
+ * #T043: 构造从 Astro 卡片直达「价差查询 (pair-monitor)」的深链 URL：
+ * - 自动剥离 gc- 并映射交易所别名；
+ * - 校验两腿是否被 pair-spread 后端支持（拦截 binance_alpha 合约、arcus 现货、未知交易所）；
+ * - 独立取两腿 raw_symbol / symbol 与 Hyperliquid 永续子 DEX（并剥离 symbol 自带 dex: 前缀）；
+ * - FR/SR 比值卡自动换算 leg2_multiplier = 1 / effective_ratio_scale。
+ */
+export function buildPairMonitorUrlForCard(card: WebAstroCard): string | null {
+  const leg1Ex = normalizeExchangeForPairSpread(card.buy_ex || card.venue_a);
+  const leg2Ex = normalizeExchangeForPairSpread(card.sell_ex || card.venue_b);
+  const leg1Market: "spot" | "future" = isSpotBuyLeg(card.type) ? "spot" : "future";
+  const leg2Market: "spot" | "future" = isSpotSellLeg(card.type) ? "spot" : "future";
+  if (!isPairSpreadLegSupported(leg1Ex, leg1Market) || !isPairSpreadLegSupported(leg2Ex, leg2Market)) {
+    return null;
+  }
+  const leg1 = splitLegSymbolAndDex(leg1Ex, leg1Market, card.raw_symbol_a, card.symbol_a, card.dex_a);
+  const leg2 = splitLegSymbolAndDex(leg2Ex, leg2Market, card.raw_symbol_b, card.symbol_b, card.dex_b);
+  if (!leg1 || !leg2) return null;
+
+  let leg2Multiplier: string | null = null;
+  if (card.ratio_mode) {
+    const scale = card.effective_ratio_scale ? Number(card.effective_ratio_scale) : Number.NaN;
+    if (!Number.isFinite(scale) || scale <= 0) {
+      return null;
+    }
+    const mult = 1 / scale;
+    if (!Number.isFinite(mult) || mult <= 0) {
+      return null;
+    }
+    leg2Multiplier = formatCleanMultiplier(mult);
+  }
+
+  const params = new URLSearchParams();
+  params.set("page", "pair-monitor");
+  params.set("leg1_exchange", leg1Ex);
+  params.set("leg1_market_type", leg1Market);
+  params.set("leg1_symbol", leg1.symbol);
+  if (leg1.dex) params.set("leg1_dex", leg1.dex);
+  params.set("leg2_exchange", leg2Ex);
+  params.set("leg2_market_type", leg2Market);
+  params.set("leg2_symbol", leg2.symbol);
+  if (leg2.dex) params.set("leg2_dex", leg2.dex);
+  if (leg2Multiplier && leg2Multiplier !== "1") {
+    params.set("leg2_multiplier", leg2Multiplier);
+  }
+  params.set("hours", "4");
+  params.set("interval_seconds", "60");
+  return `/?${params.toString()}`;
+}
+
+/** #T042: 格式化梯度档位原生 title tooltip（避免 AntD Tooltip 影响 65 卡渲染性能） */
+export function formatStepTiersTooltip(
+  label: string,
+  tiers: AstroStepTier[] | null | undefined,
+  opts?: { capped?: boolean }
+): string {
+  if (!tiers || tiers.length === 0) return "";
+  const rows = tiers.map((t, idx) => {
+    const pctStr = t.pct !== null && Number.isFinite(t.pct) ? `${t.pct.toFixed(2)}%` : "不自动";
+    const activeMark = t.is_active ? " [当前生效]" : "";
+    return `第${idx + 1}档 ${pctStr} / 限额 ${formatAstroAmount(t.limit_usdt)}U${activeMark}`;
+  });
+  const suffix = opts?.capped ? "（当前已达最高梯档上限）" : "";
+  return `${label}${suffix}：${rows.join("；")}`;
 }
 
 /** 生成跳往一屏研判（TriagePage）的深链 URL */

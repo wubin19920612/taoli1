@@ -34,6 +34,7 @@ import {
 import { AstroCardConfirmModal } from "./AstroCardConfirmModal";
 import {
   adlLevelMeta,
+  buildPairMonitorUrlForCard,
   buildTriageUrlForCard,
   cardTypeMeta,
   computeRealOpenSpreadPct,
@@ -54,6 +55,7 @@ import {
   formatFundingIntervalLabel,
   formatLocalTimeCached,
   formatPct,
+  formatStepTiersTooltip,
   formatUsdt,
   isL0Toggle,
   isNearFundingCap,
@@ -220,6 +222,7 @@ function formatLegLiqCompact(
 
 interface CardMoreMenuButtonProps {
   card: WebAstroCard;
+  spreadUrl: string | null;
   triageUrl: string | null;
   anyBusy: boolean;
   onInspectCard: (card: WebAstroCard) => void;
@@ -230,6 +233,7 @@ interface CardMoreMenuButtonProps {
 
 const CardMoreMenuButton = memo(function CardMoreMenuButton({
   card,
+  spreadUrl,
   triageUrl,
   anyBusy,
   onInspectCard,
@@ -256,6 +260,18 @@ const CardMoreMenuButton = memo(function CardMoreMenuButton({
         label: "查看卡片完整详情",
         onClick: () => onInspectCard(card),
       },
+      ...(spreadUrl
+        ? [
+            {
+              key: "spread",
+              label: "查看历史价差曲线",
+              onClick: () => {
+                window.history.pushState({}, "", spreadUrl);
+                window.dispatchEvent(new Event("taoli1:navigate"));
+              },
+            },
+          ]
+        : []),
       ...(triageUrl
         ? [
             {
@@ -288,7 +304,7 @@ const CardMoreMenuButton = memo(function CardMoreMenuButton({
           ]
         : []),
     ];
-  }, [mounted, card, triageUrl, anyBusy, onInspectCard, onReconcile, onOpenOps]);
+  }, [mounted, card, spreadUrl, triageUrl, anyBusy, onInspectCard, onReconcile, onOpenOps]);
 
   const handleMenuClick = useCallback(() => {
     handleOpenChange(false);
@@ -446,7 +462,16 @@ export const AstroCardItem = memo(function AstroCardItem({
 
   const adlMeta = adlLevelMeta(card.risk.adl_proxy_level);
   const adlColor = adlDotColor(card.risk.adl_proxy_level);
+  const spreadUrl = buildPairMonitorUrlForCard(card);
   const triageUrl = buildTriageUrlForCard(card);
+  const hasStepOpen = Boolean(card.has_step_open);
+  const hasStepClose = Boolean(card.has_step_close);
+  const stepOpenTip = hasStepOpen
+    ? formatStepTiersTooltip("梯度开仓档位", card.step_open_tiers, { capped: Boolean(card.step_open_capped) })
+    : "";
+  const stepCloseTip = hasStepClose
+    ? formatStepTiersTooltip("梯度清仓档位", card.step_close_tiers)
+    : "";
   const ratCompact = formatAstroRationalityCompact(card);
   const ratColor =
     ratCompact?.tone === "green"
@@ -674,6 +699,7 @@ export const AstroCardItem = memo(function AstroCardItem({
           ) : null}
           <CardMoreMenuButton
             card={card}
+            spreadUrl={spreadUrl}
             triageUrl={triageUrl}
             anyBusy={anyBusy}
             onInspectCard={onInspectCard}
@@ -705,24 +731,62 @@ export const AstroCardItem = memo(function AstroCardItem({
         >
           {displayTitle}
         </button>
-        {triageUrl ? (
-          <a
-            href={triageUrl}
-            className="astro-triage-link"
-            data-testid={`astro-triage-link-${card.id ?? card.name}`}
-            aria-label={`一屏研判 ${card.name}`}
-            title="去一屏研判查看该路线（Ctrl+点击或中键新标签页打开）"
-            onClick={(e) => {
-              if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) {
-                return;
-              }
-              e.preventDefault();
-              window.history.pushState({}, "", triageUrl);
-              window.dispatchEvent(new Event("taoli1:navigate"));
-            }}
-          >
-            ↗ 研判
-          </a>
+        {spreadUrl || triageUrl ? (
+          <div className="astro-title-links">
+            {spreadUrl ? (
+              <a
+                href={spreadUrl}
+                className="astro-spread-link"
+                data-testid={`astro-spread-link-${card.id ?? card.name}`}
+                aria-label={`价差图 ${card.name}`}
+                title="直接打开价差查询历史曲线（支持 Ctrl+点击或中键新标签页）"
+                onClick={(e) => {
+                  if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) {
+                    return;
+                  }
+                  e.preventDefault();
+                  window.history.pushState({}, "", spreadUrl);
+                  window.dispatchEvent(new Event("taoli1:navigate"));
+                }}
+              >
+                <svg
+                  width="11"
+                  height="11"
+                  viewBox="0 0 16 16"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.9"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                  style={{ flexShrink: 0 }}
+                >
+                  <polyline points="1.5,11.5 5.5,7.5 9,9.8 14.5,3.5" />
+                  <polyline points="11,3.5 14.5,3.5 14.5,7" />
+                </svg>
+                <span>价差</span>
+              </a>
+            ) : null}
+            {triageUrl ? (
+              <a
+                href={triageUrl}
+                className="astro-triage-link"
+                data-testid={`astro-triage-link-${card.id ?? card.name}`}
+                aria-label={`一屏研判 ${card.name}`}
+                title="去一屏研判查看该路线（Ctrl+点击或中键新标签页打开）"
+                onClick={(e) => {
+                  if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) {
+                    return;
+                  }
+                  e.preventDefault();
+                  window.history.pushState({}, "", triageUrl);
+                  window.dispatchEvent(new Event("taoli1:navigate"));
+                }}
+              >
+                ↗ 研判
+              </a>
+            ) : null}
+          </div>
         ) : null}
       </div>
 
@@ -841,20 +905,33 @@ export const AstroCardItem = memo(function AstroCardItem({
           ) : null}
         </div>
 
-        {/* 3. 开清条件 + 清亮杠杆徽章 + 悬停安全微调 */}
+        {/* 3. 开清条件 + [梯]标 + 清亮杠杆徽章 + 悬停安全微调（梯度卡禁用微调防误改占位值） */}
         <div className="astro-card-row">
           <div className="astro-card-row-main">
             <span className="astro-row-label">开清条件:</span>
             <span
               className="astro-row-value"
               title={
-                card.ratio_mode
-                  ? `比值卡换算链：基准 ${card.regression_value ?? "—"} / 倍率 ${card.rate_multiply ?? "1"} / 原始开=${card.raw_open_position ?? "—"} 清=${card.raw_close_position ?? "—"}`
-                  : `原始值：开=${card.raw_open_position ?? "—"} / 清=${card.raw_close_position ?? "—"}`
+                hasStepOpen || hasStepClose
+                  ? [stepOpenTip, stepCloseTip, `原始占位：开=${card.raw_open_position ?? "—"} / 清=${card.raw_close_position ?? "—"}`].filter(Boolean).join(" ｜ ")
+                  : card.ratio_mode
+                    ? `比值卡换算链：基准 ${card.regression_value ?? "—"} / 倍率 ${card.rate_multiply ?? "1"} / 原始开=${card.raw_open_position ?? "—"} 清=${card.raw_close_position ?? "—"}`
+                    : `原始值：开=${card.raw_open_position ?? "—"} / 清=${card.raw_close_position ?? "—"}`
               }
             >
-              {card.open_auto && card.open_condition_pct !== null ? `${card.open_condition_pct.toFixed(2)}%` : "--"} /{" "}
+              {card.open_auto && card.open_condition_pct !== null ? `${card.open_condition_pct.toFixed(2)}%` : "--"}
+              {hasStepOpen ? (
+                <span className="astro-step-badge" data-testid={`astro-step-open-badge-${card.id ?? card.name}`} title={stepOpenTip}>
+                  梯
+                </span>
+              ) : null}{" "}
+              /{" "}
               {card.close_auto && card.close_condition_pct !== null ? `${card.close_condition_pct.toFixed(2)}%` : "--"}
+              {hasStepClose ? (
+                <span className="astro-step-badge" data-testid={`astro-step-close-badge-${card.id ?? card.name}`} title={stepCloseTip}>
+                  梯
+                </span>
+              ) : null}
             </span>
             <span className="astro-lev-badge" title={`杠杆倍数 ${card.leverage ?? 1}x`}>
               {card.leverage ?? 1}x
@@ -865,7 +942,12 @@ export const AstroCardItem = memo(function AstroCardItem({
                   type="button"
                   className="astro-step-btn"
                   aria-label={`下调开清条件 ${card.name}`}
-                  title="下调开仓条件 0.05%（进入预览确认，不直写）"
+                  disabled={hasStepOpen || hasStepClose}
+                  title={
+                    hasStepOpen || hasStepClose
+                      ? "已启用梯度开清，请前往 Astro 后台调整梯档"
+                      : "下调开仓条件 0.05%（进入预览确认，不直写）"
+                  }
                   onClick={() =>
                     onEditCard(
                       card,
@@ -881,7 +963,12 @@ export const AstroCardItem = memo(function AstroCardItem({
                   type="button"
                   className="astro-step-btn"
                   aria-label={`上调开清条件 ${card.name}`}
-                  title="上调开仓条件 0.05%（进入预览确认，不直写）"
+                  disabled={hasStepOpen || hasStepClose}
+                  title={
+                    hasStepOpen || hasStepClose
+                      ? "已启用梯度开清，请前往 Astro 后台调整梯档"
+                      : "上调开仓条件 0.05%（进入预览确认，不直写）"
+                  }
                   onClick={() =>
                     onEditCard(
                       card,
@@ -935,18 +1022,41 @@ export const AstroCardItem = memo(function AstroCardItem({
           </div>
         </div>
 
-        {/* 7. 仓位限额(U) + 悬停微调 + 有仓时右侧占比 */}
+        {/* 7. 仓位限额(U) + [梯]标 + 悬停微调 + 有仓时右侧占比 */}
         <div className="astro-card-row">
           <div className="astro-card-row-main">
             <span className="astro-row-label">仓位限额(U):</span>
-            <span className="astro-row-value">{formatAstroAmount(card.max_trade_usdt)}</span>
+            <span
+              className="astro-row-value"
+              title={
+                hasStepOpen && card.step_open_limit_usdt != null
+                  ? `当前梯档上限 ${formatAstroAmount(card.step_open_limit_usdt)} U / 总上限 ${formatAstroAmount(card.max_trade_usdt)} U${stepOpenTip ? ` ｜ ${stepOpenTip}` : ""}`
+                  : undefined
+              }
+            >
+              {hasStepOpen && card.step_open_limit_usdt != null ? (
+                <>
+                  {formatAstroAmount(card.step_open_limit_usdt)} / {formatAstroAmount(card.max_trade_usdt)}
+                  <span className="astro-step-badge" data-testid={`astro-step-limit-badge-${card.id ?? card.name}`}>
+                    梯
+                  </span>
+                </>
+              ) : (
+                formatAstroAmount(card.max_trade_usdt)
+              )}
+            </span>
             {editAllowed ? (
               <span className="astro-inline-steppers">
                 <button
                   type="button"
                   className="astro-step-btn"
                   aria-label={`调小仓位限额 ${card.name}`}
-                  title="快捷调小总仓位上限（进入预览确认，不直写）"
+                  disabled={hasStepOpen}
+                  title={
+                    hasStepOpen
+                      ? "已启用梯度开仓限额，请前往 Astro 后台调整梯档"
+                      : "快捷调小总仓位上限（进入预览确认，不直写）"
+                  }
                   onClick={() =>
                     onEditCard(card, { max_trade_usdt: stepLimit(card.max_trade_usdt, card.min_notional, -1) })
                   }
@@ -957,7 +1067,12 @@ export const AstroCardItem = memo(function AstroCardItem({
                   type="button"
                   className="astro-step-btn"
                   aria-label={`调大仓位限额 ${card.name}`}
-                  title="快捷调大总仓位上限（进入预览确认，不直写）"
+                  disabled={hasStepOpen}
+                  title={
+                    hasStepOpen
+                      ? "已启用梯度开仓限额，请前往 Astro 后台调整梯档"
+                      : "快捷调大总仓位上限（进入预览确认，不直写）"
+                  }
                   onClick={() =>
                     onEditCard(card, { max_trade_usdt: stepLimit(card.max_trade_usdt, card.min_notional, 1) })
                   }

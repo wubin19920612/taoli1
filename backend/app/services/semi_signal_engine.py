@@ -4740,6 +4740,9 @@ class SemiSignalEngine:
         self.thesis_fsm = SemiThesisStateMachine()
         self.push_policy = SemiPushPolicyDecider()
         self._o_tier_queue: list[SemiAutoSignalCandidate] = []
+        # #T040: 追踪统一队列是否已完成首轮完整扫描及进程启动时间，防重启宽限期内误撤在途 S/J 波次
+        self._unified_queue_scan_count: int = 0
+        self._started_at_monotonic: float = time.monotonic()
         self.excluded_ref_exchanges = frozenset(ex.strip().lower() for ex in excluded_ref_exchanges if ex and ex.strip())
         self.excluded_signal_exchanges = frozenset(
             ex.strip().lower() for ex in excluded_signal_exchanges if ex and ex.strip()
@@ -13660,33 +13663,42 @@ class SemiSignalEngine:
                     except Exception:  # noqa: BLE001 - 单组快照异常绝不阻断其余标的
                         logger.warning("unified_queue feedback snapshot failed sym=%s", primary.symbol, exc_info=True)
 
-        # O 层纯内存（含 15 席溢出 J），边界样本按 80% 配额抽样写 NEG_SAMPLE
-        for b in o_bundles[:O_MEMORY_CAPACITY]:
+        # O 层纯内存（含 15 席溢出 J），先遍历全集处理 S/J 降层或溢出截断的 DB 关库，再按 O_MEMORY_CAPACITY 截断展示
+        for idx, b in enumerate(o_bundles):
             wave = b["wave"]
+            tr = b.get("transition")
             primary = b["primary"]
+            prev_tier = tr.prev_tier if tr is not None else None
+            was_persisted_sj = wave.tier in {"S", "J"} or prev_tier in {"S", "J"}
+            # 若原波次曾落盘在 S/J 层且因正常降层（advance_wave 已先把 wave.tier 改为 O）或溢出/截断退入 O，静默灰显原库记录
+            if was_persisted_sj:
+                wave.tier = "O"
+                if self.repo is not None:
+                    push_dec = self.push_policy.decide(
+                        event_kind="DOWNGRADE",
+                        group_key=wave.group_key,
+                        symbol=primary.symbol,
+                        tier="O",
+                        v_star=primary.valuation.v_star,
+                        card_id=wave.signal_id,
+                        watched_symbols=watched_symbols,
+                        now_ms=now_ms,
+                    )
+                    try:
+                        await self.repo.close_unified_wave_signal(
+                            wave.group_key,
+                            status="INVALIDATED",
+                            reason="降层/溢出至 O 观察层",
+                            push_action=push_dec.action,
+                            now_ms=now_ms,
+                        )
+                    except Exception:  # noqa: BLE001 - 单组落库异常不阻断其余标的截断与观察队列更新
+                        logger.warning("unified_queue downgrade close failed sym=%s", primary.symbol, exc_info=True)
+            if idx >= O_MEMORY_CAPACITY:
+                continue
             cand = _build_unified_candidate(b, "O")
             out["O"].append(cand)
             o_candidates_mem.append(cand)
-            # 若原波次曾落盘在 S/J 层且因溢出或降层退入 O，静默灰显原库记录
-            if self.repo is not None and wave.tier in {"S", "J"}:
-                wave.tier = "O"
-                push_dec = self.push_policy.decide(
-                    event_kind="DOWNGRADE",
-                    group_key=wave.group_key,
-                    symbol=primary.symbol,
-                    tier="O",
-                    v_star=primary.valuation.v_star,
-                    card_id=wave.signal_id,
-                    watched_symbols=watched_symbols,
-                    now_ms=now_ms,
-                )
-                await self.repo.close_unified_wave_signal(
-                    wave.group_key,
-                    status="INVALIDATED",
-                    reason="降层/溢出至 O 观察层",
-                    push_action=push_dec.action,
-                    now_ms=now_ms,
-                )
             if self.feedback_store is not None and O_ENTER_V_STAR_PCT <= primary.valuation.v_star < 0.45:
                 self.feedback_store.enqueue_buffered_snapshot(
                     event="NEG_SAMPLE",
@@ -13712,6 +13724,8 @@ class SemiSignalEngine:
 
         self._o_tier_queue = o_candidates_mem[:O_MEMORY_CAPACITY]
         self._record_recent_watch(self._o_tier_queue)
+        if markets:
+            self._unified_queue_scan_count += 1
         if self.feedback_store is not None:
             await self.feedback_store.flush_buffer_if_due()
         return out
@@ -13726,8 +13740,9 @@ class SemiSignalEngine:
         trading_schedule: Any = None,
         now: datetime | None = None,
         slot_seconds: float = 5.0,
+        orphan_grace_seconds: float = 30.0,
     ) -> int:
-        """巡检统一波次的缺失瞬断（GAP 冻结 vs 超时收口），并驱动 MFE/MAE 后验追踪器。"""
+        """巡检统一波次的缺失瞬断（GAP 冻结 vs 超时收口）与 SQLite 孤儿 S/J 对账，并驱动 MFE/MAE 后验追踪器。"""
         current = now or datetime.now(UTC)
         now_ms = int(current.timestamp() * 1000)
         _ = (fee_settings, trading_schedule)
@@ -13801,4 +13816,48 @@ class SemiSignalEngine:
                         features={"close_reason": tr.reason},
                         ts_ms=now_ms,
                     )
+
+        # #T040: 首轮完整扫描完成且过启动宽限后，对账 SQLite 中带 group_key 的 ACTIVE 孤儿行（防容器重启死挂 3600s）
+        if (
+            self.repo is not None
+            and self._unified_queue_scan_count >= 1
+            and (time.monotonic() - self._started_at_monotonic) >= max(0.0, float(orphan_grace_seconds))
+        ):
+            try:
+                active_rows = await self.repo.list_status_active(limit=500)
+            except Exception:  # noqa: BLE001 - SQLite 瞬时读失败不阻断主巡检
+                logger.warning("unified_queue orphan reconcile list_status_active failed", exc_info=True)
+                active_rows = []
+            live_by_group = {
+                w.group_key: w
+                for w in self.thesis_fsm._groups.values()
+                if w.group_key
+            }
+            closed_orphan_groups: set[str] = set()
+            for row in active_rows:
+                gk = str(row.get("group_key") or "").strip()
+                if not gk or gk in closed_orphan_groups:
+                    continue
+                wave = live_by_group.get(gk)
+                if wave is not None and wave.state != "CLOSED" and wave.tier in {"S", "J"}:
+                    continue
+                closed_orphan_groups.add(gk)
+                orphan_reason = (
+                    "重启孤儿/失联波次自动撤旧"
+                    if wave is None
+                    else "波次已退出 S/J 活跃层对账撤旧"
+                )
+                try:
+                    # 进程重启后内存 push_policy 已清空，传 SILENT_DISMISS 仅对 DB 仍为 active_pushed 的旧卡触发静默灰显
+                    did_close = await self.repo.close_unified_wave_signal(
+                        gk,
+                        status="INVALIDATED",
+                        reason=orphan_reason,
+                        push_action="SILENT_DISMISS",
+                        now_ms=now_ms,
+                    )
+                    if did_close:
+                        closed_cnt += 1
+                except Exception:  # noqa: BLE001 - 单行撤旧异常不阻断其余孤儿行清理
+                    logger.warning("unified_queue orphan close failed group_key=%s", gk, exc_info=True)
         return closed_cnt

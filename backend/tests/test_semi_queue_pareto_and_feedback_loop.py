@@ -1451,3 +1451,188 @@ async def test_12_hotfix_db_path_and_nonblocking_3000_opp_perf():
         assert elapsed_ms < 2500.0, f"3000-opp eval too slow: {elapsed_ms:.1f}ms"
     finally:
         await db.close()
+
+
+async def test_t040_restart_orphan_sj_row_reconciled_after_first_scan_and_grace():
+    """#T040: 重启后 DB 残留带 group_key 的 ACTIVE 孤儿 J 行，首扫前/宽限期内不误撤，首扫+过宽限后自动撤旧。"""
+    from app.services.semi_signal_engine import SemiAutoSignalCandidate
+    db = await aiosqlite.connect(":memory:")
+    db.row_factory = aiosqlite.Row
+    await initialize_schema(db)
+    try:
+        db_lock = asyncio.Lock()
+        repo = SemiSignalRepository(db, db_lock=db_lock)
+        fb = SemiFeedbackStore(db, db_lock=db_lock)
+        t0 = datetime(2026, 12, 25, 8, 0, tzinfo=UTC)
+        now_ms = int(t0.timestamp() * 1000)
+
+        # 模拟重启前进程写入并已推送的 JELLYJELLYUSDT J 层行（TTL 3600s）
+        stale_cand = SemiAutoSignalCandidate(
+            signal_id="orphan-jelly-1",
+            signal_key="SPREAD_REVERSION:FF:JELLYJELLYUSDT:binance:future->okx:future",
+            strategy_type="SPREAD_REVERSION",
+            tier="ACTIONABLE",
+            symbol="JELLYJELLYUSDT",
+            pair_type="FF",
+            route={
+                "symbol": "JELLYJELLYUSDT",
+                "buy_exchange": "binance",
+                "buy_market_type": "future",
+                "sell_exchange": "okx",
+                "sell_market_type": "future",
+            },
+            metrics={"queue_tier": "J", "group_key": "JELLYJELLYUSDT:oldwave", "v_star": 1.1},
+            red_flags=[],
+            score=52.0,
+            expires_at_ms=now_ms + 3_600_000,
+            created_at_ms=now_ms - 60_000,
+        )
+        await repo.upsert_unified_wave_signal(
+            stale_cand,
+            group_key="JELLYJELLYUSDT:oldwave",
+            wave_id="oldwave",
+            queue_tier="J",
+            family="PULSE",
+            h_star="4h",
+            v_star=1.1,
+            defects=[],
+            frontier_shadow=[],
+            primary_since_ts=now_ms - 60_000,
+            push_action="PUSH_NEW",
+            should_increment_ver=False,
+            now_ms=now_ms - 60_000,
+        )
+        # 标记为已推送，核验孤儿撤旧时转 pending_dismiss
+        await db.execute("UPDATE semi_signals SET delivery_state='active_pushed' WHERE signal_id='orphan-jelly-1'")
+        await db.commit()
+
+        # 模拟重启后的全新引擎（内存 _groups 为空）
+        engine = _mk_engine(repo, fb, orderbook_validator=None)
+        m1 = _mk_market(exchange="binance", symbol="JELLYJELLYUSDT", bid=1.002, ask=1.003, now=t0)
+        m2 = _mk_market(exchange="okx", symbol="JELLYJELLYUSDT", bid=1.000, ask=1.001, now=t0)
+        opps = [_mk_opp(symbol="JELLYJELLYUSDT", buy_ex="binance", sell_ex="okx", buy_ask=m1.ask, sell_bid=m2.bid, now=t0)]
+
+        # 1) 空 markets 冷启动拍次与首轮扫描前（即使宽限为 0），均绝不能误撤仍在途的 DB 行
+        await engine.evaluate_unified_queue([], [], RiskSettings(), fee_settings=FeeSettings(), now=t0)
+        assert engine._unified_queue_scan_count == 0
+        closed_before = await engine.reconcile_unified_waves(opps, markets=[m1, m2], now=t0, orphan_grace_seconds=0.0)
+        assert closed_before == 0
+        assert len(await repo.list_status_active()) == 1
+
+        # 2) 完成首轮扫描（JELLYJELLY 现已负价差，未入 S/J），但仍在 30s 启动宽限内 -> 暂不撤
+        await engine.evaluate_unified_queue(opps, [m1, m2], RiskSettings(), fee_settings=FeeSettings(), now=t0)
+        closed_in_grace = await engine.reconcile_unified_waves(opps, markets=[m1, m2], now=t0, orphan_grace_seconds=60.0)
+        assert closed_in_grace == 0
+        assert len(await repo.list_status_active()) == 1
+
+        # 3) 过宽限后 -> 孤儿行被自动 INVALIDATED 撤旧且原 active_pushed 转 pending_dismiss
+        engine._started_at_monotonic -= 35.0
+        closed_after = await engine.reconcile_unified_waves(opps, markets=[m1, m2], now=t0, orphan_grace_seconds=30.0)
+        assert closed_after == 1
+        assert len(await repo.list_status_active()) == 0
+        async with db.execute("SELECT status, delivery_state, dismiss_reason FROM semi_signals WHERE signal_id='orphan-jelly-1'") as cur:
+            row = await cur.fetchone()
+        assert row["status"] == "INVALIDATED"
+        assert row["delivery_state"] == "pending_dismiss"
+        assert "孤儿" in row["dismiss_reason"]
+    finally:
+        await db.close()
+
+
+async def test_t040_runtime_sj_to_o_downgrade_and_overflow_close_db_row():
+    """#T040: 运行期正常 J->O 降层（wave.tier 已提前改为 O，prev_tier=J）以及超 O_MEMORY_CAPACITY 截断均必须关闭 DB 行。"""
+    from unittest.mock import patch
+    from app.services.semi_signal_engine import SemiAutoSignalCandidate
+    from app.services.semi_thesis_fsm import ThesisTransition, WaveThesisState
+
+    db = await aiosqlite.connect(":memory:")
+    db.row_factory = aiosqlite.Row
+    await initialize_schema(db)
+    try:
+        db_lock = asyncio.Lock()
+        repo = SemiSignalRepository(db, db_lock=db_lock)
+        fb = SemiFeedbackStore(db, db_lock=db_lock)
+        engine = _mk_engine(repo, fb, orderbook_validator=None)
+        t0 = datetime(2026, 12, 25, 9, 0, tzinfo=UTC)
+        now_ms = int(t0.timestamp() * 1000)
+
+        # 预置 2 条 ACTIVE 的 J 层记录（正常降层 + 第 2 条被 O_MEMORY_CAPACITY 截断）
+        syms = ["AAAUSDT", "BBBUSDT"]
+        mkts: list[MarketSnapshot] = []
+        opps: list[Opportunity] = []
+        for idx, sym in enumerate(syms):
+            gk = f"{sym}:w{idx}"
+            cand = SemiAutoSignalCandidate(
+                signal_id=f"sig-{sym}",
+                signal_key=f"SPREAD_REVERSION:FF:{sym}:binance:future->okx:future",
+                strategy_type="SPREAD_REVERSION",
+                tier="ACTIONABLE",
+                symbol=sym,
+                pair_type="FF",
+                route={"symbol": sym, "buy_exchange": "binance", "buy_market_type": "future", "sell_exchange": "okx", "sell_market_type": "future"},
+                metrics={"queue_tier": "J", "group_key": gk},
+                red_flags=[],
+                score=45.0,
+                expires_at_ms=now_ms + 900_000,
+                created_at_ms=now_ms - 10_000,
+            )
+            await repo.upsert_unified_wave_signal(
+                cand, group_key=gk, wave_id=f"w{idx}", queue_tier="J", family="PULSE",
+                h_star="4h", v_star=0.8, defects=[], frontier_shadow=[],
+                primary_since_ts=now_ms - 10_000, push_action="PUSH_NEW",
+                should_increment_ver=False, now_ms=now_ms - 10_000,
+            )
+            # 模拟 advance_wave 已先将 wave.tier 改为 O，仅在 transition.prev_tier 保留 J
+            m1 = _mk_market(exchange="binance", symbol=sym, bid=10.0, ask=10.01, volume_24h_usdt=2_000_000, now=t0)
+            m2 = _mk_market(exchange="okx", symbol=sym, bid=10.06, ask=10.07, volume_24h_usdt=2_000_000, now=t0)
+            mkts.extend([m1, m2])
+            opps.append(_mk_opp(symbol=sym, buy_ex="binance", sell_ex="okx", buy_ask=m1.ask, sell_bid=m2.bid, buy_vol=2_000_000, sell_vol=2_000_000, now=t0))
+
+            wave = WaveThesisState(
+                group_key=gk,
+                wave_id=f"w{idx}",
+                signal_id=f"sig-{sym}",
+                symbol=sym,
+                tier="J",
+                state="ACTIVE",
+                family="PULSE",
+                h_star="4h",
+                v_star=0.8,
+                primary_route_key=cand.signal_key,
+                entered_at_ms=now_ms - 10_000,
+                last_seen_ms=now_ms - 5_000,
+                primary_since_ms=now_ms - 10_000,
+                initial_anchor_pct=0.0,
+                last_open_spread_pct=0.5,
+            )
+            engine.thesis_fsm._groups[sym] = wave
+
+        def _fake_cap(evals, sj_cap=15):
+            # 让两条都落入 o_bundles，且模拟 wave.tier 已提前变成 O（prev_tier="J"）
+            out_o = []
+            for _gk, _tier, _rk, bundle in evals:
+                w = bundle["wave"]
+                w.tier = "O"
+                bundle["transition"] = ThesisTransition(
+                    group_key=w.group_key,
+                    wave_id=w.wave_id,
+                    prev_state="ACTIVE",
+                    new_state="COOL",
+                    prev_tier="J",
+                    new_tier="O",
+                    events=("TIER_CHANGE",),
+                    should_increment_ver=True,
+                    reason="mock J->O downgrade",
+                )
+                out_o.append(bundle)
+            return [], [], out_o
+
+        with patch("app.services.semi_signal_engine.apply_sj_capacity_cap", side_effect=_fake_cap), \
+             patch("app.services.semi_signal_engine.O_MEMORY_CAPACITY", 1):
+            res = await engine.evaluate_unified_queue(opps, mkts, RiskSettings(), fee_settings=FeeSettings(), now=t0)
+            assert len(res["O"]) == 1
+
+        # 两条（包含被 O_MEMORY_CAPACITY=1 截断的第 2 条）都必须从 SQLite ACTIVE 撤旧
+        assert await repo.list_status_active() == []
+    finally:
+        await db.close()

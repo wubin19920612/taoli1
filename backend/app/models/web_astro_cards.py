@@ -164,6 +164,15 @@ class WebAstroIntervalTransition(BaseModel):
     detail_text: str = ""
 
 
+class AstroStepTier(BaseModel):
+    """Astro 梯度开清（stepOpen / stepClose）单档只读投影。"""
+
+    position_raw: str = ""
+    pct: float | None = None
+    limit_usdt: float
+    is_active: bool = False
+
+
 class WebAstroCard(BaseModel):
     """Web / Desktop Astro 卡片完整投影模型。"""
 
@@ -201,6 +210,12 @@ class WebAstroCard(BaseModel):
     regression_value: str | None = None
     rate_multiply: str | None = None
     effective_ratio_scale: str | None = None
+    has_step_open: bool = False
+    has_step_close: bool = False
+    step_open_tiers: list[AstroStepTier] = Field(default_factory=list)
+    step_close_tiers: list[AstroStepTier] = Field(default_factory=list)
+    step_open_limit_usdt: float | None = None
+    step_open_capped: bool = False
 
     # 实开实清与触发距离
     open_spread_now: float | None = None

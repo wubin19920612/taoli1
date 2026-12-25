@@ -575,6 +575,15 @@ class CardParamsUpdate(_OpsInput):
         return self
 
 
+class MobileStepTier(BaseModel):
+    """手机端梯度开清（stepOpen / stepClose）单档只读投影。"""
+
+    position_raw: str = ""
+    pct: float | None = None
+    limit_usdt: float
+    is_active: bool = False
+
+
 class MobileCard(BaseModel):
     id: str | None = None
     pinned_at: float | None = None
@@ -604,6 +613,14 @@ class MobileCard(BaseModel):
     params_version: str | None = None
     open_auto: bool
     close_auto: bool
+    ratio_mode: bool = False
+    effective_ratio_scale: str | None = None
+    has_step_open: bool = False
+    has_step_close: bool = False
+    step_open_tiers: list[MobileStepTier] = Field(default_factory=list)
+    step_close_tiers: list[MobileStepTier] = Field(default_factory=list)
+    step_open_limit_usdt: float | None = None
+    step_open_capped: bool = False
     gap_to_open: float | None = None
     gap_to_close: float | None = None
     qty_a: float

@@ -23,7 +23,7 @@ from app.api.routes_instruments import (
 )
 from app.models.instrument import INSTRUMENT_LOOKUP_EXCHANGES
 from app.models.market import MarketSnapshot, MarketType
-from app.models.mobile import MobileCard, MobileSummary
+from app.models.mobile import MobileCard, MobileStepTier, MobileSummary
 from app.models.pair_spread import normalize_pair_spread_symbol
 from app.services.astro_thresholds import effective_ratio_scale, is_ratio_pair_type, position_to_pct
 from app.services.symbol_aliases import SymbolAliasResolver
@@ -107,6 +107,113 @@ def condition(pair, field):
         except (ValueError, ArithmeticError):
             return None
     return value * 100 if value is not None else None
+
+
+def _is_inf_raw(raw) -> bool:
+    if isinstance(raw, bool) or raw is None:
+        return False
+    if isinstance(raw, (int, float)):
+        return not isfinite(float(raw)) and raw in (float("inf"), float("-inf"))
+    if isinstance(raw, str):
+        return raw.strip().lower() in ("infinity", "+infinity", "-infinity", "inf", "+inf", "-inf")
+    return False
+
+
+def _position_value_to_pct(pair, raw_pos):
+    if _is_inf_raw(raw_pos):
+        return None
+    value = number(raw_pos)
+    if value is None:
+        return None
+    if ratio_mode(pair):
+        try:
+            return position_to_pct(
+                value, pair["type"], regression_value=pair.get("regressionValue"),
+                rate_multiply=pair.get("rateMultiply"),
+            )
+        except (ValueError, ArithmeticError):
+            return None
+    return value * 100
+
+
+def parse_step_tiers(pair, field: str, *, descending: bool = False) -> list[dict]:
+    """解析 Astro stepOpen / stepClose 原始数组为规范化档位字典列表（纯只读，无副作用）。"""
+    raw = pair.get(field)
+    if not isinstance(raw, (list, tuple)) or not raw:
+        return []
+    tiers: list[dict] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        limit_val = number(item.get("limit"))
+        if limit_val is None or limit_val < 0:
+            continue
+        raw_pos = item.get("position")
+        if raw_pos is None or (isinstance(raw_pos, str) and not raw_pos.strip()):
+            continue
+        if not _is_inf_raw(raw_pos) and number(raw_pos) is None:
+            continue
+        pct_val = _position_value_to_pct(pair, raw_pos)
+        tiers.append({
+            "position_raw": str(raw_pos).strip(),
+            "pct": pct_val,
+            "limit_usdt": float(limit_val),
+            "is_active": False,
+        })
+    if not tiers:
+        return []
+    tiers.sort(key=lambda t: t["limit_usdt"], reverse=descending)
+    return tiers
+
+
+def has_active_step_tiers(pair, field: str) -> bool:
+    """判断卡片是否配置了至少一档有效的梯度开清（stepOpen / stepClose）。"""
+    return bool(parse_step_tiers(pair, field))
+
+
+def resolve_step_conditions(pair, current_single_leg_notional: float) -> dict:
+    """按 Astro 官方 Docs/STEP.md 口径计算当前生效的梯度开清条件与限额。
+
+    - stepOpen：按 limit 升序，匹配首个 limit > current_notional 的档位；已满梯取末档并标 capped=True。
+    - stepClose：按 limit 降序，持仓 > 0 时匹配首个 limit < current_notional 的档位；空仓优先取 limit == 0 档（缺则取末档）。
+    """
+    cur_ntl = max(0.0, float(current_single_leg_notional or 0.0))
+    open_tiers = parse_step_tiers(pair, "stepOpen", descending=False)
+    close_tiers = parse_step_tiers(pair, "stepClose", descending=True)
+
+    has_step_open = bool(open_tiers)
+    step_open_limit_usdt = None
+    step_open_capped = False
+    open_pct = None
+    if has_step_open:
+        active_idx = next((i for i, t in enumerate(open_tiers) if t["limit_usdt"] > cur_ntl), None)
+        if active_idx is None:
+            active_idx = len(open_tiers) - 1
+            step_open_capped = True
+        open_tiers[active_idx]["is_active"] = True
+        open_pct = open_tiers[active_idx]["pct"]
+        step_open_limit_usdt = open_tiers[active_idx]["limit_usdt"]
+
+    has_step_close = bool(close_tiers)
+    close_pct = None
+    if has_step_close:
+        if cur_ntl > 0:
+            active_idx = next((i for i, t in enumerate(close_tiers) if t["limit_usdt"] < cur_ntl), len(close_tiers) - 1)
+        else:
+            active_idx = next((i for i, t in enumerate(close_tiers) if t["limit_usdt"] == 0.0), len(close_tiers) - 1)
+        close_tiers[active_idx]["is_active"] = True
+        close_pct = close_tiers[active_idx]["pct"]
+
+    return {
+        "has_step_open": has_step_open,
+        "has_step_close": has_step_close,
+        "step_open_tiers": open_tiers,
+        "step_close_tiers": close_tiers,
+        "step_open_limit_usdt": step_open_limit_usdt,
+        "step_open_capped": step_open_capped,
+        "open_pct": open_pct,
+        "close_pct": close_pct,
+    }
 
 
 CONDITION_FIELDS = {"open_condition_pct": "openPosition", "close_condition_pct": "closePosition"}
@@ -409,8 +516,17 @@ def build_card(pair, legs, lookup, now, stale_after):
         state = "close_disabled"
     elif disable_open:
         state = "open_disabled"
-    open_condition, close_condition = (
-        condition(pair, k) for k in ("openPosition", "closePosition")
+    max_single_leg_cost = max(leg_a_notional or 0.0, leg_b_notional or 0.0)
+    step_info = resolve_step_conditions(pair, max_single_leg_cost)
+    open_condition = (
+        step_info["open_pct"]
+        if step_info["has_step_open"]
+        else condition(pair, "openPosition")
+    )
+    close_condition = (
+        step_info["close_pct"]
+        if step_info["has_step_close"]
+        else condition(pair, "closePosition")
     )
     open_auto = open_condition is not None and abs(open_condition) < 100
     close_auto = close_condition is not None and abs(close_condition) < 100
@@ -443,6 +559,14 @@ def build_card(pair, legs, lookup, now, stale_after):
         params_version=card_params_version(pair),
         open_auto=open_auto,
         close_auto=close_auto,
+        ratio_mode=ratio_mode(pair),
+        effective_ratio_scale=str(scale_dec) if scale_dec is not None else None,
+        has_step_open=step_info["has_step_open"],
+        has_step_close=step_info["has_step_close"],
+        step_open_tiers=[MobileStepTier(**t) for t in step_info["step_open_tiers"]],
+        step_close_tiers=[MobileStepTier(**t) for t in step_info["step_close_tiers"]],
+        step_open_limit_usdt=step_info["step_open_limit_usdt"],
+        step_open_capped=step_info["step_open_capped"],
         gap_to_open=difference(open_now, open_condition) if open_auto else None,
         gap_to_close=difference(close_condition, close_now) if close_auto else None,
         qty_a=qty_a,

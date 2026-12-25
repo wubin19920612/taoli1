@@ -1,6 +1,7 @@
 import {
   CompassOutlined,
   DeleteOutlined,
+  LineChartOutlined,
   PauseCircleOutlined,
   ReloadOutlined,
   SafetyCertificateOutlined,
@@ -39,8 +40,10 @@ import {
 } from "../../api/astroCards";
 import {
   adlLevelMeta,
+  buildPairMonitorUrlForCard,
   buildTriageUrlForCard,
   cardTypeMeta,
+  formatAstroAmount,
   formatAstroFundingCap,
   formatCardDisplayTitle,
   formatCompactNum,
@@ -315,6 +318,7 @@ export function AstroCardDetailDrawer({
   const deleteAction = writeDisabledReason
     ? { enabled: false, isDryRun: false, tooltip: writeDisabledReason }
     : resolveDeleteActionState(card, switchStatus, deleteBusy || externalBusy);
+  const spreadUrl = buildPairMonitorUrlForCard(card);
   const triageUrl = buildTriageUrlForCard(card);
   const activeTrA =
     card.interval_transition_a &&
@@ -783,6 +787,21 @@ export function AstroCardDetailDrawer({
       }
       extra={
         <Space>
+          {spreadUrl ? (
+            <Button
+              size="small"
+              icon={<LineChartOutlined />}
+              data-testid="astro-drawer-open-spread"
+              style={{ borderColor: "rgba(16, 185, 129, 0.48)", color: "#059669" }}
+              onClick={() => {
+                onClose();
+                window.history.pushState({}, "", spreadUrl);
+                window.dispatchEvent(new Event("taoli1:navigate"));
+              }}
+            >
+              价差图
+            </Button>
+          ) : null}
           {triageUrl ? (
             <Button
               size="small"
@@ -849,11 +868,107 @@ export function AstroCardDetailDrawer({
             {card.venue_b} ({card.sell_ex}) {card.dex_b ? `· HL:${card.dex_b}` : ""}
           </Descriptions.Item>
           <Descriptions.Item label="开仓条件 / 实开">
-            {card.open_auto ? formatPct(card.open_condition_pct) : "不自动"} / {formatPct(card.open_spread_now)}
+            <Space size={4} wrap>
+              <span>{card.open_auto ? formatPct(card.open_condition_pct) : "不自动"} / {formatPct(card.open_spread_now)}</span>
+              {card.has_step_open ? <Tag color="blue" style={{ margin: 0, fontSize: 10 }}>梯</Tag> : null}
+            </Space>
           </Descriptions.Item>
           <Descriptions.Item label="清仓条件 / 实清">
-            {card.close_auto ? formatPct(card.close_condition_pct) : "不自动"} / {formatPct(card.close_spread_now)}
+            <Space size={4} wrap>
+              <span>{card.close_auto ? formatPct(card.close_condition_pct) : "不自动"} / {formatPct(card.close_spread_now)}</span>
+              {card.has_step_close ? <Tag color="blue" style={{ margin: 0, fontSize: 10 }}>梯</Tag> : null}
+            </Space>
           </Descriptions.Item>
+          {card.has_step_open || card.has_step_close ? (
+            <Descriptions.Item label="梯度开清档位表" span={2}>
+              <Space direction="vertical" size={8} style={{ width: "100%" }} data-testid="astro-drawer-step-tiers">
+                {card.has_step_open && (card.step_open_tiers?.length ?? 0) > 0 ? (
+                  <div>
+                    <Typography.Text strong style={{ fontSize: 12 }}>
+                      开仓梯度（stepOpen）{card.step_open_capped ? " · 已满梯" : ""}
+                    </Typography.Text>
+                    <Table
+                      size="small"
+                      pagination={false}
+                      style={{ marginTop: 4 }}
+                      rowKey={(r, i) => `open-${i}-${r.limit_usdt}`}
+                      dataSource={card.step_open_tiers}
+                      columns={[
+                        { title: "档位", key: "idx", width: 56, render: (_, __, i) => `第${i + 1}档` },
+                        {
+                          title: "阈值 (%)",
+                          dataIndex: "pct",
+                          key: "pct",
+                          render: (pct: number | null) => (pct !== null && Number.isFinite(pct) ? `${pct.toFixed(2)}%` : "不自动"),
+                        },
+                        {
+                          title: "原始值",
+                          dataIndex: "position_raw",
+                          key: "raw",
+                          render: (v: string) => <span style={{ fontFamily: "ui-monospace, monospace" }}>{v}</span>,
+                        },
+                        {
+                          title: "限额 (U)",
+                          dataIndex: "limit_usdt",
+                          key: "limit",
+                          render: (v: number) => `${formatAstroAmount(v)} U`,
+                        },
+                        {
+                          title: "状态",
+                          dataIndex: "is_active",
+                          key: "active",
+                          width: 90,
+                          render: (a: boolean) => (a ? <Tag color="blue" style={{ margin: 0 }}>当前生效</Tag> : null),
+                        },
+                      ]}
+                    />
+                  </div>
+                ) : null}
+                {card.has_step_close && (card.step_close_tiers?.length ?? 0) > 0 ? (
+                  <div>
+                    <Typography.Text strong style={{ fontSize: 12 }}>
+                      清仓梯度（stepClose）
+                    </Typography.Text>
+                    <Table
+                      size="small"
+                      pagination={false}
+                      style={{ marginTop: 4 }}
+                      rowKey={(r, i) => `close-${i}-${r.limit_usdt}`}
+                      dataSource={card.step_close_tiers}
+                      columns={[
+                        { title: "档位", key: "idx", width: 56, render: (_, __, i) => `第${i + 1}档` },
+                        {
+                          title: "阈值 (%)",
+                          dataIndex: "pct",
+                          key: "pct",
+                          render: (pct: number | null) => (pct !== null && Number.isFinite(pct) ? `${pct.toFixed(2)}%` : "不自动"),
+                        },
+                        {
+                          title: "原始值",
+                          dataIndex: "position_raw",
+                          key: "raw",
+                          render: (v: string) => <span style={{ fontFamily: "ui-monospace, monospace" }}>{v}</span>,
+                        },
+                        {
+                          title: "限额 (U)",
+                          dataIndex: "limit_usdt",
+                          key: "limit",
+                          render: (v: number) => `${formatAstroAmount(v)} U`,
+                        },
+                        {
+                          title: "状态",
+                          dataIndex: "is_active",
+                          key: "active",
+                          width: 90,
+                          render: (a: boolean) => (a ? <Tag color="green" style={{ margin: 0 }}>当前生效</Tag> : null),
+                        },
+                      ]}
+                    />
+                  </div>
+                ) : null}
+              </Space>
+            </Descriptions.Item>
+          ) : null}
           {card.ratio_mode ? (
             <Descriptions.Item label="比值换算链" span={2}>
               基准 regressionValue={card.regression_value ?? "—"} ｜ 倍率 rateMultiply={card.rate_multiply ?? "1"} ｜
@@ -861,7 +976,16 @@ export function AstroCardDetailDrawer({
               {card.raw_close_position ?? "—"}
             </Descriptions.Item>
           ) : null}
-          <Descriptions.Item label="总仓位上限 (U)">{formatUsdt(card.max_trade_usdt, 0)}</Descriptions.Item>
+          <Descriptions.Item label="总仓位上限 (U)">
+            <Space size={4} wrap>
+              <span>
+                {card.has_step_open && card.step_open_limit_usdt != null
+                  ? `${formatAstroAmount(card.step_open_limit_usdt)} / ${formatAstroAmount(card.max_trade_usdt)} U`
+                  : formatUsdt(card.max_trade_usdt, 0)}
+              </span>
+              {card.has_step_open ? <Tag color="blue" style={{ margin: 0, fontSize: 10 }}>梯</Tag> : null}
+            </Space>
+          </Descriptions.Item>
           <Descriptions.Item label="单笔下单范围 (U)">
             {formatCompactNum(card.min_notional, 2)} ~ {formatCompactNum(card.max_notional, 2)} U（杠杆 {card.leverage ?? "—"}x）
           </Descriptions.Item>
