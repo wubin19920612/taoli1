@@ -24,7 +24,7 @@ from typing import Any
 
 import aiosqlite
 from fastapi import FastAPI
-from fastapi.testclient import TestClient
+import httpx
 import pytest
 
 from app.api.routes_triage import router as triage_router
@@ -988,37 +988,36 @@ async def test_08_immutable_three_tables_mfe_mae_restart_and_archive(tmp_path: P
 # ---------------------------------------------------------------------------
 # 9. API 路由集成测试（反馈打标 / ⭐关注 / 二级交易所 / 静音弱负 / S置顶排序）
 # ---------------------------------------------------------------------------
-def test_09_triage_p0b_api_routes_and_s_over_j_sorting() -> None:
-    loop = asyncio.new_event_loop()
-    db = loop.run_until_complete(_open_mem_db())
+@pytest.mark.asyncio
+async def test_09_triage_p0b_api_routes_and_s_over_j_sorting() -> None:
+    db = await _open_mem_db()
     try:
+        db_lock = asyncio.Lock()
         settings_repo = SettingsRepository(db)
-        semi_repo = SemiSignalRepository(db)
-        fb = SemiFeedbackStore(db)
+        semi_repo = SemiSignalRepository(db, db_lock=db_lock)
+        fb = SemiFeedbackStore(db, db_lock=db_lock)
         engine = _mk_engine(semi_repo, fb)
         now_ms = int(datetime.now(UTC).timestamp() * 1000)
 
         # 写入 1 条 J（高分）和 1 条 S（低分），验证 GET /triage/signals 严格把 S 绿卡置顶于 J 黄卡上方
-        loop.run_until_complete(
-            db.execute(
-                """
-                INSERT INTO semi_signals (
-                  signal_id, signal_key, strategy_type, symbol, pair_type, route_json,
-                  metrics_json, red_flags_json, score, status, delivery_state, source_version,
-                  expires_at_ms, dismiss_reason, retry_after_ms, retry_count,
-                  created_at_ms, updated_at_ms, group_key, wave_id, tier, family, h_star, v_star
-                ) VALUES
-                  ('sig-j', 'k-j', 'SPREAD_REVERSION', 'NVDUSDT', 'FF',
-                   '{"symbol":"NVDUSDT","pair_type":"FF","buy_exchange":"okx","buy_market_type":"future","sell_exchange":"bitget","sell_market_type":"future"}',
-                   '{"queue_tier":"J","v_star":0.62}', '[]', 85.0, 'ACTIVE', 'dismissed', 1, ?, '', 0, 0, ?, ?, 'NVDUSDT:w1', 'w1', 'J', 'CARRY', '8h', 0.62),
-                  ('sig-s', 'k-s', 'SPREAD_REVERSION', 'SOLUSDT', 'FF',
-                   '{"symbol":"SOLUSDT","pair_type":"FF","buy_exchange":"binance","buy_market_type":"future","sell_exchange":"okx","sell_market_type":"future"}',
-                   '{"queue_tier":"S","v_star":1.25}', '[]', 60.0, 'ACTIVE', 'active_pushed', 1, ?, '', 0, 0, ?, ?, 'SOLUSDT:w1', 'w1', 'S', 'PULSE', '1h', 1.25)
-                """,
-                (now_ms + 600_000, now_ms, now_ms, now_ms + 600_000, now_ms, now_ms),
-            )
+        await db.execute(
+            """
+            INSERT INTO semi_signals (
+              signal_id, signal_key, strategy_type, symbol, pair_type, route_json,
+              metrics_json, red_flags_json, score, status, delivery_state, source_version,
+              expires_at_ms, dismiss_reason, retry_after_ms, retry_count,
+              created_at_ms, updated_at_ms, group_key, wave_id, tier, family, h_star, v_star
+            ) VALUES
+              ('sig-j', 'k-j', 'SPREAD_REVERSION', 'NVDUSDT', 'FF',
+               '{"symbol":"NVDUSDT","pair_type":"FF","buy_exchange":"okx","buy_market_type":"future","sell_exchange":"bitget","sell_market_type":"future"}',
+               '{"queue_tier":"J","v_star":0.62}', '[]', 85.0, 'ACTIVE', 'dismissed', 1, ?, '', 0, 0, ?, ?, 'NVDUSDT:w1', 'w1', 'J', 'CARRY', '8h', 0.62),
+              ('sig-s', 'k-s', 'SPREAD_REVERSION', 'SOLUSDT', 'FF',
+               '{"symbol":"SOLUSDT","pair_type":"FF","buy_exchange":"binance","buy_market_type":"future","sell_exchange":"okx","sell_market_type":"future"}',
+               '{"queue_tier":"S","v_star":1.25}', '[]', 60.0, 'ACTIVE', 'active_pushed', 1, ?, '', 0, 0, ?, ?, 'SOLUSDT:w1', 'w1', 'S', 'PULSE', '1h', 1.25)
+            """,
+            (now_ms + 600_000, now_ms, now_ms, now_ms + 600_000, now_ms, now_ms),
         )
-        loop.run_until_complete(db.commit())
+        await db.commit()
 
         app = FastAPI()
         app.include_router(triage_router, prefix="/api")
@@ -1028,60 +1027,61 @@ def test_09_triage_p0b_api_routes_and_s_over_j_sorting() -> None:
         app.state.semi_feedback_store = fb
         app.state.snapshot_store = SnapshotStore()
 
-        client = TestClient(app)
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            # 1) 关注 NVDUSDT
+            r_watch = await client.post("/api/triage/watchlist", json={"symbol": "nvdusdt", "watched": True})
+            assert r_watch.status_code == 200
+            assert r_watch.json()["watched"] is True
+            assert "NVDUSDT" in r_watch.json()["watched_symbols"]
 
-        # 1) 关注 NVDUSDT
-        r_watch = client.post("/api/triage/watchlist", json={"symbol": "nvdusdt", "watched": True})
-        assert r_watch.status_code == 200
-        assert r_watch.json()["watched"] is True
-        assert "NVDUSDT" in r_watch.json()["watched_symbols"]
+            # 2) 设置 disfavored 交易所
+            r_dis = await client.post("/api/triage/disfavored-exchange", json={"exchange": "gate", "disfavored": True})
+            assert r_dis.status_code == 200
+            assert "gate" in r_dis.json()["disfavored_exchanges"]
 
-        # 2) 设置 disfavored 交易所
-        r_dis = client.post("/api/triage/disfavored-exchange", json={"exchange": "gate", "disfavored": True})
-        assert r_dis.status_code == 200
-        assert "gate" in r_dis.json()["disfavored_exchanges"]
+            # 3) GET /api/triage/signals：S 置顶于 J，且透出 watched=True
+            r_sig = await client.get("/api/triage/signals")
+            assert r_sig.status_code == 200
+            body = r_sig.json()
+            assert [item["symbol"] for item in body["actionable"]] == ["SOLUSDT", "NVDUSDT"]
+            assert body["actionable"][0]["queue_tier"] == "S"
+            assert body["actionable"][1]["queue_tier"] == "J"
+            assert body["actionable"][1]["watched"] is True
 
-        # 3) GET /api/triage/signals：S 置顶于 J，且透出 watched=True
-        r_sig = client.get("/api/triage/signals")
-        assert r_sig.status_code == 200
-        body = r_sig.json()
-        assert [item["symbol"] for item in body["actionable"]] == ["SOLUSDT", "NVDUSDT"]
-        assert body["actionable"][0]["queue_tier"] == "S"
-        assert body["actionable"][1]["queue_tier"] == "J"
-        assert body["actionable"][1]["watched"] is True
+            # 4) 用户打标 ❌ 不做 + 拒因（含非法拒因 422 校验）
+            r_bad = await client.post(
+                "/api/triage/feedback/label",
+                json={"signal_id": "sig-j", "symbol": "NVDUSDT", "label": "REJECT", "reason": "INVALID_CODE", "source": "web"},
+            )
+            assert r_bad.status_code == 422
+            r_lbl = await client.post(
+                "/api/triage/feedback/label",
+                json={
+                    "signal_id": "sig-j",
+                    "symbol": "NVDUSDT",
+                    "label": "REJECT",
+                    "reason": "SLIPPAGE_DEPTH",
+                    "source": "web",
+                },
+            )
+            assert r_lbl.status_code == 200
+            assert r_lbl.json()["snapshot_id"] > 0 and r_lbl.json()["label_id"] > 0
 
-        # 4) 用户打标 ❌ 不做 + 拒因
-        r_lbl = client.post(
-            "/api/triage/feedback/label",
-            json={
-                "signal_id": "sig-j",
-                "symbol": "NVDUSDT",
-                "label": "REJECT",
-                "reason": "SLIPPAGE_DEPTH",
-                "source": "web",
-            },
-        )
-        assert r_lbl.status_code == 200
-        assert r_lbl.json()["snapshot_id"] > 0 and r_lbl.json()["label_id"] > 0
+            # 5) 静音自动写弱负样本 (MUTE_WEAK_NEG, weight=0.6)
+            r_mute = await client.post(
+                "/api/triage/mute",
+                json={"symbol": "NVDUSDT", "duration_hours": 2, "reason": "实盘太滑"},
+            )
+            assert r_mute.status_code == 200
 
-        # 5) 静音自动写弱负样本 (MUTE_WEAK_NEG, weight=0.6)
-        r_mute = client.post(
-            "/api/triage/mute",
-            json={"symbol": "NVDUSDT", "duration_hours": 2, "reason": "实盘太滑"},
-        )
-        assert r_mute.status_code == 200
-
-        async def _count_labels():
-            async with db.execute("SELECT label, weight, reason FROM semi_labels ORDER BY id ASC") as cur:
-                return [dict(r) for r in await cur.fetchall()]
-
-        labels = loop.run_until_complete(_count_labels())
+        async with db.execute("SELECT label, weight, reason FROM semi_labels ORDER BY id ASC") as cur:
+            labels = [dict(r) for r in await cur.fetchall()]
         assert len(labels) == 2
         assert labels[0]["label"] == "REJECT" and labels[0]["reason"] == "SLIPPAGE_DEPTH"
         assert labels[1]["label"] == "MUTE_WEAK_NEG" and labels[1]["weight"] == pytest.approx(0.6)
     finally:
-        loop.run_until_complete(db.close())
-        loop.close()
+        await db.close()
 
 
 # ---------------------------------------------------------------------------

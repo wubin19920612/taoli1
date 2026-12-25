@@ -10,7 +10,7 @@ import time
 from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from app.api.routes_instruments import _market_age_seconds
 from app.models.arb_sentinel import (
@@ -375,6 +375,18 @@ class TriageUnmuteRequest(BaseModel):
     sell_exchange: str = Field(default="*", max_length=32)
 
 
+_VALID_FEEDBACK_REJECT_REASONS = frozenset(
+    {
+        "",
+        "SLIPPAGE_DEPTH",
+        "FUNDING_FLIP",
+        "CAP_RULE_TRAP",
+        "THIN_EDGE",
+        "EXCH_RESTRICTED",
+    }
+)
+
+
 class TriageFeedbackLabelRequest(BaseModel):
     signal_id: str | None = Field(default=None, max_length=128)
     group_key: str | None = Field(default=None, max_length=128)
@@ -387,18 +399,19 @@ class TriageFeedbackLabelRequest(BaseModel):
     score: float | None = None
     primary_route_key: str | None = Field(default=None, max_length=200)
     label: Literal["APPROVE", "REJECT", "PREFER"]
-    reason: Literal[
-        "",
-        "SLIPPAGE_DEPTH",
-        "FUNDING_FLIP",
-        "CAP_RULE_TRAP",
-        "THIN_EDGE",
-        "EXCH_RESTRICTED",
-    ] = ""
+    reason: str = Field(default="", max_length=32)
     preferred_route_key: str | None = Field(default=None, max_length=200)
     preferred_over: list[str] | None = Field(default=None, max_length=16)
     client_event_id: str | None = Field(default=None, max_length=64)
     source: Literal["web", "app"] = "web"
+
+    @field_validator("reason")
+    @classmethod
+    def _validate_reason(cls, value: str) -> str:
+        norm = (value or "").strip().upper()
+        if norm not in _VALID_FEEDBACK_REJECT_REASONS:
+            raise ValueError(f"Unsupported reject reason: {value!r}")
+        return norm
 
 
 class TriageWatchlistRequest(BaseModel):
