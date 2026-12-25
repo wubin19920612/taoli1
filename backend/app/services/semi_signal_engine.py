@@ -90,10 +90,19 @@ from app.services.risk_labels import known_volume_24h_usdt
 from app.services.semi_feedback_store import SemiFeedbackStore
 from app.services.semi_queue_valuator import (
     FrontierRouteEntry,
+    HARD_MAX_BBO_GAP_PCT,
+    HARD_REJECT_STALE_OR_BAD_TICK,
+    HARD_REJECT_THIN_VOL_OR_BBO,
+    HARD_REJECT_V_NONPOS,
+    MIN_HARD_VOL_24H_USDT,
+    NEW_CAND_MAX_QUOTE_AGE_S,
     O_ENTER_V_STAR_PCT,
     O_MEMORY_CAPACITY,
     PARAMS_HASH,
     SJ_SHARED_CAPACITY,
+    UNVERIFIED_MIN_SLIPPAGE_PCT,
+    _as_utc as _sv_as_utc,
+    _max_single_leg_bbo_gap_pct,
     apply_sj_capacity_cap,
     check_hard_garbage,
     classify_queue_tier,
@@ -12477,15 +12486,73 @@ class SemiSignalEngine:
             markets, excluded_exchanges=effective_excluded, now=current
         )
         markets_by_sym: dict[str, list[MarketSnapshot]] = {}
+        market_exact_idx: dict[tuple[str, str, MarketType, str | None, str], MarketSnapshot] = {}
         for m in markets:
-            markets_by_sym.setdefault(m.symbol.upper(), []).append(m)
+            sym_k = m.symbol.upper()
+            markets_by_sym.setdefault(sym_k, []).append(m)
+            ex_l = m.exchange.strip().lower()
+            dex_k = (m.dex or "").strip().lower() or ("main" if ex_l == "hyperliquid" else None)
+            raw_k = (m.raw_symbol or "").strip().lower()
+            if raw_k:
+                mk_key = (sym_k, ex_l, m.market_type, dex_k, raw_k)
+                prev_m = market_exact_idx.get(mk_key)
+                if prev_m is None or _market_observed_at(m) > _market_observed_at(prev_m):
+                    market_exact_idx[mk_key] = m
 
-        # 第一阶段：前置黑名单剔除 + 粗算多视界 V*、8 条硬垃圾、软瑕疵（零 continue 误杀 NVDUSDT 类好肉）
+        # 第一阶段：前置黑名单剔除 + 无损硬垃圾/上界剪枝 + 粗算多视界 V*、软瑕疵（零 continue 误杀 NVDUSDT 类好肉）
         pre_entries: list[tuple[FrontierRouteEntry, Opportunity, BaselineStats, VenueAnchorReport, list[dict[str, Any]], ArbitrageRegimeReport, MarketSnapshot | None, MarketSnapshot | None]] = []
         seen_symbols_this_tick: set[str] = set()
         symbol_wide_hard_reject: dict[str, str] = {}
         hard_rejected_by_route: dict[str, str] = {}
         bad_tick_by_route: set[str] = set()
+        intel_ctx_cache: dict[tuple[str, str, str, str, str, str, str], Any] = {}
+        heavy_eval_count = 0
+
+        def _lookup_leg_market(
+            sym_k: str,
+            sym_mkts: list[MarketSnapshot],
+            *,
+            exchange: str,
+            market_type: MarketType,
+            raw_symbol: str | None,
+            hl_dex: str | None,
+        ) -> MarketSnapshot | None:
+            ex_l = exchange.strip().lower()
+            raw_k = (raw_symbol or "").strip().lower()
+            if raw_k:
+                dex_k = (hl_dex or "").strip().lower() or ("main" if ex_l == "hyperliquid" else None)
+                hit = market_exact_idx.get((sym_k, ex_l, market_type, dex_k, raw_k))
+                if hit is not None:
+                    return hit
+            return self._find_route_market(
+                sym_mkts,
+                exchange=exchange,
+                market_type=market_type,
+                raw_symbol=raw_symbol,
+                hl_dex=hl_dex,
+            )
+
+        def _leg_funding_8h_ub(mkt: MarketSnapshot) -> float:
+            if mkt.market_type != MarketType.FUTURE:
+                return 0.0
+            r_mag = 0.0
+            for rv in (mkt.funding_rate_pct, mkt.funding_next_rate_pct, mkt.premium_index_pct):
+                if rv is not None and isfinite(rv):
+                    a = abs(float(rv))
+                    if a > r_mag:
+                        r_mag = a
+            if mkt.index_price is not None and isfinite(mkt.index_price) and mkt.index_price > 0:
+                if mkt.mark_price is not None and isfinite(mkt.mark_price) and mkt.mark_price > 0:
+                    a = abs((mkt.mark_price - mkt.index_price) / mkt.index_price * 100.0)
+                    if a > r_mag:
+                        r_mag = a
+                if isfinite(mkt.bid) and isfinite(mkt.ask) and mkt.bid > 0 and mkt.ask > 0:
+                    mid = 0.5 * (mkt.bid + mkt.ask)
+                    a = abs((mid - mkt.index_price) / mkt.index_price * 100.0)
+                    if a > r_mag:
+                        r_mag = a
+            iv_h = max(1.0, float(mkt.funding_interval_hours or 1))
+            return (r_mag + 0.03) * (8.0 / iv_h + 1.0)
 
         def _is_leg_funding_unstable(mkt: MarketSnapshot | None) -> bool:
             if mkt is None or mkt.market_type == MarketType.SPOT:
@@ -12499,7 +12566,9 @@ class SemiSignalEngine:
             )
             return self.premium_funding_memory.funding_rate_unstable(pf_k, now_s=now_s)
 
-        for opp in opportunities:
+        for opp_idx, opp in enumerate(opportunities):
+            if opp_idx > 0 and opp_idx % 200 == 0:
+                await asyncio.sleep(0)
             if opp.type == OpportunityType.SS or self._is_reverse_sf(opp):
                 continue
             sym_u = opp.symbol.strip().upper()
@@ -12561,14 +12630,16 @@ class SemiSignalEngine:
                     self.feedback_store.record_reject_reason("LEG_HARD_BLOCKED")
                 continue
             sym_markets = markets_by_sym.get(sym_u, [])
-            b_mkt = self._find_route_market(
+            b_mkt = _lookup_leg_market(
+                sym_u,
                 sym_markets,
                 exchange=opp.buy_exchange,
                 market_type=opp.buy_market_type,
                 raw_symbol=opp.buy_raw_symbol,
                 hl_dex=opp.buy_dex,
             )
-            s_mkt = self._find_route_market(
+            s_mkt = _lookup_leg_market(
+                sym_u,
                 sym_markets,
                 exchange=opp.sell_exchange,
                 market_type=opp.sell_market_type,
@@ -12601,6 +12672,71 @@ class SemiSignalEngine:
             if vol_num >= min(th.min_volume_24h_usdt, th.baseline_min_volume_24h_usdt):
                 self.baseline.observe(route_k, opp.open_spread_pct, now_s)
 
+            existing_wave = self.thesis_fsm.get_active(sym_u)
+
+            # 无损前置硬垃圾 ⑤（坏 tick / 无效或超 15s 陈旧新报价）：避免对明显废报价执行全套重算阻塞事件循环
+            if bad_tick:
+                for rk_i in opp_route_keys:
+                    bad_tick_by_route.add(rk_i)
+                if self.feedback_store is not None:
+                    self.feedback_store.record_reject_reason(HARD_REJECT_STALE_OR_BAD_TICK)
+                continue
+            quote_invalid = False
+            for m_leg in (b_mkt, s_mkt):
+                if m_leg is None:
+                    continue
+                if not (isfinite(m_leg.bid) and isfinite(m_leg.ask) and m_leg.bid > 0 and m_leg.ask > 0 and m_leg.ask >= m_leg.bid):
+                    quote_invalid = True
+                    break
+                if existing_wave is None and m_leg.timestamp is not None:
+                    if (current - _sv_as_utc(m_leg.timestamp)).total_seconds() > NEW_CAND_MAX_QUOTE_AGE_S:
+                        quote_invalid = True
+                        break
+            if quote_invalid:
+                for rk_i in opp_route_keys:
+                    hard_rejected_by_route.setdefault(rk_i, HARD_REJECT_STALE_OR_BAD_TICK)
+                if self.feedback_store is not None:
+                    self.feedback_store.record_reject_reason(HARD_REJECT_STALE_OR_BAD_TICK)
+                continue
+
+            # 无损前置硬垃圾 ⑥（24h 成交额 < 20 万 U 或单腿 BBO 断层 > 0.60%）
+            if vol_num < MIN_HARD_VOL_24H_USDT or _max_single_leg_bbo_gap_pct(b_mkt, s_mkt) > HARD_MAX_BBO_GAP_PCT:
+                for rk_i in opp_route_keys:
+                    hard_rejected_by_route.setdefault(rk_i, HARD_REJECT_THIN_VOL_OR_BBO)
+                if self.feedback_store is not None:
+                    self.feedback_store.record_reject_reason(HARD_REJECT_THIN_VOL_OR_BBO)
+                continue
+
+            # 数学严格无损 O(1) 上界剪枝：非在途、非关注、非 HL 路线若 V* 理论上界 <= 0（必不达 S/J/O/NEG_SAMPLE），直接跳过重计算
+            if (
+                existing_wave is None
+                and sym_u not in watched_symbols
+                and b_mkt is not None
+                and s_mkt is not None
+                and b_ex != "hyperliquid"
+                and s_ex != "hyperliquid"
+                and isfinite(opp.open_spread_pct)
+            ):
+                p50_lb = min(0.0, float(stats_before.p50)) if (stats_before.p50 is not None and isfinite(stats_before.p50)) else 0.0
+                basis_ub = 0.85 * max(0.0, float(opp.open_spread_pct) - p50_lb)
+                cf_ub = _leg_funding_8h_ub(b_mkt) + _leg_funding_8h_ub(s_mkt)
+                cost_lb = (
+                    2.0
+                    * (
+                        _leg_fee_pct(f_settings, opp.buy_exchange, opp.buy_market_type)
+                        + _leg_fee_pct(f_settings, opp.sell_exchange, opp.sell_market_type)
+                    )
+                    + UNVERIFIED_MIN_SLIPPAGE_PCT
+                )
+                if basis_ub + cf_ub <= cost_lb:
+                    if self.feedback_store is not None:
+                        self.feedback_store.record_reject_reason(HARD_REJECT_V_NONPOS)
+                    continue
+
+            heavy_eval_count += 1
+            if heavy_eval_count % 20 == 0:
+                await asyncio.sleep(0)
+
             anchor = build_venue_anchor(
                 sym_markets,
                 symbol=opp.symbol,
@@ -12618,15 +12754,27 @@ class SemiSignalEngine:
                 max_age_seconds=anchor_max_age,
                 frozen_market_keys=frozen_keys,
             )
-            intel_ctx = self.event_intel.get_symbol_context(
-                opp.symbol,
-                exchanges=(opp.buy_exchange, opp.sell_exchange),
-                buy_raw_symbol=opp.buy_raw_symbol,
-                sell_raw_symbol=opp.sell_raw_symbol,
-                buy_hl_dex=opp.buy_dex,
-                sell_hl_dex=opp.sell_dex,
-                now_ms=now_ms,
+            intel_cache_key = (
+                sym_u,
+                b_ex,
+                s_ex,
+                opp.buy_raw_symbol or "",
+                opp.sell_raw_symbol or "",
+                opp.buy_dex or "",
+                opp.sell_dex or "",
             )
+            intel_ctx = intel_ctx_cache.get(intel_cache_key)
+            if intel_ctx is None:
+                intel_ctx = self.event_intel.get_symbol_context(
+                    opp.symbol,
+                    exchanges=(opp.buy_exchange, opp.sell_exchange),
+                    buy_raw_symbol=opp.buy_raw_symbol,
+                    sell_raw_symbol=opp.sell_raw_symbol,
+                    buy_hl_dex=opp.buy_dex,
+                    sell_hl_dex=opp.sell_dex,
+                    now_ms=now_ms,
+                )
+                intel_ctx_cache[intel_cache_key] = intel_ctx
             flags: list[dict[str, Any]] = [f.to_dict() for f in intel_ctx.red_flags]
             if self.delisting_index is not None:
                 dl = self.delisting_index.build_red_flag(
@@ -12706,7 +12854,6 @@ class SemiSignalEngine:
                 if gate_flags:
                     flags = _insert_open_gate_flags(flags, gate_flags)
 
-            existing_wave = self.thesis_fsm.get_active(sym_u)
             base_anchor = _effective_structural_p50(stats_before, regime_code=regime.code)
             eff_anchor = (
                 self.thesis_fsm.effective_drifted_anchor(
@@ -12896,7 +13043,9 @@ class SemiSignalEngine:
         sym_group_evals: list[tuple[str, str, float, dict[str, Any]]] = []
         o_candidates_mem: list[SemiAutoSignalCandidate] = []
 
-        for sym_u in sym_order:
+        for sym_idx, sym_u in enumerate(sym_order):
+            if sym_idx > 0 and sym_idx % 10 == 0:
+                await asyncio.sleep(0)
             rows_for_sym = by_sym_raw[sym_u]
             existing_wave = self.thesis_fsm.get_active(sym_u)
             prev_frontier = frozenset(existing_wave.frontier_keys) if existing_wave is not None else frozenset()

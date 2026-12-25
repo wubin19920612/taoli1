@@ -2050,10 +2050,10 @@ def create_app(
                                     last_archive_prune = now_m
                                     try:
                                         archive_dir = os.path.join(
-                                            os.path.dirname(os.path.abspath(semi_db_path)) if semi_db_path != ":memory:" else ".",
+                                            os.path.dirname(os.path.abspath(db_path)) if db_path != ":memory:" else ".",
                                             "semi_snapshots_archive",
                                         )
-                                        if semi_db_path != ":memory:":
+                                        if db_path != ":memory:":
                                             await app.state.semi_feedback_store.archive_and_prune_old_snapshots(
                                                 archive_dir=Path(archive_dir),
                                                 now_ms=int(now.timestamp() * 1000),

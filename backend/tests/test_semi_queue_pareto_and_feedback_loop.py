@@ -1383,3 +1383,70 @@ async def test_11_redteam_p0_p1_p2_regression_guards() -> None:
         assert tracked.funding_realized == pytest.approx(0.35, abs=1e-4)
     finally:
         await db.close()
+
+
+@pytest.mark.asyncio
+async def test_12_hotfix_db_path_and_nonblocking_3000_opp_perf():
+    """首尔实盘热修回归锁：main.py 无未定义 semi_db_path，且 3000 路全市场评估零事件循环长阻塞且不误杀 NVDUSDT。"""
+    import time
+
+    main_src = (Path(__file__).resolve().parents[1] / "app" / "main.py").read_text(encoding="utf-8")
+    assert "semi_db_path" not in main_src
+
+    db = await aiosqlite.connect(":memory:")
+    db.row_factory = aiosqlite.Row
+    await initialize_schema(db)
+    try:
+        db_lock = asyncio.Lock()
+        repo = SemiSignalRepository(db, db_lock=db_lock)
+        fb = SemiFeedbackStore(db, db_lock=db_lock)
+        engine = _mk_engine(repo, fb, orderbook_validator=None)
+        t0 = datetime(2026, 12, 25, 2, 0, tzinfo=UTC)
+        mkts: list[MarketSnapshot] = []
+        opps: list[Opportunity] = []
+        # 2000 条低于 20万U 垃圾 + 950 条平价差流动物种 + 50 条高价差含 NVDUSDT
+        for i in range(2000):
+            sym = f"THIN{i}USDT"
+            m1 = _mk_market(exchange="gate", symbol=sym, bid=1.0, ask=1.001, volume_24h_usdt=40_000, now=t0)
+            m2 = _mk_market(exchange="bitget", symbol=sym, bid=1.015, ask=1.016, volume_24h_usdt=40_000, now=t0)
+            mkts.extend([m1, m2])
+            opps.append(_mk_opp(symbol=sym, buy_ex="gate", sell_ex="bitget", buy_ask=m1.ask, sell_bid=m2.bid, buy_vol=40_000, sell_vol=40_000, now=t0))
+        for i in range(950):
+            sym = f"FLAT{i}USDT"
+            m1 = _mk_market(exchange="binance", symbol=sym, bid=10.0, ask=10.001, funding_rate_pct=0.005, volume_24h_usdt=5_000_000, now=t0)
+            m2 = _mk_market(exchange="okx", symbol=sym, bid=10.003, ask=10.004, funding_rate_pct=0.005, volume_24h_usdt=5_000_000, now=t0)
+            mkts.extend([m1, m2])
+            opps.append(_mk_opp(symbol=sym, buy_ex="binance", sell_ex="okx", buy_ask=m1.ask, sell_bid=m2.bid, buy_vol=5_000_000, sell_vol=5_000_000, buy_fr=0.005, sell_fr=0.005, now=t0))
+        # 好肉 NVDUSDT 必须被捞回 J 层（120万U -> 仅 DEPTH_UNVERIFIED + NO_BASELINE 2 个 major，稳入 J）
+        m_nb = _mk_market(exchange="okx", symbol="NVDUSDT", bid=100.0, ask=100.02, funding_rate_pct=-0.12, funding_interval_hours=4, next_funding_time=t0 + timedelta(hours=1), premium_index_pct=-0.20, volume_24h_usdt=1_200_000, now=t0)
+        m_ns = _mk_market(exchange="bitget", symbol="NVDUSDT", bid=100.65, ask=100.67, funding_rate_pct=0.12, funding_interval_hours=4, next_funding_time=t0 + timedelta(hours=1), premium_index_pct=0.35, volume_24h_usdt=1_200_000, now=t0)
+        mkts.extend([m_nb, m_ns])
+        opps.append(_mk_opp(symbol="NVDUSDT", buy_ex="okx", sell_ex="bitget", buy_ask=m_nb.ask, sell_bid=m_ns.bid, buy_vol=1_200_000, sell_vol=1_200_000, buy_fr=-0.12, sell_fr=0.12, buy_iv=4, sell_iv=4, now=t0))
+
+        # 并发心跳监测最大单次事件循环阻塞
+        max_lag_ms = 0.0
+        done_evt = asyncio.Event()
+
+        async def _probe_lag() -> None:
+            nonlocal max_lag_ms
+            prev = time.perf_counter()
+            while not done_evt.is_set():
+                await asyncio.sleep(0.01)
+                now_p = time.perf_counter()
+                lag = (now_p - prev - 0.01) * 1000.0
+                if lag > max_lag_ms:
+                    max_lag_ms = lag
+                prev = now_p
+
+        probe_task = asyncio.create_task(_probe_lag())
+        t_start = time.perf_counter()
+        res = await engine.evaluate_unified_queue(opps, mkts, RiskSettings(), fee_settings=FeeSettings(), now=t0)
+        elapsed_ms = (time.perf_counter() - t_start) * 1000.0
+        done_evt.set()
+        await probe_task
+
+        assert any(c.symbol == "NVDUSDT" for c in res["J"]), f"NVDUSDT missed: {res}"
+        assert max_lag_ms < 250.0, f"event loop lag too high: {max_lag_ms:.1f}ms (total={elapsed_ms:.1f}ms)"
+        assert elapsed_ms < 2500.0, f"3000-opp eval too slow: {elapsed_ms:.1f}ms"
+    finally:
+        await db.close()
