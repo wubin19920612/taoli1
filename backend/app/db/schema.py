@@ -234,7 +234,7 @@ async def _ensure_semi_feedback_tables(db: aiosqlite.Connection) -> None:
           approx INTEGER NOT NULL DEFAULT 0,
           late_s REAL NOT NULL DEFAULT 0.0,
           PRIMARY KEY (snapshot_id, horizon_m)
-        ) WITHOUT ROWID;
+        );
 
         -- 单语句原子视图触发器：打标同步先插 USER_ACTION 快照再用 last_insert_rowid() 插 semi_labels，彻底杜绝外键断裂与跨 await 事务撕裂
         CREATE VIEW IF NOT EXISTS semi_user_label_tx AS
