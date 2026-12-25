@@ -44,6 +44,7 @@ from app.api.routes_astro import (
 from app.api.routes_web_astro_cards import _conflict_response as _astro_conflict_response
 from app.api.routes_triage import (
     TriageMuteRequest,
+    TriagePinnedRouteRequest,
     TriageUnmuteRequest,
     _triage_service,
     get_triage_price_performance,
@@ -52,6 +53,7 @@ from app.api.routes_triage import (
     mute_triage_route,
     remove_triage_mute,
     resolve_dossier_spec,
+    toggle_triage_pinned_route,
 )
 from app.api.routes_instruments import _risk_settings
 from app.api.routes_pair_spread import (
@@ -559,6 +561,15 @@ async def mobile_triage_signals(
     limit: int = Query(default=50, ge=1, le=200),
 ):
     return await list_triage_signals(request, active_only=active_only, include_watch=include_watch, limit=limit)
+
+
+@router.post("/triage/pinned-routes", dependencies=[Depends(require_session)])
+async def mobile_triage_pinned_routes(
+    payload: TriagePinnedRouteRequest,
+    request: Request,
+):
+    """手机端一键固定/取消固定机会队列交易对（纯 UI 云端偏好，require_session 鉴权，无需 P-256 指纹）。"""
+    return await toggle_triage_pinned_route(payload, request)
 
 
 @router.get("/triage/dossier", dependencies=[Depends(require_session)])

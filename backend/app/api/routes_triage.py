@@ -20,7 +20,14 @@ from app.models.arb_sentinel import (
     normalize_sentinel_symbol,
 )
 from app.models.market import MarketSnapshot, MarketType
-from app.models.settings import BigSpreadMute, BigSpreadMuteRoute, normalize_mute_symbol
+from app.models.settings import (
+    BigSpreadMute,
+    BigSpreadMuteRoute,
+    MAX_TRIAGE_PINNED_ROUTES,
+    TriagePinnedRoute,
+    canonical_triage_route_key,
+    normalize_mute_symbol,
+)
 from app.services.arb_sentinel import ArbSentinelService
 from app.services.astro_card_projection import (
     _funding_bounds,
@@ -424,6 +431,25 @@ class TriageDisfavoredExchangeRequest(BaseModel):
     disfavored: bool = True
 
 
+class TriagePinnedRouteInput(BaseModel):
+    route_key: str | None = Field(default=None, max_length=400)
+    symbol: str = Field(default="", max_length=40)
+    pair_type: str = Field(default="FF", max_length=8)
+    buy_exchange: str = Field(default="", max_length=32)
+    buy_market_type: str = Field(default="future", max_length=16)
+    buy_raw_symbol: str | None = Field(default=None, max_length=80)
+    buy_hl_dex: str | None = Field(default=None, max_length=40)
+    sell_exchange: str = Field(default="", max_length=32)
+    sell_market_type: str = Field(default="future", max_length=16)
+    sell_raw_symbol: str | None = Field(default=None, max_length=80)
+    sell_hl_dex: str | None = Field(default=None, max_length=40)
+
+
+class TriagePinnedRouteRequest(BaseModel):
+    route: TriagePinnedRouteInput
+    pinned: bool = True
+
+
 def _normalize_valid_exchange(raw: str | None) -> str:
     ex = (raw or "").strip().lower()
     if not ex or not _EXCHANGE_NAME_RE.fullmatch(ex):
@@ -566,6 +592,8 @@ def _lookup_live_leg_market(
     find_fn = getattr(store, "find_market", None)
     if raw and callable(find_fn):
         if ex_low == "hyperliquid":
+            if not dex_raw and ":" in raw:
+                dex_raw = raw.partition(":")[0].strip().lower()
             if dex_raw:
                 hit = find_fn(ex_low, mt_low, raw, dex=dex_raw)
                 if hit is None and dex_raw == "main":
@@ -792,6 +820,110 @@ def _enrich_signal_live_metrics(
         return sig
 
 
+def _canonical_route_key_from_dict(route_obj: dict, *, fallback_symbol: str = "") -> str:
+    return canonical_triage_route_key(
+        symbol=str(route_obj.get("symbol") or fallback_symbol or ""),
+        buy_exchange=str(route_obj.get("buy_exchange") or ""),
+        buy_market_type=str(route_obj.get("buy_market_type") or "future"),
+        buy_raw_symbol=route_obj.get("buy_raw_symbol") if isinstance(route_obj.get("buy_raw_symbol"), str) else None,
+        buy_hl_dex=route_obj.get("buy_hl_dex") if isinstance(route_obj.get("buy_hl_dex"), str) else None,
+        sell_exchange=str(route_obj.get("sell_exchange") or ""),
+        sell_market_type=str(route_obj.get("sell_market_type") or "future"),
+        sell_raw_symbol=route_obj.get("sell_raw_symbol") if isinstance(route_obj.get("sell_raw_symbol"), str) else None,
+        sell_hl_dex=route_obj.get("sell_hl_dex") if isinstance(route_obj.get("sell_hl_dex"), str) else None,
+    )
+
+
+def _build_offline_pinned_signal(
+    pin: TriagePinnedRoute,
+    *,
+    app_state: Any,
+    store: Any,
+    pf_mem: Any,
+    delisting: DelistingContextIndex | None,
+    now_dt: datetime,
+    now_ms: int,
+    stale_after: float,
+) -> dict:
+    """为暂离算法队列的固定交易对零 I/O 实时拼装同结构 2A 卡片（行情缺则降级显示 —）。"""
+    base_metrics: dict[str, Any] = {}
+    if store is not None:
+        try:
+            buy_raw = _lookup_live_leg_market(
+                store,
+                symbol=pin.symbol,
+                exchange=pin.buy_exchange,
+                market_type=pin.buy_market_type,
+                raw_symbol=pin.buy_raw_symbol,
+                hl_dex=pin.buy_hl_dex,
+            )
+            sell_raw = _lookup_live_leg_market(
+                store,
+                symbol=pin.symbol,
+                exchange=pin.sell_exchange,
+                market_type=pin.sell_market_type,
+                raw_symbol=pin.sell_raw_symbol,
+                hl_dex=pin.sell_hl_dex,
+            )
+            vols: list[float] = []
+            if buy_raw is not None and _market_age_seconds(buy_raw, now_dt) <= stale_after:
+                b_vol = _finite_metric_float(buy_raw.volume_24h_usdt)
+                if b_vol is not None and b_vol >= 0:
+                    base_metrics["buy_volume_24h_usdt"] = round(b_vol, 2)
+                    vols.append(b_vol)
+            if sell_raw is not None and _market_age_seconds(sell_raw, now_dt) <= stale_after:
+                s_vol = _finite_metric_float(sell_raw.volume_24h_usdt)
+                if s_vol is not None and s_vol >= 0:
+                    base_metrics["sell_volume_24h_usdt"] = round(s_vol, 2)
+                    vols.append(s_vol)
+            if vols:
+                base_metrics["volume_24h_usdt"] = round(min(vols), 2)
+        except Exception:  # noqa: BLE001 - 单条离队固定卡成交额拼装降级不影响整体
+            pass
+
+    item: dict[str, Any] = {
+        "signal_id": f"pin:{pin.route_key}",
+        "signal_key": pin.route_key,
+        "route_key": pin.route_key,
+        "strategy_type": "PINNED_OFFLINE",
+        "tier": "PINNED",
+        "pinned": True,
+        "pinned_at_ms": pin.pinned_at_ms,
+        "pinned_source": "offline",
+        "symbol": pin.symbol,
+        "pair_type": pin.pair_type,
+        "route": {
+            "symbol": pin.symbol,
+            "pair_type": pin.pair_type,
+            "buy_exchange": pin.buy_exchange,
+            "buy_market_type": pin.buy_market_type,
+            "buy_raw_symbol": pin.buy_raw_symbol,
+            "buy_hl_dex": pin.buy_hl_dex,
+            "sell_exchange": pin.sell_exchange,
+            "sell_market_type": pin.sell_market_type,
+            "sell_raw_symbol": pin.sell_raw_symbol,
+            "sell_hl_dex": pin.sell_hl_dex,
+        },
+        "metrics": base_metrics,
+        "red_flags": [],
+        "score": 0.0,
+        "status": "PINNED",
+        "expires_at_ms": 0,
+        "created_at_ms": pin.pinned_at_ms,
+        "updated_at_ms": now_ms,
+    }
+    if delisting is not None:
+        item = _enrich_signal_delisting_flag(item, delisting, now_dt)
+    return _enrich_signal_live_metrics(
+        item,
+        app_state=app_state,
+        store=store,
+        pf_mem=pf_mem,
+        now_dt=now_dt,
+        stale_after=stale_after,
+    )
+
+
 @router.get("/signals")
 async def list_triage_signals(
     request: Request,
@@ -826,6 +958,16 @@ async def list_triage_signals(
         for ex in (getattr(cached_risk, "triage_disfavored_exchanges", ()) or ())
         if str(ex).strip()
     ]
+    pinned_routes: list[TriagePinnedRoute] = []
+    get_pinned = getattr(settings_repo, "get_triage_pinned_routes", None)
+    if callable(get_pinned):
+        try:
+            pinned_routes = list(await get_pinned())
+        except Exception:  # noqa: BLE001 - 固定列表读取异常绝不拖挂队列主链路
+            _logger.warning("读取固定交易对列表降级", exc_info=True)
+            pinned_routes = []
+    pinned_by_key = {p.route_key: p for p in pinned_routes}
+
     if delisting is not None and ann_repo is not None:
         try:
             await asyncio.wait_for(delisting.refresh_if_stale(ann_repo, now=now_dt), timeout=0.5)
@@ -862,14 +1004,17 @@ async def list_triage_signals(
 
     def _inject_queue_meta(item: dict) -> dict:
         sym_u = str(item.get("symbol") or "").strip().upper()
+        route = item.get("route") if isinstance(item.get("route"), dict) else {}
+        rk = _canonical_route_key_from_dict(route, fallback_symbol=sym_u)
         m = item.get("metrics") if isinstance(item.get("metrics"), dict) else {}
         q_tier = item.get("queue_tier") or m.get("queue_tier")
         is_watched = sym_u in watched_symbols
-        if item.get("watched") == is_watched and (q_tier is None or item.get("queue_tier") == q_tier):
-            return item
-        patched = {**item, "watched": is_watched}
+        is_pinned = rk in pinned_by_key
+        patched = {**item, "watched": is_watched, "pinned": is_pinned, "route_key": rk}
         if q_tier is not None and not patched.get("queue_tier"):
             patched["queue_tier"] = str(q_tier)
+        if is_pinned:
+            patched["pinned_at_ms"] = pinned_by_key[rk].pinned_at_ms
         return patched
 
     actionable = [_inject_queue_meta(item) for item in actionable]
@@ -894,11 +1039,51 @@ async def list_triage_signals(
             return (rank, -v_val, -score_val)
 
         actionable.sort(key=_actionable_sort_key)
+
+    live_by_key: dict[str, tuple[str, dict]] = {}
+    for item in actionable:
+        rk = str(item.get("route_key") or "")
+        if rk and rk not in live_by_key:
+            live_by_key[rk] = ("actionable", item)
+    for item in watch:
+        rk = str(item.get("route_key") or "")
+        if rk and rk not in live_by_key:
+            live_by_key[rk] = ("watch", item)
+
+    pinned_items: list[dict] = []
+    for pin in pinned_routes:
+        live_hit = live_by_key.get(pin.route_key)
+        if live_hit is not None:
+            src_layer, live_sig = live_hit
+            pinned_items.append(
+                {
+                    **live_sig,
+                    "pinned": True,
+                    "pinned_at_ms": pin.pinned_at_ms,
+                    "pinned_source": src_layer,
+                    "route_key": pin.route_key,
+                }
+            )
+        else:
+            pinned_items.append(
+                _build_offline_pinned_signal(
+                    pin,
+                    app_state=request.app.state,
+                    store=store,
+                    pf_mem=pf_mem,
+                    delisting=delisting,
+                    now_dt=now_dt,
+                    now_ms=now_ms,
+                    stale_after=stale_after,
+                )
+            )
+
     return {
         "generated_at_ms": now_ms,
         "event_intel_health": intel.health(now_ms=now_ms) if intel is not None else {"configured": False, "stale": False},
         "actionable": actionable,
         "watch": watch,
+        "pinned": pinned_items,
         "watched_symbols": sorted(watched_symbols),
         "disfavored_exchanges": disfavored_exchanges,
     }
@@ -1474,6 +1659,78 @@ async def submit_triage_feedback_label(
         "label": payload.label,
         "reason": payload.reason,
         "preferred_route_key": payload.preferred_route_key,
+    }
+
+
+@router.post("/pinned-routes")
+async def toggle_triage_pinned_route(
+    payload: TriagePinnedRouteRequest,
+    request: Request,
+) -> dict:
+    """一键固定 / 取消固定机会队列交易对（纯 UI 云端自选，零 DB 迁移，幂等去重上限 50 条）。"""
+    settings_repo = getattr(request.app.state, "settings_repo", None)
+    if settings_repo is None:
+        raise HTTPException(status_code=503, detail="Settings repository is not ready")
+
+    raw_route = payload.route
+    is_pin = bool(payload.pinned)
+    now_ms = int(datetime.now(UTC).timestamp() * 1000)
+
+    normalized_route: TriagePinnedRoute | None = None
+    target_key: str | None = None
+    if is_pin or (raw_route.symbol.strip() and raw_route.buy_exchange.strip() and raw_route.sell_exchange.strip()):
+        try:
+            normalized_route = TriagePinnedRoute(
+                symbol=raw_route.symbol,
+                pair_type=raw_route.pair_type,
+                buy_exchange=raw_route.buy_exchange,
+                buy_market_type=raw_route.buy_market_type,
+                buy_raw_symbol=raw_route.buy_raw_symbol,
+                buy_hl_dex=raw_route.buy_hl_dex,
+                sell_exchange=raw_route.sell_exchange,
+                sell_market_type=raw_route.sell_market_type,
+                sell_raw_symbol=raw_route.sell_raw_symbol,
+                sell_hl_dex=raw_route.sell_hl_dex,
+                pinned_at_ms=now_ms,
+            )
+            target_key = normalized_route.route_key
+        except ValidationError as exc:
+            detail = "固定路线参数无效"
+            errors = exc.errors()
+            if errors:
+                raw_msg = str(errors[0].get("msg") or "").strip()
+                if raw_msg.startswith("Value error, "):
+                    raw_msg = raw_msg[len("Value error, ") :].strip()
+                if raw_msg:
+                    detail = raw_msg
+            raise HTTPException(status_code=422, detail=detail) from exc
+    else:
+        target_key = (raw_route.route_key or "").strip()
+        if not target_key:
+            raise HTTPException(status_code=422, detail="取消固定必须提供 route_key 或完整路线参数")
+
+    try:
+        saved_routes, changed = await settings_repo.mutate_triage_pinned_routes_atomic(
+            route=normalized_route,
+            route_key=target_key,
+            pinned=is_pin,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=f"固定交易对参数校验失败（最多 {MAX_TRIAGE_PINNED_ROUTES} 条）",
+        ) from exc
+
+    return {
+        "ok": True,
+        "route_key": target_key,
+        "pinned": is_pin,
+        "changed": changed,
+        "pinned_routes": [item.model_dump() for item in saved_routes],
+        "count": len(saved_routes),
+        "max_count": MAX_TRIAGE_PINNED_ROUTES,
     }
 
 

@@ -102,6 +102,10 @@ export interface TriageSignalItem {
   dismiss_reason?: string;
   created_at_ms: number;
   updated_at_ms?: number;
+  pinned?: boolean;
+  pinned_at_ms?: number;
+  pinned_source?: "actionable" | "watch" | "offline" | string;
+  route_key?: string;
 }
 
 export interface TriageSignalsResponse {
@@ -109,8 +113,38 @@ export interface TriageSignalsResponse {
   event_intel_health: EventIntelHealth;
   actionable: TriageSignalItem[];
   watch: TriageSignalItem[];
+  pinned?: TriageSignalItem[];
   watched_symbols?: string[];
   disfavored_exchanges?: string[];
+}
+
+export interface TriagePinnedRoutePayload {
+  route_key?: string | null;
+  symbol: string;
+  pair_type: string;
+  buy_exchange: string;
+  buy_market_type: string;
+  buy_raw_symbol?: string | null;
+  buy_hl_dex?: string | null;
+  sell_exchange: string;
+  sell_market_type: string;
+  sell_raw_symbol?: string | null;
+  sell_hl_dex?: string | null;
+}
+
+export interface TriagePinnedRouteItem extends TriagePinnedRoutePayload {
+  route_key: string;
+  pinned_at_ms: number;
+}
+
+export interface TriagePinnedRouteResponse {
+  ok: boolean;
+  route_key: string;
+  pinned: boolean;
+  changed: boolean;
+  pinned_routes: TriagePinnedRouteItem[];
+  count: number;
+  max_count: number;
 }
 
 export interface TriageDepthTier {
@@ -1535,6 +1569,16 @@ export function toggleTriageWatchlist(
   return requestJson<TriageWatchlistResponse>("/triage/watchlist", {
     method: "POST",
     body: { symbol, watched }
+  });
+}
+
+export function toggleTriagePinnedRoute(
+  route: TriagePinnedRoutePayload,
+  pinned: boolean
+): Promise<TriagePinnedRouteResponse> {
+  return requestJson<TriagePinnedRouteResponse>("/triage/pinned-routes", {
+    method: "POST",
+    body: { route, pinned }
   });
 }
 

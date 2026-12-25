@@ -21,6 +21,9 @@ DEFAULT_HIDDEN_RISK_LABELS = [
 MAX_FLOATING_WATCH_SYMBOLS = 12
 MAX_FLOATING_WATCH_PAIRS = 12
 MAX_FLOATING_WATCH_HIDDEN_POSITIONS = 200
+MAX_TRIAGE_PINNED_ROUTES = 50
+TRIAGE_PINNED_ROUTES_SETTINGS_KEY = "triage_pinned_routes"
+_TRIAGE_EXCHANGE_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
 
 
 def _normalize_alias_symbol(value: str) -> str:
@@ -361,3 +364,154 @@ class HistorySettings(BaseModel):
     @property
     def min_volume_24h_usdt(self) -> float:
         return self.min_volume_24h_k * 1000
+
+
+def normalize_triage_hl_dex(exchange: str, hl_dex: str | None, raw_symbol: str | None = None) -> str | None:
+    """规范化 Hyperliquid 子 DEX（兼容 HIP-3 `dex:coin` 前缀推断）；非 HL 交易所返回 None。"""
+    ex_low = (exchange or "").strip().lower()
+    if ex_low != "hyperliquid":
+        return None
+    dex_clean = (hl_dex or "").strip().lower()
+    if dex_clean:
+        return dex_clean
+    raw_clean = (raw_symbol or "").strip()
+    if ":" in raw_clean:
+        prefix = raw_clean.partition(":")[0].strip().lower()
+        if prefix:
+            return prefix
+    return "main"
+
+
+def canonical_triage_route_key(
+    *,
+    symbol: str,
+    buy_exchange: str,
+    buy_market_type: str = "future",
+    buy_raw_symbol: str | None = None,
+    buy_hl_dex: str | None = None,
+    sell_exchange: str,
+    sell_market_type: str = "future",
+    sell_raw_symbol: str | None = None,
+    sell_hl_dex: str | None = None,
+) -> str:
+    """生成跨队列/跨端幂等去重的精准路线键（兼容 1000x 异名合约与 Hyperliquid HIP-3 子 DEX）。"""
+    sym_u = (symbol or "").strip().upper()
+    b_ex = (buy_exchange or "").strip().lower()
+    s_ex = (sell_exchange or "").strip().lower()
+    b_mt = (buy_market_type or "future").strip().lower()
+    s_mt = (sell_market_type or "future").strip().lower()
+    b_raw = (buy_raw_symbol or "").strip().upper()
+    s_raw = (sell_raw_symbol or "").strip().upper()
+    b_dex = normalize_triage_hl_dex(b_ex, buy_hl_dex, buy_raw_symbol) or ""
+    s_dex = normalize_triage_hl_dex(s_ex, sell_hl_dex, sell_raw_symbol) or ""
+    return f"{sym_u}:{b_ex}:{b_mt}:{b_dex}:{b_raw}->{s_ex}:{s_mt}:{s_dex}:{s_raw}"
+
+
+class TriagePinnedRoute(BaseModel):
+    route_key: str = Field(default="", max_length=400)
+    symbol: str = Field(..., min_length=1, max_length=40)
+    pair_type: str = Field(default="FF", min_length=2, max_length=8)
+    buy_exchange: str = Field(..., min_length=1, max_length=32)
+    buy_market_type: Literal["spot", "future"] = "future"
+    buy_raw_symbol: str | None = Field(default=None, max_length=80)
+    buy_hl_dex: str | None = Field(default=None, max_length=40)
+    sell_exchange: str = Field(..., min_length=1, max_length=32)
+    sell_market_type: Literal["spot", "future"] = "future"
+    sell_raw_symbol: str | None = Field(default=None, max_length=80)
+    sell_hl_dex: str | None = Field(default=None, max_length=40)
+    pinned_at_ms: int = Field(default=0, ge=0)
+
+    @field_validator("symbol", mode="before")
+    @classmethod
+    def _norm_symbol(cls, value: Any) -> str:
+        if not isinstance(value, str):
+            raise ValueError("symbol must be a string")
+        cleaned = value.strip().upper()
+        if not cleaned or cleaned == "*":
+            raise ValueError("标的符号无效")
+        return cleaned
+
+    @field_validator("pair_type", mode="before")
+    @classmethod
+    def _norm_pair_type(cls, value: Any) -> str:
+        if value is None or value == "":
+            return "FF"
+        if not isinstance(value, str):
+            raise ValueError("pair_type must be a string")
+        return value.strip().upper()
+
+    @field_validator("buy_exchange", "sell_exchange", mode="before")
+    @classmethod
+    def _norm_exchange(cls, value: Any) -> str:
+        if not isinstance(value, str):
+            raise ValueError("exchange must be a string")
+        cleaned = value.strip().lower()
+        if not cleaned or not _TRIAGE_EXCHANGE_RE.fullmatch(cleaned):
+            raise ValueError("交易所名称无效")
+        return cleaned
+
+    @field_validator("buy_market_type", "sell_market_type", mode="before")
+    @classmethod
+    def _norm_market_type(cls, value: Any) -> str:
+        if value is None or value == "":
+            return "future"
+        if not isinstance(value, str):
+            raise ValueError("market_type must be a string")
+        cleaned = value.strip().lower()
+        if cleaned not in {"spot", "future"}:
+            raise ValueError("market_type 仅支持 spot 或 future")
+        return cleaned
+
+    @field_validator("buy_raw_symbol", "sell_raw_symbol", mode="before")
+    @classmethod
+    def _norm_raw_symbol(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError("raw_symbol must be a string")
+        cleaned = value.strip()
+        return cleaned or None
+
+    @field_validator("buy_hl_dex", "sell_hl_dex", mode="before")
+    @classmethod
+    def _norm_hl_dex_input(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError("hl_dex must be a string")
+        cleaned = value.strip().lower()
+        if cleaned and (":" in cleaned or "->" in cleaned):
+            raise ValueError("hl_dex 不能包含分隔符")
+        return cleaned or None
+
+    @model_validator(mode="after")
+    def _finalize_key_and_dex(self) -> "TriagePinnedRoute":
+        self.buy_hl_dex = normalize_triage_hl_dex(self.buy_exchange, self.buy_hl_dex, self.buy_raw_symbol)
+        self.sell_hl_dex = normalize_triage_hl_dex(self.sell_exchange, self.sell_hl_dex, self.sell_raw_symbol)
+        self.route_key = canonical_triage_route_key(
+            symbol=self.symbol,
+            buy_exchange=self.buy_exchange,
+            buy_market_type=self.buy_market_type,
+            buy_raw_symbol=self.buy_raw_symbol,
+            buy_hl_dex=self.buy_hl_dex,
+            sell_exchange=self.sell_exchange,
+            sell_market_type=self.sell_market_type,
+            sell_raw_symbol=self.sell_raw_symbol,
+            sell_hl_dex=self.sell_hl_dex,
+        )
+        return self
+
+
+class TriagePinnedRoutesSettings(BaseModel):
+    routes: list[TriagePinnedRoute] = Field(default_factory=list, max_length=MAX_TRIAGE_PINNED_ROUTES)
+
+    @field_validator("routes", mode="after")
+    @classmethod
+    def _dedupe_routes(cls, value: list[TriagePinnedRoute]) -> list[TriagePinnedRoute]:
+        seen: set[str] = set()
+        out: list[TriagePinnedRoute] = []
+        for item in value:
+            if item.route_key not in seen:
+                seen.add(item.route_key)
+                out.append(item)
+        return out

@@ -67,6 +67,7 @@ import {
   muteTriageRoute,
   removeTriageMute,
   submitTriageFeedbackLabel,
+  toggleTriagePinnedRoute,
   toggleTriageWatchlist,
   updateTriageSentinelRadarSettings,
   upsertTriageSentinel,
@@ -85,6 +86,7 @@ import {
   type TriageFeedbackLabelKind,
   type TriageMuteItem,
   type TriageOpenGateLeg,
+  type TriagePinnedRoutePayload,
   type TriageRejectReason,
   type TriageSignalItem,
   type TriageSoftDefect,
@@ -304,25 +306,107 @@ function isEditableKeyboardTarget(target: EventTarget | null): boolean {
   return Boolean(target.closest("[contenteditable='true']"));
 }
 
-type QueueTab = "actionable" | "watch" | "drafts";
+type QueueTab = "actionable" | "watch" | "pinned" | "drafts";
 type StrategyFilter = "ALL" | "SPREAD_REVERSION" | "FUNDING_CARRY" | "EVENT_DRIVEN";
 
 const STRATEGY_LABEL: Record<string, string> = {
   SPREAD_REVERSION: "价差脉冲",
   FUNDING_CARRY: "资费套利",
-  EVENT_DRIVEN: "事件驱动"
+  EVENT_DRIVEN: "事件驱动",
+  PINNED_OFFLINE: "暂离队"
 };
 
 const STRATEGY_COLOR: Record<string, string> = {
   SPREAD_REVERSION: "orange",
   FUNDING_CARRY: "blue",
-  EVENT_DRIVEN: "purple"
+  EVENT_DRIVEN: "purple",
+  PINNED_OFFLINE: "default"
 };
+
+function isOfflinePinnedSignal(sig: TriageSignalItem): boolean {
+  return (
+    sig.strategy_type === "PINNED_OFFLINE"
+    || sig.pinned_source === "offline"
+    || sig.signal_id.startsWith("pin:")
+  );
+}
+
+function normalizeClientHlDex(exchange: string, hlDex?: string | null, rawSymbol?: string | null): string {
+  const ex = (exchange || "").trim().toLowerCase();
+  if (ex !== "hyperliquid") return "";
+  const dexClean = (hlDex || "").trim().toLowerCase();
+  if (dexClean) return dexClean;
+  const raw = (rawSymbol || "").trim();
+  const sepIdx = raw.indexOf(":");
+  if (sepIdx > 0) {
+    return raw.slice(0, sepIdx).trim().toLowerCase() || "main";
+  }
+  return "main";
+}
+
+function buildCanonicalRouteKey(params: {
+  symbol?: string | null;
+  buy_exchange?: string | null;
+  buy_market_type?: string | null;
+  buy_raw_symbol?: string | null;
+  buy_hl_dex?: string | null;
+  sell_exchange?: string | null;
+  sell_market_type?: string | null;
+  sell_raw_symbol?: string | null;
+  sell_hl_dex?: string | null;
+}): string {
+  const sym = (params.symbol || "").trim().toUpperCase();
+  const bEx = (params.buy_exchange || "").trim().toLowerCase();
+  const sEx = (params.sell_exchange || "").trim().toLowerCase();
+  const bMt = (params.buy_market_type || "future").trim().toLowerCase();
+  const sMt = (params.sell_market_type || "future").trim().toLowerCase();
+  const bRaw = (params.buy_raw_symbol || "").trim().toUpperCase();
+  const sRaw = (params.sell_raw_symbol || "").trim().toUpperCase();
+  const bDex = normalizeClientHlDex(bEx, params.buy_hl_dex, params.buy_raw_symbol);
+  const sDex = normalizeClientHlDex(sEx, params.sell_hl_dex, params.sell_raw_symbol);
+  return `${sym}:${bEx}:${bMt}:${bDex}:${bRaw}->${sEx}:${sMt}:${sDex}:${sRaw}`;
+}
+
+function getSignalRouteKey(sig: TriageSignalItem): string {
+  if (sig.route_key && sig.route_key.trim()) return sig.route_key.trim();
+  const r = sig.route;
+  return buildCanonicalRouteKey({
+    symbol: r?.symbol || sig.symbol,
+    buy_exchange: r?.buy_exchange,
+    buy_market_type: String(r?.buy_market_type || "future"),
+    buy_raw_symbol: r?.buy_raw_symbol,
+    buy_hl_dex: r?.buy_hl_dex,
+    sell_exchange: r?.sell_exchange,
+    sell_market_type: String(r?.sell_market_type || "future"),
+    sell_raw_symbol: r?.sell_raw_symbol,
+    sell_hl_dex: r?.sell_hl_dex
+  });
+}
+
+function toPinnedRoutePayload(sig: TriageSignalItem): TriagePinnedRoutePayload {
+  const r = sig.route;
+  return {
+    route_key: getSignalRouteKey(sig),
+    symbol: r?.symbol || sig.symbol,
+    pair_type: r?.pair_type || sig.pair_type || "FF",
+    buy_exchange: r?.buy_exchange || "",
+    buy_market_type: String(r?.buy_market_type || "future"),
+    buy_raw_symbol: r?.buy_raw_symbol ?? null,
+    buy_hl_dex: r?.buy_hl_dex ?? null,
+    sell_exchange: r?.sell_exchange || "",
+    sell_market_type: String(r?.sell_market_type || "future"),
+    sell_raw_symbol: r?.sell_raw_symbol ?? null,
+    sell_hl_dex: r?.sell_hl_dex ?? null
+  };
+}
 
 function resolveSignalBadge(
   strategyType: string,
   triggerMode?: string | null
 ): { label: string; color: string } {
+  if (strategyType === "PINNED_OFFLINE") {
+    return { label: "暂离队", color: "default" };
+  }
   const tm = String(triggerMode || "").trim().toUpperCase();
   if (tm === "INTERVAL_ACCEL_ARB") {
     return { label: "周期加速", color: "volcano" };
@@ -857,8 +941,9 @@ function readTriageQueryFromUrl(): TriageDossierQuery | null {
 
 function buildSignalDossierQuery(sig: TriageSignalItem): TriageDossierQuery {
   const r = sig.route;
+  const offlinePin = isOfflinePinnedSignal(sig);
   return {
-    signal_id: sig.signal_id,
+    signal_id: offlinePin ? null : sig.signal_id,
     symbol: r?.symbol || sig.symbol,
     pair_type: r?.pair_type || sig.pair_type,
     buy_exchange: r?.buy_exchange,
@@ -869,7 +954,7 @@ function buildSignalDossierQuery(sig: TriageSignalItem): TriageDossierQuery {
     sell_raw_symbol: r?.sell_raw_symbol ?? null,
     buy_hl_dex: r?.buy_hl_dex ?? null,
     sell_hl_dex: r?.sell_hl_dex ?? null,
-    strategy_type: sig.strategy_type || "SPREAD_REVERSION",
+    strategy_type: offlinePin ? "SPREAD_REVERSION" : (sig.strategy_type || "SPREAD_REVERSION"),
     trigger_mode: readStrMetric(sig.metrics, "trigger_mode")
   };
 }
@@ -950,6 +1035,9 @@ export function TriagePage() {
   const [intelHealth, setIntelHealth] = useState<EventIntelHealth | null>(null);
   const [actionable, setActionable] = useState<TriageSignalItem[]>([]);
   const [watchQueue, setWatchQueue] = useState<TriageSignalItem[]>([]);
+  const [pinnedQueue, setPinnedQueue] = useState<TriageSignalItem[]>([]);
+  const [pinBusyKeys, setPinBusyKeys] = useState<Record<string, boolean>>({});
+  const pendingPinOverridesRef = useRef<Map<string, { pinned: boolean; sig: TriageSignalItem }>>(new Map());
   const [watchedSymbols, setWatchedSymbols] = useState<string[]>([]);
   const [feedbackBusyKey, setFeedbackBusyKey] = useState<string | null>(null);
   const [labeledSignals, setLabeledSignals] = useState<Record<string, string>>({});
@@ -1048,9 +1136,28 @@ export function TriagePage() {
         opts.skipMutes || queueOnlyMode ? Promise.resolve(null) : listTriageMutes(controller.signal).catch(() => null)
       ]);
       if (seq !== signalsSeqRef.current) return;
+      const overrides = pendingPinOverridesRef.current;
+      const applyPinOverride = (items: TriageSignalItem[]) => {
+        if (overrides.size === 0) return items;
+        return items.map((item) => {
+          const ov = overrides.get(getSignalRouteKey(item));
+          return ov ? { ...item, pinned: ov.pinned } : item;
+        });
+      };
+      const serverPinned = Array.isArray(sigResp.pinned) ? sigResp.pinned : [];
+      let mergedPinned = applyPinOverride(serverPinned).filter((item) => item.pinned !== false);
+      if (overrides.size > 0) {
+        const seenKeys = new Set(mergedPinned.map((item) => getSignalRouteKey(item)));
+        for (const [rk, ov] of overrides.entries()) {
+          if (ov.pinned && !seenKeys.has(rk)) {
+            mergedPinned = [{ ...ov.sig, pinned: true, route_key: rk }, ...mergedPinned];
+          }
+        }
+      }
       setIntelHealth(sigResp.event_intel_health);
-      setActionable(sigResp.actionable);
-      setWatchQueue(sigResp.watch);
+      setActionable(applyPinOverride(sigResp.actionable));
+      setWatchQueue(applyPinOverride(sigResp.watch));
+      setPinnedQueue(mergedPinned);
       if (Array.isArray(sigResp.watched_symbols)) {
         setWatchedSymbols(sigResp.watched_symbols);
       }
@@ -1070,7 +1177,7 @@ export function TriagePage() {
 
       // 首次打开且 URL 未指定标的时，自动选中队列首条高分信号并附带路线参数防 404
       if (!activeQueryRef.current) {
-        const first = sigResp.actionable[0] ?? sigResp.watch[0];
+        const first = sigResp.actionable[0] ?? sigResp.watch[0] ?? serverPinned[0];
         if (first) {
           setActiveQuery(buildSignalDossierQuery(first));
         }
@@ -1151,6 +1258,68 @@ export function TriagePage() {
       }
     },
     []
+  );
+
+  const handleTogglePin = useCallback(
+    async (sig: TriageSignalItem, nextPinned: boolean) => {
+      const routeKey = getSignalRouteKey(sig);
+      if (pinBusyKeys[routeKey]) return;
+      const prevPinned = Boolean(sig.pinned);
+      const prevInPinnedList = pinnedQueue.find((item) => getSignalRouteKey(item) === routeKey) ?? null;
+
+      pendingPinOverridesRef.current.set(routeKey, { pinned: nextPinned, sig });
+      setPinBusyKeys((prev) => ({ ...prev, [routeKey]: true }));
+
+      setActionable((prev) =>
+        prev.map((item) => (getSignalRouteKey(item) === routeKey ? { ...item, pinned: nextPinned } : item))
+      );
+      setWatchQueue((prev) =>
+        prev.map((item) => (getSignalRouteKey(item) === routeKey ? { ...item, pinned: nextPinned } : item))
+      );
+      setPinnedQueue((prev) => {
+        if (nextPinned) {
+          if (prev.some((item) => getSignalRouteKey(item) === routeKey)) {
+            return prev.map((item) => (getSignalRouteKey(item) === routeKey ? { ...item, pinned: true } : item));
+          }
+          const pinnedSource = queueTab === "watch" ? "watch" : queueTab === "actionable" ? "actionable" : sig.pinned_source;
+          return [{ ...sig, pinned: true, route_key: routeKey, pinned_source: pinnedSource, pinned_at_ms: Date.now() }, ...prev];
+        }
+        return prev.filter((item) => getSignalRouteKey(item) !== routeKey);
+      });
+
+      try {
+        await toggleTriagePinnedRoute(toPinnedRoutePayload(sig), nextPinned);
+        pendingPinOverridesRef.current.delete(routeKey);
+        message.success(nextPinned ? `已固定 ${formatStealthSymbol(sig.symbol)}（离队持续 3s 盯盘）` : `已取消固定 ${formatStealthSymbol(sig.symbol)}`);
+        void loadSignals({ silent: true, skipMutes: true });
+      } catch (err) {
+        pendingPinOverridesRef.current.delete(routeKey);
+        setActionable((prev) =>
+          prev.map((item) => (getSignalRouteKey(item) === routeKey ? { ...item, pinned: prevPinned } : item))
+        );
+        setWatchQueue((prev) =>
+          prev.map((item) => (getSignalRouteKey(item) === routeKey ? { ...item, pinned: prevPinned } : item))
+        );
+        setPinnedQueue((prev) => {
+          if (nextPinned) {
+            return prevInPinnedList ? prev : prev.filter((item) => getSignalRouteKey(item) !== routeKey);
+          }
+          if (prevInPinnedList && !prev.some((item) => getSignalRouteKey(item) === routeKey)) {
+            return [prevInPinnedList, ...prev];
+          }
+          return prev;
+        });
+        message.error(`固定状态更新失败：${err instanceof Error ? err.message : String(err)}`);
+      } finally {
+        setPinBusyKeys((prev) => {
+          if (!prev[routeKey]) return prev;
+          const next = { ...prev };
+          delete next[routeKey];
+          return next;
+        });
+      }
+    },
+    [loadSignals, pinBusyKeys, pinnedQueue, queueTab]
   );
 
   const loadDossier = useCallback(
@@ -1646,12 +1815,14 @@ export function TriagePage() {
     };
   }, []);
 
-  // 三档可见性自适应轮询左侧机会队列（完整页 hidden 0 / blurred 20s / active 5s；独立小窗失焦亦保持 3s，hidden 仍 0）
+  // 三档可见性自适应轮询左侧机会队列（完整页 hidden 0 / blurred 20s / active 5s；独立小窗或固定 Tab 保持 3s 实时跳数）
   useEffect(() => {
     void loadSignals();
     const pollOptions = queueOnlyMode
       ? { activeMs: 3_000, blurredMs: 3_000, refreshOnVisible: true }
-      : { activeMs: 5_000, blurredMs: 20_000, refreshOnVisible: true };
+      : queueTab === "pinned"
+        ? { activeMs: 3_000, blurredMs: 15_000, refreshOnVisible: true }
+        : { activeMs: 5_000, blurredMs: 20_000, refreshOnVisible: true };
     const stop = startAdaptivePoll(
       () => {
         void loadSignals({ silent: true, skipIfInFlight: true });
@@ -1663,7 +1834,7 @@ export function TriagePage() {
       signalsInFlightSinceRef.current = 0;
       signalsAbortRef.current?.abort();
     };
-  }, [loadSignals, queueOnlyMode]);
+  }, [loadSignals, queueOnlyMode, queueTab]);
 
   // 选中路由或时间窗变化时加载研判单（隐藏右侧详情或纯队列小窗时暂停重型 dossier 请求）
   useEffect(() => {
@@ -2118,10 +2289,10 @@ export function TriagePage() {
   };
 
   const filteredSignals = useMemo(() => {
-    const list = queueTab === "actionable" ? actionable : watchQueue;
+    const list = queueTab === "actionable" ? actionable : queueTab === "pinned" ? pinnedQueue : watchQueue;
     const kw = searchKeyword.trim().toUpperCase();
     return list.filter((item) => {
-      if (strategyFilter !== "ALL" && item.strategy_type !== strategyFilter) return false;
+      if (queueTab !== "pinned" && strategyFilter !== "ALL" && item.strategy_type !== strategyFilter) return false;
       if (!kw) return true;
       return (
         item.symbol.toUpperCase().includes(kw)
@@ -2129,7 +2300,7 @@ export function TriagePage() {
         || item.route.sell_exchange.toUpperCase().includes(kw)
       );
     });
-  }, [queueTab, actionable, watchQueue, strategyFilter, searchKeyword]);
+  }, [queueTab, actionable, watchQueue, pinnedQueue, strategyFilter, searchKeyword]);
 
   // 4 列全大白话盘口深度表（已删除 VWAP、费用/资费、扣费净差）
   const depthColumns: ColumnsType<TriageDepthTier> = [
@@ -2948,33 +3119,51 @@ export function TriagePage() {
         >
           <Segmented
             block
+            className="triage-queue-tabs"
             value={queueTab}
             onChange={(v) => setQueueTab(v as QueueTab)}
             options={[
               {
                 label: (
-                  <Space size={4}>
+                  <span className="triage-queue-tab-label">
                     <span>待判</span>
-                    <Badge count={actionable.length} size="small" color={stealthMode ? "#6b7280" : "#10b981"} showZero />
-                  </Space>
+                    <span className={`triage-queue-tab-count triage-mono${stealthMode ? " is-stealth" : " is-actionable"}`}>
+                      {actionable.length}
+                    </span>
+                  </span>
                 ),
                 value: "actionable"
               },
               {
                 label: (
-                  <Space size={4}>
+                  <span className="triage-queue-tab-label">
                     <span>观察</span>
-                    <Badge count={watchQueue.length} size="small" color={stealthMode ? "#9ca3af" : "#f59e0b"} showZero />
-                  </Space>
+                    <span className={`triage-queue-tab-count triage-mono${stealthMode ? " is-stealth" : " is-watch"}`}>
+                      {watchQueue.length}
+                    </span>
+                  </span>
                 ),
                 value: "watch"
               },
               {
                 label: (
-                  <Space size={4}>
+                  <span className="triage-queue-tab-label">
+                    <span>固定</span>
+                    <span className={`triage-queue-tab-count triage-mono${stealthMode ? " is-stealth" : " is-pinned"}`}>
+                      {pinnedQueue.length}
+                    </span>
+                  </span>
+                ),
+                value: "pinned"
+              },
+              {
+                label: (
+                  <span className="triage-queue-tab-label">
                     <span>草案</span>
-                    <Badge count={activeDrafts.length} size="small" color={stealthMode ? "#64748b" : "#3b82f6"} showZero />
-                  </Space>
+                    <span className={`triage-queue-tab-count triage-mono${stealthMode ? " is-stealth" : " is-drafts"}`}>
+                      {activeDrafts.length}
+                    </span>
+                  </span>
                 ),
                 value: "drafts"
               }
@@ -2982,7 +3171,7 @@ export function TriagePage() {
           />
 
           {queueTab !== "drafts" ? (
-            <div className="triage-queue-filter-row">
+            <div className={`triage-queue-filter-row${queueTab === "pinned" ? " is-single" : ""}`}>
               <Input
                 allowClear
                 size="small"
@@ -2990,18 +3179,20 @@ export function TriagePage() {
                 value={searchKeyword}
                 onChange={(e) => setSearchKeyword(e.target.value)}
               />
-              <Select
-                size="small"
-                className="triage-queue-strategy-select"
-                value={strategyFilter}
-                onChange={(v) => setStrategyFilter(v as StrategyFilter)}
-                options={[
-                  { label: "全部策略", value: "ALL" },
-                  { label: "价差脉冲", value: "SPREAD_REVERSION" },
-                  { label: "资费套利", value: "FUNDING_CARRY" },
-                  { label: "事件驱动", value: "EVENT_DRIVEN" }
-                ]}
-              />
+              {queueTab !== "pinned" ? (
+                <Select
+                  size="small"
+                  className="triage-queue-strategy-select"
+                  value={strategyFilter}
+                  onChange={(v) => setStrategyFilter(v as StrategyFilter)}
+                  options={[
+                    { label: "全部策略", value: "ALL" },
+                    { label: "价差脉冲", value: "SPREAD_REVERSION" },
+                    { label: "资费套利", value: "FUNDING_CARRY" },
+                    { label: "事件驱动", value: "EVENT_DRIVEN" }
+                  ]}
+                />
+              ) : null}
             </div>
           ) : null}
 
@@ -3186,12 +3377,33 @@ export function TriagePage() {
                 description={
                   queueTab === "actionable"
                     ? "当前暂无高信噪比待判机会（可从「实时机会」或「资费套利」一键点进研判）"
-                    : "观察队列为空"
+                    : queueTab === "pinned"
+                      ? "暂无固定交易对，可在待判/观察点右上角图钉固定"
+                      : "观察队列为空"
                 }
               />
             ) : (
               filteredSignals.map((sig) => {
-                const selected = activeQuery?.signal_id === sig.signal_id;
+                const routeKey = getSignalRouteKey(sig);
+                const isOfflinePin = isOfflinePinnedSignal(sig);
+                const isPinned = Boolean(sig.pinned) || queueTab === "pinned";
+                const pinBusy = Boolean(pinBusyKeys[routeKey]);
+                const activeRouteKey = activeQuery
+                  ? buildCanonicalRouteKey({
+                      symbol: activeQuery.symbol,
+                      buy_exchange: activeQuery.buy_exchange,
+                      buy_market_type: activeQuery.buy_market_type,
+                      buy_raw_symbol: activeQuery.buy_raw_symbol,
+                      buy_hl_dex: activeQuery.buy_hl_dex,
+                      sell_exchange: activeQuery.sell_exchange,
+                      sell_market_type: activeQuery.sell_market_type,
+                      sell_raw_symbol: activeQuery.sell_raw_symbol,
+                      sell_hl_dex: activeQuery.sell_hl_dex
+                    })
+                  : "";
+                const selected = isOfflinePin
+                  ? Boolean(activeQuery && !activeQuery.signal_id && !activeQuery.draft_id && activeRouteKey === routeKey)
+                  : activeQuery?.signal_id === sig.signal_id;
                 const liveOpen = readNumMetric(sig.metrics, "open_spread_pct") ?? readNumMetric(sig.metrics, "executable_open_pct");
                 const liveClose = readNumMetric(sig.metrics, "close_spread_pct");
                 const netEdge = readNumMetric(sig.metrics, "conservative_net_edge_pct") ?? readNumMetric(sig.metrics, "net_edge_pct");
@@ -3230,19 +3442,27 @@ export function TriagePage() {
                     : [];
                 const isWatched = Boolean(sig.watched) || watchedSymbols.includes(sig.symbol.toUpperCase());
                 const markedLabel = labeledSignals[sig.signal_id];
-                const remainSec = sig.expires_at_ms > 0 ? Math.max(0, Math.ceil((sig.expires_at_ms - queueNowMs) / 1000)) : null;
+                const remainSec = !isOfflinePin && sig.expires_at_ms > 0 ? Math.max(0, Math.ceil((sig.expires_at_ms - queueNowMs) / 1000)) : null;
                 const delistFlag = sig.red_flags.find((f) => f.code === "DELISTING_ANNOUNCED");
                 const hasHard = sig.red_flags.some((f) => f.severity === "hard");
                 const sigTriggerMode = readStrMetric(sig.metrics, "trigger_mode");
                 const sigBadge = resolveSignalBadge(sig.strategy_type, sigTriggerMode);
                 const shortSym = formatStealthSymbol(sig.symbol);
-                const badgeToneClass = stealthMode
+                const badgeToneClass = stealthMode || isOfflinePin
                   ? "is-stealth"
                   : sigBadge.color === "cyan" || sigBadge.color === "green"
                     ? "is-cyan"
                     : sigBadge.color === "blue" || sigBadge.color === "purple"
                       ? "is-blue"
                       : "is-amber";
+                const pinnedSourceHint =
+                  queueTab === "pinned"
+                    ? sig.pinned_source === "actionable"
+                      ? "待判"
+                      : sig.pinned_source === "watch"
+                        ? "观察"
+                        : null
+                    : null;
                 const fundingDiffTitle = `买腿 ${sig.route.buy_exchange}: ${formatAstroFundingCapDetail(buyCap, buyFloor, buyIsSpot)} ｜ 卖腿 ${sig.route.sell_exchange}: ${formatAstroFundingCapDetail(sellCap, sellFloor, sellIsSpot)}`;
                 const netSignCls = stealthMode
                   ? "triage-2a-stealth-strong"
@@ -3261,10 +3481,10 @@ export function TriagePage() {
                         ? "triage-2a-neg"
                         : "";
                 return (
-                  <div key={sig.signal_id} className="triage-signal-card-wrap">
+                  <div key={`${queueTab}-${sig.signal_id}`} className="triage-signal-card-wrap">
                     <button
                       type="button"
-                      className={`triage-signal-item triage-signal-2a${selected ? " is-selected" : ""}${stealthMode ? " is-stealth" : ""}`}
+                      className={`triage-signal-item triage-signal-2a${selected ? " is-selected" : ""}${queueTab === "pinned" && isPinned ? " is-pinned-card" : ""}${stealthMode ? " is-stealth" : ""}`}
                       onClick={() => selectSignal(sig)}
                     >
                       <div className="triage-2a-head">
@@ -3278,9 +3498,9 @@ export function TriagePage() {
                           {shortSym !== sig.symbol ? (
                             <span className="triage-sr-only">{sig.symbol}</span>
                           ) : null}
-                          {!stealthMode && queueTier === "S" ? (
+                          {!stealthMode && !isOfflinePin && queueTier === "S" ? (
                             <span className="triage-2a-badge is-tier-s" data-testid="triage-tier-badge-s">S 强</span>
-                          ) : !stealthMode && queueTier === "J" ? (
+                          ) : !stealthMode && !isOfflinePin && queueTier === "J" ? (
                             <span className="triage-2a-badge is-tier-j" data-testid="triage-tier-badge-j">J 待判</span>
                           ) : null}
                           <span className={`triage-2a-badge ${badgeToneClass}`}>
@@ -3294,17 +3514,23 @@ export function TriagePage() {
                           ) : null}
                         </div>
                         <div className="triage-2a-head-right">
-                          {remainSec !== null ? (
-                            <span
-                              className={`triage-2a-remain triage-mono${!stealthMode && remainSec <= 30 ? " is-urgent" : ""}`}
-                            >
-                              {remainSec > 0 ? `${remainSec}s` : stealthMode ? "exp" : "到期"}
-                            </span>
-                          ) : null}
-                          <span className="triage-2a-score triage-mono">
-                            {stealthMode && (hasHard || delistFlag) ? "! " : ""}
-                            {stealthMode ? sig.score.toFixed(0) : `${sig.score.toFixed(0)}分`}
-                          </span>
+                          {isOfflinePin ? (
+                            <span className="triage-2a-remain">实时盯盘</span>
+                          ) : (
+                            <>
+                              {remainSec !== null ? (
+                                <span
+                                  className={`triage-2a-remain triage-mono${!stealthMode && remainSec <= 30 ? " is-urgent" : ""}`}
+                                >
+                                  {remainSec > 0 ? `${remainSec}s` : stealthMode ? "exp" : "到期"}
+                                </span>
+                              ) : null}
+                              <span className="triage-2a-score triage-mono">
+                                {stealthMode && (hasHard || delistFlag) ? "! " : ""}
+                                {stealthMode ? sig.score.toFixed(0) : `${sig.score.toFixed(0)}分`}
+                              </span>
+                            </>
+                          )}
                         </div>
                       </div>
 
@@ -3351,7 +3577,7 @@ export function TriagePage() {
 
                       <div className="triage-2a-foot triage-mono">
                         <span className="triage-2a-foot-main">
-                          {vStarVal !== null ? `V* ${fmtSignedPct(vStarVal)} · ` : ""}
+                          {!isOfflinePin && vStarVal !== null ? `V* ${fmtSignedPct(vStarVal)} · ` : ""}
                           净 <span className={netSignCls}>{fmtSignedPct(netEdge)}</span>
                           {capUsdt !== null ? ` · 容 ${fmtCompactQueueUsd(capUsdt)}` : ""}
                           {volUsdt !== null ? ` · 额 ${fmtCompactQueueUsd(volUsdt)}` : ""}
@@ -3365,9 +3591,13 @@ export function TriagePage() {
                           >
                             {stealthMode ? "! 下架" : `⚠️ ${delistFlag.title}`}
                           </span>
+                        ) : isOfflinePin ? (
+                          <span className="triage-2a-sync-hint">3s 同步中</span>
+                        ) : pinnedSourceHint ? (
+                          <span className="triage-2a-sync-hint">{pinnedSourceHint}</span>
                         ) : null}
                       </div>
-                      {!stealthMode && rawDefects.length > 0 ? (
+                      {!stealthMode && !isOfflinePin && rawDefects.length > 0 ? (
                         <div className="triage-2a-defects-row">
                           {rawDefects.slice(0, 3).map((d, dIdx) => (
                             <span
@@ -3386,7 +3616,22 @@ export function TriagePage() {
                         </div>
                       ) : null}
                     </button>
-                    {!stealthMode ? (
+                    <button
+                      type="button"
+                      className={`triage-2a-pin-btn${isPinned ? " is-pinned" : ""}${stealthMode ? " is-stealth" : ""}`}
+                      data-testid="triage-card-pin-btn"
+                      aria-pressed={isPinned}
+                      aria-label={isPinned ? "取消固定此交易对" : "固定此交易对"}
+                      title={isPinned ? "取消固定此交易对" : "固定此交易对（离队不消失，3s 实时盯盘）"}
+                      disabled={pinBusy}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void handleTogglePin(sig, !isPinned);
+                      }}
+                    >
+                      {isPinned ? <PushpinFilled /> : <PushpinOutlined />}
+                    </button>
+                    {!stealthMode && !isOfflinePin ? (
                       <div className="triage-2a-feedback-row">
                         <button
                           type="button"

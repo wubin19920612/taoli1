@@ -16,6 +16,7 @@ import {
   previewWebAstroDraft,
   removeTriageMute,
   submitTriageFeedbackLabel,
+  toggleTriagePinnedRoute,
   toggleTriageWatchlist,
   updateTriageSentinelRadarSettings,
   upsertTriageSentinel,
@@ -58,6 +59,7 @@ vi.mock("../api/triage", async () => {
     muteTriageRoute: vi.fn(),
     removeTriageMute: vi.fn(),
     submitTriageFeedbackLabel: vi.fn(),
+    toggleTriagePinnedRoute: vi.fn(),
     toggleTriageWatchlist: vi.fn(),
     listAstroDrafts: vi.fn(),
     clearFinishedAstroDrafts: vi.fn(),
@@ -5166,5 +5168,125 @@ describe("TriagePage & AstroDraftDrawer (Phase 2)", () => {
     delete winAny.__TAOLI1_DESKTOP__;
     delete winAny.__TAOLI1_QUEUE_ON_TOP__;
     window.history.pushState({}, "", "/");
+  });
+
+  it("#T027: 方案 B 四 Tab、卡片右上角一键图钉乐观切换/422 回滚与离队实时盯盘卡纯路由研判", async () => {
+    window.history.pushState({}, "", "/?page=triage");
+    const baseResp = makeSignalsResp();
+    const liveSig = baseResp.actionable[0];
+    const offlinePinned = {
+      signal_id: "pin:NVDUSDT:binance:future::NVDUSDT->bitget:future::NVDUSDT",
+      signal_key: "NVDUSDT:binance:future::NVDUSDT->bitget:future::NVDUSDT",
+      route_key: "NVDUSDT:binance:future::NVDUSDT->bitget:future::NVDUSDT",
+      strategy_type: "PINNED_OFFLINE",
+      tier: "PINNED",
+      pinned: true,
+      pinned_source: "offline",
+      symbol: "NVDUSDT",
+      pair_type: "FF",
+      route: {
+        symbol: "NVDUSDT",
+        pair_type: "FF",
+        buy_exchange: "binance",
+        buy_market_type: "future",
+        buy_raw_symbol: "NVDUSDT",
+        sell_exchange: "bitget",
+        sell_market_type: "future",
+        sell_raw_symbol: "NVDUSDT"
+      },
+      metrics: {
+        open_spread_pct: 0.68,
+        close_spread_pct: 0.79,
+        buy_premium_pct: -0.072,
+        sell_premium_pct: 0.0542,
+        premium_diff_pct: 0.1262,
+        buy_funding_rate_pct: -0.5786,
+        sell_funding_rate_pct: 0,
+        funding_diff_pct: 0.5786,
+        buy_funding_interval_hours: 8,
+        sell_funding_interval_hours: 8,
+        buy_funding_cap_pct: 2,
+        sell_funding_cap_pct: 1,
+        volume_24h_usdt: 4_700_000
+      },
+      red_flags: [],
+      score: 0,
+      expires_at_ms: 0,
+      created_at_ms: NOW_MS
+    };
+    let livePinned = false;
+    vi.mocked(listTriageSignals).mockImplementation(async () => ({
+      ...baseResp,
+      actionable: baseResp.actionable.map((item, idx) => (idx === 0 ? { ...item, pinned: livePinned } : item)),
+      pinned: livePinned
+        ? [{ ...liveSig, pinned: true, pinned_source: "actionable" }, offlinePinned]
+        : [offlinePinned]
+    }));
+    vi.mocked(toggleTriagePinnedRoute).mockImplementationOnce(async (_route, pinned) => {
+      livePinned = pinned;
+      return {
+        ok: true,
+        route_key: `${liveSig.symbol}:${liveSig.route.buy_exchange}:future::->${liveSig.route.sell_exchange}:future::`,
+        pinned,
+        changed: true,
+        pinned_routes: [],
+        count: pinned ? 2 : 1,
+        max_count: 50
+      };
+    });
+
+    render(<TriagePage />);
+    // 四 Tab 标签均渲染
+    await screen.findByTestId("triage-card-pin-btn").catch(() => null);
+    const tabsEl = document.querySelector(".triage-queue-tabs") as HTMLElement;
+    expect(within(tabsEl).getByText("待判")).toBeTruthy();
+    expect(within(tabsEl).getByText("观察")).toBeTruthy();
+    expect(within(tabsEl).getByText("固定")).toBeTruthy();
+    expect(within(tabsEl).getByText("草案")).toBeTruthy();
+
+    // 点击待判卡右上角图钉：不误触进 dossier，且乐观更新为已固定
+    const dossierCallsBeforePin = vi.mocked(getTriageDossier).mock.calls.length;
+    const cardPinBtns = await screen.findAllByTestId("triage-card-pin-btn");
+    fireEvent.click(cardPinBtns[0]);
+    await waitFor(() => {
+      expect(toggleTriagePinnedRoute).toHaveBeenCalledTimes(1);
+    });
+    expect(vi.mocked(getTriageDossier).mock.calls.length).toBe(dossierCallsBeforePin);
+    expect(vi.mocked(toggleTriagePinnedRoute).mock.calls[0][1]).toBe(true);
+
+    // 切到「固定」Tab，验证离队卡显示「暂离队」「实时盯盘」「3s 同步中」无假倒计时
+    fireEvent.click(within(tabsEl).getByText("固定"));
+    expect(await screen.findByText("暂离队")).toBeTruthy();
+    expect(screen.getByText("实时盯盘")).toBeTruthy();
+    expect(screen.getByText("3s 同步中")).toBeTruthy();
+
+    // 点击离队卡：以纯路由查询（无 signal_id）加载研判单
+    fireEvent.click(screen.getByText("NVD").closest("button")!);
+    await waitFor(() => {
+      const calls = vi.mocked(getTriageDossier).mock.calls;
+      const lastCall = calls[calls.length - 1]?.[0];
+      expect(lastCall?.symbol).toBe("NVDUSDT");
+      expect(lastCall?.signal_id).toBeNull();
+    });
+
+    // 模拟 422 超过上限失败回滚
+    vi.mocked(toggleTriagePinnedRoute).mockRejectedValueOnce(new TriageApiError("固定交易对最多 50 条", 422));
+    fireEvent.click(within(tabsEl).getByText("待判"));
+    const btnInActionable = (await screen.findAllByTestId("triage-card-pin-btn"))[0];
+    expect(btnInActionable.getAttribute("aria-pressed")).toBe("true");
+    fireEvent.click(btnInActionable);
+    await waitFor(() => {
+      expect(toggleTriagePinnedRoute).toHaveBeenCalledTimes(2);
+    });
+    // 回滚后仍保持已固定状态
+    await waitFor(() => {
+      expect(screen.getAllByTestId("triage-card-pin-btn")[0].getAttribute("aria-pressed")).toBe("true");
+    });
+
+    // 搜索框过滤固定 Tab
+    fireEvent.click(within(tabsEl).getByText("固定"));
+    const searchInput = screen.getByPlaceholderText("搜币种 / 交易所");
+    fireEvent.change(searchInput, { target: { value: "NO_SUCH_COIN" } });
+    expect(await screen.findByText("暂无固定交易对，可在待判/观察点右上角图钉固定")).toBeTruthy();
   });
 });

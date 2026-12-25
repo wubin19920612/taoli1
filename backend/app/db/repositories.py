@@ -71,7 +71,11 @@ from app.models.settings import (
     MAX_FLOATING_WATCH_HIDDEN_POSITIONS,
     MAX_FLOATING_WATCH_PAIRS,
     MAX_FLOATING_WATCH_SYMBOLS,
+    MAX_TRIAGE_PINNED_ROUTES,
     RiskSettings,
+    TRIAGE_PINNED_ROUTES_SETTINGS_KEY,
+    TriagePinnedRoute,
+    TriagePinnedRoutesSettings,
 )
 
 PERCENT_SCALE = 10_000
@@ -1668,10 +1672,15 @@ class SettingsRepository:
         if not hasattr(db, "_liq_risk_config_lock"):
             db._liq_risk_config_lock = asyncio.Lock()
         self._liq_risk_config_lock = db._liq_risk_config_lock
+        if not hasattr(db, "_triage_pinned_routes_lock"):
+            db._triage_pinned_routes_lock = asyncio.Lock()
+        self._triage_pinned_routes_lock = db._triage_pinned_routes_lock
         self._cached_risk_raw_payload: str | None = None
         self._cached_risk_settings: RiskSettings | None = None
         self._cached_alert_template_raw_payload: str | None = None
         self._cached_alert_template_settings: AlertMessageTemplateSettings | None = None
+        self._cached_triage_pinned_raw_payload: str | None = None
+        self._cached_triage_pinned_routes: list[TriagePinnedRoute] | None = None
 
     async def get_index_component_notification_settings(self) -> IndexComponentNotificationSettings:
         cursor = await self.db.execute(
@@ -1977,6 +1986,74 @@ class SettingsRepository:
             updated = RiskSettings.model_validate(payload)
             saved = await self._save_risk_settings_unlocked(updated)
             return saved, changed
+
+    async def _get_triage_pinned_routes_unlocked(self) -> list[TriagePinnedRoute]:
+        cursor = await self.db.execute(
+            "SELECT payload FROM app_settings WHERE key = ?",
+            (TRIAGE_PINNED_ROUTES_SETTINGS_KEY,),
+        )
+        row = await cursor.fetchone()
+        if row is None:
+            self._cached_triage_pinned_raw_payload = None
+            self._cached_triage_pinned_routes = None
+            return []
+        raw_payload = row["payload"]
+        if (
+            self._cached_triage_pinned_routes is not None
+            and raw_payload == self._cached_triage_pinned_raw_payload
+        ):
+            return [item.model_copy(deep=True) for item in self._cached_triage_pinned_routes]
+        parsed = TriagePinnedRoutesSettings.model_validate(json.loads(raw_payload))
+        self._cached_triage_pinned_raw_payload = raw_payload
+        self._cached_triage_pinned_routes = parsed.routes
+        return [item.model_copy(deep=True) for item in parsed.routes]
+
+    async def get_triage_pinned_routes(self) -> list[TriagePinnedRoute]:
+        """读取研判队列云端固定交易对列表（app_settings 零 DB 迁移 + 原文缓存防高频反序列化）。"""
+        return await self._get_triage_pinned_routes_unlocked()
+
+    async def mutate_triage_pinned_routes_atomic(
+        self,
+        *,
+        route: TriagePinnedRoute | None = None,
+        route_key: str | None = None,
+        pinned: bool,
+    ) -> tuple[list[TriagePinnedRoute], bool]:
+        """持锁原子固定/取消固定交易对（幂等去重、上限 50 条、最新固定排最前）。"""
+        target_key = route.route_key if route is not None else (route_key or "").strip()
+        if not target_key:
+            raise ValueError("缺少有效 route_key")
+        async with self._triage_pinned_routes_lock:
+            current = await self._get_triage_pinned_routes_unlocked()
+            existed = any(item.route_key == target_key for item in current)
+            if pinned:
+                if route is None:
+                    raise ValueError("固定交易对缺少完整路线信息")
+                if existed:
+                    return current, False
+                if len(current) >= MAX_TRIAGE_PINNED_ROUTES:
+                    raise ValueError(f"固定交易对最多 {MAX_TRIAGE_PINNED_ROUTES} 条，请先取消部分固定条目")
+                next_routes = [route, *current]
+                changed = True
+            else:
+                if not existed:
+                    return current, False
+                next_routes = [item for item in current if item.route_key != target_key]
+                changed = True
+            settings = TriagePinnedRoutesSettings(routes=next_routes)
+            raw_payload = settings.model_dump_json()
+            async with isolated_write_transaction(self.db):
+                await self.db.execute(
+                    """
+                    INSERT INTO app_settings (key, payload)
+                    VALUES (?, ?)
+                    ON CONFLICT(key) DO UPDATE SET payload = excluded.payload
+                    """,
+                    (TRIAGE_PINNED_ROUTES_SETTINGS_KEY, raw_payload),
+                )
+            self._cached_triage_pinned_raw_payload = raw_payload
+            self._cached_triage_pinned_routes = settings.routes
+            return [item.model_copy(deep=True) for item in settings.routes], changed
 
     async def get_alert_message_template(self) -> AlertMessageTemplateSettings:
         cursor = await self.db.execute(
