@@ -487,6 +487,9 @@ class MobileCardControl:
             if change.expected is change.value:
                 return dict(result, changed=False)
             await client.update_pair(dict(pair, **{field: change.value}))
+            web_svc = getattr(self.state, "web_astro_card_service", None)
+            if web_svc is not None and hasattr(web_svc, "record_mobile_touch"):
+                web_svc.record_mobile_touch(change.card_id, "control")
             name = pair["name"]
             card_update_logger.info(
                 "astro_card_update pair=%s field=%s before=%s after=%s auth=%s",
@@ -528,6 +531,9 @@ class MobileCardControl:
             title = f"{name} 参数已修改"
             audit, body = _param_notice(current, change.changes, changed)
             await client.update_pair(updated)
+            web_svc = getattr(self.state, "web_astro_card_service", None)
+            if web_svc is not None and hasattr(web_svc, "record_mobile_touch"):
+                web_svc.record_mobile_touch(change.card_id, "params")
             card_update_logger.info("astro_card_params pair=%s changes=%s auth=%s", " ".join(name.splitlines()), audit, method)
             recorded = await self._record_change(change.card_id, name, title, body)
         await self._notify_change(change.card_id, name, title, body, recorded)

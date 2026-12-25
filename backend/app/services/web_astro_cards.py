@@ -80,7 +80,7 @@ from app.services.astro_card_projection import (
     project_web_astro_card,
 )
 from app.services.astro_client import AstroClientError
-from app.services.astro_drafts import build_equivalent_bases, lock_keys_for_pair
+from app.services.astro_drafts import _effective_dex, build_equivalent_bases, lock_keys_for_pair
 
 logger = logging.getLogger(__name__)
 audit_logger = logging.getLogger("app.web_astro_cards")
@@ -266,6 +266,14 @@ class WebAstroCardService:
         self._unresolved_ops_cache: tuple[float, dict[str, str]] | None = None
         self._risk_cache_seq: int = 0
         self._risk_settings_cache: tuple[float, Any] | None = None
+        # #T032 卡片时间感知：持久化冷基线哨兵 + 有界内存缓存（登记 cache_census.py）
+        self._seen_times: OrderedDict[str, tuple[int, int]] = OrderedDict()
+        self._bootstrap_done: bool = False
+        self._seen_times_loaded: bool = False
+        self._time_meta_seq: int = 0
+        self._time_meta_cache: tuple[float, dict[str, int], dict[str, tuple[int, str]]] | None = None
+        self._mobile_touches: OrderedDict[str, tuple[int, str]] = OrderedDict()
+        self._attempt_created_cache: OrderedDict[str, tuple[str, int | None]] = OrderedDict()
 
     def _invalidate_switch_pref_cache(self) -> None:
         self._switch_cache_seq += 1
@@ -279,8 +287,23 @@ class WebAstroCardService:
         self._risk_cache_seq += 1
         self._risk_settings_cache = None
 
+    def invalidate_time_meta_cache(self) -> None:
+        self._time_meta_seq += 1
+        self._time_meta_cache = None
+
+    def record_mobile_touch(self, card_id: str, kind: str, now_ms: int | None = None) -> None:
+        cid = str(card_id or "").strip()
+        if not cid or kind not in ("params", "control"):
+            return
+        ts = now_ms if now_ms is not None else int(time.time() * 1000)
+        self._mobile_touches[cid] = (ts, kind)
+        self._mobile_touches.move_to_end(cid)
+        while len(self._mobile_touches) > 512:
+            self._mobile_touches.popitem(last=False)
+        self.invalidate_time_meta_cache()
+
     async def initialize(self) -> int:
-        """启动恢复（Fail-Closed）：将遗留 submitting 标记为 unknown。"""
+        """启动恢复（Fail-Closed）：将遗留 submitting 标记为 unknown，并安全初始化 astro_card_seen_times。"""
         now_ms = int(time.time() * 1000)
         async with self._db_lock:
             await self.db.execute(
@@ -303,6 +326,15 @@ class WebAstroCardService:
                 "singleton, confirm_delete, confirm_toggle, updated_at, updated_by"
                 ") VALUES (1, 1, 1, 0, 'init')"
             )
+            await self.db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS astro_card_seen_times (
+                  card_id TEXT PRIMARY KEY,
+                  first_seen_at_ms INTEGER NOT NULL,
+                  is_bootstrap INTEGER NOT NULL CHECK(is_bootstrap IN (0, 1))
+                )
+                """
+            )
             cursor = await self.db.execute(
                 """
                 UPDATE astro_card_ops
@@ -318,6 +350,8 @@ class WebAstroCardService:
             await self.db.commit()
             self._invalidate_switch_pref_cache()
             self._invalidate_unresolved_ops_cache()
+            self.invalidate_time_meta_cache()
+        await self._load_seen_times_from_db()
         if not check_single_worker_env():
             logger.warning("WEB_CONCURRENCY / UVICORN_WORKERS 非单 worker，Web Astro 写控制已强制锁定只读")
         if recovered:
@@ -818,6 +852,327 @@ class WebAstroCardService:
                 raw_by_id[cid] = pair
         return projected, raw_by_id, all_status
 
+    _SEEN_BOOTSTRAP_SENTINEL = "__BOOTSTRAP_DONE__"
+    _SEEN_CACHE_MAX = 2048
+    _TIME_META_CACHE_TTL_S = 30.0
+    _ATTEMPT_MATCH_WINDOW_MS = 600_000
+
+    @staticmethod
+    def _normalized_pair_route_key(pair: dict[str, Any]) -> str:
+        b_dex = _effective_dex(pair, "buyEx", "aHlDex", "aEffectiveHlDex")
+        s_dex = _effective_dex(pair, "sellEx", "bHlDex", "bEffectiveHlDex")
+        patched = pair
+        if b_dex or s_dex:
+            patched = dict(pair)
+            if b_dex:
+                patched["aHlDex"] = b_dex
+            if s_dex:
+                patched["bHlDex"] = s_dex
+        return route_key(patched)
+
+    def _prune_seen_times_cache(self, live_ids: set[str]) -> None:
+        if len(self._seen_times) <= self._SEEN_CACHE_MAX:
+            return
+        for old_id in list(self._seen_times.keys()):
+            if len(self._seen_times) <= self._SEEN_CACHE_MAX:
+                break
+            if old_id not in live_ids:
+                self._seen_times.pop(old_id, None)
+
+    async def _load_seen_times_from_db(self) -> None:
+        try:
+            async with self._db_lock:
+                await self.db.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS astro_card_seen_times (
+                      card_id TEXT PRIMARY KEY,
+                      first_seen_at_ms INTEGER NOT NULL,
+                      is_bootstrap INTEGER NOT NULL CHECK(is_bootstrap IN (0, 1))
+                    )
+                    """
+                )
+                async with self.db.execute(
+                    "SELECT first_seen_at_ms, is_bootstrap FROM astro_card_seen_times WHERE card_id = ?",
+                    (self._SEEN_BOOTSTRAP_SENTINEL,),
+                ) as cursor:
+                    sentinel_row = await cursor.fetchone()
+                async with self.db.execute(
+                    "SELECT card_id, first_seen_at_ms, is_bootstrap FROM astro_card_seen_times "
+                    "WHERE card_id != ? ORDER BY first_seen_at_ms DESC LIMIT ?",
+                    (self._SEEN_BOOTSTRAP_SENTINEL, self._SEEN_CACHE_MAX + 16),
+                ) as cursor:
+                    rows = await cursor.fetchall()
+            loaded: OrderedDict[str, tuple[int, int]] = OrderedDict()
+            for row in reversed(rows):
+                cid = str(row["card_id"] or "")
+                if cid:
+                    loaded[cid] = (int(row["first_seen_at_ms"]), int(row["is_bootstrap"]))
+            self._seen_times = loaded
+            self._bootstrap_done = sentinel_row is not None
+            self._seen_times_loaded = True
+        except Exception as exc:  # noqa: BLE001 - 时间感知降级绝不阻断卡片列表主链路
+            logger.warning("astro_card_seen_times load failed: %s", exc)
+            self._seen_times_loaded = True
+
+    async def _sync_seen_times(self, pairs: list[dict[str, Any]], now_ms: int) -> None:
+        if not self._seen_times_loaded:
+            await self._load_seen_times_from_db()
+        live_ids: list[str] = []
+        seen_live: set[str] = set()
+        for pair in pairs:
+            raw_id = pair.get("id")
+            cid = str(raw_id).strip() if raw_id is not None else ""
+            if cid and cid != self._SEEN_BOOTSTRAP_SENTINEL and cid not in seen_live:
+                seen_live.add(cid)
+                live_ids.append(cid)
+        missing = [cid for cid in live_ids if cid not in self._seen_times]
+        # 热路径 O(1) 命中：已完成冷基线且无新卡时零 SQL
+        if self._bootstrap_done and not missing:
+            return
+        try:
+            existing_in_db: dict[str, tuple[int, int]] = {}
+            async with self._db_lock:
+                # 先回查库内已有记录，避免 LRU 淘汰/重启截断后把长寿老卡误标为新发现
+                for offset in range(0, len(missing), 500):
+                    chunk = missing[offset : offset + 500]
+                    placeholders = ",".join("?" for _ in chunk)
+                    async with self.db.execute(
+                        f"SELECT card_id, first_seen_at_ms, is_bootstrap FROM astro_card_seen_times "
+                        f"WHERE card_id IN ({placeholders})",
+                        chunk,
+                    ) as cursor:
+                        for row in await cursor.fetchall():
+                            existing_in_db[str(row["card_id"])] = (
+                                int(row["first_seen_at_ms"]),
+                                int(row["is_bootstrap"]),
+                            )
+                to_insert: list[tuple[str, int, int]] = []
+                if not self._bootstrap_done:
+                    # 首次成功 list_pairs 拍（即使 0 张卡）：当拍存量卡标 is_bootstrap=1，并原子写入哨兵
+                    for cid in missing:
+                        if cid not in existing_in_db:
+                            to_insert.append((cid, now_ms, 1))
+                    to_insert.append((self._SEEN_BOOTSTRAP_SENTINEL, now_ms, 1))
+                else:
+                    for cid in missing:
+                        if cid not in existing_in_db:
+                            to_insert.append((cid, now_ms, 0))
+                if to_insert:
+                    await self.db.executemany(
+                        "INSERT OR IGNORE INTO astro_card_seen_times (card_id, first_seen_at_ms, is_bootstrap) "
+                        "VALUES (?, ?, ?)",
+                        to_insert,
+                    )
+                    await self.db.commit()
+            for cid, (ts, is_boot) in existing_in_db.items():
+                self._seen_times[cid] = (ts, is_boot)
+                self._seen_times.move_to_end(cid)
+            for cid, ts, is_boot in to_insert:
+                if cid == self._SEEN_BOOTSTRAP_SENTINEL:
+                    self._bootstrap_done = True
+                elif cid not in self._seen_times:
+                    self._seen_times[cid] = (ts, is_boot)
+                    self._seen_times.move_to_end(cid)
+            self._prune_seen_times_cache(seen_live)
+        except Exception as exc:  # noqa: BLE001 - 时间持久化异常绝不阻断主查询
+            logger.warning("astro_card_seen_times sync failed: %s", exc)
+
+    async def _load_time_meta_cached(
+        self,
+    ) -> tuple[dict[str, int], dict[str, tuple[int, str]]]:
+        """30s TTL + 写时失效的轻量聚合缓存：稳态每 3~6s 轮询 0 次 SQL。"""
+        now_m = time.monotonic()
+        cached = self._time_meta_cache
+        if cached is not None and (now_m - cached[0]) < self._TIME_META_CACHE_TTL_S:
+            return cached[1], cached[2]
+        seq = self._time_meta_seq
+        draft_created: dict[str, int] = {}
+        latest_touch: dict[str, tuple[int, str]] = {}
+
+        def _bump_touch(cid: str, ts_ms: int, kind: str) -> None:
+            if not cid or ts_ms <= 0:
+                return
+            prev = latest_touch.get(cid)
+            if prev is None or ts_ms > prev[0]:
+                latest_touch[cid] = (ts_ms, kind)
+
+        try:
+            async with self._db_lock:
+                # 1) astro_card_ops: 仅取 confirmed / confirmed_by_recheck 且有效写操作
+                async with self.db.execute(
+                    """
+                    SELECT card_id, kind, updated_at_ms
+                    FROM astro_card_ops
+                    WHERE card_id != ''
+                      AND status IN ('confirmed', 'confirmed_by_recheck')
+                      AND kind IN ('params', 'control', 'safe_close')
+                    ORDER BY updated_at_ms DESC
+                    LIMIT 2000
+                    """
+                ) as cursor:
+                    op_rows = await cursor.fetchall()
+                for row in op_rows:
+                    _bump_touch(str(row["card_id"] or ""), int(row["updated_at_ms"] or 0), str(row["kind"] or "params"))
+
+                # 2) astro_drafts: 仅取 confirmed 草案（CREATE_PAUSED -> created, UPDATE_PAUSED_EMPTY -> draft_updated）
+                try:
+                    async with self.db.execute(
+                        """
+                        SELECT expected_card_id, expected_action,
+                               COALESCE(confirmed_at_ms, updated_at_ms) AS ts_ms
+                        FROM astro_drafts
+                        WHERE expected_card_id IS NOT NULL
+                          AND expected_card_id != ''
+                          AND status = 'confirmed'
+                        ORDER BY ts_ms DESC
+                        LIMIT 2000
+                        """
+                    ) as cursor:
+                        draft_rows = await cursor.fetchall()
+                    for row in draft_rows:
+                        cid = str(row["expected_card_id"] or "")
+                        action = str(row["expected_action"] or "")
+                        ts_ms = int(row["ts_ms"] or 0)
+                        if not cid or ts_ms <= 0:
+                            continue
+                        if action == "CREATE_PAUSED":
+                            prev_c = draft_created.get(cid)
+                            if prev_c is None or ts_ms < prev_c:
+                                draft_created[cid] = ts_ms
+                            _bump_touch(cid, ts_ms, "created")
+                        elif action == "UPDATE_PAUSED_EMPTY":
+                            _bump_touch(cid, ts_ms, "draft_updated")
+                except aiosqlite.OperationalError:
+                    # 兼容轻量单测库未建 astro_drafts 表
+                    pass
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("astro card time meta query failed: %s", exc)
+            if cached is not None:
+                return cached[1], cached[2]
+
+        for cid, (m_ts, m_kind) in self._mobile_touches.items():
+            _bump_touch(cid, m_ts, m_kind)
+
+        if seq == self._time_meta_seq:
+            self._time_meta_cache = (time.monotonic(), draft_created, latest_touch)
+        return draft_created, latest_touch
+
+    async def _lookup_attempt_created_ms(
+        self,
+        card_id: str,
+        rk: str,
+        first_seen_at_ms: int,
+    ) -> int | None:
+        """严格门禁认领 astro_card_attempts 建卡时间：仅用于 is_bootstrap=0、同路由唯一且 10 分钟窗口内的新卡。"""
+        cached = self._attempt_created_cache.get(card_id)
+        if cached is not None and cached[0] == rk:
+            return cached[1]
+        alert_svc = getattr(self.state, "astro_alert_service", None)
+        attempts_repo = getattr(alert_svc, "attempts", None) or getattr(self.state, "astro_card_attempt_repo", None)
+        if attempts_repo is None or not hasattr(attempts_repo, "get"):
+            return None
+        found_ms: int | None = None
+        should_cache = True
+        try:
+            rec = await attempts_repo.get(rk)
+            if rec is not None:
+                if isinstance(rec, dict):
+                    rec_state = str(rec.get("state") or "")
+                    raw_ts = rec.get("created_at")
+                else:
+                    rec_state = str(getattr(rec, "state", "") or "")
+                    raw_ts = getattr(rec, "created_at", None)
+                if rec_state == "pending":
+                    # 尚在创建中暂不写负缓存，等落定后下一拍认领
+                    should_cache = False
+                elif rec_state in ("created", "reconciled"):
+                    if isinstance(raw_ts, datetime):
+                        ts_dt = raw_ts.replace(tzinfo=UTC) if raw_ts.tzinfo is None else raw_ts.astimezone(UTC)
+                        attempt_ms = int(ts_dt.timestamp() * 1000)
+                    elif isinstance(raw_ts, str) and raw_ts.strip():
+                        ts_dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+                        ts_dt = ts_dt.replace(tzinfo=UTC) if ts_dt.tzinfo is None else ts_dt.astimezone(UTC)
+                        attempt_ms = int(ts_dt.timestamp() * 1000)
+                    else:
+                        attempt_ms = 0
+                    if attempt_ms > 0 and abs(first_seen_at_ms - attempt_ms) <= self._ATTEMPT_MATCH_WINDOW_MS:
+                        found_ms = attempt_ms
+        except Exception:  # noqa: BLE001
+            found_ms = None
+            should_cache = False
+        if should_cache:
+            self._attempt_created_cache[card_id] = (rk, found_ms)
+            self._attempt_created_cache.move_to_end(card_id)
+            while len(self._attempt_created_cache) > 512:
+                self._attempt_created_cache.popitem(last=False)
+        return found_ms
+
+    async def _attach_card_timestamps(
+        self,
+        pairs: list[dict[str, Any]],
+        cards: list[WebAstroCard],
+        now_ms: int,
+    ) -> None:
+        """为全量卡片填充 created_at_ms / last_touched_at_ms / last_touch_kind 与仅基于创建时间的单调包络。"""
+        await self._sync_seen_times(pairs, now_ms)
+        draft_created, latest_touch = await self._load_time_meta_cached()
+
+        # 统计当前远端同归一化路由卡片数，防止删旧建新串台
+        rk_by_idx: list[str] = []
+        rk_counts: dict[str, int] = {}
+        for pair in pairs:
+            try:
+                rk = self._normalized_pair_route_key(pair)
+            except Exception:  # noqa: BLE001
+                rk = ""
+            rk_by_idx.append(rk)
+            if rk:
+                rk_counts[rk] = rk_counts.get(rk, 0) + 1
+
+        for idx, card in enumerate(cards):
+            cid = (card.id or "").strip()
+            if not cid:
+                continue
+            seen_entry = self._seen_times.get(cid)
+            first_seen_ms = seen_entry[0] if seen_entry is not None else None
+            is_bootstrap = seen_entry[1] if seen_entry is not None else 1
+
+            created_ms = draft_created.get(cid)
+            claimed_created = created_ms is not None
+            if created_ms is None and is_bootstrap == 0 and first_seen_ms is not None:
+                rk = rk_by_idx[idx] if idx < len(rk_by_idx) else ""
+                if rk and rk_counts.get(rk, 0) == 1:
+                    attempt_ms = await self._lookup_attempt_created_ms(cid, rk, first_seen_ms)
+                    if attempt_ms is not None:
+                        created_ms = attempt_ms
+                        claimed_created = True
+                if created_ms is None:
+                    created_ms = first_seen_ms
+
+            touch = latest_touch.get(cid)
+            last_touched_ms: int | None = touch[0] if touch is not None else None
+            last_touch_kind: str | None = touch[1] if touch is not None else None
+
+            if created_ms is not None and (last_touched_ms is None or created_ms > last_touched_ms):
+                last_touched_ms = created_ms
+                last_touch_kind = "created" if claimed_created else "seen"
+
+            if last_touched_ms is None and is_bootstrap == 0 and first_seen_ms is not None:
+                last_touched_ms = first_seen_ms
+                last_touch_kind = "seen"
+
+            card.created_at_ms = created_ms
+            card.last_touched_at_ms = last_touched_ms
+            card.last_touch_kind = last_touch_kind  # type: ignore[assignment]
+
+        # 单调后缀包络仅作用于 created_at_ms（严禁混入 last_touched_at_ms 防 idx=4 改参污染 idx=0..3 老卡）
+        env_created = 0
+        for idx in range(len(cards) - 1, -1, -1):
+            c_ms = cards[idx].created_at_ms or 0
+            if c_ms > env_created:
+                env_created = c_ms
+            cards[idx].sort_created_key_ms = env_created if env_created > 0 else None
+
     async def list_cards(
         self,
         *,
@@ -903,6 +1258,7 @@ class WebAstroCardService:
             for card in cards:
                 if card.id:
                     card.guardian = get_badge(card.id)
+        await self._attach_card_timestamps(pairs, cards, int(now.timestamp() * 1000))
         self._touch_live_bbo_sources(cards, replace=True)
         self._pin_interval_transition_targets(cards)
         total_count = len(cards)
@@ -2022,6 +2378,8 @@ class WebAstroCardService:
             await self.db.commit()
             if updated > 0:
                 self._invalidate_unresolved_ops_cache()
+                if status in ("confirmed", "confirmed_by_recheck"):
+                    self.invalidate_time_meta_cache()
         if updated > 0:
             self._ops_written_since_prune += 1
             if self._ops_written_since_prune >= 50:

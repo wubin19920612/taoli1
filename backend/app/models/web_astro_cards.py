@@ -270,6 +270,10 @@ class WebAstroCard(BaseModel):
 
     # 数据质量
     upstream_order: int | None = None
+    created_at_ms: int | None = None
+    last_touched_at_ms: int | None = None
+    last_touch_kind: Literal["created", "draft_updated", "params", "control", "safe_close", "seen"] | None = None
+    sort_created_key_ms: int | None = None
     snapshot_age_s: float | None = None
     cache_age_ms: int | None = None
     stale: bool = False

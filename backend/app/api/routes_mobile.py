@@ -671,8 +671,9 @@ async def mobile_triage_index_components(
     buy_exchange: str | None = Query(default=None),
     sell_exchange: str | None = Query(default=None),
     refresh: bool = Query(default=False),
+    live_prices: bool = Query(default=True),
 ) -> MobileTriageIndexComponentsResponse:
-    """只读查询 5 所现货指数成分权重与近期变更（优先库内精确快照，缺失所按需实抓并分级缓存）。"""
+    """只读查询 5 所现货指数成分权重、单位影响拆解与近期变更（同源缓存，缺失/陈旧自动实抓）。"""
     cache = mobile_index_components.get_mobile_index_component_cache(request.app.state)
     return await cache.get(
         request.app.state,
@@ -681,6 +682,7 @@ async def mobile_triage_index_components(
         buy_exchange=buy_exchange,
         sell_exchange=sell_exchange,
         refresh=refresh,
+        live_prices=live_prices,
     )
 
 

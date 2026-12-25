@@ -910,3 +910,53 @@
   border-radius: 50%;
   display: inline-block;
 }
+
+.astro-quick-pill-divider {
+  width: 1px;
+  height: 16px;
+  background: var(--ac-border, #d5e3f7);
+  margin: 0 2px;
+  flex-shrink: 0;
+}
+
+.astro-quick-pill--time {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.astro-touch-row {
+  min-width: 0;
+}
+
+.astro-touch-val {
+  font-variant-numeric: tabular-nums;
+  font-size: calc(var(--ac-font-base) - 1px);
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.astro-touch-val.is-new {
+  color: #059669;
+}
+
+.astro-touch-val.is-seen {
+  color: #d97706;
+}
+
+.astro-touch-val.is-edit {
+  color: var(--ac-primary, #2563eb);
+}
+
+.astro-cards-grid[data-theme="dark"] .astro-touch-val.is-new {
+  color: #34d399;
+}
+
+.astro-cards-grid[data-theme="dark"] .astro-touch-val.is-seen {
+  color: #fbbf24;
+}
+
+.astro-cards-grid[data-theme="dark"] .astro-touch-val.is-edit {
+  color: #60a5fa;
+}

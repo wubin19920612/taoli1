@@ -1733,6 +1733,98 @@ export function buildTriageDestination(query: TriageDossierQuery): string {
   return `${url.pathname}${url.search}`;
 }
 
+export interface TriageLiveIndexComponentItem {
+  source: string;
+  symbol: string;
+  weight_pct: number | null;
+  price: number | null;
+  kind?: "spot" | "perp" | null;
+  price_1x?: number | null;
+  market_price_1x?: number | null;
+  dev_pct?: number | null;
+  contrib_pct?: number | null;
+  drop_impact_pct?: number | null;
+  restore_impact_pct?: number | null;
+  clamped_direction?: "capped" | "floored" | null;
+  clamped_label?: "被压低" | "被托高" | null;
+}
+
+export interface TriageLiveIndexComponentSnapshot {
+  exchange: string;
+  symbol: string;
+  raw_symbol: string | null;
+  observed_at: string;
+  index_price: number | null;
+  reconstructed_index_price?: number | null;
+  spot_weight_pct?: number | null;
+  perp_weight_pct?: number | null;
+  source: string;
+  from_cache: boolean;
+  components: TriageLiveIndexComponentItem[];
+}
+
+export interface TriageLiveIndexDivergenceSummary {
+  buy_exchange: string;
+  sell_exchange: string;
+  buy_index_price: number | null;
+  sell_index_price: number | null;
+  diff_pct: number | null;
+  buy_spot_pct: number | null;
+  sell_spot_pct: number | null;
+  headline: string;
+  note: string;
+}
+
+export interface TriageLiveIndexComponentWeightDiff {
+  source: string;
+  symbol: string;
+  old_weight_pct: number | null;
+  new_weight_pct: number | null;
+}
+
+export interface TriageLiveIndexComponentChange {
+  exchange: string;
+  symbol: string;
+  created_at: string;
+  added_sources: string[];
+  removed_sources: string[];
+  weight_changes: TriageLiveIndexComponentWeightDiff[];
+}
+
+export interface TriageLiveIndexComponentsResponse {
+  symbol: string;
+  fetched_at: string;
+  source_mode: "db" | "live" | "db_plus_live" | "empty";
+  supported_exchanges: string[];
+  snapshots: TriageLiveIndexComponentSnapshot[];
+  recent_changes: TriageLiveIndexComponentChange[];
+  missing_exchanges: string[];
+  divergence_summary?: TriageLiveIndexDivergenceSummary | null;
+}
+
+export function fetchTriageLiveIndexComponents(
+  params: {
+    symbol: string;
+    buy_exchange?: string | null;
+    sell_exchange?: string | null;
+    refresh?: boolean;
+    live_prices?: boolean;
+  },
+  signal?: AbortSignal
+): Promise<TriageLiveIndexComponentsResponse> {
+  return requestJson<TriageLiveIndexComponentsResponse>("/triage/index-components", {
+    params: {
+      symbol: params.symbol,
+      buy_exchange: params.buy_exchange ?? undefined,
+      sell_exchange: params.sell_exchange ?? undefined,
+      refresh: params.refresh ? "true" : undefined,
+      live_prices: params.live_prices === false ? "false" : "true"
+    },
+    signal,
+    timeoutMs: 12_000
+  });
+}
+
 export function navigateToTriage(query: TriageDossierQuery): void {
   const dest = buildTriageDestination(query);
   window.history.pushState({}, "", dest);

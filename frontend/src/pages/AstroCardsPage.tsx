@@ -51,7 +51,7 @@ import {
 import { AstroCardConfirmModal } from "../components/astro/AstroCardConfirmModal";
 import { AstroCardDetailDrawer } from "../components/astro/AstroCardDetailDrawer";
 import { AstroCardEditModal } from "../components/astro/AstroCardEditModal";
-import { formatCardDisplayTitle } from "../components/astro/AstroCardFormatters";
+import { cardTimeSortKey, formatCardDisplayTitle } from "../components/astro/AstroCardFormatters";
 import { AstroCardOpsDrawer } from "../components/astro/AstroCardOpsDrawer";
 import { AstroTradeJournalDrawer } from "../components/astro/AstroTradeJournalDrawer";
 import { LiqRiskDrawer } from "../components/astro/LiqRiskDrawer";
@@ -77,16 +77,28 @@ type StateFilter =
   | "risk_imbalance"
   | "unresolved";
 
-type SortMode = "newest" | "risk" | "state" | "venues";
+type SortMode = "touched_desc" | "touched_asc" | "newest" | "risk" | "state" | "venues";
 type ViewMode = "grid" | "table";
 
 const VIEW_STORAGE_KEY = "taoli1:astro-cards-view.v1";
+const SORT_STORAGE_KEY = "taoli1:astro-cards-sort.v1";
 const PINNED_STORAGE_KEY = "taoli1:astro-cards-pinned.v1";
 const COLS_STORAGE_KEY = "taoli1:astro-cards-cols.v1";
 const DENSITY_STORAGE_KEY = "taoli1:astro-cards-density.v1";
 export const HIDE_EMPTY_PAUSED_STORAGE_KEY = "taoli1:astro-cards-hide-empty-paused.v1";
 const VALID_GRID_COLS = new Set<GridColsMode>(["auto", "3", "4", "5", "6"]);
 const VALID_GRID_DENSITY = new Set<GridDensityMode>(["normal", "compact", "dense"]);
+const VALID_SORT_MODES = new Set<SortMode>(["touched_desc", "touched_asc", "newest", "risk", "state", "venues"]);
+
+function loadInitialSortMode(): SortMode {
+  try {
+    const raw = window.localStorage.getItem(SORT_STORAGE_KEY);
+    if (raw && VALID_SORT_MODES.has(raw as SortMode)) return raw as SortMode;
+  } catch {
+    // ignore storage errors
+  }
+  return "touched_desc";
+}
 
 function loadInitialHideEmptyPaused(): boolean {
   try {
@@ -189,7 +201,7 @@ export function AstroCardsPage() {
   const [typeFilter, setTypeFilter] = useState<string>("ALL");
   const [routeFilter, setRouteFilter] = useState<string>("all");
   const [exchangeFilter, setExchangeFilter] = useState<string | undefined>(undefined);
-  const [sortMode, setSortMode] = useState<SortMode>("newest");
+  const [sortMode, setSortMode] = useState<SortMode>(loadInitialSortMode);
   const [viewMode, setViewMode] = useState<ViewMode>(loadInitialViewMode);
   const [gridCols, setGridCols] = useState<GridColsMode>(loadInitialGridCols);
   const [gridDensity, setGridDensity] = useState<GridDensityMode>(loadInitialGridDensity);
@@ -255,6 +267,27 @@ export function AstroCardsPage() {
     }, 30_000);
     return () => window.clearInterval(id);
   }, [refreshLiqRisk]);
+
+  const handleSortModeChange = useCallback((next: SortMode) => {
+    setSortMode(next);
+    try {
+      window.localStorage.setItem(SORT_STORAGE_KEY, next);
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
+  const handleToggleTimeSort = useCallback(() => {
+    setSortMode((prev) => {
+      const next: SortMode = prev === "touched_desc" ? "touched_asc" : "touched_desc";
+      try {
+        window.localStorage.setItem(SORT_STORAGE_KEY, next);
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  }, []);
 
   const handleViewModeChange = (next: ViewMode) => {
     setViewMode(next);
@@ -686,7 +719,18 @@ export function AstroCardsPage() {
           a.order - b.order
         );
       }
-      // newest（默认）：严格遵循 Astro 上游新增倒序，绝不按字母排序
+      if (sortMode === "touched_desc" || sortMode === "touched_asc") {
+        const ta = cardTimeSortKey(a.card);
+        const tb = cardTimeSortKey(b.card);
+        const ha = ta > 0 ? 0 : 1;
+        const hb = tb > 0 ? 0 : 1;
+        if (ha !== hb) return ha - hb;
+        if (ta !== tb) {
+          return sortMode === "touched_desc" ? tb - ta : ta - tb;
+        }
+        return sortMode === "touched_desc" ? a.order - b.order : b.order - a.order;
+      }
+      // newest：严格遵循 Astro 上游新增倒序，绝不按字母排序
       return a.order - b.order;
     };
 
@@ -1118,11 +1162,13 @@ export function AstroCardsPage() {
               <Select
                 size="small"
                 aria-label="卡片排序方式"
-                style={{ width: 136 }}
+                style={{ width: 148 }}
                 value={sortMode}
-                onChange={(v) => setSortMode(v as SortMode)}
+                onChange={(v) => handleSortModeChange(v as SortMode)}
                 options={[
-                  { value: "newest", label: "最新新增优先" },
+                  { value: "touched_desc", label: "最近新增/改动" },
+                  { value: "touched_asc", label: "最早新增/改动" },
+                  { value: "newest", label: "按新增顺位" },
                   { value: "risk", label: "智能风险/持仓优先" },
                   { value: "state", label: "按卡片状态" },
                   { value: "venues", label: "按交易所组合" },
@@ -1252,6 +1298,17 @@ export function AstroCardsPage() {
                 <span>未决 ({kpi.unknown})</span>
               </button>
             ) : null}
+            <span className="astro-quick-pill-divider" aria-hidden="true" />
+            <button
+              type="button"
+              data-testid="astro-time-sort-pill"
+              className={`astro-quick-pill astro-quick-pill--time ${sortMode === "touched_desc" || sortMode === "touched_asc" ? "astro-quick-pill--active" : ""}`}
+              title="点击切换按最近新增/改动倒序或正序（持久化保存）"
+              onClick={handleToggleTimeSort}
+            >
+              <span aria-hidden="true">🕒</span>
+              <span>{sortMode === "touched_asc" ? "按时间 ↑" : sortMode === "touched_desc" ? "按时间 ↓" : "按时间"}</span>
+            </button>
           </div>
 
           {stateFilter === "unresolved" && filteredCards.length === 0 && snap.unknownCardIds.length > 0 ? (

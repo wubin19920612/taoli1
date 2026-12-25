@@ -1323,6 +1323,12 @@ async def initialize_schema(db: aiosqlite.Connection) -> None:
         CREATE INDEX IF NOT EXISTS idx_astro_drafts_status_updated
           ON astro_drafts(status, updated_at_ms DESC);
 
+        CREATE TABLE IF NOT EXISTS astro_card_seen_times (
+          card_id TEXT PRIMARY KEY,
+          first_seen_at_ms INTEGER NOT NULL,
+          is_bootstrap INTEGER NOT NULL CHECK(is_bootstrap IN (0, 1))
+        );
+
         CREATE TABLE IF NOT EXISTS web_astro_control_switch (
           singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
           enabled INTEGER NOT NULL DEFAULT 0 CHECK(enabled IN (0, 1)),

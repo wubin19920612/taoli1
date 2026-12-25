@@ -21,6 +21,7 @@ import { AstroCardConfirmModal } from "./AstroCardConfirmModal";
 import {
   adlLevelMeta,
   buildTriageUrlForCard,
+  cardTimeSortKey,
   cardTypeMeta,
   formatAstroFunding,
   formatAstroFundingCapDetail,
@@ -30,6 +31,8 @@ import {
   formatAstroRationalityCompact,
   formatAstroRationalityTooltip,
   formatCardDisplayTitle,
+  formatCardTouchLabel,
+  formatCardTouchTooltip,
   formatCompactNum,
   formatFundingIntervalLabel,
   formatPct,
@@ -69,8 +72,8 @@ const TABLE_PAGINATION_CONFIG = {
   showSizeChanger: true,
   pageSizeOptions: [20, 30, 50, 100],
 };
-const TABLE_SCROLL_COMPACT = { x: 1050 };
-const TABLE_SCROLL_FULL = { x: 1450 };
+const TABLE_SCROLL_COMPACT = { x: 1140 };
+const TABLE_SCROLL_FULL = { x: 1560 };
 
 function astroCardRowKey(c: WebAstroCard): string {
   return c.id || `${c.name}-${c.type}-${c.buy_ex}-${c.sell_ex}`;
@@ -906,6 +909,35 @@ export const AstroCardsTable = memo(function AstroCardsTable({
               </Space>
             </Tooltip>
           </Space>
+        );
+      },
+    },
+    {
+      title: "最近变动",
+      key: "last_touched",
+      width: compact ? 104 : 114,
+      sorter: (a, b) => cardTimeSortKey(a) - cardTimeSortKey(b),
+      render: (_, card) => {
+        const text = formatCardTouchLabel(card.last_touched_at_ms, card.last_touch_kind);
+        if (!text) {
+          return <Typography.Text type="secondary" style={{ fontSize: 12 }}>—</Typography.Text>;
+        }
+        return (
+          <Typography.Text
+            style={{
+              fontSize: 12,
+              fontVariantNumeric: "tabular-nums",
+              color:
+                card.last_touch_kind === "created"
+                  ? token.colorSuccess
+                  : card.last_touch_kind === "seen"
+                    ? token.colorWarning
+                    : token.colorPrimary,
+            }}
+            title={formatCardTouchTooltip(card)}
+          >
+            {text}
+          </Typography.Text>
         );
       },
     },

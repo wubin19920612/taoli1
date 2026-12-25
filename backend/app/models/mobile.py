@@ -671,6 +671,15 @@ class MobileTriageIndexComponentItem(BaseModel):
     symbol: str
     weight_pct: float | None = None
     price: float | None = None
+    kind: Literal["spot", "perp"] | None = None
+    price_1x: float | None = None
+    market_price_1x: float | None = None
+    dev_pct: float | None = None
+    contrib_pct: float | None = None
+    drop_impact_pct: float | None = None
+    restore_impact_pct: float | None = None
+    clamped_direction: Literal["capped", "floored"] | None = None
+    clamped_label: Literal["被压低", "被托高"] | None = None
 
 
 class MobileTriageIndexComponentSnapshot(BaseModel):
@@ -679,9 +688,24 @@ class MobileTriageIndexComponentSnapshot(BaseModel):
     raw_symbol: str | None = None
     observed_at: datetime
     index_price: float | None = None
+    reconstructed_index_price: float | None = None
+    spot_weight_pct: float | None = None
+    perp_weight_pct: float | None = None
     source: str
     from_cache: bool = False
     components: list[MobileTriageIndexComponentItem]
+
+
+class MobileTriageIndexDivergenceSummary(BaseModel):
+    buy_exchange: str
+    sell_exchange: str
+    buy_index_price: float | None = None
+    sell_index_price: float | None = None
+    diff_pct: float | None = None
+    buy_spot_pct: float | None = None
+    sell_spot_pct: float | None = None
+    headline: str
+    note: str
 
 
 class MobileTriageComponentWeightDiff(BaseModel):
@@ -715,6 +739,7 @@ class MobileTriageIndexComponentsResponse(BaseModel):
     snapshots: list[MobileTriageIndexComponentSnapshot]
     recent_changes: list[MobileTriageIndexComponentChange]
     missing_exchanges: list[str]
+    divergence_summary: MobileTriageIndexDivergenceSummary | None = None
 
 
 class MobileAstroCardsListResponse(WebAstroCardsListResponse):

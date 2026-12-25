@@ -49,6 +49,8 @@ import {
   formatAstroRationalityCompact,
   formatAstroRationalityTooltip,
   formatCardDisplayTitle,
+  formatCardTouchLabel,
+  formatCardTouchTooltip,
   formatFundingIntervalLabel,
   formatLocalTimeCached,
   formatPct,
@@ -1177,6 +1179,31 @@ export const AstroCardItem = memo(function AstroCardItem({
             />
           </div>
         </div>
+
+        {/* 11.1 最近变动（#T032 零遮挡落位：仅在费率结算行下方按需渲染，零 AntD Tooltip 严守 65 卡性能红线） */}
+        {(() => {
+          const touchText = formatCardTouchLabel(card.last_touched_at_ms, card.last_touch_kind);
+          if (!touchText) return null;
+          const touchCls =
+            card.last_touch_kind === "created"
+              ? "is-new"
+              : card.last_touch_kind === "seen"
+                ? "is-seen"
+                : "is-edit";
+          return (
+            <div className="astro-card-row astro-touch-row" data-testid="astro-card-touch-row">
+              <div className="astro-card-row-main">
+                <span className="astro-row-label">最近变动:</span>
+                <span
+                  className={`astro-row-value astro-touch-val ${touchCls}`}
+                  title={formatCardTouchTooltip(card)}
+                >
+                  {touchText}
+                </span>
+              </div>
+            </div>
+          );
+        })()}
 
         {/* 12. 实时MMR（实盘命中展示账户/单仓实盘 MMR，未配 Key 诚实展示理论估） */}
         <div className="astro-card-row">

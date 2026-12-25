@@ -367,6 +367,10 @@ export interface WebAstroCard {
   guardian?: WebAstroGuardianBadge | null;
 
   upstream_order?: number | null;
+  created_at_ms?: number | null;
+  last_touched_at_ms?: number | null;
+  last_touch_kind?: "created" | "draft_updated" | "params" | "control" | "safe_close" | "seen" | null;
+  sort_created_key_ms?: number | null;
   snapshot_age_s: number | null;
   cache_age_ms: number | null;
   stale: boolean;

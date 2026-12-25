@@ -3067,3 +3067,415 @@
   opacity: 0.72;
   font-weight: 500;
 }
+
+/* #T029 新标的进队提醒（彩标 / 素色低调 / 亮暗双主题 + 360px 窄窗工具栏不折行不横滚） */
+.triage-queue-bell-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  white-space: nowrap;
+}
+
+.triage-queue-card .triage-open-full-text {
+  display: inline;
+}
+
+@media (max-width: 420px) {
+  .triage-page.is-queue-only .triage-queue-actions {
+    gap: 3px;
+  }
+  .triage-page.is-queue-only .triage-queue-tool-btn {
+    padding: 0 5px;
+    font-size: 11px;
+  }
+  .triage-page.is-queue-only .triage-open-full-text {
+    display: none;
+  }
+  .triage-page.is-queue-only .triage-queue-heartbeat {
+    font-size: 10px;
+  }
+}
+
+@keyframes triagePulseDot {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.32; transform: scale(0.78); }
+}
+
+.triage-tab-pulse-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 9999px;
+  flex-shrink: 0;
+  animation: triagePulseDot 1.3s ease-in-out infinite;
+}
+
+.triage-tab-pulse-dot.is-actionable {
+  background: #10b981;
+}
+
+.triage-tab-pulse-dot.is-watch {
+  background: #f59e0b;
+}
+
+.triage-tab-pulse-dot.is-stealth {
+  background: var(--triage-text);
+}
+
+.triage-new-alert-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 8px;
+  margin-bottom: 6px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  min-width: 0;
+  border: 1px solid rgba(16, 185, 129, 0.45);
+  background: rgba(16, 185, 129, 0.11);
+}
+
+.triage-new-alert-banner.is-watch {
+  border-color: rgba(245, 158, 11, 0.48);
+  background: rgba(245, 158, 11, 0.12);
+}
+
+.triage-new-alert-banner.is-stealth {
+  border-color: var(--triage-text);
+  background: var(--triage-subtle);
+}
+
+.triage-new-alert-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.triage-new-alert-msg {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.triage-new-alert-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.triage-new-alert-btn {
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  line-height: 1.4;
+  cursor: pointer;
+  border: 1px solid var(--triage-border);
+  background: var(--triage-surface);
+  color: var(--triage-text);
+  white-space: nowrap;
+}
+
+.triage-new-alert-btn.is-primary {
+  border-color: var(--triage-accent);
+  background: var(--triage-accent);
+  color: #fff;
+}
+
+.triage-signal-item.is-new-card.is-actionable {
+  border-color: rgba(16, 185, 129, 0.55);
+  box-shadow: inset 3px 0 0 #10b981;
+  background: rgba(16, 185, 129, 0.05);
+}
+
+.triage-signal-item.is-new-card.is-watch {
+  border-color: rgba(245, 158, 11, 0.55);
+  box-shadow: inset 3px 0 0 #f59e0b;
+  background: rgba(245, 158, 11, 0.06);
+}
+
+.triage-signal-item.is-new-card.is-stealth {
+  border-color: var(--triage-text);
+  box-shadow: inset 3px 0 0 var(--triage-text);
+  background: var(--triage-surface);
+}
+
+.triage-2a-new-badge {
+  padding: 0 4px;
+  border-radius: 3px;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.4;
+  background: #10b981;
+  color: #fff;
+  flex-shrink: 0;
+}
+
+.triage-2a-new-badge.is-watch {
+  background: #d97706;
+}
+
+.triage-2a-new-badge.is-stealth {
+  background: var(--triage-text);
+  color: var(--triage-surface);
+}
+
+/* #T031 首屏第 4 格 KPI 查成分入口 & 实时指数成分单位影响抽屉 */
+.triage-kpi-label-with-link {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.triage-kpi-inspect-btn {
+  padding: 0 5px;
+  border-radius: 4px;
+  border: 1px solid rgba(37, 99, 235, 0.35);
+  background: rgba(37, 99, 235, 0.08);
+  color: var(--triage-accent);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.45;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.triage-kpi-inspect-btn:hover {
+  background: rgba(37, 99, 235, 0.16);
+}
+
+.ti-drawer-title {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ti-drawer-body {
+  display: grid;
+  gap: 10px;
+}
+
+.ti-tab-strip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow-x: auto;
+  padding-bottom: 2px;
+}
+
+.ti-ex-tab {
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--triage-border, #e2e8f0);
+  background: var(--triage-surface, #fff);
+  color: var(--triage-text, #0f172a);
+  font-size: 12px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.ti-ex-tab.is-active {
+  border-color: #2563eb;
+  background: #2563eb;
+  color: #fff;
+  font-weight: 600;
+}
+
+.ti-summary-banner {
+  padding: 8px 10px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  line-height: 1.55;
+  border: 1px solid rgba(217, 119, 6, 0.38);
+  background: rgba(245, 158, 11, 0.1);
+}
+
+.ti-warn {
+  color: #b45309;
+}
+
+.taoli-theme-dark .ti-warn {
+  color: #fbbf24;
+}
+
+.ti-ratio-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(112px, 1fr));
+  gap: 8px;
+  padding: 8px;
+  border-radius: 8px;
+  border: 1px solid var(--triage-border, #e2e8f0);
+  background: var(--triage-subtle, #f8fafc);
+}
+
+.ti-ratio-card {
+  display: grid;
+  gap: 4px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--triage-text, #0f172a);
+  font-size: 12px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.ti-ratio-card.is-active {
+  border-color: #2563eb;
+  background: var(--triage-surface, #fff);
+}
+
+.ti-ratio-head,
+.ti-ratio-foot {
+  display: flex;
+  justify-content: space-between;
+  gap: 4px;
+}
+
+.ti-ratio-name {
+  font-weight: 700;
+}
+
+.ti-ratio-foot {
+  font-size: 11px;
+  color: var(--triage-muted, #64748b);
+}
+
+.ti-ratio-bar {
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  overflow: hidden;
+  display: flex;
+  background: rgba(148, 163, 184, 0.25);
+}
+
+.ti-bar-spot {
+  height: 100%;
+  background: #2563eb;
+}
+
+.ti-bar-perp {
+  height: 100%;
+  background: rgba(100, 116, 139, 0.45);
+}
+
+.ti-table-card {
+  border-radius: 8px;
+  border: 1px solid var(--triage-border, #e2e8f0);
+  background: var(--triage-surface, #fff);
+  overflow: hidden;
+}
+
+.ti-table-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px 10px;
+  font-size: 12.5px;
+  border-bottom: 1px solid var(--triage-border, #e2e8f0);
+}
+
+.ti-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+}
+
+.ti-table {
+  width: 100%;
+  min-width: 540px;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.ti-table th,
+.ti-table td {
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--triage-border, #e2e8f0);
+}
+
+.ti-table thead th {
+  font-weight: 500;
+  color: var(--triage-muted, #64748b);
+  background: var(--triage-subtle, #f8fafc);
+}
+
+.ti-left { text-align: left; }
+.ti-right { text-align: right; white-space: nowrap; }
+.ti-bold { font-weight: 700; }
+.ti-sans { font-family: inherit; }
+.ti-muted { color: var(--triage-muted, #64748b); }
+.ti-up { color: #059669; font-weight: 600; }
+.ti-down { color: #dc2626; font-weight: 600; }
+
+.taoli-theme-dark .ti-up { color: #34d399; }
+.taoli-theme-dark .ti-down { color: #f87171; }
+
+.ti-comp-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.ti-kind-tag {
+  padding: 0 4px;
+  border-radius: 3px;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.ti-kind-tag.is-spot {
+  background: rgba(37, 99, 235, 0.12);
+  color: #2563eb;
+  border: 1px solid rgba(37, 99, 235, 0.28);
+}
+
+.ti-kind-tag.is-perp {
+  background: rgba(100, 116, 139, 0.14);
+  color: var(--triage-muted, #64748b);
+  border: 1px solid var(--triage-border, #cbd5e1);
+}
+
+.ti-clamp-tag {
+  padding: 0 5px;
+  border-radius: 3px;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.4;
+  color: #b45309;
+  background: rgba(245, 158, 11, 0.16);
+  border: 1px solid rgba(245, 158, 11, 0.38);
+}
+
+.taoli-theme-dark .ti-clamp-tag {
+  color: #fbbf24;
+}
+
+.ti-table-foot {
+  padding: 8px 10px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--triage-muted, #64748b);
+  background: var(--triage-subtle, #f8fafc);
+}
+
+/* 暗夜主题下抽屉 CSS 变量兜底 */
+.taoli-theme-dark .triage-index-impact-drawer {
+  --triage-border: #334155;
+  --triage-surface: #0f172a;
+  --triage-subtle: #1e293b;
+  --triage-text: #f1f5f9;
+  --triage-muted: #94a3b8;
+  --triage-accent: #60a5fa;
+}

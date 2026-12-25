@@ -2029,7 +2029,7 @@ describe("TriagePage & AstroDraftDrawer (Phase 2)", () => {
     // 验证近期成分变更提醒与折叠权重展示
     const alertBox = await screen.findByTestId("index-comp-change-alert");
     expect(within(alertBox).getByText(/Mexc 权重 0% → 35%/)).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: /查看各所指数成分与权重 \(2所\)/ }));
+    fireEvent.click(screen.getByRole("button", { name: /查看实时指数成分与单位影响 \(2所\)/ }));
     const snapBox = await screen.findByTestId("index-comp-snapshot-box");
     expect(within(snapBox).getByText(/Mexc 35% · Binance 30%/)).toBeTruthy();
 
@@ -2297,7 +2297,7 @@ describe("TriagePage & AstroDraftDrawer (Phase 2)", () => {
     expect(screen.queryByText(/溢价急收/)).toBeNull();
     expect(screen.queryByTestId("triage-reverse-strip")).toBeNull();
     // 1000PEPEUSDT 别名成分快照必须成功匹配展示
-    const compBtn = await screen.findByRole("button", { name: /查看各所指数成分与权重 \(1所\)/ });
+    const compBtn = await screen.findByRole("button", { name: /查看实时指数成分与单位影响 \(1所\)/ });
     fireEvent.click(compBtn);
     expect(await screen.findByText(/Binance 100%/)).toBeTruthy();
     unmount();
@@ -2356,8 +2356,8 @@ describe("TriagePage & AstroDraftDrawer (Phase 2)", () => {
       note: "研判台一键订阅",
       created_at: new Date(NOW_MS).toISOString()
     });
-    // 展开 ETHUSDT 成分框：严禁出现 SOLUSDT 的 Mexc 99% 快照
-    fireEvent.click(screen.getByRole("button", { name: /查看各所指数成分与权重/ }));
+    // 展开 ETHUSDT 成分抽屉：严禁出现 SOLUSDT 的 Mexc 99% 快照
+    fireEvent.click(screen.getByRole("button", { name: /查看实时指数成分与单位影响/ }));
     await waitFor(() => {
       expect(screen.queryByText(/Mexc 99%/)).toBeNull();
     });

@@ -416,6 +416,55 @@ export function computeRealOpenSpreadPct(card: WebAstroCard): number | null {
   return ((effectiveB - card.avg_open_a) / mid) * 100;
 }
 
+const TOUCH_KIND_LABEL: Record<string, string> = {
+  created: "新建",
+  draft_updated: "草案更新",
+  params: "改参",
+  control: "操作",
+  safe_close: "安全平仓",
+  seen: "新发现",
+};
+
+export function formatCardTouchKind(kind: string | null | undefined): string {
+  return (kind && TOUCH_KIND_LABEL[kind]) || "变动";
+}
+
+export function formatCardTouchLabel(
+  tsMs: number | null | undefined,
+  kind: string | null | undefined,
+  nowMs: number = Date.now()
+): string | null {
+  if (tsMs === null || tsMs === undefined || !Number.isFinite(tsMs) || tsMs <= 0) return null;
+  const dt = new Date(tsMs);
+  const now = new Date(nowMs);
+  const sameDay =
+    dt.getFullYear() === now.getFullYear() &&
+    dt.getMonth() === now.getMonth() &&
+    dt.getDate() === now.getDate();
+  const pad2 = (n: number) => String(n).padStart(2, "0");
+  const stamp = sameDay
+    ? `${pad2(dt.getHours())}:${pad2(dt.getMinutes())}`
+    : `${pad2(dt.getMonth() + 1)}-${pad2(dt.getDate())}`;
+  return `${stamp} ${formatCardTouchKind(kind)}`;
+}
+
+export function formatCardTouchTooltip(card: WebAstroCard): string {
+  const parts: string[] = [];
+  if (card.created_at_ms && Number.isFinite(card.created_at_ms)) {
+    parts.push(`建卡/首次发现：${new Date(card.created_at_ms).toLocaleString("zh-CN", { hour12: false })}`);
+  }
+  if (card.last_touched_at_ms && Number.isFinite(card.last_touched_at_ms)) {
+    parts.push(
+      `最近${formatCardTouchKind(card.last_touch_kind)}：${new Date(card.last_touched_at_ms).toLocaleString("zh-CN", { hour12: false })}`
+    );
+  }
+  return parts.join(" ｜ ");
+}
+
+export function cardTimeSortKey(card: WebAstroCard): number {
+  return Math.max(card.sort_created_key_ms ?? 0, card.last_touched_at_ms ?? 0);
+}
+
 const TRIAGE_EXCHANGE_ALIASES: Record<string, string> = {
   bn: "binance",
   binance: "binance",

@@ -1,6 +1,7 @@
 import {
   AlertOutlined,
   AudioMutedOutlined,
+  BellOutlined,
   CaretDownOutlined,
   CaretRightOutlined,
   CheckCircleOutlined,
@@ -57,6 +58,7 @@ import {
 import {
   clearFinishedAstroDrafts,
   deleteTriageSentinel,
+  fetchTriageLiveIndexComponents,
   getAstroDraft,
   getTriageDossier,
   getTriagePricePerformance,
@@ -84,6 +86,7 @@ import {
   type TriageDossierResponse,
   type TriageEquilibriumReverseTarget,
   type TriageFeedbackLabelKind,
+  type TriageLiveIndexComponentsResponse,
   type TriageMuteItem,
   type TriageOpenGateLeg,
   type TriagePinnedRoutePayload,
@@ -93,6 +96,7 @@ import {
   type TriageSpotTransferVenue,
   type VenueAnchorEntry
 } from "../api/triage";
+import { TriageIndexImpactDrawer } from "../components/triage/TriageIndexImpactDrawer";
 import type {
   IndexComponent,
   IndexComponentAutoWatchStatus,
@@ -1017,12 +1021,82 @@ function renderEventIntelHealthTag(health: EventIntelHealth | null) {
   );
 }
 
+type NewSymbolAlertMode = "visual_only" | "visual_sound" | "visual_toast";
+type NewSymbolPool = "actionable" | "watch";
+
+interface NewSymbolAlertEntry {
+  symbol: string;
+  pool: NewSymbolPool;
+  openSpreadPct: number | null;
+  detectedAtMs: number;
+  signalId: string;
+}
+
+const NEW_SYMBOL_MODE_STORAGE_KEY = "taoli1:triage-new-symbol-mode.v1";
+const NEW_SYMBOL_COOLDOWN_MS = 10 * 60 * 1000;
+const NEW_SYMBOL_HIGHLIGHT_TTL_MS = 120 * 1000;
+
+function readInitialNewSymbolMode(): NewSymbolAlertMode {
+  try {
+    const raw = window.localStorage.getItem(NEW_SYMBOL_MODE_STORAGE_KEY);
+    if (raw === "visual_sound" || raw === "visual_toast" || raw === "visual_only") {
+      return raw;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return "visual_only";
+}
+
+function playGentleChime(): void {
+  try {
+    const AudioCtx =
+      window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = "sine";
+    osc.frequency.setValueAtTime(660, ctx.currentTime);
+    osc.frequency.exponentialRampToValueAtTime(880, ctx.currentTime + 0.14);
+    gain.gain.setValueAtTime(0.06, ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.24);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start();
+    osc.stop(ctx.currentTime + 0.25);
+    osc.onended = () => {
+      void ctx.close().catch(() => {});
+    };
+  } catch {
+    // 浏览器音频策略受限或无音频设备时静默跳过
+  }
+}
+
 export function TriagePage() {
   const [queueOnlyMode, setQueueOnlyMode] = useState<boolean>(isQueueOnlyModeFromUrl);
   const [desktopShell, setDesktopShell] = useState<boolean>(isDesktopShellHost);
   const [queuePinned, setQueuePinned] = useState<boolean>(readInitialQueuePinned);
   const [detailHidden, setDetailHidden] = useState<boolean>(() => readBoolStorage(TRIAGE_DETAIL_HIDDEN_STORAGE_KEY, false));
   const [stealthMode, setStealthMode] = useState<boolean>(() => readBoolStorage(TRIAGE_STEALTH_MODE_STORAGE_KEY, isQueueOnlyModeFromUrl()));
+  const [newSymbolMode, setNewSymbolMode] = useState<NewSymbolAlertMode>(readInitialNewSymbolMode);
+  const newSymbolModeRef = useRef<NewSymbolAlertMode>(newSymbolMode);
+  newSymbolModeRef.current = newSymbolMode;
+  const [unackedNewAlerts, setUnackedNewAlerts] = useState<Record<string, NewSymbolAlertEntry>>({});
+  const baselineReadyRef = useRef(false);
+  const prevPoolSymbolsRef = useRef<{ actionable: Set<string>; watch: Set<string> }>({
+    actionable: new Set(),
+    watch: new Set()
+  });
+  const poolLastLeftAtRef = useRef<Map<string, number>>(new Map());
+  const originalTitleRef = useRef<string | null>(null);
+  const [indexDrawerOpen, setIndexDrawerOpen] = useState(false);
+  const [indexLiveResp, setIndexLiveResp] = useState<TriageLiveIndexComponentsResponse | null>(null);
+  const [indexLiveLoading, setIndexLiveLoading] = useState(false);
+  const [indexLiveError, setIndexLiveError] = useState<string | null>(null);
+  const [indexRefreshCooldownSec, setIndexRefreshCooldownSec] = useState(0);
+  const indexLiveSeqRef = useRef(0);
+  const indexLiveAbortRef = useRef<AbortController | null>(null);
   const hideDetail = queueOnlyMode || detailHidden;
   const [queueTab, setQueueTab] = useState<QueueTab>("actionable");
   const [strategyFilter, setStrategyFilter] = useState<StrategyFilter>("ALL");
@@ -1174,6 +1248,110 @@ export function TriagePage() {
       setQueueNowMs(syncedNowMs);
       setQueueLastUpdatedMs(syncedNowMs);
       setSignalsError(null);
+
+      // #T029 新标的进队检测（首次加载静默建基线 0 误报；待判+观察双池按 Symbol；10m 防闪回；观察->待判升级必再提醒）
+      const nextActionableMap = new Map<string, TriageSignalItem>();
+      for (const s of sigResp.actionable) {
+        const sym = String(s.symbol || "").trim().toUpperCase();
+        if (sym && !nextActionableMap.has(sym)) nextActionableMap.set(sym, s);
+      }
+      const nextWatchMap = new Map<string, TriageSignalItem>();
+      for (const s of sigResp.watch) {
+        const sym = String(s.symbol || "").trim().toUpperCase();
+        if (sym && !nextWatchMap.has(sym)) nextWatchMap.set(sym, s);
+      }
+      const nextActionableSet = new Set(nextActionableMap.keys());
+      const nextWatchSet = new Set(nextWatchMap.keys());
+
+      if (!baselineReadyRef.current) {
+        baselineReadyRef.current = true;
+        prevPoolSymbolsRef.current = { actionable: nextActionableSet, watch: nextWatchSet };
+      } else {
+        const prev = prevPoolSymbolsRef.current;
+        const newlyTriggered: NewSymbolAlertEntry[] = [];
+        const processPool = (
+          pool: NewSymbolPool,
+          prevSet: Set<string>,
+          currMap: Map<string, TriageSignalItem>,
+          currSet: Set<string>
+        ) => {
+          for (const oldSym of prevSet) {
+            if (!currSet.has(oldSym)) {
+              poolLastLeftAtRef.current.set(`${pool}:${oldSym}`, syncedNowMs);
+            }
+          }
+          for (const [sym, sig] of currMap.entries()) {
+            if (prevSet.has(sym)) continue;
+            const leftAt = poolLastLeftAtRef.current.get(`${pool}:${sym}`);
+            if (leftAt !== undefined && syncedNowMs - leftAt < NEW_SYMBOL_COOLDOWN_MS) {
+              continue;
+            }
+            if (pool === "watch") {
+              // 待判老币降级落入观察池（或 10 分钟内刚离开待判）不误报「观察来新标的」；观察→待判仍必重提醒
+              const actLeftAt = poolLastLeftAtRef.current.get(`actionable:${sym}`);
+              if (
+                prev.actionable.has(sym) ||
+                (actLeftAt !== undefined && syncedNowMs - actLeftAt < NEW_SYMBOL_COOLDOWN_MS)
+              ) {
+                continue;
+              }
+            }
+            const openRaw = readNumMetric(sig.metrics, "open_spread_pct") ?? readNumMetric(sig.metrics, "executable_open_pct");
+            newlyTriggered.push({
+              symbol: sym,
+              pool,
+              openSpreadPct: openRaw,
+              detectedAtMs: syncedNowMs,
+              signalId: sig.signal_id
+            });
+          }
+        };
+        processPool("actionable", prev.actionable, nextActionableMap, nextActionableSet);
+        processPool("watch", prev.watch, nextWatchMap, nextWatchSet);
+        prevPoolSymbolsRef.current = { actionable: nextActionableSet, watch: nextWatchSet };
+
+        if (newlyTriggered.length > 0) {
+          setUnackedNewAlerts((cur) => {
+            const next = { ...cur };
+            for (const entry of newlyTriggered) {
+              const existing = next[entry.symbol];
+              // 待判优先级高于观察，观察升级进待判必须再次高亮覆盖
+              if (!existing || entry.pool === "actionable" || existing.pool !== "actionable") {
+                next[entry.symbol] = entry;
+              }
+            }
+            return next;
+          });
+          const modeNow = newSymbolModeRef.current;
+          const topEntry =
+            newlyTriggered.find((e) => e.pool === "actionable") ?? newlyTriggered[0];
+          if (modeNow === "visual_sound") {
+            playGentleChime();
+          } else if (
+            modeNow === "visual_toast" &&
+            typeof Notification !== "undefined" &&
+            Notification.permission === "granted"
+          ) {
+            try {
+              const n = new Notification(
+                `${topEntry.pool === "actionable" ? "待判新标的" : "观察新标的"}：${topEntry.symbol}`,
+                {
+                  body:
+                    topEntry.openSpreadPct !== null
+                      ? `开仓价差 ${fmtSignedPct(topEntry.openSpreadPct)}`
+                      : "点击回到机会队列查看"
+                }
+              );
+              n.onclick = () => {
+                window.focus();
+                n.close();
+              };
+            } catch {
+              // ignore notification runtime failures
+            }
+          }
+        }
+      }
 
       // 首次打开且 URL 未指定标的时，自动选中队列首条高分信号并附带路线参数防 404
       if (!activeQueryRef.current) {
@@ -1903,7 +2081,163 @@ export function TriagePage() {
     window.history.replaceState({}, "", `${url.pathname}${url.search}`);
   }, []);
 
+  const cycleNewSymbolMode = useCallback(() => {
+    const order: NewSymbolAlertMode[] = ["visual_only", "visual_sound", "visual_toast"];
+    const next = order[(order.indexOf(newSymbolModeRef.current) + 1) % order.length];
+    setNewSymbolMode(next);
+    try {
+      window.localStorage.setItem(NEW_SYMBOL_MODE_STORAGE_KEY, next);
+    } catch {
+      // ignore storage errors
+    }
+    if (next === "visual_sound") {
+      playGentleChime();
+      message.info("新标的提醒已切为：视觉 + 轻提示音");
+    } else if (next === "visual_toast") {
+      if (typeof Notification !== "undefined" && Notification.permission === "default") {
+        void Notification.requestPermission().catch(() => {});
+      }
+      message.info("新标的提醒已切为：视觉 + 桌面气泡");
+    } else {
+      message.info("新标的提醒已切为：仅静默视觉");
+    }
+  }, []);
+
+  const acknowledgeAllNewAlerts = useCallback(() => {
+    setUnackedNewAlerts({});
+  }, []);
+
+  const acknowledgeSymbolAlert = useCallback((symbol: string) => {
+    const sym = symbol.trim().toUpperCase();
+    setUnackedNewAlerts((cur) => {
+      if (!(sym in cur)) return cur;
+      const next = { ...cur };
+      delete next[sym];
+      return next;
+    });
+  }, []);
+
+  // 自动清理超过 120s 的 NEW 高亮
+  useEffect(() => {
+    const keys = Object.keys(unackedNewAlerts);
+    if (keys.length === 0) return undefined;
+    const id = window.setInterval(() => {
+      const now = Date.now();
+      setUnackedNewAlerts((cur) => {
+        let changed = false;
+        const next: Record<string, NewSymbolAlertEntry> = {};
+        for (const [k, v] of Object.entries(cur)) {
+          if (now - v.detectedAtMs < NEW_SYMBOL_HIGHLIGHT_TTL_MS) {
+            next[k] = v;
+          } else {
+            changed = true;
+          }
+        }
+        return changed ? next : cur;
+      });
+    }, 5_000);
+    return () => window.clearInterval(id);
+  }, [unackedNewAlerts]);
+
+  const unackedEntries = useMemo(
+    () =>
+      Object.values(unackedNewAlerts).sort((a, b) => {
+        const pa = a.pool === "actionable" ? 0 : 1;
+        const pb = b.pool === "actionable" ? 0 : 1;
+        if (pa !== pb) return pa - pb;
+        return b.detectedAtMs - a.detectedAtMs;
+      }),
+    [unackedNewAlerts]
+  );
+  const topNewAlert = unackedEntries[0] ?? null;
+  const hasUnackedActionable = unackedEntries.some((e) => e.pool === "actionable");
+  const hasUnackedWatch = unackedEntries.some((e) => e.pool === "watch");
+
+  // 窗口标题栏同步 [新·SYM] Monitor Queue（消退后还原）
+  useEffect(() => {
+    if (originalTitleRef.current === null) {
+      originalTitleRef.current = document.title || "Monitor Queue";
+    }
+    if (topNewAlert) {
+      const base = queueOnlyMode ? "Monitor Queue" : originalTitleRef.current;
+      document.title = `[新·${topNewAlert.symbol}] ${base}`;
+    } else if (originalTitleRef.current !== null) {
+      document.title = originalTitleRef.current;
+    }
+    return () => {
+      if (!topNewAlert && originalTitleRef.current !== null) {
+        document.title = originalTitleRef.current;
+      }
+    };
+  }, [topNewAlert, queueOnlyMode]);
+
+  useEffect(() => {
+    return () => {
+      if (originalTitleRef.current !== null) {
+        document.title = originalTitleRef.current;
+      }
+    };
+  }, []);
+
+  // #T031 实时指数成分与单位影响抽屉拉取
+  useEffect(() => {
+    if (indexRefreshCooldownSec <= 0) return undefined;
+    const t = window.setTimeout(() => setIndexRefreshCooldownSec((s) => Math.max(0, s - 1)), 1000);
+    return () => window.clearTimeout(t);
+  }, [indexRefreshCooldownSec]);
+
+  const loadLiveIndexComponents = useCallback(
+    async (opts?: { refresh?: boolean }) => {
+      const sym = dossier?.route?.symbol?.trim();
+      if (!sym) return;
+      const isRefresh = Boolean(opts?.refresh);
+      const seq = ++indexLiveSeqRef.current;
+      indexLiveAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      indexLiveAbortRef.current = ctrl;
+      setIndexLiveLoading(true);
+      setIndexLiveError(null);
+      if (isRefresh) setIndexRefreshCooldownSec(5);
+      try {
+        const res = await fetchTriageLiveIndexComponents(
+          {
+            symbol: sym,
+            buy_exchange: dossier?.route?.buy_exchange,
+            sell_exchange: dossier?.route?.sell_exchange,
+            refresh: isRefresh,
+            live_prices: true
+          },
+          ctrl.signal
+        );
+        if (seq !== indexLiveSeqRef.current) return;
+        setIndexLiveResp(res);
+      } catch (err) {
+        if (ctrl.signal.aborted || seq !== indexLiveSeqRef.current) return;
+        setIndexLiveError(err instanceof Error ? err.message : String(err));
+      } finally {
+        if (seq === indexLiveSeqRef.current) {
+          setIndexLiveLoading(false);
+        }
+      }
+    },
+    [dossier?.route?.symbol, dossier?.route?.buy_exchange, dossier?.route?.sell_exchange]
+  );
+
+  const openIndexImpactDrawer = useCallback(() => {
+    setIndexDrawerOpen(true);
+    void loadLiveIndexComponents({ refresh: false });
+  }, [loadLiveIndexComponents]);
+
+  useEffect(() => {
+    indexLiveAbortRef.current?.abort();
+    indexLiveSeqRef.current += 1;
+    setIndexLiveResp(null);
+    setIndexLiveError(null);
+    setIndexLiveLoading(false);
+  }, [dossier?.route?.symbol, dossier?.route?.buy_exchange, dossier?.route?.sell_exchange]);
+
   const selectSignal = (sig: TriageSignalItem, opts?: { revealDetail?: boolean }) => {
+    acknowledgeSymbolAlert(sig.symbol);
     const next = buildSignalDossierQuery(sig);
     setActiveQuery(next);
     setSelectedDraft(null);
@@ -3057,6 +3391,23 @@ export function TriagePage() {
               >
                 {stealthMode ? "素色" : "彩标"}
               </button>
+              <button
+                type="button"
+                className={`triage-queue-tool-btn triage-queue-bell-btn${newSymbolMode !== "visual_only" ? " is-active" : ""}`}
+                data-testid="triage-new-symbol-bell"
+                aria-label="切换新标的提醒方式"
+                title={
+                  newSymbolMode === "visual_only"
+                    ? "新标的提醒：仅静默视觉（点击切换轻提示音）"
+                    : newSymbolMode === "visual_sound"
+                      ? "新标的提醒：视觉 + 轻提示音（点击切换桌面气泡）"
+                      : "新标的提醒：视觉 + 桌面气泡（点击切换仅静默视觉）"
+                }
+                onClick={cycleNewSymbolMode}
+              >
+                <BellOutlined />
+                <span>{newSymbolMode === "visual_only" ? "静" : newSymbolMode === "visual_sound" ? "音" : "弹"}</span>
+              </button>
               {queueOnlyMode && desktopShell ? (
                 <button
                   type="button"
@@ -3088,7 +3439,8 @@ export function TriagePage() {
                     title="在主窗口或新标签页打开完整研判"
                     onClick={() => openFullTriageFromQueue(buildFullTriageUrlForQuery(activeQuery))}
                   >
-                    ↗ 完整页
+                    <span className="triage-open-full-short">↗</span>
+                    <span className="triage-open-full-text"> 完整页</span>
                   </button>
                 </>
               ) : (
@@ -3130,6 +3482,13 @@ export function TriagePage() {
                     <span className={`triage-queue-tab-count triage-mono${stealthMode ? " is-stealth" : " is-actionable"}`}>
                       {actionable.length}
                     </span>
+                    {hasUnackedActionable ? (
+                      <span
+                        className={`triage-tab-pulse-dot${stealthMode ? " is-stealth" : " is-actionable"}`}
+                        data-testid="triage-tab-dot-actionable"
+                        aria-hidden="true"
+                      />
+                    ) : null}
                   </span>
                 ),
                 value: "actionable"
@@ -3141,6 +3500,13 @@ export function TriagePage() {
                     <span className={`triage-queue-tab-count triage-mono${stealthMode ? " is-stealth" : " is-watch"}`}>
                       {watchQueue.length}
                     </span>
+                    {hasUnackedWatch ? (
+                      <span
+                        className={`triage-tab-pulse-dot${stealthMode ? " is-stealth" : " is-watch"}`}
+                        data-testid="triage-tab-dot-watch"
+                        aria-hidden="true"
+                      />
+                    ) : null}
                   </span>
                 ),
                 value: "watch"
@@ -3169,6 +3535,53 @@ export function TriagePage() {
               }
             ]}
           />
+
+          {topNewAlert ? (
+            <div
+              className={`triage-new-alert-banner is-${topNewAlert.pool}${stealthMode ? " is-stealth" : ""}`}
+              data-testid="triage-new-alert-banner"
+              role="status"
+            >
+              <span className="triage-new-alert-text">
+                <span
+                  className={`triage-tab-pulse-dot${stealthMode ? " is-stealth" : topNewAlert.pool === "actionable" ? " is-actionable" : " is-watch"}`}
+                  aria-hidden="true"
+                />
+                <span className="triage-new-alert-msg">
+                  {queueTab === topNewAlert.pool
+                    ? `${topNewAlert.pool === "actionable" ? "待判新标的" : "观察新标的"} `
+                    : `${topNewAlert.pool === "actionable" ? "待判来新标的" : "观察来新标的"} `}
+                  <strong>{topNewAlert.symbol}</strong>
+                  {topNewAlert.openSpreadPct !== null ? (
+                    <span className="triage-mono"> {fmtSignedPct(topNewAlert.openSpreadPct)}</span>
+                  ) : null}
+                  {unackedEntries.length > 1 ? ` +${unackedEntries.length - 1}` : ""}
+                </span>
+              </span>
+              <span className="triage-new-alert-actions">
+                {queueTab !== topNewAlert.pool ? (
+                  <button
+                    type="button"
+                    className="triage-new-alert-btn is-primary"
+                    data-testid="triage-new-alert-goto"
+                    onClick={() => {
+                      setQueueTab(topNewAlert.pool);
+                    }}
+                  >
+                    去查看
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  className="triage-new-alert-btn"
+                  data-testid="triage-new-alert-ack"
+                  onClick={acknowledgeAllNewAlerts}
+                >
+                  知道了
+                </button>
+              </span>
+            </div>
+          ) : null}
 
           {queueTab !== "drafts" ? (
             <div className={`triage-queue-filter-row${queueTab === "pinned" ? " is-single" : ""}`}>
@@ -3480,11 +3893,14 @@ export function TriagePage() {
                       : fundingDiff < 0
                         ? "triage-2a-neg"
                         : "";
+                const isNewCard =
+                  (queueTab === "actionable" || queueTab === "watch") &&
+                  unackedNewAlerts[sig.symbol.trim().toUpperCase()]?.pool === queueTab;
                 return (
                   <div key={`${queueTab}-${sig.signal_id}`} className="triage-signal-card-wrap">
                     <button
                       type="button"
-                      className={`triage-signal-item triage-signal-2a${selected ? " is-selected" : ""}${queueTab === "pinned" && isPinned ? " is-pinned-card" : ""}${stealthMode ? " is-stealth" : ""}`}
+                      className={`triage-signal-item triage-signal-2a${selected ? " is-selected" : ""}${queueTab === "pinned" && isPinned ? " is-pinned-card" : ""}${isNewCard ? ` is-new-card is-${queueTab}` : ""}${stealthMode ? " is-stealth" : ""}`}
                       onClick={() => selectSignal(sig)}
                     >
                       <div className="triage-2a-head">
@@ -3495,6 +3911,14 @@ export function TriagePage() {
                           >
                             {shortSym}
                           </span>
+                          {isNewCard ? (
+                            <span
+                              className={`triage-2a-new-badge${stealthMode ? " is-stealth" : queueTab === "watch" ? " is-watch" : ""}`}
+                              data-testid="triage-card-new-badge"
+                            >
+                              NEW
+                            </span>
+                          ) : null}
                           {shortSym !== sig.symbol ? (
                             <span className="triage-sr-only">{sig.symbol}</span>
                           ) : null}
@@ -4014,8 +4438,19 @@ export function TriagePage() {
 
                   <Tooltip title="两所合约溢价指数之差（卖腿溢价 − 买腿溢价）及当前资费/指数态势判断">
                     <div className="triage-hero-kpi-card" data-testid="triage-topbar-prem-diff-kpi">
-                      <div className="triage-hero-kpi-label">
-                        {fundingModel?.hasSpotLeg ? "现合溢价差" : "双腿溢价差 (卖-买)"}
+                      <div className="triage-hero-kpi-label triage-kpi-label-with-link">
+                        <span>{fundingModel?.hasSpotLeg ? "现合溢价差" : "双腿溢价差 (卖-买)"}</span>
+                        <button
+                          type="button"
+                          className="triage-kpi-inspect-btn"
+                          data-testid="triage-kpi-inspect-components-btn"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            openIndexImpactDrawer();
+                          }}
+                        >
+                          查成分 ↗
+                        </button>
                       </div>
                       <div className="triage-hero-kpi-val" style={{ color: "var(--triage-accent)" }}>
                         {fmtFundingPct(fundingModel?.decomp.premDiff)}
@@ -4517,10 +4952,11 @@ export function TriagePage() {
                   <div>
                     <Button
                       size="small"
-                      icon={indexCompOpen ? <CaretDownOutlined /> : <CaretRightOutlined />}
-                      onClick={() => setIndexCompOpen((v) => !v)}
+                      data-testid="triage-block3-open-components-btn"
+                      icon={<RadarChartOutlined />}
+                      onClick={openIndexImpactDrawer}
                     >
-                      查看各所指数成分与权重 ({indexSnapshots.length > 0 ? `${indexSnapshots.length}所` : "5所"})
+                      查看实时指数成分与单位影响 ({indexSnapshots.length > 0 ? `${indexSnapshots.length}所` : "5所"})
                     </Button>
                     {indexCompOpen ? (
                       <div className="triage-comp-snapshot-box triage-mono" data-testid="index-comp-snapshot-box">
@@ -5249,6 +5685,20 @@ export function TriagePage() {
           setInlineEditCard(null);
           setInlineEditShowRefParams(false);
         }}
+      />
+
+      <TriageIndexImpactDrawer
+        open={indexDrawerOpen}
+        symbol={dossier?.route?.symbol || ""}
+        buyExchange={dossier?.route?.buy_exchange || ""}
+        sellExchange={dossier?.route?.sell_exchange || ""}
+        data={indexLiveResp}
+        loading={indexLiveLoading}
+        error={indexLiveError}
+        refreshCooldownSec={indexRefreshCooldownSec}
+        fallbackSnapshots={indexSnapshots}
+        onRefresh={() => void loadLiveIndexComponents({ refresh: true })}
+        onClose={() => setIndexDrawerOpen(false)}
       />
 
       <AstroDraftDrawer

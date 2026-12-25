@@ -12,7 +12,10 @@ from typing import Any, Literal
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
+from app.api import mobile_index_components
 from app.api.routes_instruments import _market_age_seconds
+from app.core.security import client_ip
+from app.models.mobile import MobileTriageIndexComponentsResponse
 from app.models.arb_sentinel import (
     ArbSentinelRadarSettingsRequest,
     ArbSentinelUpsertRequest,
@@ -1732,6 +1735,29 @@ async def toggle_triage_pinned_route(
         "count": len(saved_routes),
         "max_count": MAX_TRIAGE_PINNED_ROUTES,
     }
+
+
+@router.get("/index-components", response_model=MobileTriageIndexComponentsResponse)
+async def get_triage_index_components(
+    request: Request,
+    symbol: str = Query(..., min_length=1, max_length=40),
+    buy_exchange: str | None = Query(default=None),
+    sell_exchange: str | None = Query(default=None),
+    refresh: bool = Query(default=False),
+    live_prices: bool = Query(default=True),
+) -> MobileTriageIndexComponentsResponse:
+    """Web 只读查询 5 所实时指数成分与单位影响拆解（与 /api/mobile/triage/index-components 同源缓存）。"""
+    session_hash = getattr(request.state, "auth_session_hash", None) or f"ip:{client_ip(request)}"
+    cache = mobile_index_components.get_mobile_index_component_cache(request.app.state)
+    return await cache.get(
+        request.app.state,
+        session_hash=session_hash,
+        symbol=symbol,
+        buy_exchange=buy_exchange,
+        sell_exchange=sell_exchange,
+        refresh=refresh,
+        live_prices=live_prices,
+    )
 
 
 @router.post("/watchlist")

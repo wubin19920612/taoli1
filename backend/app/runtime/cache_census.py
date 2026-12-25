@@ -282,6 +282,7 @@ SERVICE_PATHS = (
     "interval_transition_tracker._pinned_keys",
     "service_controller._tasks",
     "web_astro_card_service._rate_windows",
+    "web_astro_card_service._seen_times",
     "astro_card_live_bbo._quotes",
     "astro_card_live_bbo._targets",
     "astro_card_live_bbo._invalid_targets",

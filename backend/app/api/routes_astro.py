@@ -2011,6 +2011,9 @@ async def execute_confirm_paused_draft(
                     f"ID: {rec.expected_card_id}，未触发重载）"
                 )
                 await store.persist(rec, now_ms=rec.confirmed_at_ms)
+                web_svc = getattr(request.app.state, "web_astro_card_service", None)
+                if web_svc is not None and hasattr(web_svc, "invalidate_time_meta_cache"):
+                    web_svc.invalidate_time_meta_cache()
                 return _build_draft_confirm_payload(
                     rec, already_confirmed=False, now_ms=rec.confirmed_at_ms, card_id=rec.expected_card_id
                 )
@@ -2130,6 +2133,9 @@ async def execute_confirm_paused_draft(
                         store.persist(rec, now_ms=rec.confirmed_at_ms),
                         "astro_drafts:recheck_confirmed",
                     )
+                    web_svc = getattr(request.app.state, "web_astro_card_service", None)
+                    if web_svc is not None and hasattr(web_svc, "invalidate_time_meta_cache"):
+                        web_svc.invalidate_time_meta_cache()
                     await _shielded_persist(
                         attempts.mark(primary_attempt_key, "created", rec.result_message),
                         "astro_card_attempts:recheck_confirmed",
@@ -2185,6 +2191,9 @@ async def execute_confirm_paused_draft(
                     store.persist(rec, now_ms=rec.confirmed_at_ms),
                     "astro_drafts:create_confirmed",
                 )
+                web_svc = getattr(request.app.state, "web_astro_card_service", None)
+                if web_svc is not None and hasattr(web_svc, "invalidate_time_meta_cache"):
+                    web_svc.invalidate_time_meta_cache()
                 await _shielded_persist(
                     attempts.mark(primary_attempt_key, "created", rec.result_message),
                     "astro_card_attempts:create_confirmed",
