@@ -69,8 +69,21 @@ async def login(client, code, scope="mobile_readonly"):
 async def phone(mobile_app, clock):
     app, client = mobile_app
     assert (await login(client, clock.code(-1))).status_code == 200
-    app.state.astro_client.list_pairs = AsyncMock(return_value=[PAIR.copy()])
-    app.state.astro_client.update_pair = AsyncMock(return_value={"code": 0})
+    backing = [PAIR.copy()]
+
+    async def _list():
+        return [p.copy() for p in backing]
+
+    async def _update(updated):
+        cid = updated.get("id")
+        for idx, cur in enumerate(backing):
+            if cur.get("id") == cid:
+                backing[idx] = {**cur, **updated}
+                break
+        return {"code": 0}
+
+    app.state.astro_client.list_pairs = AsyncMock(side_effect=_list)
+    app.state.astro_client.update_pair = AsyncMock(side_effect=_update)
     return app, client
 
 
@@ -132,7 +145,8 @@ async def test_default_status_and_env_switch(phone, clock, monkeypatch):
     _, client = phone
     response = await client.get(OPS + "/status")
     assert response.status_code == 200
-    assert response.json() == {"enabled": False, "unlocked_until": None, "unlock_minutes": 5, "devices": [],
+    assert response.json() == {"enabled": False, "unlocked_until": None, "unlock_minutes": 5,
+                               "draft_create_require_unlock": False, "devices": [],
                                "runtime_enabled": True, "env_enabled": False, "changed_at": None, "changed_by": None,
                                "max_leverage": 10, "supports_session_lock": True, "server_now": clock.now}
     assert Settings().mobile_card_control_enabled is False
@@ -152,7 +166,7 @@ async def test_disabled_rejects_every_write_before_side_effects(phone, switch, d
         assert response.status_code == 503, (path, response.text)
         assert response.json() == {"detail": "手机改卡未启用"}
     assert (await client.get(OPS + "/status")).json()["enabled"] is False
-    assert (await client.get(OPS + "/settings")).json() == {"unlock_minutes": 5}
+    assert (await client.get(OPS + "/settings")).json() == {"unlock_minutes": 5, "draft_create_require_unlock": False}
     app.state.astro_client.list_pairs.assert_not_awaited()
     app.state.astro_client.list_pairs_cached.assert_not_awaited()
     app.state.astro_client.update_pair.assert_not_awaited()
@@ -184,6 +198,7 @@ async def test_binding_and_unlock_share_totp_replay_with_login(enabled, clock):
     device_id = next(r for r in responses if r.status_code == 200).json()["device_id"]
     status = (await client.get(OPS + "/status")).json()
     assert status == {"enabled": True, "unlocked_until": None, "unlock_minutes": 5,
+                      "draft_create_require_unlock": False,
                       "devices": [{"device_id": device_id, "label": "测试手机", "created_at": clock.now}],
                       "runtime_enabled": True, "env_enabled": True, "changed_at": None, "changed_by": None,
                       "max_leverage": 10, "supports_session_lock": True, "server_now": clock.now}
@@ -335,7 +350,7 @@ async def test_settings_are_persisted_and_apply_only_to_new_windows(enabled, clo
     with closing(sqlite3.connect(tmp_path / "radar.db")) as db:
         assert db.execute("SELECT singleton, unlock_minutes FROM mobile_ops_settings").fetchall() == [(1, 30)]
     assert (await login(other_client, clock.code(1), "full")).status_code == 200
-    assert (await other_client.get(OPS + "/settings")).json() == {"unlock_minutes": 30}
+    assert (await other_client.get(OPS + "/settings")).json() == {"unlock_minutes": 30, "draft_create_require_unlock": False}
     assert (await other_client.post(OPS + "/settings", json={"unlock_minutes": 2})).status_code == 403
     assert (await client.get(OPS + "/status")).json()["unlocked_until"] == clock.now + 300
     clock.now += 300
@@ -628,14 +643,18 @@ async def test_update_uses_locked_latest_pair_and_audits_method(enabled, clock, 
     astro = app.state.astro_client
     latest = dict(PAIR, openPosition="1.037", custom=[{"raw": "xyz:OPENAI"}])
     reads_in_lock = []
+    written_snapshot = []
 
     async def read():
         reads_in_lock.append(lock.locked())
+        if written_snapshot:
+            return [dict(PAIR, id="other-id"), written_snapshot[0].copy()]
         return [dict(PAIR, id="other-id"), latest if lock.locked() else PAIR.copy()]
 
     async def write(payload):
         assert lock.locked()
         assert payload == dict(latest, **{astro_field: value})
+        written_snapshot.append(payload.copy())
 
     astro.list_pairs.side_effect = read
     astro.update_pair.side_effect = write
@@ -659,6 +678,7 @@ async def test_conflicts_missing_card_and_noop_do_not_write_or_audit(enabled, cl
     app, client = enabled
     assert (await unlock_code(client, clock.code())).status_code == 200
     astro = app.state.astro_client
+    astro.list_pairs.side_effect = None
     for current in (True, 0, None, "false"):
         astro.list_pairs.return_value = [dict(PAIR, disableOpen=current)]
         response = await client.post(CONTROL, json=FREE)
@@ -738,6 +758,11 @@ async def test_pushes_immediately_to_all_devices_even_if_one_send_fails(enabled)
         assert (message.kind, message.channel, message.card_id) == ("card_control", "urgent", FREE["card_id"])
     assert len((await client.get("/api/mobile/alerts")).json()) == 1
     app.state.mobile_push.repo.scan = AsyncMock(side_effect=RuntimeError("设备列表暂不可用"))
+    app.state.astro_client.list_pairs.side_effect = None
+    app.state.astro_client.list_pairs.return_value = [dict(PAIR, disableOpen=False)]
+    app.state.astro_client.update_pair.side_effect = lambda p: (
+        setattr(app.state.astro_client.list_pairs, "return_value", [dict(p)]) or {"code": 0}
+    )
     assert (await client.post(CONTROL, json=FREE)).json()["changed"] is True
 
 
@@ -754,6 +779,20 @@ async def test_audit_database_closed_after_astro_write_still_notifies(enabled):
 
 async def test_rolling_rate_limit_is_per_session(enabled, other_client, clock):
     app, client = enabled
+    # 每次写前返回 disableOpen=False，写后回查返回 disableOpen=True，真实模拟并发外部重置后再刹车 20 次
+    phase = {"after": False}
+
+    async def _list():
+        val = phase["after"]
+        phase["after"] = False
+        return [dict(PAIR, disableOpen=val)]
+
+    async def _update(_payload):
+        phase["after"] = True
+        return {"code": 0}
+
+    app.state.astro_client.list_pairs = AsyncMock(side_effect=_list)
+    app.state.astro_client.update_pair = AsyncMock(side_effect=_update)
     for _ in range(20):
         assert (await client.post(CONTROL, json=FREE)).status_code == 200
     clock.now += 59

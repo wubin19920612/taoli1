@@ -52,6 +52,7 @@ import { AstroCardConfirmModal } from "../components/astro/AstroCardConfirmModal
 import { AstroCardDetailDrawer } from "../components/astro/AstroCardDetailDrawer";
 import { AstroCardEditModal } from "../components/astro/AstroCardEditModal";
 import { cardTimeSortKey, formatCardDisplayTitle } from "../components/astro/AstroCardFormatters";
+import { buildAstroSymbolGroups } from "../components/astro/astroSymbolGroups";
 import { AstroCardOpsDrawer } from "../components/astro/AstroCardOpsDrawer";
 import { AstroTradeJournalDrawer } from "../components/astro/AstroTradeJournalDrawer";
 import { LiqRiskDrawer } from "../components/astro/LiqRiskDrawer";
@@ -198,6 +199,7 @@ export function AstroCardsPage() {
 
   const [searchText, setSearchText] = useState("");
   const [stateFilter, setStateFilter] = useState<StateFilter>("all");
+  const [activeSymbolGroupKey, setActiveSymbolGroupKey] = useState<string | null>(null);
   const [typeFilter, setTypeFilter] = useState<string>("ALL");
   const [routeFilter, setRouteFilter] = useState<string>("all");
   const [exchangeFilter, setExchangeFilter] = useState<string | undefined>(undefined);
@@ -617,60 +619,92 @@ export function AstroCardsPage() {
     };
   }, [snap.cards, snap.unknownCardIds]);
 
-  const filteredCards = useMemo(() => {
+  const baseMatchesMask = useMemo(() => {
     const q = searchText.trim().toLowerCase();
+    return snap.cards.map((c) => {
+      if (hideEmptyPaused && !c.holding && !c.status && c.disable_open) {
+        return false;
+      }
+      if (q) {
+        const hay = [
+          c.name,
+          formatCardDisplayTitle(c),
+          c.id ?? "",
+          c.symbol_a ?? "",
+          c.symbol_b ?? "",
+          c.raw_symbol_a ?? "",
+          c.raw_symbol_b ?? "",
+          c.buy_ex,
+          c.sell_ex,
+          c.venue_a,
+          c.venue_b,
+        ]
+          .join(" ")
+          .toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      if (typeFilter !== "ALL" && c.type.toUpperCase() !== typeFilter) return false;
+      if (routeFilter !== "all" && c.route_variant !== routeFilter) return false;
+      if (exchangeFilter && c.venue_a !== exchangeFilter && c.venue_b !== exchangeFilter) {
+        return false;
+      }
+      switch (stateFilter) {
+        case "holding":
+          return c.holding;
+        case "live_open":
+          return c.status && !c.disable_open;
+        case "open_disabled":
+          return c.status && c.disable_open;
+        case "paused":
+          return !c.status;
+        case "risk_imbalance":
+          return (
+            c.leg_imbalance
+            || c.risk.liq_level === "danger"
+            || c.risk.liq_level === "breached"
+            || c.risk.spot_exit_limit_severity === "danger"
+            || c.risk.spot_exit_limit_severity === "critical"
+          );
+        case "unresolved":
+          return c.has_unresolved_op;
+        default:
+          return true;
+      }
+    });
+  }, [snap.cards, searchText, stateFilter, typeFilter, routeFilter, exchangeFilter, hideEmptyPaused]);
+
+  const symbolGrouping = useMemo(
+    () => buildAstroSymbolGroups(snap.cards, baseMatchesMask),
+    [snap.cards, baseMatchesMask]
+  );
+
+  const activeSymbolGroup = useMemo(
+    () =>
+      activeSymbolGroupKey
+        ? symbolGrouping.groups.find((g) => g.key === activeSymbolGroupKey) ?? null
+        : null,
+    [activeSymbolGroupKey, symbolGrouping.groups]
+  );
+
+  useEffect(() => {
+    if (activeSymbolGroupKey && !symbolGrouping.groups.some((g) => g.key === activeSymbolGroupKey)) {
+      setActiveSymbolGroupKey(null);
+    }
+  }, [activeSymbolGroupKey, symbolGrouping.groups]);
+
+  const visibleSymbolGroups = useMemo(
+    () => symbolGrouping.groups.filter((g) => g.visibleCount > 0 || g.key === activeSymbolGroupKey),
+    [symbolGrouping.groups, activeSymbolGroupKey]
+  );
+
+  const filteredCards = useMemo(() => {
     const indexed = snap.cards
-      .map((card, idx) => ({ card, order: cardOrderIndex(card, idx) }))
-      .filter(({ card: c }) => {
-        if (hideEmptyPaused && !c.holding && !c.status && c.disable_open) {
-          return false;
-        }
-        if (q) {
-          const hay = [
-            c.name,
-            formatCardDisplayTitle(c),
-            c.id ?? "",
-            c.symbol_a ?? "",
-            c.symbol_b ?? "",
-            c.raw_symbol_a ?? "",
-            c.raw_symbol_b ?? "",
-            c.buy_ex,
-            c.sell_ex,
-            c.venue_a,
-            c.venue_b,
-          ]
-            .join(" ")
-            .toLowerCase();
-          if (!hay.includes(q)) return false;
-        }
-        if (typeFilter !== "ALL" && c.type.toUpperCase() !== typeFilter) return false;
-        if (routeFilter !== "all" && c.route_variant !== routeFilter) return false;
-        if (exchangeFilter && c.venue_a !== exchangeFilter && c.venue_b !== exchangeFilter) {
-          return false;
-        }
-        switch (stateFilter) {
-          case "holding":
-            return c.holding;
-          case "live_open":
-            return c.status && !c.disable_open;
-          case "open_disabled":
-            return c.status && c.disable_open;
-          case "paused":
-            return !c.status;
-          case "risk_imbalance":
-            return (
-              c.leg_imbalance
-              || c.risk.liq_level === "danger"
-              || c.risk.liq_level === "breached"
-              || c.risk.spot_exit_limit_severity === "danger"
-              || c.risk.spot_exit_limit_severity === "critical"
-            );
-          case "unresolved":
-            return c.has_unresolved_op;
-          default:
-            return true;
-        }
-      });
+      .map((card, idx) => ({
+        card,
+        order: cardOrderIndex(card, idx),
+        ok: baseMatchesMask[idx] && (!activeSymbolGroupKey || symbolGrouping.cardGroupKeyByIndex[idx] === activeSymbolGroupKey),
+      }))
+      .filter((item) => item.ok);
 
     const compareUnpinned = (
       a: { card: WebAstroCard; order: number },
@@ -750,7 +784,7 @@ export function AstroCardsPage() {
     unpinned.sort(compareUnpinned);
 
     return [...pinned, ...unpinned].map((item) => item.card);
-  }, [snap.cards, searchText, stateFilter, typeFilter, routeFilter, exchangeFilter, hideEmptyPaused, sortMode, pinnedOrder]);
+  }, [snap.cards, baseMatchesMask, activeSymbolGroupKey, symbolGrouping.cardGroupKeyByIndex, sortMode, pinnedOrder]);
 
   const detailCard = useMemo(
     () => (detailCardId ? snap.cards.find((c) => c.id === detailCardId) ?? null : null),
@@ -1310,6 +1344,74 @@ export function AstroCardsPage() {
               <span>{sortMode === "touched_asc" ? "按时间 ↑" : sortMode === "touched_desc" ? "按时间 ↓" : "按时间"}</span>
             </button>
           </div>
+
+          {visibleSymbolGroups.length > 0 ? (
+            <div
+              className="astro-symbol-bar"
+              data-testid="astro-symbol-filter-bar"
+              style={{
+                ["--ac-border" as string]: token.colorBorderSecondary,
+                ["--ac-pill-bg" as string]: token.colorFillQuaternary,
+                ["--ac-pill-active-bg" as string]: token.colorPrimary,
+                ["--ac-pill-active-fg" as string]: "#ffffff",
+                ["--ac-text" as string]: token.colorText,
+                ["--ac-text-secondary" as string]: token.colorTextSecondary,
+                ["--ac-primary" as string]: token.colorPrimary,
+                ["--ac-surface" as string]: token.colorFillAlter,
+              }}
+            >
+              <button
+                type="button"
+                data-testid="astro-symbol-chip-all"
+                className={`astro-sym-chip ${activeSymbolGroupKey === null ? "astro-sym-chip--active" : ""}`}
+                onClick={() => setActiveSymbolGroupKey(null)}
+              >
+                <span>全部</span>
+                <span className="astro-sym-count">{visibleSymbolGroups.filter((g) => g.visibleCount > 0).length}</span>
+              </button>
+              {visibleSymbolGroups.map((g) => {
+                const isActive = activeSymbolGroupKey === g.key;
+                const dotColor = g.holdingCount > 0
+                  ? (isActive ? "#bbf7d0" : "#22c55e")
+                  : g.liveCount > 0
+                    ? (isActive ? "#ffffff" : "#1677ff")
+                    : null;
+                return (
+                  <button
+                    key={g.key}
+                    type="button"
+                    data-testid={`astro-symbol-chip-${g.label}`}
+                    title={g.aliasSummary ?? undefined}
+                    className={`astro-sym-chip ${isActive ? "astro-sym-chip--active" : ""}${g.visibleCount === 0 ? " astro-sym-chip--empty" : ""}`}
+                    onClick={() => setActiveSymbolGroupKey((prev) => (prev === g.key ? null : g.key))}
+                  >
+                    {dotColor ? <span className="astro-pill-dot" style={{ background: dotColor }} /> : null}
+                    <span>{g.label}</span>
+                    <span className="astro-sym-count">{g.visibleCount}</span>
+                  </button>
+                );
+              })}
+              {activeSymbolGroup ? (
+                <span className="astro-sym-meta">
+                  已筛：{activeSymbolGroup.label}（{activeSymbolGroup.visibleCount} 张）
+                  {activeSymbolGroup.aliasSummary ? ` · ${activeSymbolGroup.aliasSummary}` : ""}
+                </span>
+              ) : null}
+            </div>
+          ) : null}
+
+          {activeSymbolGroup && filteredCards.length === 0 ? (
+            <Alert
+              type="info"
+              showIcon
+              message={`当前「状态 + 标的(${activeSymbolGroup.label})」组合下无匹配卡片`}
+              action={
+                <Button size="small" onClick={() => setActiveSymbolGroupKey(null)}>
+                  清除标的筛选
+                </Button>
+              }
+            />
+          ) : null}
 
           {stateFilter === "unresolved" && filteredCards.length === 0 && snap.unknownCardIds.length > 0 ? (
             <Alert

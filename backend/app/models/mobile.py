@@ -539,7 +539,8 @@ class DeviceProof(OpsDevice):
 
 
 class UnlockSettings(_OpsInput):
-    unlock_minutes: int = Field(ge=1, le=30)
+    unlock_minutes: int | None = Field(default=None, ge=1, le=30)
+    draft_create_require_unlock: bool | None = None
 
 
 class CardControlUpdate(_OpsInput):

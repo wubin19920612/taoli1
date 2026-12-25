@@ -42,6 +42,10 @@ from app.models.opportunity import Opportunity, OpportunityType
 from app.models.orderbook import DepthValidationResult
 from app.models.pair_spread import normalize_pair_spread_symbol
 from app.models.settings import AstroCardSettings, FeeSettings, RiskSettings
+from app.services.astro_card_core import (
+    find_astro_update_mismatches,
+    normalize_astro_update_payload,
+)
 from app.services.astro_card_attempts import route_key as attempt_route_key
 from app.services.astro_client import AstroClientError, AstroSdkClient
 from app.services.astro_drafts import (
@@ -1153,10 +1157,27 @@ async def update_astro_instrument_card(payload: AstroInstrumentCardUpdateRequest
         updated = dict(pair, openPosition=opening, closePosition=closing)
         before = f"{pair.get('openPosition')}/{pair.get('closePosition')}"
         after = f"{opening}/{closing}"
+        client = _astro_client(request)
         try:
-            await _astro_client(request).update_pair(updated)
+            await client.update_pair(normalize_astro_update_payload(updated))
         except AstroClientError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+        try:
+            recheck_pairs = await asyncio.wait_for(client.list_pairs(), timeout=8.0)
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(
+                status_code=502,
+                detail=f"Astro 返回成功但写后回查失败（WRITE_OUTCOME_UNKNOWN: {type(exc).__name__}），请刷新核实真实状态，勿盲重试",
+            ) from exc
+        recheck_card = next((p for p in recheck_pairs if str(p.get("id") or "") == str(pair.get("id") or "")), None)
+        if recheck_card is None:
+            raise HTTPException(status_code=502, detail="Astro 返回成功但写后回查未找到目标卡片，请刷新核实真实状态")
+        mismatches = find_astro_update_mismatches(updated, recheck_card, target_keys=("openPosition", "closePosition"))
+        if mismatches:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Astro 接口返回成功但配置未生效或被上游改写：{'；'.join(mismatches)}，请前往 Astro 后台核查",
+            )
         card_update_logger.info("astro_card_update pair=%s before=%s after=%s", pair["name"], before, after)
         warnings = (["当前价差已达到开仓线，修改后可能立即开仓"]
                     if payload.open_spread_pct <= opportunity.open_spread_pct else [])
@@ -1281,7 +1302,7 @@ async def preview_paused_draft(
     request: Request,
     body: AstroDraftPreviewRequest,
     *,
-    source: Literal["web_session", "mobile_p256"],
+    source: Literal["web_session", "mobile_p256", "mobile_session_direct"],
 ) -> dict[str, Any]:
     """权威重算人工微调后的暂停态 Astro 草案，实时查重返回 CREATE_PAUSED / UPDATE_PAUSED_EMPTY 或 409 冲突阻断。"""
     settings = request.app.state.settings
@@ -1990,7 +2011,7 @@ async def execute_confirm_paused_draft(
                 rec.status = "submitting"
                 await store.persist(rec, now_ms=now_after_list)
                 try:
-                    await client.update_pair(merged)
+                    await client.update_pair(normalize_astro_update_payload(merged))
                 except BaseException as exc:
                     rec.status = "unknown"
                     rec.result_message = f"原地更新中断或异常（{type(exc).__name__}: {exc}），状态未明禁止盲重试"
@@ -2001,6 +2022,54 @@ async def execute_confirm_paused_draft(
                     if isinstance(exc, Exception):
                         raise HTTPException(status_code=502, detail=rec.result_message) from exc
                     raise
+                try:
+                    recheck_pairs = await asyncio.wait_for(client.list_pairs(), timeout=8.0)
+                except BaseException as exc:
+                    rec.status = "unknown"
+                    rec.result_message = f"Astro 返回成功但写后回查失败或取消（{type(exc).__name__}: {exc}），请刷新核实真实状态"
+                    await _shielded_persist(
+                        store.persist(rec, now_ms=int(time.time() * 1000)),
+                        "astro_drafts:recheck_unknown",
+                    )
+                    if isinstance(exc, Exception):
+                        raise HTTPException(status_code=502, detail=rec.result_message) from exc
+                    raise
+                recheck_card = next(
+                    (p for p in recheck_pairs if str(p.get("id") or "") == str(rec.expected_card_id or "")),
+                    None,
+                )
+                if recheck_card is None:
+                    rec.status = "unknown"
+                    rec.result_message = "Astro 返回成功但写后回查未找到目标卡片，请前往 Astro 后台核查"
+                    await _shielded_persist(
+                        store.persist(rec, now_ms=int(time.time() * 1000)),
+                        "astro_drafts:recheck_missing",
+                    )
+                    raise HTTPException(status_code=502, detail=rec.result_message)
+                mismatches = find_astro_update_mismatches(
+                    merged,
+                    recheck_card,
+                    target_keys=(
+                        "status",
+                        "disableOpen",
+                        "disableClose",
+                        "openPosition",
+                        "closePosition",
+                        "maxTradeUSDT",
+                        "minNotional",
+                        "maxNotional",
+                        "leverage",
+                    ),
+                )
+                if mismatches:
+                    mismatch_text = "；".join(mismatches)
+                    rec.status = "failed"
+                    rec.result_message = f"Astro 接口返回成功但原地更新未生效或被上游改写：{mismatch_text}，请前往 Astro 后台核查"
+                    await _shielded_persist(
+                        store.persist(rec, now_ms=int(time.time() * 1000)),
+                        "astro_drafts:silent_revert",
+                    )
+                    raise HTTPException(status_code=409, detail=rec.result_message)
 
                 rec.status = "confirmed"
                 rec.confirmed_at_ms = int(time.time() * 1000)

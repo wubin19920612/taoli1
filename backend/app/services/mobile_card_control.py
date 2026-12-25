@@ -29,6 +29,11 @@ from app.models.mobile import (
     DeviceProof,
     UnlockCode,
 )
+from app.services.astro_card_core import (
+    config_fingerprint,
+    find_astro_update_mismatches,
+    normalize_astro_update_payload,
+)
 from app.services.astro_client import AstroClientError
 from app.services.astro_thresholds import (
     canonical_pair_lock_key,
@@ -103,6 +108,22 @@ async def _latest_pair(client, card_id: str) -> dict:
     if len(pairs) != 1 or not isinstance(pairs[0].get("name"), str) or not pairs[0]["name"].strip():
         raise HTTPException(409, CONFLICT)
     return pairs[0]
+
+
+async def _recheck_latest_pair(client, card_id: str) -> tuple[dict | None, str]:
+    """写后强制无缓存只读回查（短超时 2s，绝不重试写入）。"""
+    try:
+        pairs = await asyncio.wait_for(client.list_pairs(), timeout=2.0)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        return None, "回查请求失败或超时"
+    matches = [p for p in pairs if p.get("id") == card_id]
+    if len(matches) == 0:
+        return None, "远端未找到目标卡片"
+    if len(matches) > 1:
+        return None, "远端出现重复卡片 ID"
+    return matches[0], ""
 
 
 def _param_matches(key, current, requested) -> bool:
@@ -319,17 +340,28 @@ class MobileCardControl:
             raise HTTPException(403, "请先解锁")
         return window.method
 
+    async def draft_create_require_unlock(self) -> bool:
+        """缺省 False（免二次验证仅限空仓暂停卡）；读取异常 Fail-Closed 回退 True。"""
+        try:
+            return await self.repo.draft_create_require_unlock()
+        except Exception:
+            logger.warning("无法读取建暂停卡二次验证开关，按 Fail-Closed 要求解锁处理", exc_info=True)
+            return True
+
     async def status(self, session: str) -> dict:
         switch = await self.switch_status()
         enabled = switch["effective"]
         unlock_minutes = await self.repo.unlock_minutes()
+        draft_require_unlock = await self.draft_create_require_unlock()
         devices = await self.repo.devices()
         now = time.time()
         window = self._window(session, now) if enabled else None
         return {"enabled": enabled, "env_enabled": switch["env_enabled"], "runtime_enabled": switch["runtime_enabled"],
                 "changed_at": switch["changed_at"], "changed_by": switch["changed_by"],
                 "unlocked_until": window.until if window else None,
-                "unlock_minutes": unlock_minutes, "devices": devices,
+                "unlock_minutes": unlock_minutes,
+                "draft_create_require_unlock": draft_require_unlock,
+                "devices": devices,
                 "max_leverage": self.state.settings.mobile_max_leverage, "supports_session_lock": True,
                 "server_now": now}
 
@@ -478,33 +510,105 @@ class MobileCardControl:
         if not recorded:
             raise HTTPException(503, "卡片已修改，提醒记录写入失败，请刷新")
 
-    async def control(self, session: str, change: CardControlUpdate) -> dict:
+    async def _record_and_notify_anomaly(self, card_id: str, name: str, title: str, body: str) -> None:
+        """写后回查失败或静默回退时，在锁外补发明确标注异常（绝非假成功）的告警留档与急推，并标记触碰便于网页端刷新。"""
+        web_svc = getattr(self.state, "web_astro_card_service", None)
+        if web_svc is not None and hasattr(web_svc, "record_mobile_touch"):
+            web_svc.record_mobile_touch(card_id, "anomaly")
+        try:
+            await self.state.mobile_alert_repo.record(
+                kind="card_control", title=title, body=body, level="urgent", card_name=name,
+            )
+        except Exception:  # noqa: BLE001 - 不覆盖 409/502 异常响应
+            logger.warning("手机改卡异常留档写入失败 card_id=%s", card_id, exc_info=True)
+        try:
+            await self.state.mobile_push.send_urgent(
+                kind="card_control", title=title, body=body, card_id=card_id, card_name=name,
+            )
+        except Exception:  # noqa: BLE001
+            logger.warning("手机改卡异常急推失败 card_id=%s", card_id, exc_info=True)
+
+    async def control(self, session: str, change: CardControlUpdate, request=None) -> dict | JSONResponse:
         field, label = FIELDS[change.field]
         result = {"ok": True, "card_id": change.card_id, "field": change.field, "value": change.value}
+        anomaly_response: JSONResponse | None = None
+        anomaly_notice: tuple[str, str, str] | None = None
         async with self._locked_card(session, change) as (client, pair, method):
             if pair.get(field) is not change.expected:
                 raise HTTPException(409, CONFLICT)
             if change.expected is change.value:
                 return dict(result, changed=False)
-            await client.update_pair(dict(pair, **{field: change.value}))
-            web_svc = getattr(self.state, "web_astro_card_service", None)
-            if web_svc is not None and hasattr(web_svc, "record_mobile_touch"):
-                web_svc.record_mobile_touch(change.card_id, "control")
-            name = pair["name"]
-            card_update_logger.info(
-                "astro_card_update pair=%s field=%s before=%s after=%s auth=%s",
-                name, change.field, change.expected, change.value, method,
-            )
-            on, off = ("运行", "暂停") if change.field == "status" else ("开", "关")
-            transition = f"{off}→{on}" if change.value else f"{on}→{off}"
-            title, body = f"手机修改：{name} {label} {transition}", f"验证方式：{method}"
-            recorded = await self._record_change(change.card_id, name, title, body)
+            updated = dict(pair, **{field: change.value})
+            await client.update_pair(normalize_astro_update_payload(updated))
+            remote_pair, recheck_err = await _recheck_latest_pair(client, change.card_id)
+            if remote_pair is None:
+                card_update_logger.warning(
+                    "astro_card_control_recheck_failed card_id=%s err=%s", change.card_id, recheck_err,
+                )
+                detail = f"Astro 返回成功但写后回查失败（{recheck_err}），请刷新核实真实状态"
+                anomaly_notice = (
+                    pair["name"],
+                    f"⚠️ 手机改卡结果未明：{pair['name']}",
+                    f"{label}写后回查失败（{recheck_err}），切勿盲重试，请核实真实状态（验证方式：{method}）",
+                )
+                anomaly_response = JSONResponse(
+                    status_code=502,
+                    content={"detail": detail, "code": "WRITE_OUTCOME_UNKNOWN"},
+                )
+            else:
+                mismatches = find_astro_update_mismatches(updated, remote_pair, target_keys=(field,))
+                if mismatches:
+                    mismatch_text = "；".join(mismatches)
+                    detail = f"Astro 接口返回成功但配置未生效或被上游改写：{mismatch_text}，请前往 Astro 后台核查"
+                    card_update_logger.warning(
+                        "astro_card_silent_revert pair=%s card_id=%s field=%s detail=%s",
+                        pair["name"], change.card_id, change.field, mismatch_text,
+                    )
+                    payload_out: dict = {
+                        "detail": detail,
+                        "code": "ASTRO_SILENT_REVERT",
+                        "actual_status": remote_pair.get("status"),
+                        "actual_disable_open": remote_pair.get("disableOpen"),
+                        "actual_disable_close": remote_pair.get("disableClose"),
+                    }
+                    if request is not None:
+                        try:
+                            remote_card, = (await summary(request, [remote_pair])).cards
+                            payload_out["card"] = remote_card.model_dump(mode="json")
+                        except Exception:
+                            logger.warning("手机控卡静默回退快照构建失败", exc_info=True)
+                    card_name = remote_pair.get("name") or pair["name"]
+                    anomaly_notice = (
+                        card_name,
+                        f"⚠️ 手机改卡未生效/被上游改写：{card_name}",
+                        f"{mismatch_text}，请前往 Astro 后台核查（验证方式：{method}）",
+                    )
+                    anomaly_response = JSONResponse(status_code=409, content=payload_out)
+                else:
+                    web_svc = getattr(self.state, "web_astro_card_service", None)
+                    if web_svc is not None and hasattr(web_svc, "record_mobile_touch"):
+                        web_svc.record_mobile_touch(change.card_id, "control")
+                    name = remote_pair.get("name") or pair["name"]
+                    card_update_logger.info(
+                        "astro_card_update pair=%s field=%s before=%s after=%s auth=%s",
+                        name, change.field, change.expected, change.value, method,
+                    )
+                    on, off = ("运行", "暂停") if change.field == "status" else ("开", "关")
+                    transition = f"{off}→{on}" if change.value else f"{on}→{off}"
+                    title, body = f"手机修改：{name} {label} {transition}", f"验证方式：{method}"
+                    recorded = await self._record_change(change.card_id, name, title, body)
+        if anomaly_response is not None:
+            if anomaly_notice is not None:
+                await self._record_and_notify_anomaly(change.card_id, *anomaly_notice)
+            return anomaly_response
         await self._notify_change(change.card_id, name, title, body, recorded)
         return dict(result, changed=True)
 
     async def update_params(
         self, request, session: str, change: CardParamsUpdate,
     ) -> CardParamsResult | JSONResponse:
+        anomaly_response: JSONResponse | None = None
+        anomaly_notice: tuple[str, str, str] | None = None
         async with self._locked_card(session, change) as (client, pair, _):
             current = _param_values(pair)
             current_version = card_params_version(pair)
@@ -530,11 +634,65 @@ class MobileCardControl:
             name = pair["name"]
             title = f"{name} 参数已修改"
             audit, body = _param_notice(current, change.changes, changed)
-            await client.update_pair(updated)
-            web_svc = getattr(self.state, "web_astro_card_service", None)
-            if web_svc is not None and hasattr(web_svc, "record_mobile_touch"):
-                web_svc.record_mobile_touch(change.card_id, "params")
-            card_update_logger.info("astro_card_params pair=%s changes=%s auth=%s", " ".join(name.splitlines()), audit, method)
-            recorded = await self._record_change(change.card_id, name, title, body)
+            await client.update_pair(normalize_astro_update_payload(updated))
+            remote_pair, recheck_err = await _recheck_latest_pair(client, change.card_id)
+            if remote_pair is None:
+                card_update_logger.warning(
+                    "astro_card_params_recheck_failed card_id=%s err=%s", change.card_id, recheck_err,
+                )
+                detail = f"Astro 返回成功但写后回查失败（{recheck_err}），请刷新核实真实状态"
+                anomaly_notice = (
+                    name,
+                    f"⚠️ 手机改参结果未明：{name}",
+                    f"写后回查失败（{recheck_err}），切勿盲重试，请核实真实状态（目标：{body}）",
+                )
+                anomaly_response = JSONResponse(
+                    status_code=502,
+                    content={"detail": detail, "code": "WRITE_OUTCOME_UNKNOWN"},
+                )
+            else:
+                target_keys = [PARAM_FIELDS[k] for k in changed if k in PARAM_FIELDS]
+                mismatches = find_astro_update_mismatches(updated, remote_pair, target_keys=target_keys)
+                if mismatches:
+                    mismatch_text = "；".join(mismatches)
+                    detail = f"Astro 接口返回成功但参数未生效或被上游改写：{mismatch_text}，请前往 Astro 后台核查"
+                    card_update_logger.warning(
+                        "astro_card_params_silent_revert pair=%s card_id=%s detail=%s",
+                        " ".join(name.splitlines()), change.card_id, mismatch_text,
+                    )
+                    payload_out: dict = {
+                        "detail": detail,
+                        "code": "ASTRO_SILENT_REVERT",
+                        "actual_status": remote_pair.get("status"),
+                        "actual_disable_open": remote_pair.get("disableOpen"),
+                        "actual_disable_close": remote_pair.get("disableClose"),
+                    }
+                    try:
+                        remote_card, = (await summary(request, [remote_pair])).cards
+                        payload_out["card"] = remote_card.model_dump(mode="json")
+                        payload_out["params_version"] = card_params_version(remote_pair)
+                    except Exception:
+                        logger.warning("手机改参静默回退快照构建失败", exc_info=True)
+                    anomaly_notice = (
+                        name,
+                        f"⚠️ 手机改参未生效/被上游改写：{name}",
+                        f"{mismatch_text}，请前往 Astro 后台核查",
+                    )
+                    anomaly_response = JSONResponse(status_code=409, content=payload_out)
+                else:
+                    try:
+                        remote_projected_card, = (await summary(request, [remote_pair])).cards
+                        result = CardParamsResult(card_id=change.card_id, changed=changed, card=remote_projected_card)
+                    except Exception:
+                        logger.warning("手机改参写后快照构建失败，回退写前投影并继续记录审计", exc_info=True)
+                    web_svc = getattr(self.state, "web_astro_card_service", None)
+                    if web_svc is not None and hasattr(web_svc, "record_mobile_touch"):
+                        web_svc.record_mobile_touch(change.card_id, "params")
+                    card_update_logger.info("astro_card_params pair=%s changes=%s auth=%s", " ".join(name.splitlines()), audit, method)
+                    recorded = await self._record_change(change.card_id, name, title, body)
+        if anomaly_response is not None:
+            if anomaly_notice is not None:
+                await self._record_and_notify_anomaly(change.card_id, *anomaly_notice)
+            return anomaly_response
         await self._notify_change(change.card_id, name, title, body, recorded)
         return result

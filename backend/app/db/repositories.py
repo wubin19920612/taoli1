@@ -537,6 +537,35 @@ class MobileOpsRepository:
         await self.db.execute("UPDATE mobile_ops_settings SET unlock_minutes = ? WHERE singleton = 1", (minutes,))
         await self.db.commit()
 
+    async def draft_create_require_unlock(self) -> bool:
+        """读取手机端建暂停卡是否需要二次验证（app_settings 零迁移，缺省 False）。"""
+        rows = await self.db.execute_fetchall(
+            "SELECT payload FROM app_settings WHERE key = ?",
+            ("mobile_draft_create_require_unlock",),
+        )
+        if not rows:
+            return False
+        raw = rows[0][0]
+        parsed = json.loads(raw) if isinstance(raw, str) else raw
+        if isinstance(parsed, dict):
+            val = parsed.get("draft_create_require_unlock")
+            if isinstance(val, bool):
+                return val
+        raise ValueError("mobile_draft_create_require_unlock payload invalid")
+
+    async def set_draft_create_require_unlock(self, required: bool) -> None:
+        """持久化手机端建暂停卡二次验证开关至 app_settings（零 DB 迁移）。"""
+        payload = json.dumps({"draft_create_require_unlock": bool(required)})
+        await self.db.execute(
+            """
+            INSERT INTO app_settings (key, payload)
+            VALUES (?, ?)
+            ON CONFLICT(key) DO UPDATE SET payload = excluded.payload
+            """,
+            ("mobile_draft_create_require_unlock", payload),
+        )
+        await self.db.commit()
+
 
 class MobilePinsRepository:
     def __init__(self, db: aiosqlite.Connection):

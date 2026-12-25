@@ -1004,22 +1004,70 @@
 .triage-2a-feedback-row {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
+  flex-wrap: nowrap;
+  gap: 4px;
   min-width: 0;
   max-width: 100%;
   padding-left: 4px;
 }
 
+.triage-2a-feedback-row.is-stealth {
+  justify-content: flex-end;
+}
+
+.triage-2a-create-btn {
+  margin-left: auto;
+  font-size: 11px;
+  line-height: 1.4;
+  padding: 1px 7px;
+  border-radius: 4px;
+  border: 1px solid rgba(37, 99, 235, 0.45);
+  background: rgba(37, 99, 235, 0.1);
+  color: var(--triage-accent, #2563eb);
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.triage-2a-create-btn:hover:not(:disabled) {
+  background: var(--triage-accent, #2563eb);
+  color: #ffffff;
+}
+
+.triage-2a-create-btn:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.triage-2a-create-btn.is-stealth {
+  border-color: var(--triage-border);
+  background: transparent;
+  color: var(--triage-muted);
+  font-weight: 500;
+}
+
+.triage-2a-create-btn.is-stealth:hover:not(:disabled) {
+  border-color: var(--triage-text);
+  background: transparent;
+  color: var(--triage-text);
+}
+
+.triage-2a-sync-hint.is-stale {
+  color: #d97706;
+  font-weight: 600;
+}
+
 .triage-2a-fb-btn {
   font-size: 11px;
   line-height: 1.4;
-  padding: 1px 6px;
+  padding: 1px 5px;
   border-radius: 4px;
   border: 1px solid var(--triage-border);
   background: var(--triage-surface);
   color: var(--triage-muted);
   cursor: pointer;
+  white-space: nowrap;
 }
 
 .triage-2a-fb-btn:hover {
@@ -2519,6 +2567,10 @@
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 10px 12px;
+}
+
+.triage-drawer-body.is-compact .triage-form-grid {
+  grid-template-columns: minmax(0, 1fr);
 }
 
 @media (max-width: 600px) {

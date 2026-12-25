@@ -453,20 +453,41 @@ async def unlock_card_control(payload: UnlockCode | DeviceProof, request: Reques
 
 @controls.get("/ops/settings", response_model=UnlockSettings)
 async def get_ops_settings(request: Request):
-    return {"unlock_minutes": await request.app.state.mobile_card_control.repo.unlock_minutes()}
+    service = request.app.state.mobile_card_control
+    return {
+        "unlock_minutes": await service.repo.unlock_minutes(),
+        "draft_create_require_unlock": await service.draft_create_require_unlock(),
+    }
 
 
 @controls.post("/ops/settings", response_model=UnlockSettings)
 async def update_ops_settings(payload: UnlockSettings, request: Request):
     service = request.app.state.mobile_card_control
-    service.require_unlock(request.state.auth_session_hash)
-    await service.repo.set_unlock_minutes(payload.unlock_minutes)
-    return payload
+    if payload.unlock_minutes is None and payload.draft_create_require_unlock is None:
+        raise HTTPException(422, "请至少提供一个设置项")
+    current_minutes = await service.repo.unlock_minutes()
+    current_require = await service.draft_create_require_unlock()
+    relaxing = payload.draft_create_require_unlock is False and current_require is True
+    # False→True 收紧直接生效；True→False 放宽或修改/传递 unlock_minutes（兼容旧版契约）须通过二次验证
+    if payload.unlock_minutes is not None or relaxing:
+        service.require_unlock(request.state.auth_session_hash)
+    if payload.unlock_minutes is not None:
+        await service.repo.set_unlock_minutes(payload.unlock_minutes)
+        current_minutes = payload.unlock_minutes
+    if payload.draft_create_require_unlock is not None:
+        await service.repo.set_draft_create_require_unlock(payload.draft_create_require_unlock)
+        current_require = payload.draft_create_require_unlock
+    return {
+        "unlock_minutes": current_minutes,
+        "draft_create_require_unlock": current_require,
+    }
 
 
 @controls.post("/cards/control")
 async def control_card(payload: CardControlUpdate, request: Request):
-    return await request.app.state.mobile_card_control.control(request.state.auth_session_hash, payload)
+    return await request.app.state.mobile_card_control.control(
+        request.state.auth_session_hash, payload, request=request,
+    )
 
 
 @controls.post("/cards/params", response_model=CardParamsResult)
@@ -476,17 +497,24 @@ async def update_card_params(payload: CardParamsUpdate, request: Request):
 
 @controls.post("/astro/drafts/preview")
 async def mobile_preview_astro_draft(payload: AstroDraftPreviewRequest, request: Request):
-    """手机端权威预览暂停态 Astro 草案：强制先过滑动窗口限频与 P-256 指纹/TOTP 解锁窗，未解锁严禁写 SQLite 或查 Astro。"""
+    """手机端权威预览暂停态 Astro 草案：默认免二次验证仅跳过解锁窗，其余安全锁 100% 保留；开关开启时强制 P-256/TOTP。"""
     service = request.app.state.mobile_card_control
     if not getattr(request.app.state.settings, "mobile_card_create_enabled", False):
         raise HTTPException(503, "手机端建暂停卡未启用")
+    if not await service.control_enabled():
+        raise HTTPException(503, "手机改卡已停用或急停，已拦截本次建卡预览")
     session_hash = request.state.auth_session_hash
     service._admit_attempt(service._attempts, session_hash, 20)
     session_gen = getattr(request.state, "ops_session_gen", None)
-    service.require_unlock(session_hash)
+    require_unlock = await service.draft_create_require_unlock()
+    if require_unlock:
+        service.require_unlock(session_hash)
+        draft_source: Literal["mobile_p256", "mobile_session_direct"] = "mobile_p256"
+    else:
+        draft_source = "mobile_session_direct"
     if session_gen is not None:
         service._check_session_generation(session_hash, session_gen)
-    return await preview_paused_draft(request, payload, source="mobile_p256")
+    return await preview_paused_draft(request, payload, source=draft_source)
 
 
 @controls.post("/astro/drafts/{draft_id}/confirm")
@@ -495,23 +523,26 @@ async def mobile_confirm_astro_draft(
     payload: AstroDraftConfirmRequest,
     request: Request,
 ):
-    """手机端确认创建/原地更新暂停态 Astro 卡：锁内二次校验急停开关与 session_generation，成功后写审计并全设备急推。"""
+    """手机端确认创建/原地更新暂停态 Astro 卡：锁内复读急停总闸、session_generation 与二次验证开关（Fail-Closed）。"""
     service = request.app.state.mobile_card_control
     if not getattr(request.app.state.settings, "mobile_card_create_enabled", False):
         raise HTTPException(503, "手机端建暂停卡未启用")
     session_hash = request.state.auth_session_hash
     service._admit_attempt(service._attempts, session_hash, 20)
     session_gen = getattr(request.state, "ops_session_gen", None)
-    method = service.require_unlock(session_hash)
+    require_unlock = await service.draft_create_require_unlock()
+    resolved_method = service.require_unlock(session_hash) if require_unlock else "免验证（已登录会话）"
     if session_gen is not None:
         service._check_session_generation(session_hash, session_gen)
 
     async def _lock_inside_guard() -> None:
+        nonlocal resolved_method
         if not await service.control_enabled():
             raise HTTPException(503, "手机改卡已停用或急停，已拦截本次建卡")
         if not getattr(request.app.state.settings, "mobile_card_create_enabled", False):
             raise HTTPException(503, "手机端建暂停卡已停用")
-        service.require_unlock(session_hash)
+        if await service.draft_create_require_unlock():
+            resolved_method = service.require_unlock(session_hash)
         if session_gen is not None:
             service._check_session_generation(session_hash, session_gen)
 
@@ -519,14 +550,14 @@ async def mobile_confirm_astro_draft(
         request,
         draft_id,
         payload,
-        allowed_sources=frozenset({"mobile_p256"}),
+        allowed_sources=frozenset({"mobile_p256", "mobile_session_direct"}),
         pre_write_lock_guard=_lock_inside_guard,
     )
     if result.get("ok") and not result.get("dry_run") and not result.get("already_confirmed"):
         pair_name = str(result.get("draft", {}).get("pair_name") or payload.confirm_pair_name)
         action_label = "原地更新暂停卡" if result.get("action") == "UPDATE_PAUSED_EMPTY" else "新建暂停卡"
         title = f"手机端{action_label}：{pair_name}"
-        body_text = f"解锁方式：{method}；结果：{result.get('message', '')}"
+        body_text = f"解锁方式：{resolved_method}；结果：{result.get('message', '')}"
         mobile_alert_repo = getattr(request.app.state, "mobile_alert_repo", None)
         if mobile_alert_repo is not None:
             try:

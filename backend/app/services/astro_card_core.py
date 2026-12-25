@@ -4,12 +4,12 @@
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 import hashlib
 import logging
-from math import isfinite
+from math import isclose, isfinite
 from typing import Any
 
 from fastapi import HTTPException
@@ -123,6 +123,151 @@ def _canonical_num_token(value: Any) -> str:
 
 def is_infinity_raw(value: Any) -> bool:
     return _canonical_num_token(value) in ("Infinity", "-Infinity")
+
+
+# 官方 SDK-API.md §5 明确要求以字符串传递的数值字段（保留 Infinity / -Infinity）
+ASTRO_STRING_NUMERIC_FIELDS: tuple[str, ...] = (
+    "openPosition",
+    "closePosition",
+    "maxTradeUSDT",
+    "leverage",
+    "startTime",
+    "minNotional",
+    "maxNotional",
+    "stopLoss",
+    "independentLeverage",
+    "regressionValue",
+)
+
+# 仅剥离明确属于运行时只读状态的字段，严防误删任何配置字段
+ASTRO_READONLY_RUNTIME_FIELDS: frozenset[str] = frozenset({
+    "aExPosition",
+    "bExPosition",
+    "aMaxPos",
+    "bMaxPos",
+    "realizedProfit",
+    "aEffectiveHlDex",
+    "bEffectiveHlDex",
+})
+
+
+def _is_readonly_runtime_key(key: str) -> bool:
+    return key in ASTRO_READONLY_RUNTIME_FIELDS or key.startswith(("avgOpen", "avgClose"))
+
+
+def _stringify_astro_numeric(value: Any) -> Any:
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        norm = _canonical_num_token(value)
+        if norm in ("Infinity", "-Infinity"):
+            return norm
+        return value
+    if isinstance(value, (int, float, Decimal)):
+        norm = _canonical_num_token(value)
+        if norm in ("Infinity", "-Infinity"):
+            return norm
+        dec = decimal_number(value)
+        if dec is not None:
+            return _compact_number(dec)
+    return value
+
+
+def normalize_astro_update_payload(pair: Mapping[str, Any]) -> dict[str, Any]:
+    """按官方 Astro SDK-API.md §5 规范化 update_pair 出参。
+
+    - 剥离明确只读运行时字段（持仓、开平均价、最大仓位、已实现盈亏、EffectiveHlDex）；
+    - 字符串化数值阈值/额度字段（保留 Infinity / -Infinity，避免科学计数法）；
+    - 完整保留 id/name/type/buyEx/sellEx/aHlDex/bHlDex/independentLeverage*/
+      *MarketSymbol/stepOpen/stepClose/adjustParams 等全部既有配置字段。
+    """
+    out: dict[str, Any] = {}
+    for key, value in pair.items():
+        if _is_readonly_runtime_key(key):
+            continue
+        if key in ASTRO_STRING_NUMERIC_FIELDS:
+            out[key] = _stringify_astro_numeric(value)
+        else:
+            out[key] = value
+    return out
+
+
+_MISMATCH_FIELD_LABELS: dict[str, str] = {
+    "status": "总开关(启用卡片)",
+    "disableOpen": "禁止开仓",
+    "disableClose": "禁止平仓",
+    "openPosition": "开仓阈值",
+    "closePosition": "清仓阈值",
+    "regressionValue": "回归基准",
+    "maxTradeUSDT": "总仓位上限(U)",
+    "leverage": "杠杆倍数",
+    "minNotional": "单笔最小额(U)",
+    "maxNotional": "单笔最大额(U)",
+    "aHlDex": "买腿 HL DEX",
+    "bHlDex": "卖腿 HL DEX",
+    "rateMultiply": "倍率",
+}
+
+
+_FLOAT64_ROUNDTRIP_FIELDS = frozenset({"openPosition", "closePosition", "regressionValue"})
+
+
+def _recheck_numeric_equal(key: str, expected: Any, remote: Any) -> bool:
+    """写后回查数值等价判定：兼容 Astro JSON number IEEE-754 float64 往返，大额/杠杆字段保持精确十进制一致。"""
+    exp_t = _canonical_num_token(expected)
+    rem_t = _canonical_num_token(remote)
+    if exp_t == rem_t:
+        return True
+    if key not in _FLOAT64_ROUNDTRIP_FIELDS:
+        return False
+    if exp_t in ("null", "invalid", "Infinity", "-Infinity") or rem_t in ("null", "invalid", "Infinity", "-Infinity"):
+        return False
+    exp_dec = decimal_number(expected)
+    rem_dec = decimal_number(remote)
+    if exp_dec is None or rem_dec is None:
+        return False
+    exp_f = float(exp_dec)
+    rem_f = float(rem_dec)
+    if not (isfinite(exp_f) and isfinite(rem_f)):
+        return False
+    return exp_f == rem_f or isclose(exp_f, rem_f, rel_tol=1e-12, abs_tol=0.0)
+
+
+def find_astro_update_mismatches(
+    expected_pair: Mapping[str, Any],
+    remote_pair: Mapping[str, Any],
+    target_keys: Sequence[str] = (),
+) -> list[str]:
+    """比对写前预期与写后无缓存 list_pairs() 真实远端快照，识别未生效或被上游副作用压停的字段。"""
+    mismatches: list[str] = []
+    seen: set[str] = set()
+    ordered_keys = list(target_keys) + list(_FINGERPRINT_BOOL_FIELDS) + list(_FINGERPRINT_NUM_FIELDS) + list(_FINGERPRINT_STR_FIELDS)
+    for key in ordered_keys:
+        if key in seen:
+            continue
+        seen.add(key)
+        label = _MISMATCH_FIELD_LABELS.get(key, key)
+        if key in _FINGERPRINT_BOOL_FIELDS:
+            exp_b = bool(expected_pair.get(key))
+            rem_b = bool(remote_pair.get(key))
+            if exp_b != rem_b:
+                if key == "status" and exp_b and not rem_b:
+                    mismatches.append("总开关被上游重置为暂停（期望 开启，实际 暂停）")
+                else:
+                    exp_txt = "开启" if exp_b else "关闭"
+                    rem_txt = "开启" if rem_b else "关闭"
+                    mismatches.append(f"{label}（期望 {exp_txt}，实际 {rem_txt}）")
+        elif key in _FINGERPRINT_NUM_FIELDS:
+            if not _recheck_numeric_equal(key, expected_pair.get(key), remote_pair.get(key)):
+                exp_t = _canonical_num_token(expected_pair.get(key))
+                rem_t = _canonical_num_token(remote_pair.get(key))
+                mismatches.append(f"{label}（期望 {exp_t}，实际 {rem_t}）")
+        elif key in _FINGERPRINT_STR_FIELDS:
+            exp_s = expected_pair.get(key).strip() if isinstance(expected_pair.get(key), str) else ""
+            rem_s = remote_pair.get(key).strip() if isinstance(remote_pair.get(key), str) else ""
+            if exp_s != rem_s:
+                mismatches.append(f"{label}（期望 {exp_s or '空'}，实际 {rem_s or '空'}）")
+    return mismatches
 
 
 def config_fingerprint(pair: dict[str, Any]) -> str:

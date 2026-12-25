@@ -67,6 +67,7 @@ interface AstroDraftDrawerProps {
   initialDraft?: AstroDraftRecord | null;
   deadlineMs?: number | null;
   presetOverride?: AstroDraftPresetOverride | null;
+  compact?: boolean;
   onClose: () => void;
   onConfirmed?: (result: AstroDraftConfirmResponse) => void;
 }
@@ -354,6 +355,7 @@ export function AstroDraftDrawer({
   initialDraft = null,
   deadlineMs = null,
   presetOverride = null,
+  compact = false,
   onClose,
   onConfirmed
 }: AstroDraftDrawerProps) {
@@ -1188,20 +1190,20 @@ export function AstroDraftDrawer({
   return (
     <Drawer
       title={
-        <Space>
+        <Space size={compact ? 6 : 8}>
           <SafetyCertificateOutlined />
           <span>
-            {isStaticHmacDraft ? "静态暂停卡草案确认" : "Astro 安全暂停卡 · 预览与确认"}
+            {isStaticHmacDraft ? "静态暂停卡草案确认" : compact ? "建暂停卡" : "Astro 安全暂停卡 · 预览与确认"}
           </span>
-          <Tag color="blue" icon={<LockOutlined />}>仅暂停态 · 禁自动开仓</Tag>
+          <Tag color="blue" icon={<LockOutlined />}>{compact ? "仅暂停态" : "仅暂停态 · 禁自动开仓"}</Tag>
         </Space>
       }
-      width={620}
+      width={compact ? "min(520px, 100vw)" : "min(620px, 100vw)"}
       open={open}
       onClose={onClose}
       destroyOnClose={false}
     >
-      <div className="triage-drawer-body" style={drawerThemeStyle}>
+      <div className={`triage-drawer-body${compact ? " is-compact" : ""}`} style={drawerThemeStyle}>
         <Alert
           type="info"
           showIcon
@@ -1601,7 +1603,7 @@ export function AstroDraftDrawer({
                 />
               ) : null}
 
-              <Descriptions size="small" bordered column={2}>
+              <Descriptions size="small" bordered column={compact ? 1 : 2}>
                 <Descriptions.Item label="卡片名 / 类型">
                   <strong>{previewDraft.pair_name}</strong> ({previewDraft.pair_type})
                 </Descriptions.Item>

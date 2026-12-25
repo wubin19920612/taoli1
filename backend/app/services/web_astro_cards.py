@@ -56,9 +56,11 @@ from app.services.astro_card_core import (
     compute_diff_hash,
     config_fingerprint,
     evaluate_web_risk,
+    find_astro_update_mismatches,
     is_l0_brake,
     is_live_openable,
     is_live_switches_open,
+    normalize_astro_update_payload,
     pair_holding_and_imbalance,
     prepare_web_mutation,
     verify_strict_zero_position,
@@ -2848,11 +2850,12 @@ class WebAstroCardService:
                 )
                 raise HTTPException(503, "写入已在发出前被「一键只读」中断，未向 Astro 发送写请求")
 
-            # 8. 唯一允许的写接口：update_pair（原地无重载，绝不自动重试；与 confirmed 落盘拆开避免取消误标 unknown）
+            # 8. 唯一允许的写接口：update_pair（原地无重载，按官方 SDK 规范化载荷，写后强制只读回查）
+            outbound_pair = normalize_astro_update_payload(updated_pair)
             final_pair_for_projection = updated_pair
             update_succeeded = False
             try:
-                await client.update_pair(updated_pair)
+                await client.update_pair(outbound_pair)
                 update_succeeded = True
             except AstroClientError as exc:
                 if exc.explicitly_rejected:
@@ -2952,9 +2955,98 @@ class WebAstroCardService:
                         op_id=op_id,
                     ) from None
 
+            pending_anomaly_exc: WebAstroConflictError | None = None
+            pending_anomaly_notice: tuple[str, str] | None = None
             if update_succeeded:
-                await asyncio.shield(self._update_op_status(op_id, "confirmed", message="已原地更新"))
-                final_status = "confirmed"
+                try:
+                    remote_pair, recheck_err = await self._recheck_after_update_success(client, card_id)
+                except asyncio.CancelledError:
+                    await asyncio.shield(
+                        self._update_op_status(
+                            op_id,
+                            "unknown",
+                            error_code="RECHECK_CANCELLED",
+                            message="写后回查被取消，结果未明，禁止盲重试",
+                        )
+                    )
+                    raise
+                if remote_pair is None:
+                    detail = (
+                        f"Astro 返回成功但写后只读回查失败（{recheck_err}），结果未明（禁止盲重试），"
+                        "请点击「同步对账」核实真实状态"
+                    )
+                    await asyncio.shield(
+                        self._update_op_status(
+                            op_id,
+                            "unknown",
+                            error_code="WRITE_OUTCOME_UNKNOWN",
+                            message=detail,
+                        )
+                    )
+                    pending_anomaly_notice = (
+                        f"⚠️ 网页改卡结果未明：{card_name}",
+                        f"写后回查失败（{recheck_err}），禁止盲重试，请对账核实（来源：{browser_label or 'web'}）",
+                    )
+                    pending_anomaly_exc = WebAstroConflictError(
+                        409,
+                        "WRITE_OUTCOME_UNKNOWN",
+                        detail,
+                        op_id=op_id,
+                    )
+                else:
+                    target_keys = [str(d.get("astro_key") or "") for d in diff_dicts if d.get("astro_key")]
+                    mismatches = find_astro_update_mismatches(updated_pair, remote_pair, target_keys=target_keys)
+                    if mismatches:
+                        mismatch_text = "；".join(mismatches)
+                        detail = f"Astro 接口返回成功但配置未生效或被上游改写：{mismatch_text}，请前往 Astro 后台核查"
+                        await asyncio.shield(
+                            self._update_op_status(
+                                op_id,
+                                "failed",
+                                error_code="ASTRO_SILENT_REVERT",
+                                message=detail,
+                            )
+                        )
+                        audit_logger.warning(
+                            "web_astro_silent_revert op_id=%s card_id=%s detail=%s",
+                            op_id,
+                            card_id,
+                            mismatch_text,
+                        )
+                        unresolved_after = await self._unresolved_op_for_card(card_id)
+                        fresh_card = await self._project_single(
+                            remote_pair,
+                            cache_age_ms=0,
+                            unresolved_op_id=unresolved_after,
+                        )
+                        pending_anomaly_notice = (
+                            f"⚠️ 网页改卡未生效/被上游改写：{card_name}",
+                            f"{mismatch_text}，请前往 Astro 后台核查（来源：{browser_label or 'web'}）",
+                        )
+                        pending_anomaly_exc = WebAstroConflictError(
+                            409,
+                            "ASTRO_SILENT_REVERT",
+                            detail,
+                            card=fresh_card,
+                            op_id=op_id,
+                        )
+                    else:
+                        final_pair_for_projection = remote_pair
+                        await asyncio.shield(self._update_op_status(op_id, "confirmed", message="已原地更新并回查确认"))
+                        final_status = "confirmed"
+
+        if pending_anomaly_exc is not None:
+            if pending_anomaly_notice is not None:
+                await asyncio.shield(
+                    self._emit_external_notice(
+                        title=pending_anomaly_notice[0],
+                        body=pending_anomaly_notice[1],
+                        card_id=card_id,
+                        card_name=card_name,
+                        send_push=True,
+                    )
+                )
+            raise pending_anomaly_exc
 
         # 9. 锁外写入手机端审计镜像与高危急推（绝不阻塞或回滚已生效修改）
         diff_summary = "；".join(f"{d['label']} {d['before']}→{d['after']}" for d in diff_dicts)
@@ -3810,11 +3902,12 @@ class WebAstroCardService:
             self._rate_limiter.record(card_cd_key, window_seconds=SAFE_CLOSE_CARD_COOLDOWN_SECONDS)
             self._rate_limiter.record(global_min_key, window_seconds=60.0)
 
-            # 单次原子调用 update_pair（绝不拆分、绝不自动重试）
+            # 单次原子调用 update_pair（按官方 SDK 规范化载荷，写后强制只读回查）
+            outbound_pair = normalize_astro_update_payload(updated_pair)
             final_pair_for_projection = updated_pair
             update_succeeded = False
             try:
-                await client.update_pair(updated_pair)
+                await client.update_pair(outbound_pair)
                 update_succeeded = True
             except AstroClientError as exc:
                 is_rejected = exc.explicitly_rejected or (
@@ -3916,9 +4009,100 @@ class WebAstroCardService:
                         op_id=op_id,
                     ) from None
 
+            pending_sc_anomaly_exc: WebAstroConflictError | None = None
+            pending_sc_anomaly_notice: tuple[str, str] | None = None
             if update_succeeded:
-                await asyncio.shield(self._update_op_status(op_id, "confirmed", message="已单次原子提交安全平仓"))
-                final_status = "confirmed"
+                try:
+                    remote_pair, recheck_err = await self._recheck_after_update_success(client, card_id)
+                except asyncio.CancelledError:
+                    await asyncio.shield(
+                        self._update_op_status(
+                            op_id,
+                            "unknown",
+                            error_code="RECHECK_CANCELLED",
+                            message="安全平仓写后回查被取消，结果未明，禁止盲重试",
+                        )
+                    )
+                    raise
+                if remote_pair is None:
+                    detail = (
+                        f"Astro 返回成功但安全平仓写后回查失败（{recheck_err}），结果未明（禁止盲重试），"
+                        "请点击「同步对账」核实真实状态"
+                    )
+                    await asyncio.shield(
+                        self._update_op_status(
+                            op_id,
+                            "unknown",
+                            error_code="WRITE_OUTCOME_UNKNOWN",
+                            message=detail,
+                        )
+                    )
+                    pending_sc_anomaly_notice = (
+                        f"⚠️ 安全平仓结果未明：{card_name}",
+                        f"写后回查失败（{recheck_err}），禁止盲重试，请立即核实仓位与卡片状态",
+                    )
+                    pending_sc_anomaly_exc = WebAstroConflictError(
+                        409,
+                        "WRITE_OUTCOME_UNKNOWN",
+                        detail,
+                        op_id=op_id,
+                    )
+                else:
+                    target_keys = [str(d.get("astro_key") or "") for d in diff_dicts if d.get("astro_key")]
+                    mismatches = find_astro_update_mismatches(updated_pair, remote_pair, target_keys=target_keys)
+                    if mismatches:
+                        mismatch_text = "；".join(mismatches)
+                        detail = f"Astro 接口返回成功但安全平仓配置未生效或被上游改写：{mismatch_text}，请前往 Astro 后台核查"
+                        await asyncio.shield(
+                            self._update_op_status(
+                                op_id,
+                                "failed",
+                                error_code="ASTRO_SILENT_REVERT",
+                                message=detail,
+                            )
+                        )
+                        audit_logger.warning(
+                            "web_astro_safe_close_silent_revert op_id=%s card_id=%s detail=%s",
+                            op_id,
+                            card_id,
+                            mismatch_text,
+                        )
+                        unresolved_after = await self._unresolved_op_for_card(card_id)
+                        fresh_card = await self._project_single(
+                            remote_pair,
+                            cache_age_ms=0,
+                            unresolved_op_id=unresolved_after,
+                        )
+                        pending_sc_anomaly_notice = (
+                            f"⚠️ 安全平仓未生效/被上游改写：{card_name}",
+                            f"{mismatch_text}，请立即前往 Astro 后台核查持仓状态",
+                        )
+                        pending_sc_anomaly_exc = WebAstroConflictError(
+                            409,
+                            "ASTRO_SILENT_REVERT",
+                            detail,
+                            card=fresh_card,
+                            op_id=op_id,
+                        )
+                    else:
+                        final_pair_for_projection = remote_pair
+                        await asyncio.shield(
+                            self._update_op_status(op_id, "confirmed", message="已单次原子提交安全平仓并回查确认")
+                        )
+                        final_status = "confirmed"
+
+        if pending_sc_anomaly_exc is not None:
+            if pending_sc_anomaly_notice is not None:
+                await asyncio.shield(
+                    self._emit_external_notice(
+                        title=pending_sc_anomaly_notice[0],
+                        body=pending_sc_anomaly_notice[1],
+                        card_id=card_id,
+                        card_name=card_name,
+                        send_push=True,
+                    )
+                )
+            raise pending_sc_anomaly_exc
 
         # 8. 锁外注册平仓后追踪 + 审计与手机急推
         guardian = getattr(self.state, "position_guardian", None)
@@ -3984,6 +4168,25 @@ class WebAstroCardService:
         if before_total_cards >= 2 and len(pairs) == 0:
             return False
         return not any(p.get("id") == card_id for p in pairs)
+
+    async def _recheck_after_update_success(
+        self,
+        client: Any,
+        card_id: str,
+    ) -> tuple[dict[str, Any] | None, str]:
+        """update_pair 返回 code=0 后强制锁内无缓存只读回查真实远端快照。"""
+        try:
+            pairs = await asyncio.wait_for(client.list_pairs(), timeout=RECHECK_TIMEOUT_SECONDS)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return None, "回查请求失败或超时"
+        matches = [p for p in pairs if p.get("id") == card_id]
+        if len(matches) == 0:
+            return None, "远端未找到目标卡片"
+        if len(matches) > 1:
+            return None, "远端出现重复卡片 ID"
+        return matches[0], ""
 
     async def _recheck_after_ambiguous_error(
         self,

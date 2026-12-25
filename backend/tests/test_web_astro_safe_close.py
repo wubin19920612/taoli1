@@ -59,11 +59,11 @@ class _StubAstroClient:
             if self.apply_before_error:
                 for i, p in enumerate(self.pairs):
                     if p.get("id") == pair.get("id"):
-                        self.pairs[i] = dict(pair)
+                        self.pairs[i] = {**p, **pair}
             raise self.update_side_effect
         for i, p in enumerate(self.pairs):
             if p.get("id") == pair.get("id"):
-                self.pairs[i] = dict(pair)
+                self.pairs[i] = {**p, **pair}
         return {"code": 0}
 
 

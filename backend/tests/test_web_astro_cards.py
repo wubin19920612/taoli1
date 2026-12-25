@@ -160,9 +160,42 @@ def _make_real_astro_client(pairs: list[dict]) -> AstroSdkClient:
             api_key=SECRET_KEY,
         )
     )
-    client.list_pairs = AsyncMock(return_value=[p.copy() for p in pairs])
-    client.update_pair = AsyncMock(return_value={"code": 0})
+    backing = [p.copy() for p in pairs]
+
+    async def _list() -> list[dict]:
+        return [p.copy() for p in backing]
+
+    async def _update(updated: dict) -> dict:
+        cid = updated.get("id")
+        for idx, cur in enumerate(backing):
+            if cur.get("id") == cid:
+                backing[idx] = {**cur, **updated}
+                break
+        return {"code": 0}
+
+    client.list_pairs = AsyncMock(side_effect=_list)
+    client.update_pair = AsyncMock(side_effect=_update)
+    client._backing_pairs = backing  # type: ignore[attr-defined]
     return client
+
+
+def _set_stateful_pair(client: AstroSdkClient, pair: dict) -> None:
+    backing = [pair.copy()]
+
+    async def _list() -> list[dict]:
+        return [p.copy() for p in backing]
+
+    async def _update(updated: dict) -> dict:
+        cid = updated.get("id")
+        for idx, cur in enumerate(backing):
+            if cur.get("id") == cid:
+                backing[idx] = {**cur, **updated}
+                break
+        return {"code": 0}
+
+    client._pairs_cache = None
+    client.list_pairs = AsyncMock(side_effect=_list)
+    client.update_pair = AsyncMock(side_effect=_update)
 
 
 @pytest.fixture
@@ -344,8 +377,7 @@ async def test_encoding_validation_web_labels_and_infinity_preservation(web_env)
         regression_value="1000",
         rate_multiply="K",
     )
-    app.state.astro_client._pairs_cache = None
-    app.state.astro_client.list_pairs = AsyncMock(return_value=[fr_pair.copy()])
+    _set_stateful_pair(app.state.astro_client, fr_pair)
 
     prev = await client.post(
         f"{CARDS_API}/card-fr-1/preview",
@@ -443,6 +475,7 @@ async def test_cas_holding_transition_and_confirm_gates(web_env):
     assert blocked.status_code == 403
 
     # 开启 ALLOW_ENABLE_LIVE 后，验证三开关 control 去冷却且免手输卡名/勾选（但仍保留 L3 与立即成交警告文案）
+    _set_stateful_pair(app.state.astro_client, _sample_pair(status=True, disable_open=True))
     app.state.settings = replace(app.state.settings, web_astro_allow_enable_live=True)
     # 当前实开价差 ≈ (101.5 - 100) / 100.75 * 100 ≈ 1.488% >= 1.0% (open_pos="0.01") → 触发立即成交预警
     prev_live2 = await client.post(
@@ -702,7 +735,12 @@ async def test_timeout_recheck_unknown_l0_bypass_and_three_state_reconcile(web_e
     while svc._sdk_bucket.acquire(1, is_l0=False):
         pass
     assert svc._sdk_bucket.acquire(2, is_l0=False) is False
-    app.state.astro_client.update_pair = AsyncMock(return_value={"code": 0})
+    # 模拟真实 Astro 写后回查命中新状态
+    updated_l0 = dict(live_pair, disableOpen=True)
+    async def _l0_update(payload: dict):
+        app.state.astro_client.list_pairs = AsyncMock(return_value=[updated_l0.copy()])
+        return {"code": 0}
+    app.state.astro_client.update_pair = AsyncMock(side_effect=_l0_update)
     l0_res = await client.post(
         f"{CARDS_API}/card-ff-1/commit",
         headers=WRITE_HEADERS,
@@ -720,8 +758,10 @@ async def test_timeout_recheck_unknown_l0_bypass_and_three_state_reconcile(web_e
     rec_429 = await client.post(f"{CARDS_API}/ops/{unk_op_id}/reconcile", headers=WRITE_HEADERS, json={})
     assert rec_429.status_code == 429
 
-    # 清空令牌桶窗口后，验证对账 not_applied 且不调用 update_pair
+    # 清空令牌桶窗口后，恢复写前快照以验证对账 not_applied 且不调用 update_pair
+    # （前面 L0 刹车已把远端 disableOpen 改为 True，若不恢复快照会按真实语义返回 diverged）
     svc._sdk_bucket._timestamps.clear()
+    app.state.astro_client.list_pairs = AsyncMock(return_value=[live_pair.copy()])
     before_calls = app.state.astro_client.update_pair.call_count
     rec_na = await client.post(f"{CARDS_API}/ops/{unk_op_id}/reconcile", headers=WRITE_HEADERS, json={})
     assert rec_na.status_code == 200
@@ -1178,8 +1218,7 @@ async def test_redteam_p1_and_p2_regressions(web_env):
 
     # P1-1：锁内无缓存 list_pairs() 执行期间点击「一键只读」→ 写前二次复核 503 中断且绝不调 update_pair
     base_pair = _sample_pair(card_id="card-ff-1")
-    app.state.astro_client._pairs_cache = None
-    app.state.astro_client.list_pairs = AsyncMock(return_value=[base_pair.copy()])
+    _set_stateful_pair(app.state.astro_client, base_pair)
     prev_abort = await client.post(
         f"{CARDS_API}/card-ff-1/preview",
         json={"kind": "params", "changes": {"max_trade_usdt": 888}},
@@ -1218,8 +1257,7 @@ async def test_redteam_p1_and_p2_regressions(web_env):
     # 恢复开关与普通 list_pairs
     await client.put(f"{CARDS_API}/switch", headers=WRITE_HEADERS, json={"enabled": True, "confirm": True})
     svc._sdk_bucket._timestamps.clear()
-    app.state.astro_client._pairs_cache = None
-    app.state.astro_client.list_pairs = AsyncMock(return_value=[base_pair.copy()])
+    _set_stateful_pair(app.state.astro_client, base_pair)
 
     # P2-4：幂等键绑定核对 — 同 key 用在不同载荷或不同卡必须返回 409 IDEMPOTENCY_KEY_MISMATCH
     prev_ok = await client.post(

@@ -1441,7 +1441,7 @@ export const AstroCardsGrid = memo(function AstroCardsGrid({
         } else if (err.conflictCard) {
           latestRef.current.onCardMutated(err.conflictCard, { previousCard: card });
         }
-        message.error(err.message);
+        message.error(err.message, err.code === "ASTRO_SILENT_REVERT" ? 8 : 4);
       } else {
         message.error(err instanceof Error ? err.message : "快捷刹车提交失败");
       }
@@ -1507,7 +1507,7 @@ export const AstroCardsGrid = memo(function AstroCardsGrid({
         } else if (err.conflictCard) {
           latestRef.current.onCardMutated(err.conflictCard, { previousCard: card });
         }
-        message.error(err.message);
+        message.error(err.message, err.code === "ASTRO_SILENT_REVERT" ? 8 : 4);
       } else {
         message.error(err instanceof Error ? err.message : "切换卡片开关失败");
       }

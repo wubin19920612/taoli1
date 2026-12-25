@@ -12,6 +12,7 @@ import test_mobile_card_control as controls
 from test_mobile_card_control import CONTROL, FREE, LOCK, PAIR, unlock_code
 
 from app.core.config import Settings, get_settings
+from app.services.astro_card_core import normalize_astro_update_payload
 from app.services.astro_client import AstroClientError
 from app.services.mobile_summary import card_params_version, summary
 
@@ -60,11 +61,26 @@ def test_params_version_preserves_exact_decimal_fields(field):
     assert version("1e-10000") == version("10e-10001") != version(0)
 
 
+def _set_stateful_card(astro, pair):
+    backing = [pair.copy()]
+
+    async def _list():
+        return [p.copy() for p in backing]
+
+    async def _update(updated):
+        backing[0] = {**backing[0], **updated}
+        return {"code": 0}
+
+    astro.list_pairs = AsyncMock(side_effect=_list)
+    astro.update_pair = AsyncMock(side_effect=_update)
+    return backing
+
+
 @pytest.fixture
 async def unlocked(enabled, clock):
     app, client = enabled
     assert (await unlock_code(client, clock.code())).status_code == 200
-    app.state.astro_client.list_pairs.return_value = [CARD.copy()]
+    _set_stateful_card(app.state.astro_client, CARD)
     app.state.mobile_push.send_urgent = AsyncMock()
     return app, client
 
@@ -207,6 +223,7 @@ async def test_large_amount_change_invalidates_summary_version_on_locked_reread(
 async def test_conflict_projection_failure_still_returns_409(unlocked, monkeypatch, caplog, error):
     app, client = unlocked
     if error is None:
+        app.state.astro_client.list_pairs.side_effect = None
         app.state.astro_client.list_pairs.return_value = [dict(CARD, aExPosition=1e308, avgOpenAExPrice=100)]
     else:
         monkeypatch.setattr(app.state.settings_repo, "get_risk_settings", AsyncMock(side_effect=error("offline")))
@@ -228,17 +245,28 @@ async def test_legacy_expected_allows_an_unedited_field_to_change(unlocked, opti
     app, client = unlocked
     astro = app.state.astro_client
     latest = dict(CARD, leverage="5")
-    astro.list_pairs.side_effect = [[CARD], [latest]]
+    written = []
+
+    async def _list():
+        return [written[0].copy()] if written else [latest.copy()]
+
+    async def _update(payload):
+        written.append(payload.copy())
+        return {"code": 0}
+
+    astro.list_pairs.side_effect = _list
+    astro.update_pair.side_effect = _update
     response = await client.post(PARAMS, json=payload({"open_condition_pct": 3}) | optional_version)
     assert response.status_code == 200
     updated = dict(latest, openPosition="0.03")
-    astro.update_pair.assert_awaited_once_with(updated)
+    astro.update_pair.assert_awaited_once_with(normalize_astro_update_payload(updated))
     assert response.json()["changed"] == ["open_condition_pct"]
     assert response.json()["card"]["params_version"] == card_params_version(updated)
 
 
 async def test_noop_at_expected_tolerance_boundaries_does_not_write_or_notify(unlocked):
     app, client = unlocked
+    app.state.astro_client.list_pairs.side_effect = None
     app.state.astro_client.list_pairs.return_value = [dict(CARD, openPosition="0.01")]
     response = await client.post(PARAMS, json=payload(
         {"open_condition_pct": 1, "max_trade_usdt": 10},
@@ -257,14 +285,19 @@ async def test_one_leverage_edit_preserves_locked_latest_card_including_exact_de
     lock = app.state.astro_alert_service.pair_lock(CARD["name"])
     latest = dict(CARD, aHlDex="io", aRawSymbol="io:OPENAI", unknown={"orders": [3, 4]})
     reads = []
+    written = []
 
     async def read():
         reads.append(lock.locked())
+        if written:
+            return [written[0].copy()]
         return [latest if lock.locked() else CARD]
 
     async def write(pair):
-        assert lock.locked() and pair == dict(latest, leverage="10")
-        astro.list_pairs_cached.return_value = [pair]
+        assert lock.locked() and pair == normalize_astro_update_payload(dict(latest, leverage="10"))
+        merged = {**latest, **pair}
+        written.append(merged)
+        astro.list_pairs_cached.return_value = [merged]
 
     astro.list_pairs.side_effect = read
     astro.update_pair.side_effect = write
@@ -273,7 +306,7 @@ async def test_one_leverage_edit_preserves_locked_latest_card_including_exact_de
     response = await client.post(PARAMS, json=dict(payload({"leverage": 10, "max_trade_usdt": 10}),
                                                   params_version=previous_version))
     assert response.status_code == 200, response.text
-    assert reads == [False, True] and latest["leverage"] == "1"
+    assert reads == [False, True, True] and latest["leverage"] == "1"
     astro.update_pair.assert_awaited_once()
     astro.list_pairs_cached.assert_not_awaited()
     summary_card, = (await client.get("/api/mobile/summary")).json()["cards"]
@@ -290,7 +323,7 @@ async def test_condition_round_trip_both_modes_including_negative_and_boundaries
     ratio = kind.endswith("R")
     pair = dict(CARD, type=kind, regressionValue="2.5", openPosition="2.5" if ratio else "0", closePosition="Infinity")
     astro = app.state.astro_client
-    astro.list_pairs.return_value = [pair]
+    _set_stateful_card(astro, pair)
     changes = {"open_condition_pct": opening, "close_condition_pct": closing}
     response = await client.post(PARAMS, json=payload(changes, {"open_condition_pct": 0, "close_condition_pct": None}))
     assert response.status_code == 200, response.text
@@ -309,6 +342,7 @@ async def test_condition_round_trip_both_modes_including_negative_and_boundaries
 async def test_ratio_rejects_missing_reference_and_failed_round_trip_before_write(unlocked):
     app, client = unlocked
     for ref in [None, 0, -2, "Infinity", True, "5e-324"]:
+        app.state.astro_client.list_pairs.side_effect = None
         app.state.astro_client.list_pairs.return_value = [dict(CARD, type="FR", regressionValue=ref, openPosition=None)]
         response = await client.post(PARAMS, json=payload({"leverage": 2, "open_condition_pct": 30},
                                                          {"leverage": 1, "open_condition_pct": None}))
@@ -322,15 +356,21 @@ async def test_fr_thresholds_round_trip_with_k_under_shared_symbol_lock(unlocked
     pair = dict(CARD, name="SOL-SOL", type="FR", regressionValue="10", rateMultiply="K",
                 openPosition="0.01", closePosition="Infinity")
     astro = app.state.astro_client
-    astro.list_pairs.return_value = [pair]
+    backing = [pair.copy()]
     lock = app.state.astro_alert_service.pair_lock("SOL")
+
+    async def read():
+        return [p.copy() for p in backing]
 
     async def write(updated):
         assert lock.locked()
         assert Decimal(updated["openPosition"]) == Decimal(10) * 198 / 202 / 1000
         assert Decimal(updated["closePosition"]) == Decimal(10) * 201 / 199 / 1000
+        backing[0] = {**backing[0], **updated}
+        return {"code": 0}
 
-    astro.update_pair.side_effect = write
+    astro.list_pairs = AsyncMock(side_effect=read)
+    astro.update_pair = AsyncMock(side_effect=write)
     changes = {"open_condition_pct": 2, "close_condition_pct": -1}
     response = await client.post(PARAMS, json=payload(changes, {"open_condition_pct": 0, "close_condition_pct": None}))
     assert response.status_code == 200, response.text
@@ -342,6 +382,7 @@ async def test_fr_thresholds_round_trip_with_k_under_shared_symbol_lock(unlocked
 async def test_invalid_fr_multiplier_rejected_before_write(unlocked):
     app, client = unlocked
     astro = app.state.astro_client
+    astro.list_pairs.side_effect = None
     astro.list_pairs.return_value = [dict(CARD, type="FR", regressionValue=10, rateMultiply="bad")]
     response = await client.post(PARAMS, json=payload({"open_condition_pct": 2}, {"open_condition_pct": None}))
     assert (response.status_code, response.json()["detail"]) == (422, "比值卡倍率无效，请在网页改")
@@ -362,7 +403,7 @@ async def test_fr_rename_with_same_lock_key_conflicts_on_reread(unlocked):
 async def test_inactive_other_side_skips_ordering_but_expected_uses_actual_percent(unlocked, inactive, expected):
     app, client = unlocked
     astro = app.state.astro_client
-    astro.list_pairs.return_value = [dict(CARD, openPosition=inactive)]
+    _set_stateful_card(astro, dict(CARD, openPosition=inactive))
     expected_values = {"close_condition_pct": 0.5, "open_condition_pct": expected}
     if expected is not None:
         response = await client.post(PARAMS, json=payload({"close_condition_pct": 2}, dict(expected_values, open_condition_pct=None)))
@@ -387,7 +428,9 @@ async def test_multiple_fields_audit_one_alert_and_push_outside_lock(unlocked, c
     with caplog.at_level(logging.INFO, logger="astro_card_update"):
         response = await client.post(PARAMS, json=payload({"open_condition_pct": 2.3, "max_trade_usdt": 20, "leverage": 3}))
     assert response.status_code == 200, response.text
-    app.state.astro_client.update_pair.assert_awaited_once_with(dict(CARD, openPosition="0.023", maxTradeUSDT="20", leverage="3"))
+    app.state.astro_client.update_pair.assert_awaited_once_with(
+        normalize_astro_update_payload(dict(CARD, openPosition="0.023", maxTradeUSDT="20", leverage="3"))
+    )
     assert [record.message for record in caplog.records if record.name == "astro_card_update"] == [
         "astro_card_params pair=OPENAI changes=open_condition_pct:2.55→2.3,max_trade_usdt:10→20,leverage:1→3 auth=验证码"
     ]
@@ -407,11 +450,11 @@ async def test_upstream_rejection_and_post_write_alert_failure_are_distinct(unlo
     assert (response.status_code, response.json()) == (502, {"detail": "Astro 拒绝修改（HTTP 502）"})
     app.state.mobile_push.send_urgent.assert_not_awaited()
     assert (await client.get("/api/mobile/alerts")).json() == []
-    astro.update_pair.side_effect = None
+    _set_stateful_card(astro, CARD)
     app.state.mobile_alert_repo.record = AsyncMock(side_effect=ValueError("Connection closed"))
     response = await client.post(PARAMS, json=payload({"leverage": 2}))
     assert (response.status_code, response.json()) == (503, {"detail": "卡片已修改，提醒记录写入失败，请刷新"})
-    assert astro.update_pair.await_count == 2
+    assert astro.update_pair.await_count == 1
     app.state.mobile_push.send_urgent.assert_awaited_once()
 
 
@@ -447,18 +490,21 @@ async def test_missing_old_amounts_and_large_finite_values_have_no_money_cap(unl
     app, client = unlocked
     astro = app.state.astro_client
     pair = dict(CARD, maxTradeUSDT=None, minNotional=None, maxNotional=None, leverage="1.5")
-    astro.list_pairs.return_value = [pair]
+    _set_stateful_card(astro, pair)
     large = 10**35 + 1
     changes = {"max_trade_usdt": large, "min_notional": 5e-10, "leverage": 2}
     response = await client.post(PARAMS, json=payload(changes, dict.fromkeys(changes)))
     assert response.status_code == 200, response.text
     assert response.json()["changed"] == list(changes) and response.json()["card"]["max_notional"] is None
-    astro.update_pair.assert_awaited_once_with(dict(pair, maxTradeUSDT=str(large), minNotional="0.0000000005", leverage="2"))
+    astro.update_pair.assert_awaited_once_with(
+        normalize_astro_update_payload(dict(pair, maxTradeUSDT=str(large), minNotional="0.0000000005", leverage="2"))
+    )
 
 
 async def test_amount_order_uses_exact_stored_limit_not_rounded_display_float(unlocked):
     app, client = unlocked
     astro = app.state.astro_client
+    astro.list_pairs.side_effect = None
     astro.list_pairs.return_value = [dict(CARD, maxNotional="9007199254740995")]
     response = await client.post(PARAMS, json=payload({"min_notional": 9007199254740996}))
     assert response.status_code == 422 and "最大持仓" in response.json()["detail"]
@@ -469,7 +515,7 @@ async def test_explicit_small_amount_change_is_not_an_expected_value_tolerance_n
     app, client = unlocked
     astro = app.state.astro_client
     small = dict(CARD, maxTradeUSDT="0.0000000009")
-    astro.list_pairs.return_value = [small]
+    _set_stateful_card(astro, small)
     response = await client.post(PARAMS, json=payload({"max_trade_usdt": 1e-10}, {"max_trade_usdt": 9e-10}))
     assert response.status_code == 200 and response.json()["changed"] == ["max_trade_usdt"]
     assert Decimal(astro.update_pair.await_args.args[0]["maxTradeUSDT"]) == Decimal("1e-10")
@@ -478,6 +524,7 @@ async def test_explicit_small_amount_change_is_not_an_expected_value_tolerance_n
 async def test_stored_conditions_must_still_be_ordered_after_round_trip(unlocked):
     app, client = unlocked
     astro = app.state.astro_client
+    astro.list_pairs.side_effect = None
     astro.list_pairs.return_value = [dict(CARD, type="FR", regressionValue=1, openPosition=None, closePosition=None)]
     changes = {"open_condition_pct": 1e-15, "close_condition_pct": 0}
     response = await client.post(PARAMS, json=payload(changes, dict.fromkeys(changes)))
@@ -511,10 +558,11 @@ async def test_concurrent_edits_with_same_expected_only_commit_once(unlocked):
     app, client = unlocked
     astro = app.state.astro_client
     latest = [CARD.copy()]
+    astro.list_pairs.side_effect = None
     astro.list_pairs.return_value = latest
 
     async def save(pair):
-        latest[0] = pair
+        latest[0] = {**latest[0], **pair}
 
     astro.update_pair.side_effect = save
     responses = await asyncio.gather(*(client.post(PARAMS, json=payload({"leverage": value})) for value in (2, 3)))
@@ -527,8 +575,17 @@ async def test_concurrent_edits_with_same_expected_only_commit_once(unlocked):
 async def test_max_trade_above_max_notional_is_allowed(unlocked):
     app, client = unlocked
     big = dict(CARD, maxTradeUSDT="20000")
-    app.state.astro_client.list_pairs.side_effect = None
-    app.state.astro_client.list_pairs.return_value = [big]
+    backing = [big.copy()]
+
+    async def _list():
+        return [p.copy() for p in backing]
+
+    async def _update(updated):
+        backing[0] = {**backing[0], **updated}
+        return {"code": 0}
+
+    app.state.astro_client.list_pairs = AsyncMock(side_effect=_list)
+    app.state.astro_client.update_pair = AsyncMock(side_effect=_update)
     response = await client.post(PARAMS, json={"card_id": CARD["id"], "changes": {"open_condition_pct": 2.3},
                                                "expected": {"open_condition_pct": 2.55}})
     assert response.status_code == 200, response.text

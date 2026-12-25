@@ -3500,4 +3500,81 @@ describe("AstroCardsStore & AstroCardsPage", () => {
       expect.objectContaining({ status: "OPEN", symbol: "NONE", offset: 0, include_events: false })
     );
   });
+
+  it("#T034: 标的快捷筛选栏按 Union-Find 归并异名、按活跃度排序并支持与状态筛选正交叠加和清空", async () => {
+    const cards = [
+      makeCard({
+        id: "c-smsn",
+        name: "SMSN-SAMSUNG",
+        symbol_a: "SMSNUSDT",
+        symbol_b: "SAMSUNGUSDT",
+        status: false,
+        disable_open: true,
+        state: "paused",
+        last_touched_at_ms: 2_000,
+        upstream_order: 2,
+      }),
+      makeCard({
+        id: "c-samsung",
+        name: "SAMSUNG-SAMSUNG",
+        symbol_a: "SAMSUNGUSDT",
+        symbol_b: "SAMSUNGUSDT",
+        status: true,
+        disable_open: false,
+        state: "running",
+        holding: true,
+        last_touched_at_ms: 3_000,
+        upstream_order: 1,
+      }),
+      makeCard({
+        id: "c-btw",
+        name: "BTW",
+        symbol_a: "BTWUSDT",
+        symbol_b: "BTWUSDT",
+        status: true,
+        disable_open: false,
+        state: "running",
+        last_touched_at_ms: 9_000,
+        upstream_order: 0,
+      }),
+    ];
+    vi.mocked(fetchWebAstroCards).mockResolvedValue({
+      switch: makeSwitch(),
+      total_count: cards.length,
+      filtered_count: cards.length,
+      fetched_at_ms: Date.now(),
+      cache_age_ms: 0,
+      unknown_card_ids: [],
+      cards,
+    });
+
+    render(<AstroCardsPage />);
+    const bar = await screen.findByTestId("astro-symbol-filter-bar");
+    const chips = within(bar).getAllByRole("button");
+    // 全部 + BTW(最新活跃 9000) + SAMSUNG(归并 SMSN-SAMSUNG 与 SAMSUNG-SAMSUNG)
+    expect(chips.map((el) => el.getAttribute("data-testid"))).toEqual([
+      "astro-symbol-chip-all",
+      "astro-symbol-chip-BTW",
+      "astro-symbol-chip-SAMSUNG",
+    ]);
+
+    // 点击 SAMSUNG：只剩归并的 2 张异名卡
+    fireEvent.click(within(bar).getByTestId("astro-symbol-chip-SAMSUNG"));
+    expect(await screen.findByText(/已筛：SAMSUNG（2 张）/)).toBeTruthy();
+
+    // 再点一次 SAMSUNG：取消筛选恢复全部
+    fireEvent.click(within(bar).getByTestId("astro-symbol-chip-SAMSUNG"));
+    await waitFor(() => {
+      expect(screen.queryByText(/已筛：SAMSUNG/)).toBeNull();
+    });
+
+    // 与状态「已暂停」正交叠加：先选 BTW（只有运行中），再切「已暂停」触发空态提示并可一键清除
+    fireEvent.click(within(bar).getByTestId("astro-symbol-chip-BTW"));
+    fireEvent.click(screen.getByRole("button", { name: /已暂停/ }));
+    expect(await screen.findByText("当前「状态 + 标的(BTW)」组合下无匹配卡片")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "清除标的筛选" }));
+    await waitFor(() => {
+      expect(screen.queryByText("当前「状态 + 标的(BTW)」组合下无匹配卡片")).toBeNull();
+    });
+  });
 });

@@ -629,6 +629,70 @@ def _lookup_live_leg_market(
     return max(matches, key=lambda m: _utc_timestamp_key(m.timestamp), default=None)
 
 
+OFFLINE_PIN_STALE_GRACE_SECONDS = 180.0
+WS_BOOK_UPSTREAM_MAX_AGE_SECONDS = 120.0
+
+
+def _timestamp_age_seconds(ts: datetime, now_dt: datetime) -> float:
+    observed = ts.replace(tzinfo=UTC) if ts.tzinfo is None else ts
+    return max(0.0, (now_dt - observed).total_seconds())
+
+
+def _is_market_display_fresh(
+    market: MarketSnapshot,
+    now_dt: datetime,
+    stale_after: float,
+    *,
+    max_ws_upstream_age: float = WS_BOOK_UPSTREAM_MAX_AGE_SECONDS,
+) -> tuple[bool, float]:
+    """队列/固定卡展示新鲜度判定（严禁用于交易风控门禁）。
+
+    - 核查采集到达时间 received_age <= stale_after（确保连接与采集存活）；
+    - 对增量 WS 盘口流（quote_kind == "book" 且存在 upstream_timestamp），放宽
+      upstream_age <= max(stale_after, 120.0)，消除清淡盘口 30s-120s 死亡闪烁窗。
+    """
+    received_age = _timestamp_age_seconds(market.timestamp, now_dt)
+    if received_age > stale_after:
+        return False, received_age
+    if market.upstream_timestamp is not None:
+        upstream_age = _timestamp_age_seconds(market.upstream_timestamp, now_dt)
+        limit = max(stale_after, max_ws_upstream_age) if market.quote_kind == "book" else stale_after
+        if upstream_age > limit:
+            return False, upstream_age
+    return True, received_age
+
+
+def _apply_leg_display_metrics(
+    patch: dict[str, Any],
+    *,
+    prefix: str,
+    mkt: MarketSnapshot,
+    is_spot: bool,
+    pf_mem: Any,
+    now_dt: datetime,
+) -> None:
+    if is_spot:
+        patch[f"{prefix}_premium_pct"] = None
+        patch[f"{prefix}_funding_rate_pct"] = None
+        patch[f"{prefix}_funding_interval_hours"] = None
+        patch[f"{prefix}_funding_cap_pct"] = None
+        patch[f"{prefix}_funding_floor_pct"] = None
+        return
+    prem, _raw, src, _den = _premium_metric_with_denoise(mkt, memory=pf_mem, now=now_dt)
+    if src != "missing" and prem is not None and isfinite(prem):
+        patch[f"{prefix}_premium_pct"] = round(float(prem), 4)
+    rate = _finite_metric_float(mkt.funding_rate_pct)
+    if rate is not None:
+        patch[f"{prefix}_funding_rate_pct"] = round(rate, 4)
+    iv = _finite_metric_float(mkt.funding_interval_hours)
+    if iv is not None and iv > 0:
+        patch[f"{prefix}_funding_interval_hours"] = _format_interval_metric(iv)
+    cap, floor = _funding_bounds(mkt)
+    if cap is not None or floor is not None:
+        patch[f"{prefix}_funding_cap_pct"] = cap
+        patch[f"{prefix}_funding_floor_pct"] = floor
+
+
 def _enrich_signal_live_metrics(
     sig: dict,
     *,
@@ -637,8 +701,9 @@ def _enrich_signal_live_metrics(
     pf_mem: Any,
     now_dt: datetime,
     stale_after: float,
+    allow_stale_grace: bool = False,
 ) -> dict:
-    """零 I/O 内存快照实时覆盖队列 metrics（Web 与 App 共享入口，双腿齐鲜才覆盖，异常 fail-open 回退）。"""
+    """零 I/O 内存快照实时覆盖队列 metrics（Web 与 App 共享入口，双腿齐鲜才覆盖差值，异常 fail-open 回退）。"""
     try:
         orig_metrics = sig.get("metrics") if isinstance(sig.get("metrics"), dict) else {}
         route = sig.get("route") if isinstance(sig.get("route"), dict) else {}
@@ -652,6 +717,7 @@ def _enrich_signal_live_metrics(
 
         buy_mkt: MarketSnapshot | None = None
         sell_mkt: MarketSnapshot | None = None
+        stale_ages: list[float] = []
         if store is not None:
             raw_buy = _lookup_live_leg_market(
                 store,
@@ -661,8 +727,15 @@ def _enrich_signal_live_metrics(
                 raw_symbol=route.get("buy_raw_symbol"),
                 hl_dex=route.get("buy_hl_dex"),
             )
-            if raw_buy is not None and _market_age_seconds(raw_buy, now_dt) <= stale_after:
-                buy_mkt = apply_live_bbo_overlay(raw_buy, app_state=app_state, now=now_dt, stale_after=stale_after)
+            if raw_buy is not None:
+                fresh_b, age_b = _is_market_display_fresh(raw_buy, now_dt, stale_after)
+                if fresh_b:
+                    buy_mkt = apply_live_bbo_overlay(raw_buy, app_state=app_state, now=now_dt, stale_after=stale_after)
+                elif allow_stale_grace:
+                    effective_age_b = max(age_b, _timestamp_age_seconds(raw_buy.timestamp, now_dt))
+                    if effective_age_b <= OFFLINE_PIN_STALE_GRACE_SECONDS:
+                        buy_mkt = raw_buy
+                        stale_ages.append(effective_age_b)
             raw_sell = _lookup_live_leg_market(
                 store,
                 symbol=symbol,
@@ -671,8 +744,15 @@ def _enrich_signal_live_metrics(
                 raw_symbol=route.get("sell_raw_symbol"),
                 hl_dex=route.get("sell_hl_dex"),
             )
-            if raw_sell is not None and _market_age_seconds(raw_sell, now_dt) <= stale_after:
-                sell_mkt = apply_live_bbo_overlay(raw_sell, app_state=app_state, now=now_dt, stale_after=stale_after)
+            if raw_sell is not None:
+                fresh_s, age_s = _is_market_display_fresh(raw_sell, now_dt, stale_after)
+                if fresh_s:
+                    sell_mkt = apply_live_bbo_overlay(raw_sell, app_state=app_state, now=now_dt, stale_after=stale_after)
+                elif allow_stale_grace:
+                    effective_age_s = max(age_s, _timestamp_age_seconds(raw_sell.timestamp, now_dt))
+                    if effective_age_s <= OFFLINE_PIN_STALE_GRACE_SECONDS:
+                        sell_mkt = raw_sell
+                        stale_ages.append(effective_age_s)
 
         patch: dict[str, Any] = {}
         both_live = buy_mkt is not None and sell_mkt is not None
@@ -696,54 +776,9 @@ def _enrich_signal_live_metrics(
             ):
                 patch["close_spread_pct"] = round(spread_pct(buy_close, sell_close), 4)
 
-            # 仅双腿均命中且新鲜时才覆盖溢价/费率与差值，杜绝单腿实时值与旧腿跨时刻相减
-            if buy_is_spot:
-                patch["buy_premium_pct"] = None
-            else:
-                prem_b, _raw_b, src_b, _den_b = _premium_metric_with_denoise(buy_mkt, memory=pf_mem, now=now_dt)
-                if src_b != "missing" and prem_b is not None and isfinite(prem_b):
-                    patch["buy_premium_pct"] = round(float(prem_b), 4)
-
-            if sell_is_spot:
-                patch["sell_premium_pct"] = None
-            else:
-                prem_s, _raw_s, src_s, _den_s = _premium_metric_with_denoise(sell_mkt, memory=pf_mem, now=now_dt)
-                if src_s != "missing" and prem_s is not None and isfinite(prem_s):
-                    patch["sell_premium_pct"] = round(float(prem_s), 4)
-
-            if buy_is_spot:
-                patch["buy_funding_rate_pct"] = None
-                patch["buy_funding_interval_hours"] = None
-                patch["buy_funding_cap_pct"] = None
-                patch["buy_funding_floor_pct"] = None
-            else:
-                b_rate = _finite_metric_float(buy_mkt.funding_rate_pct)
-                if b_rate is not None:
-                    patch["buy_funding_rate_pct"] = round(b_rate, 4)
-                b_iv = _finite_metric_float(buy_mkt.funding_interval_hours)
-                if b_iv is not None and b_iv > 0:
-                    patch["buy_funding_interval_hours"] = _format_interval_metric(b_iv)
-                b_cap, b_floor = _funding_bounds(buy_mkt)
-                if b_cap is not None or b_floor is not None:
-                    patch["buy_funding_cap_pct"] = b_cap
-                    patch["buy_funding_floor_pct"] = b_floor
-
-            if sell_is_spot:
-                patch["sell_funding_rate_pct"] = None
-                patch["sell_funding_interval_hours"] = None
-                patch["sell_funding_cap_pct"] = None
-                patch["sell_funding_floor_pct"] = None
-            else:
-                s_rate = _finite_metric_float(sell_mkt.funding_rate_pct)
-                if s_rate is not None:
-                    patch["sell_funding_rate_pct"] = round(s_rate, 4)
-                s_iv = _finite_metric_float(sell_mkt.funding_interval_hours)
-                if s_iv is not None and s_iv > 0:
-                    patch["sell_funding_interval_hours"] = _format_interval_metric(s_iv)
-                s_cap, s_floor = _funding_bounds(sell_mkt)
-                if s_cap is not None or s_floor is not None:
-                    patch["sell_funding_cap_pct"] = s_cap
-                    patch["sell_funding_floor_pct"] = s_floor
+            # 仅双腿均命中且在新鲜/宽限窗内时才覆盖溢价/费率与差值，杜绝单腿实时值与旧腿跨时刻相减
+            _apply_leg_display_metrics(patch, prefix="buy", mkt=buy_mkt, is_spot=buy_is_spot, pf_mem=pf_mem, now_dt=now_dt)
+            _apply_leg_display_metrics(patch, prefix="sell", mkt=sell_mkt, is_spot=sell_is_spot, pf_mem=pf_mem, now_dt=now_dt)
 
             live_pair_prem_ready = (
                 not buy_is_spot
@@ -778,7 +813,19 @@ def _enrich_signal_live_metrics(
                 fb_sr = 0.0 if sell_is_spot else _finite_metric_float(orig_metrics.get("sell_funding_rate_pct"))
                 fb_diff = difference(fb_sr, fb_br)
                 patch["funding_diff_pct"] = round(float(fb_diff), 5) if (fb_diff is not None and isfinite(fb_diff)) else None
+            if allow_stale_grace and stale_ages:
+                patch["quote_stale"] = True
+                patch["quote_stale_age_s"] = int(round(max(stale_ages)))
         else:
+            # 离队固定卡单腿可用时保留可用腿的费率/溢价，不整卡抹白
+            if allow_stale_grace:
+                if buy_mkt is not None:
+                    _apply_leg_display_metrics(patch, prefix="buy", mkt=buy_mkt, is_spot=buy_is_spot, pf_mem=pf_mem, now_dt=now_dt)
+                if sell_mkt is not None:
+                    _apply_leg_display_metrics(patch, prefix="sell", mkt=sell_mkt, is_spot=sell_is_spot, pf_mem=pf_mem, now_dt=now_dt)
+                if stale_ages and (buy_mkt is not None or sell_mkt is not None):
+                    patch["quote_stale"] = True
+                    patch["quote_stale_age_s"] = int(round(max(stale_ages)))
             # 回退路径：保持原同刻快照不变，仅清洗现货腿并补齐同刻缺失差值
             if buy_is_spot:
                 if orig_metrics.get("buy_premium_pct") is not None:
@@ -869,16 +916,20 @@ def _build_offline_pinned_signal(
                 hl_dex=pin.sell_hl_dex,
             )
             vols: list[float] = []
-            if buy_raw is not None and _market_age_seconds(buy_raw, now_dt) <= stale_after:
-                b_vol = _finite_metric_float(buy_raw.volume_24h_usdt)
-                if b_vol is not None and b_vol >= 0:
-                    base_metrics["buy_volume_24h_usdt"] = round(b_vol, 2)
-                    vols.append(b_vol)
-            if sell_raw is not None and _market_age_seconds(sell_raw, now_dt) <= stale_after:
-                s_vol = _finite_metric_float(sell_raw.volume_24h_usdt)
-                if s_vol is not None and s_vol >= 0:
-                    base_metrics["sell_volume_24h_usdt"] = round(s_vol, 2)
-                    vols.append(s_vol)
+            if buy_raw is not None:
+                fresh_b, age_b = _is_market_display_fresh(buy_raw, now_dt, stale_after)
+                if fresh_b or max(age_b, _timestamp_age_seconds(buy_raw.timestamp, now_dt)) <= OFFLINE_PIN_STALE_GRACE_SECONDS:
+                    b_vol = _finite_metric_float(buy_raw.volume_24h_usdt)
+                    if b_vol is not None and b_vol >= 0:
+                        base_metrics["buy_volume_24h_usdt"] = round(b_vol, 2)
+                        vols.append(b_vol)
+            if sell_raw is not None:
+                fresh_s, age_s = _is_market_display_fresh(sell_raw, now_dt, stale_after)
+                if fresh_s or max(age_s, _timestamp_age_seconds(sell_raw.timestamp, now_dt)) <= OFFLINE_PIN_STALE_GRACE_SECONDS:
+                    s_vol = _finite_metric_float(sell_raw.volume_24h_usdt)
+                    if s_vol is not None and s_vol >= 0:
+                        base_metrics["sell_volume_24h_usdt"] = round(s_vol, 2)
+                        vols.append(s_vol)
             if vols:
                 base_metrics["volume_24h_usdt"] = round(min(vols), 2)
         except Exception:  # noqa: BLE001 - 单条离队固定卡成交额拼装降级不影响整体
@@ -924,6 +975,7 @@ def _build_offline_pinned_signal(
         pf_mem=pf_mem,
         now_dt=now_dt,
         stale_after=stale_after,
+        allow_stale_grace=True,
     )
 
 

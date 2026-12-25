@@ -52,7 +52,7 @@ DEFAULT_PREVIEW_TTL_MS = 120_000
 MAX_PERSISTED_DRAFTS = 2_000
 DRAFT_RETENTION_MS = 7 * 86_400_000
 
-DraftSource = Literal["event_intel_hmac", "web_session", "mobile_p256"]
+DraftSource = Literal["event_intel_hmac", "web_session", "mobile_p256", "mobile_session_direct"]
 DraftAction = Literal["CREATE_PAUSED", "UPDATE_PAUSED_EMPTY", "BLOCKED_ACTIVE_OR_HOLDING"]
 
 _WHITELIST_PLAN_KEYS = frozenset({
@@ -679,13 +679,19 @@ class AstroDraftStore:
 
     @staticmethod
     def _row_to_record(row: Any) -> AstroDraftRecord:
+        plan = json.loads(row["plan_json"])
+        raw_source = row["source"]
+        if raw_source == "mobile_p256" and isinstance(plan, dict) and plan.get("auth_source") == "mobile_session_direct":
+            restored_source: DraftSource = "mobile_session_direct"
+        else:
+            restored_source = raw_source
         return AstroDraftRecord(
             draft_id=row["draft_id"],
-            plan=json.loads(row["plan_json"]),
+            plan=plan,
             authoritative_pair=json.loads(row["authoritative_pair_json"]),
             created_at_ms=int(row["created_at_ms"]),
             expires_at_ms=int(row["expires_at_ms"]),
-            source=row["source"],
+            source=restored_source,
             expected_action=row["expected_action"],
             expected_card_id=row["expected_card_id"],
             expected_state_fingerprint=row["expected_state_fingerprint"],
@@ -701,6 +707,14 @@ class AstroDraftStore:
             return
         ts = now_ms if now_ms is not None else int(time.time() * 1000)
         rk = attempt_route_key(rec.authoritative_pair)
+        # 零 DB 迁移兼容生产旧 CHECK(source IN ('event_intel_hmac','web_session','mobile_p256'))：
+        # DB 列存 'mobile_p256' 并在 plan_json 记录 auth_source='mobile_session_direct'，读回时还原真实来源。
+        db_source = "mobile_p256" if rec.source == "mobile_session_direct" else rec.source
+        plan_to_save = (
+            {**rec.plan, "auth_source": "mobile_session_direct"}
+            if rec.source == "mobile_session_direct"
+            else rec.plan
+        )
         async with self._db_lock:
             try:
                 await self._db.execute(
@@ -721,14 +735,14 @@ class AstroDraftStore:
                     """,
                     (
                         rec.draft_id,
-                        rec.source,
+                        db_source,
                         rk,
                         str(rec.authoritative_pair.get("name", "")),
                         str(rec.authoritative_pair.get("type", "")),
                         rec.expected_action,
                         rec.expected_card_id,
                         rec.expected_state_fingerprint,
-                        json.dumps(rec.plan, ensure_ascii=False),
+                        json.dumps(plan_to_save, ensure_ascii=False),
                         json.dumps(rec.authoritative_pair, ensure_ascii=False),
                         json.dumps(rec.diff, ensure_ascii=False),
                         json.dumps(rec.warnings, ensure_ascii=False),
@@ -815,7 +829,7 @@ class AstroDraftStore:
     def create_preview_draft(
         self,
         *,
-        source: Literal["web_session", "mobile_p256"],
+        source: Literal["web_session", "mobile_p256", "mobile_session_direct"],
         plan: dict[str, Any],
         authoritative_pair: dict[str, Any],
         expected_action: Literal["CREATE_PAUSED", "UPDATE_PAUSED_EMPTY"],

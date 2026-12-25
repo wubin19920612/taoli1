@@ -5289,4 +5289,143 @@ describe("TriagePage & AstroDraftDrawer (Phase 2)", () => {
     fireEvent.change(searchInput, { target: { value: "NO_SUCH_COIN" } });
     expect(await screen.findByText("暂无固定交易对，可在待判/观察点右上角图钉固定")).toBeTruthy();
   });
+
+  it("#T035 + #T037: 360px 队列直建暂停卡（含离队固定卡、备选路线、素色模式、连点防串卡与行情滞后提示）", async () => {
+    localStorage.removeItem("taoli1:triage-stealth-mode.v1");
+    window.history.pushState({}, "", "/?page=triage&mode=queue");
+    const baseResp = makeSignalsResp();
+    const sigA = {
+      ...baseResp.actionable[0],
+      alt_routes: [
+        {
+          symbol: baseResp.actionable[0].symbol,
+          pair_type: "FF",
+          buy_exchange: "okx",
+          buy_market_type: "future",
+          sell_exchange: "gate",
+          sell_market_type: "future",
+          open_spread_pct: 1.4,
+          score: 0.7,
+        },
+      ],
+    };
+    const sigB = baseResp.actionable[1] ?? {
+      ...baseResp.actionable[0],
+      signal_id: "sig-b-t035",
+      symbol: "ETHUSDT",
+      route: { ...baseResp.actionable[0].route, symbol: "ETHUSDT" },
+    };
+    const staleOfflinePinned = {
+      signal_id: "pin:RUNEUSDT:binance:spot::->hyperliquid:future::",
+      signal_key: "RUNEUSDT:binance:spot::->hyperliquid:future::",
+      route_key: "RUNEUSDT:binance:spot::->hyperliquid:future::",
+      strategy_type: "PINNED_OFFLINE",
+      tier: "PINNED",
+      pinned: true,
+      pinned_source: "offline",
+      symbol: "RUNEUSDT",
+      pair_type: "SF",
+      route: {
+        symbol: "RUNEUSDT",
+        pair_type: "SF",
+        buy_exchange: "binance",
+        buy_market_type: "spot",
+        sell_exchange: "hyperliquid",
+        sell_market_type: "future",
+      },
+      metrics: {
+        open_spread_pct: 0.55,
+        close_spread_pct: 0.12,
+        quote_stale: true,
+        quote_stale_age_s: 45,
+      },
+      red_flags: [],
+      score: 0,
+      expires_at_ms: 0,
+      created_at_ms: NOW_MS,
+    };
+    vi.mocked(listTriageSignals).mockResolvedValue({
+      ...baseResp,
+      actionable: [sigA, sigB],
+      pinned: [staleOfflinePinned],
+    });
+
+    let resolveFirst!: (val: TriageDossierResponse) => void;
+    const baseDossier = makeDossier();
+    vi.mocked(getTriageDossier).mockImplementation((q) => {
+      if (q.symbol === sigA.symbol && q.buy_exchange === sigA.route.buy_exchange) {
+        return new Promise<TriageDossierResponse>((resolve) => {
+          resolveFirst = resolve;
+        });
+      }
+      return Promise.resolve({
+        ...baseDossier,
+        route: {
+          ...baseDossier.route,
+          symbol: q.symbol || "ETHUSDT",
+          buy_exchange: q.buy_exchange || "okx",
+          sell_exchange: q.sell_exchange || "gate",
+        },
+        astro_context: {
+          ...baseDossier.astro_context,
+          recommended_params: baseDossier.astro_context.recommended_params
+            ? {
+                ...baseDossier.astro_context.recommended_params,
+                pair_name: q.symbol === "ETHUSDT" ? "ETH-ETH" : "ALT-ALT",
+              }
+            : null,
+        },
+      });
+    });
+
+    render(<TriagePage />);
+    const createBtns = await screen.findAllByTestId("triage-card-create-btn");
+    expect(createBtns.length).toBeGreaterThanOrEqual(2);
+    expect(createBtns[0].textContent).toContain("建卡");
+
+    // 队列小窗默认素色低调模式：保留极简灰框「建卡」
+    expect(createBtns[0].className).toContain("is-stealth");
+    expect(createBtns[0].textContent?.trim()).toBe("建卡");
+    // 切换至彩标模式再切回素色模式
+    fireEvent.click(screen.getByTestId("triage-stealth-toggle"));
+    await waitFor(() => {
+      const btn = screen.getAllByTestId("triage-card-create-btn")[0];
+      expect(btn.className).not.toContain("is-stealth");
+      expect(btn.textContent?.trim()).toContain("建卡");
+    });
+    fireEvent.click(screen.getByTestId("triage-stealth-toggle"));
+    await waitFor(() => {
+      expect(screen.getAllByTestId("triage-card-create-btn")[0].className).toContain("is-stealth");
+    });
+
+    // 连点第 1 颗与第 2 颗卡片「＋ 建卡」：先发的慢响应 resolve 后不得覆盖第 2 颗抽屉
+    fireEvent.click(screen.getAllByTestId("triage-card-create-btn")[0]);
+    fireEvent.click(screen.getAllByTestId("triage-card-create-btn")[1]);
+    await waitFor(() => {
+      expect(screen.getByDisplayValue("ETH-ETH")).toBeTruthy();
+    });
+    resolveFirst({
+      ...baseDossier,
+      route: { ...baseDossier.route, symbol: sigA.symbol },
+      astro_context: {
+        ...baseDossier.astro_context,
+        recommended_params: baseDossier.astro_context.recommended_params
+          ? { ...baseDossier.astro_context.recommended_params, pair_name: "STALE-FIRST" }
+          : null,
+      },
+    });
+    await waitFor(() => {
+      expect(screen.queryByDisplayValue("STALE-FIRST")).toBeNull();
+      expect(screen.getByDisplayValue("ETH-ETH")).toBeTruthy();
+    });
+
+    // 关闭抽屉，切到「固定」Tab 检查 #T037 行情滞后 45s 提示及离队固定卡「＋ 建卡」
+    const closeBtn = document.querySelector(".ant-drawer-close") as HTMLElement | null;
+    if (closeBtn) fireEvent.click(closeBtn);
+    const tabsEl = document.querySelector(".triage-queue-tabs") as HTMLElement;
+    fireEvent.click(within(tabsEl).getByText("固定"));
+    expect(await screen.findByText("行情滞后 45s")).toBeTruthy();
+    expect(await screen.findByTestId("triage-card-create-btn")).toBeTruthy();
+    window.history.pushState({}, "", "/");
+  });
 });

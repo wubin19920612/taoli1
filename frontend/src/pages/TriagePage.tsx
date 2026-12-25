@@ -1127,6 +1127,11 @@ export function TriagePage() {
   const [selectedDraft, setSelectedDraft] = useState<AstroDraftRecord | null>(null);
 
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [quickDraftOpen, setQuickDraftOpen] = useState(false);
+  const [quickDraftDossier, setQuickDraftDossier] = useState<TriageDossierResponse | null>(null);
+  const [quickDraftLoadingKey, setQuickDraftLoadingKey] = useState<string | null>(null);
+  const quickDraftSeqRef = useRef(0);
+  const quickDraftAbortRef = useRef<AbortController | null>(null);
   const [mutes, setMutes] = useState<TriageMuteItem[]>([]);
   const [defaultExcludedExchanges, setDefaultExcludedExchanges] = useState<string[]>([]);
   const [mutesDrawerOpen, setMutesDrawerOpen] = useState(false);
@@ -2277,6 +2282,54 @@ export function TriagePage() {
     }
     window.history.replaceState({}, "", destination);
   };
+
+  useEffect(() => {
+    return () => {
+      quickDraftSeqRef.current += 1;
+      quickDraftAbortRef.current?.abort();
+    };
+  }, []);
+
+  const handleQuickCreateDraft = useCallback(async (sig: TriageSignalItem, alt?: TriageAltRoute) => {
+    const query: TriageDossierQuery = alt
+      ? {
+          symbol: alt.symbol || sig.symbol,
+          pair_type: alt.pair_type || sig.pair_type,
+          buy_exchange: alt.buy_exchange,
+          buy_market_type: String(alt.buy_market_type || "future"),
+          sell_exchange: alt.sell_exchange,
+          sell_market_type: String(alt.sell_market_type || "future"),
+          buy_raw_symbol: alt.buy_raw_symbol ?? null,
+          sell_raw_symbol: alt.sell_raw_symbol ?? null,
+          buy_hl_dex: alt.buy_hl_dex ?? null,
+          sell_hl_dex: alt.sell_hl_dex ?? null,
+          strategy_type: alt.strategy_type || sig.strategy_type,
+          trigger_mode: alt.trigger_mode ?? readStrMetric(sig.metrics, "trigger_mode")
+        }
+      : buildSignalDossierQuery(sig);
+    const loadingKey = alt
+      ? `alt:${sig.signal_id}:${alt.buy_exchange}:${alt.sell_exchange}:${alt.buy_raw_symbol ?? ""}:${alt.sell_hl_dex ?? ""}`
+      : `sig:${sig.signal_id}`;
+    const seq = ++quickDraftSeqRef.current;
+    quickDraftAbortRef.current?.abort();
+    const controller = new AbortController();
+    quickDraftAbortRef.current = controller;
+    setQuickDraftLoadingKey(loadingKey);
+    try {
+      const resp = await getTriageDossier(query, controller.signal);
+      if (seq !== quickDraftSeqRef.current || controller.signal.aborted) return;
+      setQuickDraftDossier(resp);
+      setQuickDraftOpen(true);
+      setDrawerOpen(true);
+    } catch (err) {
+      if (controller.signal.aborted || seq !== quickDraftSeqRef.current) return;
+      message.error(err instanceof Error ? `拉取建卡参数失败：${err.message}` : "拉取建卡参数失败");
+    } finally {
+      if (seq === quickDraftSeqRef.current) {
+        setQuickDraftLoadingKey(null);
+      }
+    }
+  }, []);
 
   const selectDraft = (draft: AstroDraftRecord, opts?: { revealDetail?: boolean }) => {
     const next: TriageDossierQuery = { draft_id: draft.draft_id };
@@ -3893,6 +3946,11 @@ export function TriagePage() {
                       : fundingDiff < 0
                         ? "triage-2a-neg"
                         : "";
+                const quoteStale = isOfflinePin && sig.metrics.quote_stale === true;
+                const quoteStaleAgeRaw = readNumMetric(sig.metrics, "quote_stale_age_s");
+                const quoteStaleAgeS = quoteStaleAgeRaw !== null ? Math.max(0, Math.round(quoteStaleAgeRaw)) : null;
+                const mainCreateKey = `sig:${sig.signal_id}`;
+                const mainCreateBusy = quickDraftLoadingKey === mainCreateKey;
                 const isNewCard =
                   (queueTab === "actionable" || queueTab === "watch") &&
                   unackedNewAlerts[sig.symbol.trim().toUpperCase()]?.pool === queueTab;
@@ -4016,7 +4074,12 @@ export function TriagePage() {
                             {stealthMode ? "! 下架" : `⚠️ ${delistFlag.title}`}
                           </span>
                         ) : isOfflinePin ? (
-                          <span className="triage-2a-sync-hint">3s 同步中</span>
+                          <span
+                            className={`triage-2a-sync-hint${quoteStale ? " is-stale" : ""}`}
+                            title={quoteStale ? "内存行情已过常规新鲜阈值，当前展示宽限窗快照" : undefined}
+                          >
+                            {quoteStale && quoteStaleAgeS !== null ? `行情滞后 ${quoteStaleAgeS}s` : "3s 同步中"}
+                          </span>
                         ) : pinnedSourceHint ? (
                           <span className="triage-2a-sync-hint">{pinnedSourceHint}</span>
                         ) : null}
@@ -4055,60 +4118,75 @@ export function TriagePage() {
                     >
                       {isPinned ? <PushpinFilled /> : <PushpinOutlined />}
                     </button>
-                    {!stealthMode && !isOfflinePin ? (
-                      <div className="triage-2a-feedback-row">
-                        <button
-                          type="button"
-                          className={`triage-2a-fb-btn${markedLabel === "APPROVE" ? " is-marked-ok" : ""}`}
-                          disabled={feedbackBusyKey === `${sig.signal_id}:APPROVE:`}
-                          onClick={() => void handleSubmitFeedback(sig, "APPROVE")}
-                        >
-                          ✅ 会做
-                        </button>
-                        <Popover
-                          trigger="click"
-                          open={rejectPopoverKey === sig.signal_id}
-                          onOpenChange={(open) => setRejectPopoverKey(open ? sig.signal_id : null)}
-                          content={
-                            <div className="triage-reject-reasons">
-                              {REJECT_REASON_OPTIONS.map((opt) => (
-                                <Button
-                                  key={opt.code}
-                                  size="small"
-                                  onClick={() => void handleSubmitFeedback(sig, "REJECT", { reason: opt.code })}
-                                >
-                                  {opt.label}
-                                </Button>
-                              ))}
-                              <Button
-                                size="small"
-                                type="text"
-                                onClick={() => void handleSubmitFeedback(sig, "REJECT", { reason: "" })}
-                              >
-                                直接标不做
-                              </Button>
-                            </div>
-                          }
-                        >
+                    <div className={`triage-2a-feedback-row${stealthMode ? " is-stealth" : ""}`}>
+                      {!stealthMode && !isOfflinePin ? (
+                        <>
                           <button
                             type="button"
-                            className={`triage-2a-fb-btn${markedLabel === "REJECT" ? " is-marked-no" : ""}`}
-                            disabled={feedbackBusyKey?.startsWith(`${sig.signal_id}:REJECT:`) ?? false}
+                            className={`triage-2a-fb-btn${markedLabel === "APPROVE" ? " is-marked-ok" : ""}`}
+                            disabled={feedbackBusyKey === `${sig.signal_id}:APPROVE:`}
+                            onClick={() => void handleSubmitFeedback(sig, "APPROVE")}
                           >
-                            ❌ 不做
+                            ✅ 会做
                           </button>
-                        </Popover>
-                        <button
-                          type="button"
-                          className={`triage-2a-fb-btn${isWatched ? " is-watched" : ""}`}
-                          disabled={feedbackBusyKey === `${sig.signal_id}:watch`}
-                          title={isWatched ? "取消关注" : "关注该币（进入 J 层时破例推送）"}
-                          onClick={() => void handleToggleWatch(sig, !isWatched)}
-                        >
-                          {isWatched ? "★ 已关注" : "⭐ 关注"}
-                        </button>
-                      </div>
-                    ) : null}
+                          <Popover
+                            trigger="click"
+                            open={rejectPopoverKey === sig.signal_id}
+                            onOpenChange={(open) => setRejectPopoverKey(open ? sig.signal_id : null)}
+                            content={
+                              <div className="triage-reject-reasons">
+                                {REJECT_REASON_OPTIONS.map((opt) => (
+                                  <Button
+                                    key={opt.code}
+                                    size="small"
+                                    onClick={() => void handleSubmitFeedback(sig, "REJECT", { reason: opt.code })}
+                                  >
+                                    {opt.label}
+                                  </Button>
+                                ))}
+                                <Button
+                                  size="small"
+                                  type="text"
+                                  onClick={() => void handleSubmitFeedback(sig, "REJECT", { reason: "" })}
+                                >
+                                  直接标不做
+                                </Button>
+                              </div>
+                            }
+                          >
+                            <button
+                              type="button"
+                              className={`triage-2a-fb-btn${markedLabel === "REJECT" ? " is-marked-no" : ""}`}
+                              disabled={feedbackBusyKey?.startsWith(`${sig.signal_id}:REJECT:`) ?? false}
+                            >
+                              ❌ 不做
+                            </button>
+                          </Popover>
+                          <button
+                            type="button"
+                            className={`triage-2a-fb-btn${isWatched ? " is-watched" : ""}`}
+                            disabled={feedbackBusyKey === `${sig.signal_id}:watch`}
+                            title={isWatched ? "取消关注" : "关注该币（进入 J 层时破例推送）"}
+                            onClick={() => void handleToggleWatch(sig, !isWatched)}
+                          >
+                            {isWatched ? "★ 已关注" : "⭐ 关注"}
+                          </button>
+                        </>
+                      ) : null}
+                      <button
+                        type="button"
+                        data-testid="triage-card-create-btn"
+                        className={`triage-2a-create-btn${stealthMode ? " is-stealth" : ""}`}
+                        disabled={mainCreateBusy}
+                        title="原地拉取该路线最新参数并打开安全暂停卡抽屉"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void handleQuickCreateDraft(sig);
+                        }}
+                      >
+                        {mainCreateBusy ? "…" : stealthMode ? "建卡" : "＋ 建卡"}
+                      </button>
+                    </div>
                     {detailHidden && !queueOnlyMode ? (
                       <button
                         type="button"
@@ -4159,6 +4237,25 @@ export function TriagePage() {
                                 }
                               >
                                 ⭐ 选这条
+                              </button>
+                              <button
+                                type="button"
+                                data-testid="triage-alt-create-btn"
+                                className="triage-2a-create-btn"
+                                disabled={
+                                  quickDraftLoadingKey ===
+                                  `alt:${sig.signal_id}:${alt.buy_exchange}:${alt.sell_exchange}:${alt.buy_raw_symbol ?? ""}:${alt.sell_hl_dex ?? ""}`
+                                }
+                                title="原地为这条备选路线打开安全暂停卡抽屉"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void handleQuickCreateDraft(sig, alt);
+                                }}
+                              >
+                                {quickDraftLoadingKey ===
+                                `alt:${sig.signal_id}:${alt.buy_exchange}:${alt.sell_exchange}:${alt.buy_raw_symbol ?? ""}:${alt.sell_hl_dex ?? ""}`
+                                  ? "…"
+                                  : "＋ 建卡"}
                               </button>
                             </span>
                           );
@@ -4315,7 +4412,14 @@ export function TriagePage() {
                       type="primary"
                       icon={<SafetyCertificateOutlined />}
                       disabled={primaryCtaDisabled}
-                      onClick={() => setDrawerOpen(true)}
+                      onClick={() => {
+                        quickDraftSeqRef.current += 1;
+                        quickDraftAbortRef.current?.abort();
+                        setQuickDraftLoadingKey(null);
+                        setQuickDraftOpen(false);
+                        setQuickDraftDossier(null);
+                        setDrawerOpen(true);
+                      }}
                     >
                       {primaryCtaLabel}
                     </Button>
@@ -5700,22 +5804,32 @@ export function TriagePage() {
         onRefresh={() => void loadLiveIndexComponents({ refresh: true })}
         onClose={() => setIndexDrawerOpen(false)}
       />
+        </>
+      ) : null}
 
       <AstroDraftDrawer
         open={drawerOpen}
-        dossier={dossier}
-        initialDraft={hasPreloadedDraft ? selectedDraft : null}
-        deadlineMs={activeQuery?.deadline_ms ?? null}
-        onClose={() => setDrawerOpen(false)}
+        compact={queueOnlyMode}
+        dossier={quickDraftOpen ? quickDraftDossier : dossier}
+        initialDraft={quickDraftOpen ? null : (hasPreloadedDraft ? selectedDraft : null)}
+        deadlineMs={quickDraftOpen ? null : (activeQuery?.deadline_ms ?? null)}
+        onClose={() => {
+          quickDraftSeqRef.current += 1;
+          quickDraftAbortRef.current?.abort();
+          setQuickDraftLoadingKey(null);
+          setDrawerOpen(false);
+          setQuickDraftOpen(false);
+          setQuickDraftDossier(null);
+        }}
         onConfirmed={(result: AstroDraftConfirmResponse) => {
           const cid = result.card_id ?? result.draft.expected_card_id ?? null;
           if (cid) setLastConfirmedCardId(cid);
           void loadSignals({ silent: true });
-          void loadDossier(activeQuery, { forceRefresh: true });
+          if (!queueOnlyMode && activeQuery) {
+            void loadDossier(activeQuery, { forceRefresh: true });
+          }
         }}
       />
-        </>
-      ) : null}
     </div>
   );
 }

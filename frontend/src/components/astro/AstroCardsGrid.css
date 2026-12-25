@@ -960,3 +960,69 @@
 .astro-cards-grid[data-theme="dark"] .astro-touch-val.is-edit {
   color: #60a5fa;
 }
+
+/* #T034 标的快捷筛选栏（默认多行全铺开，兼容亮/暗/素色三主题） */
+.astro-symbol-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px dashed var(--ac-border, #d5e3f7);
+  background: var(--ac-surface, rgba(248, 250, 252, 0.72));
+}
+
+.astro-sym-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 9px;
+  border-radius: 9999px;
+  border: 1px solid var(--ac-border, #d5e3f7);
+  background: var(--ac-pill-bg, #f8fafc);
+  color: var(--ac-text, #0f172a);
+  font-size: 12px;
+  line-height: 18px;
+  cursor: pointer;
+  transition: all 0.14s ease;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.astro-sym-chip:hover {
+  border-color: var(--ac-primary, #2563eb);
+}
+
+.astro-sym-chip--active {
+  background: var(--ac-pill-active-bg, #2563eb);
+  border-color: var(--ac-pill-active-bg, #2563eb);
+  color: var(--ac-pill-active-fg, #ffffff);
+  font-weight: 600;
+}
+
+.astro-sym-chip--empty:not(.astro-sym-chip--active) {
+  opacity: 0.55;
+}
+
+.astro-sym-count {
+  padding: 0 5px;
+  border-radius: 9999px;
+  font-size: 11px;
+  line-height: 16px;
+  font-variant-numeric: tabular-nums;
+  background: rgba(100, 116, 139, 0.14);
+  color: var(--ac-text-secondary, #475569);
+}
+
+.astro-sym-chip--active .astro-sym-count {
+  background: rgba(255, 255, 255, 0.24);
+  color: #ffffff;
+}
+
+.astro-sym-meta {
+  font-size: 11.5px;
+  color: var(--ac-text-secondary, #64748b);
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+}
