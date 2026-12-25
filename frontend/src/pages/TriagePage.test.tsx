@@ -7,6 +7,7 @@ import {
   deleteTriageSentinel,
   getAstroDraft,
   getTriageDossier,
+  getTriagePricePerformance,
   listAstroDrafts,
   listTriageMutes,
   listTriageSentinels,
@@ -61,6 +62,7 @@ vi.mock("../api/triage", async () => {
     listAstroDrafts: vi.fn(),
     clearFinishedAstroDrafts: vi.fn(),
     getAstroDraft: vi.fn(),
+    getTriagePricePerformance: vi.fn(),
     previewWebAstroDraft: vi.fn(),
     confirmWebAstroDraft: vi.fn()
   };
@@ -5070,5 +5072,99 @@ describe("TriagePage & AstroDraftDrawer (Phase 2)", () => {
     await waitFor(() => {
       expect(toggleTriageWatchlist).toHaveBeenCalledWith("SOLUSDT", true);
     });
+  });
+
+  it("#T025: 5 格 KPI 涨跌幅、位置 A 折线图折叠持久化与 1h/4h/24h 本地切片 + 72h 按需拉取", async () => {
+    window.localStorage.removeItem("taoli1:triage-price-chart-collapsed.v1");
+    const t0 = NOW_MS - 24 * 3_600_000;
+    const series24: Array<[number, number, number, number, number]> = Array.from({ length: 25 }, (_, i) => {
+      const bp = 100 + i;
+      const sp = 101 + i * 1.2;
+      return [t0 + i * 3_600_000, ((bp - 100) / 100) * 100, ((sp - 101) / 101) * 100, bp, sp];
+    });
+    const dossierWithPerf = makeDossier({
+      price_performance: {
+        status: "ok",
+        fetched_at_ms: NOW_MS,
+        hours: 24,
+        source: "exchange_light_kline",
+        error: "",
+        buy_exchange: "binance",
+        sell_exchange: "bybit",
+        changes: {
+          buy: { h1: 0.8, h4: 3.3, h24: 24.0 },
+          sell: { h1: 0.9, h4: 3.8, h24: 28.5 }
+        },
+        series: series24,
+        amplitude_pct: 28.5,
+        diff_pct: 4.5,
+        buy_total_pct: 24.0,
+        sell_total_pct: 28.5,
+        series_span_hours: 24.0,
+        is_new_listing: false
+      }
+    });
+    vi.mocked(getTriageDossier).mockResolvedValue(dossierWithPerf);
+    vi.mocked(getTriagePricePerformance).mockResolvedValue({
+      ...dossierWithPerf.price_performance!,
+      hours: 72,
+      series: [
+        [NOW_MS - 72 * 3_600_000, 0, 0, 80, 81],
+        [NOW_MS, 55, 60, 124, 129.6]
+      ]
+    });
+
+    render(<TriagePage />);
+    const kpi5 = await screen.findByTestId("triage-topbar-price-change-kpi");
+    expect(kpi5.textContent).toContain("+24.0%");
+    expect(kpi5.textContent).toContain("1h");
+    expect(kpi5.textContent).toContain("+0.8%");
+    expect(kpi5.textContent).toContain("+3.3%");
+    expect(kpi5.getAttribute("title")).toContain("+28.5%");
+
+    // 本地切 1h / 4h 不触发 72h 后端接口
+    fireEvent.click(screen.getByTestId("triage-price-range-4h"));
+    expect(getTriagePricePerformance).not.toHaveBeenCalled();
+
+    // 切 72h 触发一次轻量查询
+    fireEvent.click(screen.getByTestId("triage-price-range-72h"));
+    await waitFor(() => {
+      expect(getTriagePricePerformance).toHaveBeenCalledTimes(1);
+    });
+
+    // 折叠态持久化至 localStorage
+    const collapseBtn = screen.getByTestId("triage-price-collapse-btn");
+    fireEvent.click(collapseBtn);
+    expect(window.localStorage.getItem("taoli1:triage-price-chart-collapsed.v1")).toBe("1");
+    expect(collapseBtn.getAttribute("aria-expanded")).toBe("false");
+    window.localStorage.removeItem("taoli1:triage-price-chart-collapsed.v1");
+  });
+
+  it("#T026: 队列小窗图钉按钮仅在 desktop + queueOnly 模式下渲染并响应置顶事件", async () => {
+    window.history.pushState({}, "", "/?page=triage&mode=queue");
+    const winAny = window as unknown as { __TAOLI1_DESKTOP__?: boolean; __TAOLI1_QUEUE_ON_TOP__?: boolean };
+    delete winAny.__TAOLI1_DESKTOP__;
+    delete winAny.__TAOLI1_QUEUE_ON_TOP__;
+
+    const { unmount } = render(<TriagePage />);
+    await screen.findByTestId("triage-stealth-toggle");
+    // 普通浏览器访问 ?page=triage&mode=queue 自动隐藏图钉按钮
+    expect(screen.queryByTestId("triage-queue-pin-btn")).toBeNull();
+    unmount();
+
+    // 桌面壳层 + 队列小窗模式下显示并响应 Rust 回推的置顶状态事件
+    winAny.__TAOLI1_DESKTOP__ = true;
+    winAny.__TAOLI1_QUEUE_ON_TOP__ = false;
+    render(<TriagePage />);
+    const pinBtn = await screen.findByTestId("triage-queue-pin-btn");
+    expect(pinBtn.getAttribute("aria-pressed")).toBe("false");
+
+    window.dispatchEvent(new CustomEvent("taoli1:queue-pin-changed", { detail: true }));
+    await waitFor(() => {
+      expect(screen.getByTestId("triage-queue-pin-btn").getAttribute("aria-pressed")).toBe("true");
+    });
+    delete winAny.__TAOLI1_DESKTOP__;
+    delete winAny.__TAOLI1_QUEUE_ON_TOP__;
+    window.history.pushState({}, "", "/");
   });
 });

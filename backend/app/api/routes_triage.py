@@ -951,6 +951,50 @@ async def get_triage_dossier(
     )
 
 
+@router.get("/price-performance")
+async def get_triage_price_performance(
+    request: Request,
+    signal_id: str | None = Query(default=None),
+    draft_id: str | None = Query(default=None),
+    symbol: str | None = Query(default=None),
+    pair_type: str = Query(default="FF"),
+    buy_exchange: str | None = Query(default=None),
+    buy_market_type: str = Query(default="future"),
+    sell_exchange: str | None = Query(default=None),
+    sell_market_type: str = Query(default="future"),
+    buy_raw_symbol: str | None = Query(default=None),
+    sell_raw_symbol: str | None = Query(default=None),
+    buy_hl_dex: str | None = Query(default=None),
+    sell_hl_dex: str | None = Query(default=None),
+    strategy_type: str = Query(default="SPREAD_REVERSION"),
+    trigger_mode: str | None = Query(default=None),
+    hours: int = Query(default=72, ge=1, le=72),
+) -> dict:
+    """轻量按需查询双腿 1h/4h/24h 涨跌幅与 24h/72h 累计涨跌幅走势（切 72h 不重跑研判主链路）。"""
+    spec = await resolve_dossier_spec(
+        request,
+        signal_id=signal_id,
+        draft_id=draft_id,
+        symbol=symbol,
+        pair_type=pair_type,
+        buy_exchange=buy_exchange,
+        buy_market_type=buy_market_type,
+        sell_exchange=sell_exchange,
+        sell_market_type=sell_market_type,
+        buy_raw_symbol=buy_raw_symbol,
+        sell_raw_symbol=sell_raw_symbol,
+        buy_hl_dex=buy_hl_dex,
+        sell_hl_dex=sell_hl_dex,
+        strategy_type=strategy_type,
+        trigger_mode=trigger_mode,
+    )
+    return await _triage_service(request).fetch_price_performance(
+        request.app.state,
+        spec,
+        hours=hours,
+    )
+
+
 @router.get("/mutes")
 async def list_triage_mutes(request: Request) -> dict:
     """列出当前生效的研判屏蔽项（含交易所黑名单、永久整币/路线黑名单与临时静音，永久项优先）。"""

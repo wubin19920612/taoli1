@@ -12,6 +12,8 @@ import {
   EyeOutlined,
   LineChartOutlined,
   PlusOutlined,
+  PushpinFilled,
+  PushpinOutlined,
   QuestionCircleOutlined,
   RadarChartOutlined,
   ReloadOutlined,
@@ -57,6 +59,7 @@ import {
   deleteTriageSentinel,
   getAstroDraft,
   getTriageDossier,
+  getTriagePricePerformance,
   listAstroDrafts,
   listTriageMutes,
   listTriageSentinels,
@@ -123,6 +126,7 @@ import {
   TriageEquilibriumCard,
   TriageHeroFundingTable
 } from "../components/triage/TriageEquilibriumCard";
+import { TriagePriceChangeChart } from "../components/triage/TriagePriceChangeChart";
 import { TriageSpreadChart } from "../components/triage/TriageSpreadChart";
 import { marketTypeText } from "../constants/marketLabels";
 import { astroCardsStore } from "../stores/astroCardsStore";
@@ -132,6 +136,44 @@ import "./TriagePage.css";
 
 const TRIAGE_DETAIL_HIDDEN_STORAGE_KEY = "taoli1:triage-detail-hidden.v1";
 const TRIAGE_STEALTH_MODE_STORAGE_KEY = "taoli1:triage-stealth-mode.v1";
+
+function isDesktopShellHost(): boolean {
+  if (typeof window === "undefined") return false;
+  return Boolean((window as unknown as { __TAOLI1_DESKTOP__?: boolean }).__TAOLI1_DESKTOP__);
+}
+
+function readInitialQueuePinned(): boolean {
+  if (typeof window === "undefined") return false;
+  return Boolean((window as unknown as { __TAOLI1_QUEUE_ON_TOP__?: boolean }).__TAOLI1_QUEUE_ON_TOP__);
+}
+
+function triggerDesktopQueuePinToggle(): void {
+  if (typeof window === "undefined") return;
+  try {
+    // 通过无害自定义协议交由 Rust SourceRole::TriageQueue on_navigation 拦截（始终返回 false，零 IPC 零刷新）
+    window.location.assign("taoli1-ui://toggle-triage-queue-top");
+  } catch {
+    // 忽略测试环境 jsdom 不支持自定义协议导航
+  }
+}
+
+function fmtChangeCompact(v: number | null | undefined, digits = 1): string {
+  if (!isFiniteNum(v)) return "—";
+  const rounded = Object.is(Number(v.toFixed(digits)), -0) ? 0 : v;
+  return `${rounded >= 0 ? "+" : ""}${rounded.toFixed(digits)}%`;
+}
+
+function changeColorOf(v: number | null | undefined): string | undefined {
+  if (!isFiniteNum(v)) return undefined;
+  if (v > 0.04) return "#10b981";
+  if (v < -0.04) return "#ef4444";
+  return undefined;
+}
+
+function shortVenueForKpi(exchange: string): string {
+  const key = exchange.trim().toLowerCase();
+  return SENTINEL_COMPACT_EX_SHORT[key] ?? (key ? key.slice(0, 6).toUpperCase() : "买所");
+}
 
 function isQueueOnlyModeFromUrl(): boolean {
   if (typeof window === "undefined") return false;
@@ -892,6 +934,8 @@ function renderEventIntelHealthTag(health: EventIntelHealth | null) {
 
 export function TriagePage() {
   const [queueOnlyMode, setQueueOnlyMode] = useState<boolean>(isQueueOnlyModeFromUrl);
+  const [desktopShell, setDesktopShell] = useState<boolean>(isDesktopShellHost);
+  const [queuePinned, setQueuePinned] = useState<boolean>(readInitialQueuePinned);
   const [detailHidden, setDetailHidden] = useState<boolean>(() => readBoolStorage(TRIAGE_DETAIL_HIDDEN_STORAGE_KEY, false));
   const [stealthMode, setStealthMode] = useState<boolean>(() => readBoolStorage(TRIAGE_STEALTH_MODE_STORAGE_KEY, isQueueOnlyModeFromUrl()));
   const hideDetail = queueOnlyMode || detailHidden;
@@ -1533,6 +1577,27 @@ export function TriagePage() {
       return next;
     });
   }, []);
+
+  useEffect(() => {
+    setDesktopShell(isDesktopShellHost());
+    setQueuePinned(readInitialQueuePinned());
+    const onPinChanged = (evt: Event) => {
+      const detail = (evt as CustomEvent<boolean>).detail;
+      setQueuePinned(Boolean(detail));
+    };
+    window.addEventListener("taoli1:queue-pin-changed", onPinChanged);
+    return () => window.removeEventListener("taoli1:queue-pin-changed", onPinChanged);
+  }, []);
+
+  const fetchPricePerf72h = useCallback(
+    (signal: AbortSignal) => {
+      if (!activeQuery) {
+        return Promise.reject(new Error("当前无选中路线"));
+      }
+      return getTriagePricePerformance({ ...activeQuery, hours: 72 }, signal);
+    },
+    [activeQuery]
+  );
 
   const toggleStealthMode = useCallback(() => {
     setStealthMode((prev) => {
@@ -2821,6 +2886,19 @@ export function TriagePage() {
               >
                 {stealthMode ? "素色" : "彩标"}
               </button>
+              {queueOnlyMode && desktopShell ? (
+                <button
+                  type="button"
+                  className={`triage-queue-tool-btn triage-queue-pin-btn${queuePinned ? " is-active is-pinned" : ""}`}
+                  data-testid="triage-queue-pin-btn"
+                  aria-pressed={queuePinned}
+                  aria-label={queuePinned ? "取消队列小窗置顶" : "置顶队列小窗"}
+                  title={queuePinned ? "已置顶（点击取消 · 全局显隐 Alt+1）" : "钉在最前端（全局显隐 Alt+1）"}
+                  onClick={triggerDesktopQueuePinToggle}
+                >
+                  {queuePinned ? <PushpinFilled /> : <PushpinOutlined />}
+                </button>
+              ) : null}
               {queueOnlyMode ? (
                 <>
                   <button
@@ -3605,7 +3683,7 @@ export function TriagePage() {
                   </Space>
                 </div>
 
-                {/* 核心 4 格 KPI：开平价差 / 深度 / 净资费 / 双腿溢价差 一眼对照 */}
+                {/* 核心 5 格 KPI：开平价差 / 深度 / 净资费 / 双腿溢价差 / 涨跌幅 单排等宽齐平 */}
                 <div className="triage-hero-kpis triage-mono">
                   <div className="triage-hero-kpi-card">
                     <div className="triage-hero-kpi-label">现开仓价差</div>
@@ -3704,12 +3782,58 @@ export function TriagePage() {
                       </div>
                     </div>
                   </Tooltip>
+
+                  {(() => {
+                    const perf = dossier.price_performance;
+                    const buyChg = perf?.changes?.buy;
+                    const sellChg = perf?.changes?.sell;
+                    const buyShort = shortVenueForKpi(dossier.route.buy_exchange);
+                    const sellShort = shortVenueForKpi(dossier.route.sell_exchange);
+                    const kpiTitle = `买腿 ${buyShort}：1h ${fmtChangeCompact(buyChg?.h1)} / 4h ${fmtChangeCompact(buyChg?.h4)} / 24h ${fmtChangeCompact(buyChg?.h24)} ｜ 卖腿 ${sellShort}：1h ${fmtChangeCompact(sellChg?.h1)} / 4h ${fmtChangeCompact(sellChg?.h4)} / 24h ${fmtChangeCompact(sellChg?.h24)}`;
+                    return (
+                      <div
+                        className="triage-hero-kpi-card is-change"
+                        data-testid="triage-topbar-price-change-kpi"
+                        title={kpiTitle}
+                      >
+                        <div className="triage-hero-kpi-label">
+                          <span>24h 涨幅 · {buyShort}</span>
+                        </div>
+                        <div
+                          className="triage-hero-kpi-val"
+                          style={{ color: changeColorOf(buyChg?.h24) }}
+                        >
+                          {fmtChangeCompact(buyChg?.h24)}
+                        </div>
+                        <div className="triage-hero-kpi-sub">
+                          1h{" "}
+                          <span style={{ color: changeColorOf(buyChg?.h1), fontWeight: 600 }}>
+                            {fmtChangeCompact(buyChg?.h1)}
+                          </span>
+                          {" · "}4h{" "}
+                          <span style={{ color: changeColorOf(buyChg?.h4), fontWeight: 600 }}>
+                            {fmtChangeCompact(buyChg?.h4)}
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  })()}
                 </div>
 
                 {/* 首屏直出：双腿核心 4 列速览表（当前费率为主 + 资费周期/变周期时机 + 溢价指数；资费降级时仍保留双腿路线与盘口价） */}
                 {fundingModel ? (
                   <TriageHeroFundingTable model={fundingModel} canonicalSymbol={dossier.route.symbol} />
                 ) : null}
+
+                {/* 位置 A：双所累计涨跌幅（%）走势图（首屏费率表正下方直出，可一键折叠持久化） */}
+                <TriagePriceChangeChart
+                  performance={dossier.price_performance}
+                  buyExchange={dossier.route.buy_exchange}
+                  sellExchange={dossier.route.sell_exchange}
+                  routeKey={dossierRouteKey}
+                  shortExchangeLabel={shortVenueForKpi}
+                  fetch72h={fetchPricePerf72h}
+                />
 
                 {/* 下沉区：Astro 单行路由提示 + 高危必显红灯 + 去重折叠的人工复核条 */}
                 {dossier.astro_context.conflict_preview ? (

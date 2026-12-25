@@ -789,6 +789,36 @@ export interface TriagePremiumSeries60m {
   max_abs_index_diff_60m_pct: number | null;
 }
 
+export interface TriagePriceChangeWindows {
+  h1: number | null;
+  h4: number | null;
+  h24: number | null;
+}
+
+/** [ts_ms, buy_pct, sell_pct, buy_price, sell_price] */
+export type TriagePricePerformancePoint = [number, number, number, number, number];
+
+export interface TriagePricePerformanceBlock {
+  status: TriageSectionStatus;
+  fetched_at_ms: number;
+  hours: number;
+  source: string;
+  error: string;
+  buy_exchange: string;
+  sell_exchange: string;
+  changes: {
+    buy: TriagePriceChangeWindows;
+    sell: TriagePriceChangeWindows;
+  };
+  series: TriagePricePerformancePoint[];
+  amplitude_pct: number | null;
+  diff_pct: number | null;
+  buy_total_pct: number | null;
+  sell_total_pct: number | null;
+  series_span_hours: number;
+  is_new_listing: boolean;
+}
+
 export interface TriageDossierResponse {
   generated_at_ms: number;
   quote_age_ms: number | null;
@@ -830,6 +860,7 @@ export interface TriageDossierResponse {
   depth_ladder: TriageDepthBlock;
   venue_anchor: TriageVenueAnchorBlock;
   spread_history: TriageSpreadHistoryBlock;
+  price_performance?: TriagePricePerformanceBlock | null;
   funding_and_events: TriageFundingAndEventsBlock;
   astro_context: TriageAstroContextBlock;
 }
@@ -1390,6 +1421,33 @@ export function getTriageDossier(
       hours: query.hours,
       target_rr: query.target_rr,
       force_refresh: query.force_refresh ? true : undefined
+    },
+    signal,
+    timeoutMs: DEFAULT_TRIAGE_DOSSIER_TIMEOUT_MS
+  });
+}
+
+export function getTriagePricePerformance(
+  query: TriageDossierQuery,
+  signal?: AbortSignal
+): Promise<TriagePricePerformanceBlock> {
+  return requestJson<TriagePricePerformanceBlock>("/triage/price-performance", {
+    params: {
+      signal_id: query.signal_id,
+      draft_id: query.draft_id,
+      symbol: query.symbol,
+      pair_type: query.pair_type,
+      buy_exchange: query.buy_exchange,
+      buy_market_type: query.buy_market_type,
+      sell_exchange: query.sell_exchange,
+      sell_market_type: query.sell_market_type,
+      buy_raw_symbol: query.buy_raw_symbol,
+      sell_raw_symbol: query.sell_raw_symbol,
+      buy_hl_dex: query.buy_hl_dex,
+      sell_hl_dex: query.sell_hl_dex,
+      strategy_type: query.strategy_type,
+      trigger_mode: query.trigger_mode,
+      hours: query.hours ?? 72
     },
     signal,
     timeoutMs: DEFAULT_TRIAGE_DOSSIER_TIMEOUT_MS

@@ -131,6 +131,259 @@ def _history_interval_seconds(hours: int) -> int:
     return 3600  # 1h -> <= 72 pts
 
 
+_PRICE_PERF_MAX_POINTS = 96
+
+
+def _resolve_pair_query_legs(
+    spec: DossierRouteSpec,
+    opp: Opportunity | None,
+    buy_leg: MarketSnapshot | None,
+    sell_leg: MarketSnapshot | None,
+) -> tuple[PairSpreadLegQuery, PairSpreadLegQuery, float]:
+    """统一解析买卖腿 PairSpreadLegQuery 与跨倍率 leg2_multiplier（与 spread_history 同源）。"""
+    buy_mult = float(
+        opp.buy_price_multiplier
+        if opp is not None
+        else (buy_leg.symbol_alias_price_multiplier if buy_leg is not None else 1.0)
+    )
+    sell_mult = float(
+        opp.sell_price_multiplier
+        if opp is not None
+        else (sell_leg.symbol_alias_price_multiplier if sell_leg is not None else 1.0)
+    )
+    # pair_spread_query 内部按 leg2_close = raw / leg2_multiplier 计算，
+    # 与 canonical = raw * price_multiplier 对齐得 leg2_multiplier = buy_mult / sell_mult
+    leg2_mult = (
+        buy_mult / sell_mult
+        if (isfinite(buy_mult) and isfinite(sell_mult) and buy_mult > 0 and sell_mult > 0)
+        else 1.0
+    )
+
+    def _norm_leg_dex(val: str | None) -> str | None:
+        cleaned = (val or "").strip()
+        return cleaned if (cleaned and cleaned.lower() != "main") else None
+
+    leg1_sym = (
+        (opp.buy_raw_symbol if opp and opp.buy_raw_symbol else None)
+        or (buy_leg.raw_symbol if buy_leg and buy_leg.raw_symbol else None)
+        or spec.buy_raw_symbol
+        or spec.symbol
+    )
+    leg2_sym = (
+        (opp.sell_raw_symbol if opp and opp.sell_raw_symbol else None)
+        or (sell_leg.raw_symbol if sell_leg and sell_leg.raw_symbol else None)
+        or spec.sell_raw_symbol
+        or spec.symbol
+    )
+    leg1 = PairSpreadLegQuery(
+        exchange=spec.buy_exchange.lower(),
+        symbol=leg1_sym,
+        market_type=spec.buy_market_type,
+        dex=_norm_leg_dex((opp.buy_dex if opp else None) or (buy_leg.dex if buy_leg else None) or spec.buy_hl_dex),
+    )
+    leg2 = PairSpreadLegQuery(
+        exchange=spec.sell_exchange.lower(),
+        symbol=leg2_sym,
+        market_type=spec.sell_market_type,
+        dex=_norm_leg_dex((opp.sell_dex if opp else None) or (sell_leg.dex if sell_leg else None) or spec.sell_hl_dex),
+    )
+    return leg1, leg2, leg2_mult
+
+
+def _extract_aligned_live_prices(
+    opp: Opportunity | None,
+    buy_leg: MarketSnapshot | None,
+    sell_leg: MarketSnapshot | None,
+    leg2_mult: float,
+    *,
+    now: datetime,
+) -> tuple[float | None, float | None]:
+    """提取与 PairSpreadPoint.leg1_close/leg2_close 同单位的实时买卖腿价格（过旧快照不拼接）。"""
+    if opp is not None:
+        age_s = (now - opp.last_seen_at).total_seconds()
+        if age_s <= 120.0:
+            buy_p = float(opp.buy_ask) if (opp.buy_ask is not None and isfinite(opp.buy_ask) and opp.buy_ask > 0) else None
+            sell_raw = float(opp.sell_bid) if (opp.sell_bid is not None and isfinite(opp.sell_bid) and opp.sell_bid > 0) else None
+            sell_p = sell_raw / leg2_mult if (sell_raw is not None and leg2_mult > 0 and isfinite(leg2_mult)) else None
+            if buy_p is not None and sell_p is not None and isfinite(buy_p) and isfinite(sell_p):
+                return buy_p, sell_p
+
+    if buy_leg is not None and sell_leg is not None:
+        b_age = (now - buy_leg.observed_at).total_seconds()
+        s_age = (now - sell_leg.observed_at).total_seconds()
+        if b_age <= 120.0 and s_age <= 120.0:
+            b_mid = float(buy_leg.ask) if (buy_leg.ask and buy_leg.ask > 0) else None
+            s_raw = float(sell_leg.bid) if (sell_leg.bid and sell_leg.bid > 0) else None
+            if b_mid is not None and s_raw is not None and leg2_mult > 0 and isfinite(b_mid) and isfinite(s_raw):
+                return b_mid, s_raw / leg2_mult
+    return None, None
+
+
+def _build_price_performance_unavailable(
+    *,
+    now_ms: int,
+    hours: int,
+    buy_exchange: str,
+    sell_exchange: str,
+    status: str = "unavailable",
+    error: str = "",
+) -> dict[str, Any]:
+    return {
+        "status": status,
+        "fetched_at_ms": now_ms,
+        "hours": hours,
+        "source": "none",
+        "error": error,
+        "buy_exchange": buy_exchange.lower(),
+        "sell_exchange": sell_exchange.lower(),
+        "changes": {
+            "buy": {"h1": None, "h4": None, "h24": None},
+            "sell": {"h1": None, "h4": None, "h24": None},
+        },
+        "series": [],
+        "amplitude_pct": None,
+        "diff_pct": None,
+        "buy_total_pct": None,
+        "sell_total_pct": None,
+        "series_span_hours": 0.0,
+        "is_new_listing": False,
+    }
+
+
+def _build_price_performance_block(
+    raw_points: Sequence[Any],
+    *,
+    now_ms: int,
+    hours: int,
+    interval_seconds: int,
+    buy_live_price: float | None,
+    sell_live_price: float | None,
+    buy_exchange: str,
+    sell_exchange: str,
+    source: str = "exchange_light_kline",
+) -> dict[str, Any]:
+    """基于对齐后的 PairSpreadPoint 序列计算 1h/4h/24h 涨跌幅与归 0% 累计涨跌幅曲线（<=96 点）。"""
+    by_ts: dict[int, tuple[float, float]] = {}
+    for p in raw_points:
+        ts_dt = getattr(p, "bucket_at", None)
+        b_raw = getattr(p, "leg1_close", None)
+        s_raw = getattr(p, "leg2_close", None)
+        if ts_dt is None or b_raw is None or s_raw is None:
+            continue
+        b_val = float(b_raw)
+        s_val = float(s_raw)
+        if not (isfinite(b_val) and isfinite(s_val) and b_val > 0 and s_val > 0):
+            continue
+        ts_ms = int(ts_dt.timestamp() * 1000)
+        by_ts[ts_ms] = (b_val, s_val)
+
+    merged: list[tuple[int, float, float]] = [
+        (ts, vals[0], vals[1]) for ts, vals in sorted(by_ts.items(), key=lambda kv: kv[0])
+    ]
+    if not merged:
+        return _build_price_performance_unavailable(
+            now_ms=now_ms,
+            hours=hours,
+            buy_exchange=buy_exchange,
+            sell_exchange=sell_exchange,
+            status="degraded",
+            error="暂无足够历史 K 线样本",
+        )
+
+    if (
+        buy_live_price is not None
+        and sell_live_price is not None
+        and isfinite(buy_live_price)
+        and isfinite(sell_live_price)
+        and buy_live_price > 0
+        and sell_live_price > 0
+        and now_ms > merged[-1][0]
+    ):
+        merged.append((now_ms, buy_live_price, sell_live_price))
+
+    first_ts, buy_0, sell_0 = merged[0]
+    ref_ts, cur_buy, cur_sell = merged[-1]
+    span_hours = max(0.0, (ref_ts - first_ts) / 3_600_000.0)
+    bar_tol = int(max(interval_seconds, 60) * 1_250)
+
+    def _window_change(col_idx: int, duration_ms: int, min_tol_ms: int) -> float | None:
+        # 新币时长保护固定使用 min_tol_ms（不随 72h 的 1h bar_tol 放大，防上线几分钟新币误返假 h1/h4）
+        if first_ts > (ref_ts - duration_ms) + min_tol_ms:
+            return None
+        # 匹配容差按窗口长度 1/3 封顶，避免 1h K 线在 :31~:59 把当前整点误当作 1h 起点
+        tol_ms = min(max(min_tol_ms, bar_tol), duration_ms // 3)
+        target_ts = ref_ts - duration_ms
+        best_pt: tuple[int, float, float] | None = None
+        best_diff = tol_ms + 1
+        for pt in merged:
+            if pt[0] >= ref_ts:
+                continue
+            d = abs(pt[0] - target_ts)
+            if d < best_diff:
+                best_diff = d
+                best_pt = pt
+        if best_pt is None or best_diff > tol_ms:
+            return None
+        base_val = best_pt[col_idx]
+        cur_val = cur_buy if col_idx == 1 else cur_sell
+        if base_val <= 0 or not isfinite(base_val):
+            return None
+        return round((cur_val - base_val) / base_val * 100.0, 4)
+
+    changes = {
+        "buy": {
+            "h1": _window_change(1, 3_600_000, 18 * 60_000),
+            "h4": _window_change(1, 4 * 3_600_000, 20 * 60_000),
+            "h24": _window_change(1, 24 * 3_600_000, 30 * 60_000),
+        },
+        "sell": {
+            "h1": _window_change(2, 3_600_000, 18 * 60_000),
+            "h4": _window_change(2, 4 * 3_600_000, 20 * 60_000),
+            "h24": _window_change(2, 24 * 3_600_000, 30 * 60_000),
+        },
+    }
+
+    series_raw: list[list[float]] = []
+    for ts, bp, sp in merged:
+        b_pct = round((bp - buy_0) / buy_0 * 100.0, 4)
+        s_pct = round((sp - sell_0) / sell_0 * 100.0, 4)
+        series_raw.append([ts, b_pct, s_pct, bp, sp])
+    series = _downsample_points(series_raw, max_points=_PRICE_PERF_MAX_POINTS)
+
+    if len(series) >= 2:
+        all_pcts = [0.0]
+        for pt in series:
+            all_pcts.append(pt[1])
+            all_pcts.append(pt[2])
+        amplitude_pct: float | None = round(max(all_pcts) - min(all_pcts), 4)
+        buy_total_pct: float | None = series[-1][1]
+        sell_total_pct: float | None = series[-1][2]
+        diff_pct: float | None = round(sell_total_pct - buy_total_pct, 4)
+    else:
+        amplitude_pct = None
+        buy_total_pct = series[-1][1] if series else None
+        sell_total_pct = series[-1][2] if series else None
+        diff_pct = round(sell_total_pct - buy_total_pct, 4) if (buy_total_pct is not None and sell_total_pct is not None) else None
+
+    return {
+        "status": "ok" if len(series) >= 2 else "degraded",
+        "fetched_at_ms": now_ms,
+        "hours": hours,
+        "source": source,
+        "error": "" if len(series) >= 2 else "有效 K 线点数不足",
+        "buy_exchange": buy_exchange.lower(),
+        "sell_exchange": sell_exchange.lower(),
+        "changes": changes,
+        "series": series,
+        "amplitude_pct": amplitude_pct,
+        "diff_pct": diff_pct,
+        "buy_total_pct": buy_total_pct,
+        "sell_total_pct": sell_total_pct,
+        "series_span_hours": round(span_hours, 2),
+        "is_new_listing": hours >= 24 and span_hours < 23.0,
+    }
+
+
 def _build_premium_series_60m(
     *,
     pf_mem: RollingPremiumFundingMemory | None,
@@ -327,6 +580,7 @@ class _DossierBaseEvidence:
     transitions_items: tuple[tuple[tuple[str, str], LegIntervalTransitionState], ...] = ()
     premium_funding_memory: Any = None
     route_max_leverage: RouteMaxLeverage | None = None
+    price_performance: dict[str, Any] | None = None
 
 
 @dataclass
@@ -462,6 +716,105 @@ class TriageDossierService:
             safety_slippage_pct=fee_settings.safety_slippage_pct,
             validate_identity=False,
         )
+
+    async def fetch_price_performance(
+        self,
+        app_state: Any,
+        spec: DossierRouteSpec,
+        *,
+        hours: int = 72,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """独立轻量查询双腿 1h/4h/24h 涨跌幅与 24h/72h 累计涨跌幅走势（供前端切 72h 按需调用，零重算研判主链路）。"""
+        current = now or datetime.now(UTC)
+        now_ms = int(current.timestamp() * 1000)
+        perf_hours = 72 if hours >= 72 else 24
+        interval_sec = _history_interval_seconds(perf_hours)
+        factory = getattr(app_state, "pair_spread_query_service_factory", None)
+        if (
+            factory is None
+            or spec.buy_exchange.lower() not in SUPPORTED_PAIR_SPREAD_EXCHANGES
+            or spec.sell_exchange.lower() not in SUPPORTED_PAIR_SPREAD_EXCHANGES
+        ):
+            return _build_price_performance_unavailable(
+                now_ms=now_ms,
+                hours=perf_hours,
+                buy_exchange=spec.buy_exchange,
+                sell_exchange=spec.sell_exchange,
+                error="当前交易所组合暂不支持轻量 K 线走势",
+            )
+
+        store = getattr(app_state, "snapshot_store", None)
+        markets: list[MarketSnapshot] = store.get_all_markets() if store is not None else []
+        opportunities: list[Opportunity] = store.get_opportunities() if store is not None else []
+        fee_settings = getattr(getattr(app_state, "market_collector", None), "fee_settings", None) or FeeSettings()
+        opp = self._resolve_live_opportunity(spec, markets, opportunities, fee_settings)
+        buy_leg = self._find_market(
+            markets,
+            symbol=spec.symbol,
+            exchange=spec.buy_exchange.lower(),
+            market_type=spec.buy_market_type,
+            raw_symbol=(opp.buy_raw_symbol if opp else spec.buy_raw_symbol),
+            dex=(opp.buy_dex if opp else spec.buy_hl_dex),
+        )
+        sell_leg = self._find_market(
+            markets,
+            symbol=spec.symbol,
+            exchange=spec.sell_exchange.lower(),
+            market_type=spec.sell_market_type,
+            raw_symbol=(opp.sell_raw_symbol if opp else spec.sell_raw_symbol),
+            dex=(opp.sell_dex if opp else spec.sell_hl_dex),
+        )
+        leg1, leg2, leg2_mult = _resolve_pair_query_legs(spec, opp, buy_leg, sell_leg)
+        buy_live, sell_live = _extract_aligned_live_prices(opp, buy_leg, sell_leg, leg2_mult, now=current)
+
+        svc = factory()
+        try:
+            qres = await asyncio.wait_for(
+                svc.query(
+                    leg1,
+                    leg2,
+                    hours=perf_hours,
+                    interval_seconds=interval_sec,
+                    leg2_multiplier=leg2_mult,
+                    include_current=False,
+                    include_series=True,
+                    include_open_interest=False,
+                ),
+                timeout=2.5,
+            )
+            return _build_price_performance_block(
+                qres.points or (),
+                now_ms=now_ms,
+                hours=perf_hours,
+                interval_seconds=interval_sec,
+                buy_live_price=buy_live,
+                sell_live_price=sell_live,
+                buy_exchange=spec.buy_exchange,
+                sell_exchange=spec.sell_exchange,
+            )
+        except TimeoutError:
+            return _build_price_performance_unavailable(
+                now_ms=now_ms,
+                hours=perf_hours,
+                buy_exchange=spec.buy_exchange,
+                sell_exchange=spec.sell_exchange,
+                status="degraded",
+                error="轻量 K 线涨跌幅查询超时(2.5s)",
+            )
+        except Exception as exc:  # noqa: BLE001
+            return _build_price_performance_unavailable(
+                now_ms=now_ms,
+                hours=perf_hours,
+                buy_exchange=spec.buy_exchange,
+                sell_exchange=spec.sell_exchange,
+                status="degraded",
+                error=f"涨跌幅走势降级: {type(exc).__name__}",
+            )
+        finally:
+            close = getattr(svc, "aclose", None)
+            if close is not None:
+                await close()
 
     async def build_dossier(
         self,
@@ -795,6 +1148,42 @@ class TriageDossierService:
             except Exception as exc:  # noqa: BLE001
                 return "degraded", None, f"订单簿查询异常: {type(exc).__name__}"
 
+        pair_query_factory = getattr(app_state, "pair_spread_query_service_factory", None)
+        can_pair_query = (
+            pair_query_factory is not None
+            and spec.buy_exchange.lower() in SUPPORTED_PAIR_SPREAD_EXCHANGES
+            and spec.sell_exchange.lower() in SUPPORTED_PAIR_SPREAD_EXCHANGES
+        )
+        shared_kline_tasks: dict[int, asyncio.Task[list[Any]]] = {}
+
+        async def _query_shared_kline_points(req_hours: int, timeout_s: float) -> list[Any]:
+            task = shared_kline_tasks.get(req_hours)
+            if task is None:
+                leg1, leg2, leg2_mult = _resolve_pair_query_legs(spec, opp, buy_leg, sell_leg)
+
+                async def _runner() -> list[Any]:
+                    svc = pair_query_factory()
+                    try:
+                        qres = await svc.query(
+                            leg1,
+                            leg2,
+                            hours=req_hours,
+                            interval_seconds=_history_interval_seconds(req_hours),
+                            leg2_multiplier=leg2_mult,
+                            include_current=False,
+                            include_series=True,
+                            include_open_interest=False,
+                        )
+                        return list(qres.points or ())
+                    finally:
+                        close = getattr(svc, "aclose", None)
+                        if close is not None:
+                            await close()
+
+                task = asyncio.create_task(_runner())
+                shared_kline_tasks[req_hours] = task
+            return await asyncio.wait_for(asyncio.shield(task), timeout=timeout_s)
+
         async def _load_history() -> tuple[str, dict[str, Any], tuple[RawSpreadSample, ...], str, float | None]:
             points: list[list[float]] = []
             raw_samples: list[RawSpreadSample] = []
@@ -882,73 +1271,9 @@ class TriageDossierService:
                     ),
                 }
 
-            factory = getattr(app_state, "pair_spread_query_service_factory", None)
-            if (
-                needs_unbiased_kline
-                and factory is not None
-                and spec.buy_exchange.lower() in SUPPORTED_PAIR_SPREAD_EXCHANGES
-                and spec.sell_exchange.lower() in SUPPORTED_PAIR_SPREAD_EXCHANGES
-            ):
-                svc = factory()
+            if needs_unbiased_kline and can_pair_query:
                 try:
-                    buy_mult = float(
-                        opp.buy_price_multiplier
-                        if opp is not None
-                        else (buy_leg.symbol_alias_price_multiplier if buy_leg is not None else 1.0)
-                    )
-                    sell_mult = float(
-                        opp.sell_price_multiplier
-                        if opp is not None
-                        else (sell_leg.symbol_alias_price_multiplier if sell_leg is not None else 1.0)
-                    )
-                    # pair_spread_query 内部按 leg2_close = raw / leg2_multiplier 计算，
-                    # 与 canonical = raw * price_multiplier 对齐得 leg2_multiplier = buy_mult / sell_mult
-                    leg2_mult = (
-                        buy_mult / sell_mult
-                        if (isfinite(buy_mult) and isfinite(sell_mult) and buy_mult > 0 and sell_mult > 0)
-                        else 1.0
-                    )
-                    def _norm_leg_dex(val: str | None) -> str | None:
-                        cleaned = (val or "").strip()
-                        return cleaned if (cleaned and cleaned.lower() != "main") else None
-
-                    leg1_sym = (
-                        (opp.buy_raw_symbol if opp and opp.buy_raw_symbol else None)
-                        or (buy_leg.raw_symbol if buy_leg and buy_leg.raw_symbol else None)
-                        or spec.buy_raw_symbol
-                        or spec.symbol
-                    )
-                    leg2_sym = (
-                        (opp.sell_raw_symbol if opp and opp.sell_raw_symbol else None)
-                        or (sell_leg.raw_symbol if sell_leg and sell_leg.raw_symbol else None)
-                        or spec.sell_raw_symbol
-                        or spec.symbol
-                    )
-                    leg1 = PairSpreadLegQuery(
-                        exchange=spec.buy_exchange.lower(),
-                        symbol=leg1_sym,
-                        market_type=spec.buy_market_type,
-                        dex=_norm_leg_dex((opp.buy_dex if opp else None) or (buy_leg.dex if buy_leg else None) or spec.buy_hl_dex),
-                    )
-                    leg2 = PairSpreadLegQuery(
-                        exchange=spec.sell_exchange.lower(),
-                        symbol=leg2_sym,
-                        market_type=spec.sell_market_type,
-                        dex=_norm_leg_dex((opp.sell_dex if opp else None) or (sell_leg.dex if sell_leg else None) or spec.sell_hl_dex),
-                    )
-                    qres = await asyncio.wait_for(
-                        svc.query(
-                            leg1,
-                            leg2,
-                            hours=hours,
-                            interval_seconds=_history_interval_seconds(hours),
-                            leg2_multiplier=leg2_mult,
-                            include_current=False,
-                            include_series=True,
-                            include_open_interest=False,
-                        ),
-                        timeout=1.8,
-                    )
+                    kline_raw_points = await _query_shared_kline_points(hours, 1.8)
                     kline_pts: list[list[float]] = []
                     kline_raw: list[RawSpreadSample] = []
                     # 若本地样本记录过真实盘口宽，估算一个代表宽挂到 K 线点仅用于平仓宽统计参考（不改变 open_spread）
@@ -958,7 +1283,7 @@ class TriageDossierService:
                         if s.close_spread_pct is not None
                     )
                     med_width = _percentile(hist_widths, 0.60) if len(hist_widths) >= 8 else None
-                    for p in (qres.points or ()):
+                    for p in kline_raw_points:
                         sp_raw = getattr(p, "spread_pct", None)
                         ts_dt = getattr(p, "bucket_at", None)
                         if sp_raw is not None and ts_dt is not None and isfinite(float(sp_raw)):
@@ -1010,10 +1335,6 @@ class TriageDossierService:
                         source_name,
                         censored_below,
                     )
-                finally:
-                    close = getattr(svc, "aclose", None)
-                    if close is not None:
-                        await close()
 
             summary_stats = _build_summary_stats(points)
             return (
@@ -1030,6 +1351,49 @@ class TriageDossierService:
                 source_name,
                 censored_below,
             )
+
+        async def _load_price_performance() -> dict[str, Any]:
+            perf_hours = 72 if hours >= 72 else 24
+            if not can_pair_query:
+                return _build_price_performance_unavailable(
+                    now_ms=now_ms,
+                    hours=perf_hours,
+                    buy_exchange=spec.buy_exchange,
+                    sell_exchange=spec.sell_exchange,
+                    error="当前交易所组合暂不支持轻量 K 线走势",
+                )
+            _, _, leg2_mult = _resolve_pair_query_legs(spec, opp, buy_leg, sell_leg)
+            buy_live, sell_live = _extract_aligned_live_prices(opp, buy_leg, sell_leg, leg2_mult, now=now)
+            try:
+                kline_raw_points = await _query_shared_kline_points(perf_hours, 1.8)
+                return _build_price_performance_block(
+                    kline_raw_points,
+                    now_ms=now_ms,
+                    hours=perf_hours,
+                    interval_seconds=_history_interval_seconds(perf_hours),
+                    buy_live_price=buy_live,
+                    sell_live_price=sell_live,
+                    buy_exchange=spec.buy_exchange,
+                    sell_exchange=spec.sell_exchange,
+                )
+            except TimeoutError:
+                return _build_price_performance_unavailable(
+                    now_ms=now_ms,
+                    hours=perf_hours,
+                    buy_exchange=spec.buy_exchange,
+                    sell_exchange=spec.sell_exchange,
+                    status="degraded",
+                    error="轻量 K 线涨跌幅查询超时(1.8s)",
+                )
+            except Exception as exc:  # noqa: BLE001
+                return _build_price_performance_unavailable(
+                    now_ms=now_ms,
+                    hours=perf_hours,
+                    buy_exchange=spec.buy_exchange,
+                    sell_exchange=spec.sell_exchange,
+                    status="degraded",
+                    error=f"涨跌幅走势降级: {type(exc).__name__}",
+                )
 
         delisting_idx: DelistingContextIndex | None = (
             self.delisting_index or getattr(app_state, "delisting_context", None)
@@ -1281,6 +1645,7 @@ class TriageDossierService:
             asyncio.create_task(_load_bybit_premium()),
             asyncio.create_task(_load_spot_transfers()),
             asyncio.create_task(_load_okx_4h_probe()),
+            asyncio.create_task(_load_price_performance()),
         ]
         try:
             done, pending = await asyncio.wait(tasks, timeout=self._total_budget)
@@ -1292,6 +1657,12 @@ class TriageDossierService:
                 else:
                     t.cancel()
                     t.add_done_callback(lambda fut: None if fut.cancelled() else fut.exception())
+            for st in shared_kline_tasks.values():
+                if not st.done():
+                    st.cancel()
+                    st.add_done_callback(lambda fut: None if fut.cancelled() else fut.exception())
+                elif not st.cancelled():
+                    st.exception()
             raise
         for p in pending:
             p.cancel()
@@ -1304,6 +1675,20 @@ class TriageDossierService:
                         p.exception()
                 else:
                     p.add_done_callback(lambda fut: None if fut.cancelled() else fut.exception())
+        pending_shared = [st for st in shared_kline_tasks.values() if not st.done()]
+        for st in shared_kline_tasks.values():
+            if st.done() and not st.cancelled():
+                st.exception()
+        if pending_shared:
+            for st in pending_shared:
+                st.cancel()
+            await asyncio.wait(pending_shared, timeout=_DOSSIER_CANCEL_GRACE_SECONDS)
+            for st in pending_shared:
+                if st.done():
+                    if not st.cancelled():
+                        st.exception()
+                else:
+                    st.add_done_callback(lambda fut: None if fut.cancelled() else fut.exception())
 
         def _unpack(task: asyncio.Task, fallback: Any) -> Any:
             if task in done and not task.cancelled():
@@ -1330,6 +1715,17 @@ class TriageDossierService:
         )
         bybit_live_prems: dict[str, float] = _unpack(tasks[5], {})
         spot_transfers_dict: dict[str, Any] | None = _unpack(tasks[6], None)
+        price_performance_dict: dict[str, Any] = _unpack(
+            tasks[8],
+            _build_price_performance_unavailable(
+                now_ms=now_ms,
+                hours=72 if hours >= 72 else 24,
+                buy_exchange=spec.buy_exchange,
+                sell_exchange=spec.sell_exchange,
+                status="degraded",
+                error="超过研判总预算(2.5s)",
+            ),
+        )
 
         # P0-2：将 Bybit 实时原生溢价同步注入局部腿与 peer_markets 副本，并重算纯内存 venue_anchor（<0.1ms），保证四处同源一致
         bybit_prem_updated = False
@@ -2141,6 +2537,7 @@ class TriageDossierService:
             transitions_items=tuple(transitions_by_leg_key.items()),
             premium_funding_memory=pf_mem,
             route_max_leverage=route_max_lev,
+            price_performance=price_performance_dict,
         )
 
     def _project_dossier(
@@ -2393,6 +2790,14 @@ class TriageDossierService:
                 "fetched_at_ms": now_ms,
                 **deepcopy(ev.hist_data),
             },
+            "price_performance": deepcopy(ev.price_performance)
+            if ev.price_performance is not None
+            else _build_price_performance_unavailable(
+                now_ms=now_ms,
+                hours=72 if ev.hours >= 72 else 24,
+                buy_exchange=ev.spec.buy_exchange,
+                sell_exchange=ev.spec.sell_exchange,
+            ),
             "funding_and_events": deepcopy(ev.funding_block),
             "astro_context": {
                 "status": ev.astro_status,

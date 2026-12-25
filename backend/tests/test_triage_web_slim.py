@@ -951,3 +951,340 @@ async def test_triage_history_falls_back_to_leg_raw_symbol_and_normalizes_main_d
     assert captured["leg2"].symbol == "1000BTCUSDT"
     assert captured["leg2_multiplier"] == pytest.approx(1000.0)
 
+
+@pytest.mark.asyncio
+async def test_price_performance_new_listing_returns_null_for_4h_and_24h() -> None:
+    """#T025 回归：新币仅上线 2h 时，1h 正常返回，4h/24h 必须返回 None（严禁拿 2h 起点冒充 24h）。"""
+    from app.models.pair_spread import PairSpreadPoint
+
+    now = datetime(2026, 12, 25, 10, 0, tzinfo=UTC)
+    buy_m = _mk_snap("binance", symbol="NEWUSDT", raw_symbol="NEWUSDT", premium_index_pct=0.0, index_price=1.0, now=now)
+    sell_m = _mk_snap("gate", symbol="NEWUSDT", raw_symbol="NEWUSDT", premium_index_pct=0.1, index_price=1.0, now=now)
+    call_count = 0
+
+    class NewListingQuery:
+        async def query(self, *_args, **_kwargs):
+            nonlocal call_count
+            call_count += 1
+            pts = [
+                PairSpreadPoint(
+                    bucket_at=now - timedelta(minutes=120 - i * 15),
+                    leg1_close=1.0 + i * 0.02,
+                    leg2_close=1.01 + i * 0.025,
+                    spread_abs=0.01 + i * 0.005,
+                    spread_pct=1.0,
+                )
+                for i in range(9)
+            ]
+            return SimpleNamespace(points=pts)
+
+        async def aclose(self):
+            return None
+
+    app_state = SimpleNamespace(
+        snapshot_store=SimpleNamespace(get_all_markets=lambda: [buy_m, sell_m], get_opportunities=lambda: []),
+        orderbook_validator=None,
+        pair_spread_query_service_factory=lambda: NewListingQuery(),
+        history_repo=None,
+        settings_repo=None,
+        announcement_repo=None,
+        astro_client=None,
+        settings=SimpleNamespace(mobile_max_leverage=5),
+    )
+    svc = TriageDossierService(baseline=RollingSpreadBaseline(), event_intel=EventIntelContextReader())
+    dossier = await svc.build_dossier(
+        app_state,
+        DossierRouteSpec(
+            symbol="NEWUSDT",
+            pair_type="FF",
+            buy_exchange="binance",
+            buy_market_type=MarketType.FUTURE,
+            sell_exchange="gate",
+            sell_market_type=MarketType.FUTURE,
+        ),
+        hours=24,
+        now=now,
+    )
+    # 共享单飞：spread_history 与 price_performance 仅调用 1 次 PairSpreadQueryService.query
+    assert call_count == 1
+    perf = dossier["price_performance"]
+    assert perf["status"] == "ok"
+    assert perf["is_new_listing"] is True
+    assert perf["changes"]["buy"]["h1"] is not None
+    assert perf["changes"]["buy"]["h4"] is None
+    assert perf["changes"]["buy"]["h24"] is None
+
+
+@pytest.mark.asyncio
+async def test_price_performance_72h_bar_tol_does_not_fabricate_h1_or_h4_for_new_coin() -> None:
+    """#T025 红队 P1 回归：hours=72（1h K 线）下新币上线 2h46m 或单点时，不得因 bar_tol 放大误返假 h1/h4。"""
+    from app.models.pair_spread import PairSpreadPoint
+
+    now = datetime(2026, 12, 25, 10, 35, tzinfo=UTC)
+    buy_m = _mk_snap("binance", symbol="FLASHUSDT", raw_symbol="FLASHUSDT", premium_index_pct=0.0, index_price=1.0, now=now)
+    sell_m = _mk_snap("gate", symbol="FLASHUSDT", raw_symbol="FLASHUSDT", premium_index_pct=0.1, index_price=1.0, now=now)
+
+    class Short72hQuery:
+        async def query(self, *_args, **_kwargs):
+            # 模拟真实整点 1h K 线（08:00 / 09:00 / 10:00），距 10:35 仅 2h35m
+            pts = [
+                PairSpreadPoint(
+                    bucket_at=datetime(2026, 12, 25, 8, 0, tzinfo=UTC),
+                    leg1_close=1.0,
+                    leg2_close=1.01,
+                    spread_abs=0.01,
+                    spread_pct=1.0,
+                ),
+                PairSpreadPoint(
+                    bucket_at=datetime(2026, 12, 25, 9, 0, tzinfo=UTC),
+                    leg1_close=1.1,
+                    leg2_close=1.11,
+                    spread_abs=0.01,
+                    spread_pct=0.9,
+                ),
+                PairSpreadPoint(
+                    bucket_at=datetime(2026, 12, 25, 10, 0, tzinfo=UTC),
+                    leg1_close=1.2,
+                    leg2_close=1.22,
+                    spread_abs=0.02,
+                    spread_pct=1.6,
+                ),
+            ]
+            return SimpleNamespace(points=pts)
+
+        async def aclose(self):
+            return None
+
+    app_state = SimpleNamespace(
+        snapshot_store=SimpleNamespace(get_all_markets=lambda: [buy_m, sell_m], get_opportunities=lambda: []),
+        orderbook_validator=None,
+        pair_spread_query_service_factory=lambda: Short72hQuery(),
+        history_repo=None,
+        settings_repo=None,
+        announcement_repo=None,
+        astro_client=None,
+        settings=SimpleNamespace(mobile_max_leverage=5),
+    )
+    svc = TriageDossierService(baseline=RollingSpreadBaseline(), event_intel=EventIntelContextReader())
+    perf = await svc.fetch_price_performance(
+        app_state,
+        DossierRouteSpec(
+            symbol="FLASHUSDT",
+            pair_type="FF",
+            buy_exchange="binance",
+            buy_market_type=MarketType.FUTURE,
+            sell_exchange="gate",
+            sell_market_type=MarketType.FUTURE,
+        ),
+        hours=72,
+        now=now,
+    )
+    assert perf["is_new_listing"] is True
+    assert perf["changes"]["buy"]["h4"] is None
+    assert perf["changes"]["buy"]["h24"] is None
+    # 10:00(35m 前) 与 09:00(95m 前) 均超出 h1 封顶容差 20m，不得把 35m 误当作 1h 涨幅
+    assert perf["changes"]["buy"]["h1"] is None
+
+    # 单点新币（0 条历史或仅 1 条 5m 前 K 线）也不得返回 0.0% 假 h1
+    class SinglePointQuery:
+        async def query(self, *_args, **_kwargs):
+            return SimpleNamespace(
+                points=[
+                    PairSpreadPoint(
+                        bucket_at=now - timedelta(minutes=5),
+                        leg1_close=2.0,
+                        leg2_close=2.0,
+                        spread_abs=0.0,
+                        spread_pct=0.0,
+                    )
+                ]
+            )
+
+        async def aclose(self):
+            return None
+
+    app_state.pair_spread_query_service_factory = lambda: SinglePointQuery()
+    perf_single = await svc.fetch_price_performance(
+        app_state,
+        DossierRouteSpec(
+            symbol="FLASHUSDT",
+            pair_type="FF",
+            buy_exchange="binance",
+            buy_market_type=MarketType.FUTURE,
+            sell_exchange="gate",
+            sell_market_type=MarketType.FUTURE,
+        ),
+        hours=72,
+        now=now,
+    )
+    assert perf_single["changes"]["buy"]["h1"] is None
+    assert perf_single["changes"]["sell"]["h1"] is None
+
+    assert perf["changes"]["sell"]["h4"] is None
+    assert perf["changes"]["sell"]["h24"] is None
+    assert perf["series"][0][1] == 0.0
+    assert perf["series"][0][2] == 0.0
+
+
+@pytest.mark.asyncio
+async def test_price_performance_1000x_multiplier_and_spot_perp_alignment() -> None:
+    """#T025 回归：1000x 倍率对齐与现货-合约混配 SF 路线价格单位一致、<=96 点且归 0%。"""
+    from app.models.opportunity import Opportunity, OpportunityType
+    from app.models.pair_spread import PairSpreadPoint
+
+    now = datetime(2026, 12, 25, 10, 0, tzinfo=UTC)
+    buy_m = _mk_snap("binance", symbol="PEPEUSDT", raw_symbol="PEPEUSDT", market_type=MarketType.SPOT, premium_index_pct=None, index_price=0.01, now=now).model_copy(
+        update={"symbol_alias_price_multiplier": 1.0, "ask": 0.012}
+    )
+    sell_m = _mk_snap("bybit", symbol="PEPEUSDT", raw_symbol="1000PEPEUSDT", market_type=MarketType.FUTURE, premium_index_pct=0.2, index_price=0.01, now=now).model_copy(
+        update={"symbol_alias_price_multiplier": 0.001, "bid": 12.6}
+    )
+    opp = Opportunity(
+        id="pepe-sf",
+        type=OpportunityType.SF,
+        symbol="PEPEUSDT",
+        buy_exchange="binance",
+        buy_market_type=MarketType.SPOT,
+        buy_raw_symbol="PEPEUSDT",
+        buy_price_multiplier=1.0,
+        sell_exchange="bybit",
+        sell_market_type=MarketType.FUTURE,
+        sell_raw_symbol="1000PEPEUSDT",
+        sell_price_multiplier=0.001,
+        open_spread_pct=5.0,
+        close_spread_pct=5.1,
+        fee_adjusted_open_pct=4.8,
+        spread_width_pct=0.1,
+        buy_bid=0.01199,
+        buy_ask=0.012,
+        sell_bid=12.6,
+        sell_ask=12.61,
+        buy_volume_24h_usdt=10_000_000,
+        sell_volume_24h_usdt=10_000_000,
+        risk_labels=[],
+        last_seen_at=now,
+    )
+    seen: dict = {}
+
+    class MultQuery:
+        async def query(self, leg1, leg2, **kwargs):
+            seen.update({"leg1": leg1, "leg2": leg2, **kwargs})
+            pts = [
+                PairSpreadPoint(
+                    bucket_at=now - timedelta(minutes=(96 - i) * 15),
+                    leg1_close=0.010 + i * 0.00002,
+                    leg2_close=0.010 + i * 0.000025,
+                    spread_abs=0.000005 * i,
+                    spread_pct=0.5,
+                )
+                for i in range(96)
+            ]
+            return SimpleNamespace(points=pts)
+
+        async def aclose(self):
+            return None
+
+    app_state = SimpleNamespace(
+        snapshot_store=SimpleNamespace(get_all_markets=lambda: [buy_m, sell_m], get_opportunities=lambda: [opp]),
+        orderbook_validator=None,
+        pair_spread_query_service_factory=lambda: MultQuery(),
+        history_repo=None,
+        settings_repo=None,
+        announcement_repo=None,
+        astro_client=None,
+        settings=SimpleNamespace(mobile_max_leverage=5),
+    )
+    svc = TriageDossierService(baseline=RollingSpreadBaseline(), event_intel=EventIntelContextReader())
+    dossier = await svc.build_dossier(
+        app_state,
+        DossierRouteSpec(
+            symbol="PEPEUSDT",
+            pair_type="SF",
+            buy_exchange="binance",
+            buy_market_type=MarketType.SPOT,
+            sell_exchange="bybit",
+            sell_market_type=MarketType.FUTURE,
+            buy_raw_symbol="PEPEUSDT",
+            sell_raw_symbol="1000PEPEUSDT",
+        ),
+        hours=24,
+        now=now,
+    )
+    assert seen["leg1"].market_type == MarketType.SPOT
+    assert seen["leg2"].market_type == MarketType.FUTURE
+    assert seen["leg2_multiplier"] == pytest.approx(1000.0)
+    perf = dossier["price_performance"]
+    assert perf["status"] == "ok"
+    assert len(perf["series"]) <= 96
+    assert perf["series"][0][1] == 0.0
+    assert perf["series"][0][2] == 0.0
+    # 末尾实时价经 leg2_multiplier=1000 缩放后：12.6 / 1000 = 0.0126（而非 12.6 造成 1000x 尖峰）
+    assert perf["series"][-1][3] == pytest.approx(0.012)
+    assert perf["series"][-1][4] == pytest.approx(0.0126)
+    assert perf["changes"]["buy"]["h24"] == pytest.approx(20.0, abs=0.1)
+    assert perf["changes"]["sell"]["h24"] == pytest.approx(26.0, abs=0.1)
+    assert perf["diff_pct"] == pytest.approx(6.0, abs=0.1)
+    assert perf["amplitude_pct"] is not None and perf["amplitude_pct"] > 0
+
+    perf72 = await svc.fetch_price_performance(
+        app_state,
+        DossierRouteSpec(
+            symbol="PEPEUSDT",
+            pair_type="SF",
+            buy_exchange="binance",
+            buy_market_type=MarketType.SPOT,
+            sell_exchange="bybit",
+            sell_market_type=MarketType.FUTURE,
+        ),
+        hours=72,
+        now=now,
+    )
+    assert perf72["hours"] == 72
+    assert perf72["status"] == "ok"
+
+
+@pytest.mark.asyncio
+async def test_price_performance_timeout_degrades_without_blocking_dossier() -> None:
+    """#T025 回归：PairSpreadQueryService 超时时 price_performance 独立降级，不阻断研判主响应。"""
+    now = datetime(2026, 12, 25, 10, 0, tzinfo=UTC)
+    buy_m = _mk_snap("binance", symbol="SOLUSDT", raw_symbol="SOLUSDT", premium_index_pct=0.0, index_price=100.0, now=now)
+    sell_m = _mk_snap("bybit", symbol="SOLUSDT", raw_symbol="SOLUSDT", premium_index_pct=0.2, index_price=100.0, now=now)
+
+    class TimeoutQuery:
+        async def query(self, *_args, **_kwargs):
+            raise TimeoutError("slow kline")
+
+        async def aclose(self):
+            return None
+
+    app_state = SimpleNamespace(
+        snapshot_store=SimpleNamespace(get_all_markets=lambda: [buy_m, sell_m], get_opportunities=lambda: []),
+        orderbook_validator=None,
+        pair_spread_query_service_factory=lambda: TimeoutQuery(),
+        history_repo=None,
+        settings_repo=None,
+        announcement_repo=None,
+        astro_client=None,
+        settings=SimpleNamespace(mobile_max_leverage=5),
+    )
+    svc = TriageDossierService(baseline=RollingSpreadBaseline(), event_intel=EventIntelContextReader())
+    dossier = await svc.build_dossier(
+        app_state,
+        DossierRouteSpec(
+            symbol="SOLUSDT",
+            pair_type="FF",
+            buy_exchange="binance",
+            buy_market_type=MarketType.FUTURE,
+            sell_exchange="bybit",
+            sell_market_type=MarketType.FUTURE,
+        ),
+        hours=24,
+        now=now,
+    )
+    assert dossier["route"]["symbol"] == "SOLUSDT"
+    assert dossier["verdict"]["status"] in ("ok", "unavailable")
+    assert dossier["price_performance"]["status"] == "degraded"
+    assert dossier["price_performance"]["series"] == []
+    assert dossier["price_performance"]["changes"]["buy"]["h24"] is None
+
+

@@ -924,11 +924,11 @@
 
 .triage-hero-kpis {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 8px;
 }
 
-@media (max-width: 960px) {
+@media (max-width: 1100px) {
   .triage-hero-kpis {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -942,6 +942,263 @@
   border: 1px solid var(--triage-border);
   background: var(--triage-subtle);
   min-width: 0;
+}
+
+.triage-hero-kpi-card.is-change {
+  border-color: rgba(37, 99, 235, 0.32);
+  background: rgba(37, 99, 235, 0.05);
+}
+
+.taoli-theme-dark .triage-hero-kpi-card.is-change {
+  border-color: rgba(96, 165, 250, 0.36);
+  background: rgba(59, 130, 246, 0.09);
+}
+
+.triage-page.is-stealth .triage-hero-kpi-card.is-change {
+  border-color: var(--triage-border);
+  background: var(--triage-subtle);
+}
+
+/* 位置 A：双所累计涨跌幅（%）走势图 */
+.triage-price-chart {
+  --tpc-buy: #2563eb;
+  --tpc-sell: #d97706;
+  --tpc-band: rgba(217, 119, 6, 0.11);
+  --tpc-up: #16a34a;
+  --tpc-down: #dc2626;
+  --tpc-zero: rgba(100, 116, 139, 0.65);
+  border: 1px solid var(--triage-border);
+  background: var(--triage-subtle);
+  border-radius: 8px;
+  padding: 8px 10px;
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+
+.taoli-theme-dark .triage-price-chart {
+  --tpc-buy: #60a5fa;
+  --tpc-sell: #fb923c;
+  --tpc-band: rgba(251, 146, 60, 0.14);
+  --tpc-up: #34d399;
+  --tpc-down: #f87171;
+  --tpc-zero: rgba(148, 163, 184, 0.65);
+}
+
+.app-shell-quiet .triage-price-chart {
+  --tpc-buy: #47657a;
+  --tpc-sell: #8c6b43;
+  --tpc-band: rgba(140, 107, 67, 0.10);
+  --tpc-up: #3f7d65;
+  --tpc-down: #b55454;
+}
+
+.triage-price-chart-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  font-size: 12px;
+}
+
+.triage-price-chart-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  min-width: 0;
+}
+
+.triage-price-chart-title {
+  font-weight: 600;
+  color: var(--triage-text);
+  white-space: nowrap;
+}
+
+.triage-price-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--triage-muted);
+  white-space: nowrap;
+}
+
+.triage-price-legend-item strong.is-up {
+  color: var(--tpc-up);
+}
+
+.triage-price-legend-item strong.is-down {
+  color: var(--tpc-down);
+}
+
+.triage-price-swatch {
+  display: inline-block;
+  width: 12px;
+  height: 2px;
+  border-radius: 2px;
+}
+
+.triage-price-swatch.is-buy {
+  background: var(--tpc-buy);
+}
+
+.triage-price-swatch.is-sell {
+  background: var(--tpc-sell);
+}
+
+.triage-price-chart-readout {
+  color: var(--triage-muted);
+  white-space: nowrap;
+}
+
+.triage-price-chart-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.triage-price-range-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.triage-price-range-btn,
+.triage-price-collapse-btn {
+  appearance: none;
+  border: 1px solid var(--triage-border);
+  background: var(--triage-surface);
+  color: var(--triage-muted);
+  font-size: 11.5px;
+  line-height: 1.2;
+  padding: 2px 7px;
+  border-radius: 5px;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.triage-price-range-btn:hover,
+.triage-price-collapse-btn:hover {
+  color: var(--triage-text);
+  border-color: var(--triage-accent);
+}
+
+.triage-price-range-btn.is-active {
+  background: var(--tpc-buy);
+  border-color: var(--tpc-buy);
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.taoli-theme-dark .triage-price-range-btn.is-active {
+  color: #0b1120;
+}
+
+.triage-price-chart-scroll {
+  width: 100%;
+  overflow-x: auto;
+}
+
+.triage-price-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+  min-width: 460px;
+  user-select: none;
+}
+
+.triage-price-grid-line {
+  stroke: var(--triage-border);
+  stroke-dasharray: 2 3;
+  stroke-width: 1;
+}
+
+.triage-price-zero-line {
+  stroke: var(--tpc-zero);
+  stroke-dasharray: 4 3;
+  stroke-width: 1.2;
+}
+
+.triage-price-axis-label {
+  fill: var(--triage-muted);
+  font-size: 11px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.triage-price-zero-label {
+  fill: var(--triage-text);
+  font-size: 11px;
+  font-weight: 600;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.triage-price-band {
+  fill: var(--tpc-band);
+}
+
+.triage-price-line-buy {
+  fill: none;
+  stroke: var(--tpc-buy);
+  stroke-width: 2;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+
+.triage-price-line-sell {
+  fill: none;
+  stroke: var(--tpc-sell);
+  stroke-width: 2;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+
+.triage-price-dot-buy,
+.triage-price-hover-buy {
+  fill: var(--tpc-buy);
+}
+
+.triage-price-dot-sell,
+.triage-price-hover-sell {
+  fill: var(--tpc-sell);
+}
+
+.triage-price-hover-buy,
+.triage-price-hover-sell {
+  stroke: var(--triage-surface);
+  stroke-width: 1.5;
+}
+
+.triage-price-crosshair {
+  stroke: var(--triage-muted);
+  stroke-dasharray: 2 2;
+  stroke-width: 1;
+}
+
+.triage-price-empty {
+  padding: 12px 8px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--triage-muted);
+}
+
+.triage-queue-pin-btn.is-pinned {
+  color: #0f766e;
+  border-color: rgba(15, 118, 110, 0.55);
+  background: rgba(15, 118, 110, 0.12);
+}
+
+.taoli-theme-dark .triage-queue-pin-btn.is-pinned {
+  color: #34d399;
+  border-color: rgba(52, 211, 153, 0.55);
+  background: rgba(16, 185, 129, 0.16);
+}
+
+.triage-page.is-stealth .triage-queue-pin-btn.is-pinned {
+  color: var(--triage-surface);
+  border-color: var(--triage-text);
+  background: var(--triage-text);
 }
 
 .triage-hero-kpi-label {

@@ -46,6 +46,7 @@ from app.api.routes_triage import (
     TriageMuteRequest,
     TriageUnmuteRequest,
     _triage_service,
+    get_triage_price_performance,
     list_triage_mutes,
     list_triage_signals,
     mute_triage_route,
@@ -605,6 +606,46 @@ async def mobile_triage_dossier(
         hours=hours,
         target_rr=target_rr,
         force_refresh=force_refresh,
+    )
+
+
+@router.get("/triage/price-performance", dependencies=[Depends(require_session)])
+async def mobile_triage_price_performance(
+    request: Request,
+    signal_id: str | None = Query(default=None),
+    draft_id: str | None = Query(default=None),
+    symbol: str | None = Query(default=None),
+    pair_type: str = Query(default="FF"),
+    buy_exchange: str | None = Query(default=None),
+    buy_market_type: str = Query(default="future"),
+    sell_exchange: str | None = Query(default=None),
+    sell_market_type: str = Query(default="future"),
+    buy_raw_symbol: str | None = Query(default=None),
+    sell_raw_symbol: str | None = Query(default=None),
+    buy_hl_dex: str | None = Query(default=None),
+    sell_hl_dex: str | None = Query(default=None),
+    strategy_type: str = Query(default="SPREAD_REVERSION"),
+    trigger_mode: str | None = Query(default=None),
+    hours: int = Query(default=72, ge=1, le=72),
+) -> dict:
+    """只读轻量按需拉取双腿 1h/4h/24h 涨跌幅与 24h/72h 累计涨跌幅走势（复用 Web 同源逻辑）。"""
+    return await get_triage_price_performance(
+        request,
+        signal_id=signal_id,
+        draft_id=draft_id,
+        symbol=symbol,
+        pair_type=pair_type,
+        buy_exchange=buy_exchange,
+        buy_market_type=buy_market_type,
+        sell_exchange=sell_exchange,
+        sell_market_type=sell_market_type,
+        buy_raw_symbol=buy_raw_symbol,
+        sell_raw_symbol=sell_raw_symbol,
+        buy_hl_dex=buy_hl_dex,
+        sell_hl_dex=sell_hl_dex,
+        strategy_type=strategy_type,
+        trigger_mode=trigger_mode,
+        hours=hours,
     )
 
 
