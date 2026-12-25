@@ -548,6 +548,11 @@ async def test_web_preview_update_paused_empty_concurrent_enable_blocks_and_atte
 
             async def update_pair(self, pair: dict[str, Any]):
                 self.updated.append(dict(pair))
+                cid = pair.get("id")
+                for idx, cur in enumerate(self.cards):
+                    if cur.get("id") == cid:
+                        self.cards[idx] = {**cur, **pair}
+                        break
 
             async def add_pair(self, pair: dict[str, Any]):
                 self.added.append(dict(pair))
@@ -801,6 +806,9 @@ async def test_mobile_draft_p256_zero_write_and_kill_switch_inside_lock(monkeypa
             "leverage": 1,
         }
 
+        # #T036 默认关闭建暂停卡二次验证；本用例显式开启以验证严格 P-256 门禁与锁内并发拦截
+        await app.state.mobile_card_control.repo.set_draft_create_require_unlock(True)
+
         # 1) 未过 P-256 解锁窗：/preview 必须 403 且零写库、零调 Astro list_pairs
         r_unauth = client.post("/api/mobile/astro/drafts/preview", json=preview_body)
         assert r_unauth.status_code == 403
@@ -981,7 +989,8 @@ async def test_redteam_mobile_readonly_session_scope_middleware_real_cookie() ->
         )
         assert r_dos.status_code == 200, r_dos.text
 
-        # 3) 未解锁时 POST /preview 抵达业务层（返回"请先解锁"，而非中间件"手机只读会话无权访问"）
+        # 3) 开启建暂停卡二次验证（#T036）且未解锁时 POST /preview 抵达业务层（返回"请先解锁"，而非中间件"手机只读会话无权访问"）
+        await app.state.mobile_card_control.repo.set_draft_create_require_unlock(True)
         preview_body = {
             "symbol": "ETHUSDT",
             "pair_type": "FF",
