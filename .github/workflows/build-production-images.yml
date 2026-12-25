@@ -16,20 +16,98 @@ permissions:
   packages: write
 
 jobs:
-  test:
+  detect:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 10
     permissions:
       contents: read
+      packages: read
+    outputs:
+      sha: ${{ steps.plan.outputs.sha }}
+      run_backend: ${{ steps.plan.outputs.run_backend }}
+      backend_alias_sha: ${{ steps.plan.outputs.backend_alias_sha }}
+      run_frontend: ${{ steps.plan.outputs.run_frontend }}
+      frontend_alias_sha: ${{ steps.plan.outputs.frontend_alias_sha }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.source_sha || github.sha }}
+          fetch-depth: 35
+          persist-credentials: false
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Verify commit and plan changed services
+        id: plan
+        shell: bash
+        env:
+          REQUESTED_SHA: ${{ inputs.source_sha || github.sha }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          [[ "$REQUESTED_SHA" =~ ^[0-9a-f]{40}$ ]]
+          actual_sha="$(git rev-parse HEAD)"
+          [[ "$actual_sha" == "$REQUESTED_SHA" ]]
+          echo "sha=$actual_sha" >> "$GITHUB_OUTPUT"
+
+          resolve_service() {
+            local svc="$1"
+            shift
+            local image_repo="ghcr.io/wubin19920612/taoli1-${svc}"
+            if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+              echo "run_${svc}=true" >> "$GITHUB_OUTPUT"
+              echo "${svc}_alias_sha=" >> "$GITHUB_OUTPUT"
+              echo "${svc}: rebuild (workflow_dispatch)" >&2
+              return 0
+            fi
+            local anc
+            while IFS= read -r anc; do
+              [[ -z "$anc" || "$anc" == "$actual_sha" ]] && continue
+              # 只要与该祖先在监听路径上存在任何差异，就不能复用到此祖先或更早镜像
+              if ! git diff --quiet "$anc" "$actual_sha" -- "$@"; then
+                echo "run_${svc}=true" >> "$GITHUB_OUTPUT"
+                echo "${svc}_alias_sha=" >> "$GITHUB_OUTPUT"
+                echo "${svc}: rebuild (changed since ${anc:0:7})" >&2
+                return 0
+              fi
+              # 路径零差异时确认该祖先镜像在 GHCR 真实存在（防止前次 CI 失败导致漏测漏构）
+              if docker buildx imagetools inspect "${image_repo}:sha-${anc}" >/dev/null 2>&1; then
+                echo "run_${svc}=false" >> "$GITHUB_OUTPUT"
+                echo "${svc}_alias_sha=${anc}" >> "$GITHUB_OUTPUT"
+                echo "${svc}: reuse ${image_repo}:sha-${anc}" >&2
+                return 0
+              fi
+            done < <(git rev-list --first-parent -n 30 "$actual_sha")
+            echo "run_${svc}=true" >> "$GITHUB_OUTPUT"
+            echo "${svc}_alias_sha=" >> "$GITHUB_OUTPUT"
+            echo "${svc}: rebuild (no published ancestor in last 30 commits)" >&2
+          }
+
+          resolve_service backend backend/ deploy/ frontend/nginx.conf docker-compose.yml docker-compose.prod.yml docs/live-exec-contract-2026-11-11.md .github/workflows/build-production-images.yml
+          resolve_service frontend frontend/ .github/workflows/build-production-images.yml
+
+  test-backend:
+    needs: detect
+    if: needs.detect.outputs.run_backend == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: true
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.detect.outputs.sha }}
           persist-credentials: false
       - name: Verify source commit
         shell: bash
         env:
-          REQUESTED_SHA: ${{ inputs.source_sha || github.sha }}
+          REQUESTED_SHA: ${{ needs.detect.outputs.sha }}
         run: |
           [[ "$REQUESTED_SHA" =~ ^[0-9a-f]{40}$ ]]
           [[ "$(git rev-parse HEAD)" == "$REQUESTED_SHA" ]]
@@ -44,9 +122,72 @@ jobs:
         run: |
           python -m pip install -r backend/requirements.lock -r backend/requirements-dev.lock
           python -m pip install --no-deps -e backend
-      - name: Test backend offline
+      - name: Test backend offline (shard ${{ matrix.shard }}/4)
         working-directory: backend
-        run: python -m pytest -q
+        shell: bash
+        env:
+          SHARD: ${{ matrix.shard }}
+          TOTAL_SHARDS: '4'
+        run: |
+          set -euo pipefail
+          shard_list="$(mktemp)"
+          trap 'rm -f "$shard_list"' EXIT
+          python - >"$shard_list" <<'PY'
+          import os, sys
+          from pathlib import Path
+
+          shard = int(os.environ["SHARD"]) - 1
+          total = int(os.environ["TOTAL_SHARDS"])
+          root = Path("tests")
+          found = [
+              p.as_posix()
+              for p in root.rglob("*.py")
+              if p.name.startswith("test_") or p.name.endswith("_test.py")
+          ]
+          assert found, "No backend test files discovered"
+          found.sort(key=lambda s: (-Path(s).stat().st_size, s))
+          bins = [[] for _ in range(total)]
+          weights = [0] * total
+          for path in found:
+              idx = min(range(total), key=lambda k: (weights[k], len(bins[k]), k))
+              bins[idx].append(path)
+              weights[idx] += Path(path).stat().st_size
+          selected = sorted(bins[shard])
+          assert selected, f"Backend shard {shard + 1}/{total} is empty"
+          print(
+              f"Backend shard {shard + 1}/{total}: {len(selected)}/{len(found)} files "
+              f"({weights[shard] / 1024:.1f} KiB)",
+              file=sys.stderr,
+          )
+          sys.stdout.write("".join(f"{p}\0" for p in selected))
+          PY
+          mapfile -d '' files <"$shard_list"
+          (( ${#files[@]} > 0 )) || { echo "Empty backend shard file list" >&2; exit 1; }
+          python -m pytest -n auto --dist loadscope -q "${files[@]}"
+
+  test-frontend:
+    needs: detect
+    if: needs.detect.outputs.run_frontend == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: true
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.detect.outputs.sha }}
+          persist-credentials: false
+      - name: Verify source commit
+        shell: bash
+        env:
+          REQUESTED_SHA: ${{ needs.detect.outputs.sha }}
+        run: |
+          [[ "$REQUESTED_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$(git rev-parse HEAD)" == "$REQUESTED_SHA" ]]
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -55,46 +196,212 @@ jobs:
       - name: Install frontend dependencies
         working-directory: frontend
         run: npm ci
-      - name: Test frontend
+      - name: Test frontend (shard ${{ matrix.shard }}/4)
         working-directory: frontend
-        run: npm test
-      - name: Build frontend
-        working-directory: frontend
-        run: npm run build
-  build:
-    needs: test
+        shell: bash
+        env:
+          SHARD: ${{ matrix.shard }}
+          TOTAL_SHARDS: '4'
+        run: |
+          set -euo pipefail
+          shard_list="$(mktemp)"
+          trap 'rm -f "$shard_list"' EXIT
+          python3 - >"$shard_list" <<'PY'
+          import os, re, sys
+          from pathlib import Path
+
+          shard = int(os.environ["SHARD"]) - 1
+          total = int(os.environ["TOTAL_SHARDS"])
+          pattern = re.compile(r"\.(test|spec)\.[cm]?[jt]sx?$")
+          found = []
+          for base in ("src", "tests"):
+              root = Path(base)
+              if not root.exists():
+                  continue
+              for p in root.rglob("*"):
+                  if p.is_file() and pattern.search(p.name):
+                      text = p.read_text(encoding="utf-8", errors="ignore")
+                      cost = p.stat().st_size + 8000 * (text.count("userEvent.") + text.count("render("))
+                      found.append((cost, p.as_posix()))
+          assert found, "No frontend test files discovered"
+          found.sort(key=lambda item: (-item[0], item[1]))
+          bins = [[] for _ in range(total)]
+          weights = [0] * total
+          for cost, path in found:
+              idx = min(range(total), key=lambda k: (weights[k], len(bins[k]), k))
+              bins[idx].append(path)
+              weights[idx] += cost
+          selected = sorted(bins[shard])
+          assert selected, f"Frontend shard {shard + 1}/{total} is empty"
+          print(
+              f"Frontend shard {shard + 1}/{total}: {len(selected)}/{len(found)} files "
+              f"(weight={weights[shard]})",
+              file=sys.stderr,
+          )
+          sys.stdout.write("".join(f"{p}\0" for p in selected))
+          PY
+          mapfile -d '' files <"$shard_list"
+          (( ${#files[@]} > 0 )) || { echo "Empty frontend shard file list" >&2; exit 1; }
+          npx vitest run "${files[@]}"
+
+  build-backend:
+    needs: detect
+    if: needs.detect.outputs.run_backend == 'true'
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        service: [backend, frontend]
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.source_sha || github.sha }}
+          ref: ${{ needs.detect.outputs.sha }}
           persist-credentials: false
       - name: Verify source commit
-        id: source
         shell: bash
         env:
-          REQUESTED_SHA: ${{ inputs.source_sha || github.sha }}
+          REQUESTED_SHA: ${{ needs.detect.outputs.sha }}
         run: |
           [[ "$REQUESTED_SHA" =~ ^[0-9a-f]{40}$ ]]
-          actual_sha="$(git rev-parse HEAD)"
-          [[ "$actual_sha" == "$REQUESTED_SHA" ]]
-          echo "sha=$actual_sha" >> "$GITHUB_OUTPUT"
+          [[ "$(git rev-parse HEAD)" == "$REQUESTED_SHA" ]]
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/build-push-action@v6
+      - name: Build and push backend by digest (untagged until tests pass)
+        id: build
+        uses: docker/build-push-action@v6
         with:
-          context: ./${{ matrix.service }}
-          file: ./${{ matrix.service }}/Dockerfile
+          context: ./backend
+          file: ./backend/Dockerfile
           platforms: linux/amd64
-          push: true
-          tags: ghcr.io/wubin19920612/taoli1-${{ matrix.service }}:sha-${{ steps.source.outputs.sha }}
-          cache-from: type=gha,scope=${{ matrix.service }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.service }}
+          outputs: type=image,name=ghcr.io/wubin19920612/taoli1-backend,push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=backend
+          cache-to: type=gha,mode=max,scope=backend
+      - name: Verify digest output
+        shell: bash
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+
+  build-frontend:
+    needs: detect
+    if: needs.detect.outputs.run_frontend == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.detect.outputs.sha }}
+          persist-credentials: false
+      - name: Verify source commit
+        shell: bash
+        env:
+          REQUESTED_SHA: ${{ needs.detect.outputs.sha }}
+        run: |
+          [[ "$REQUESTED_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$(git rev-parse HEAD)" == "$REQUESTED_SHA" ]]
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push frontend by digest (untagged until tests pass)
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: ./frontend
+          file: ./frontend/Dockerfile
+          platforms: linux/amd64
+          outputs: type=image,name=ghcr.io/wubin19920612/taoli1-frontend,push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=frontend
+          cache-to: type=gha,mode=max,scope=frontend
+      - name: Verify digest output
+        shell: bash
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+
+  promote:
+    needs: [detect, test-backend, test-frontend, build-backend, build-frontend]
+    if: >-
+      always() &&
+      !cancelled() &&
+      needs.detect.result == 'success' &&
+      (needs.test-backend.result == 'success' || needs.test-backend.result == 'skipped') &&
+      (needs.test-frontend.result == 'success' || needs.test-frontend.result == 'skipped') &&
+      (needs.build-backend.result == 'success' || needs.build-backend.result == 'skipped') &&
+      (needs.build-frontend.result == 'success' || needs.build-frontend.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Promote immutable sha tags after all gates pass
+        shell: bash
+        env:
+          SHA: ${{ needs.detect.outputs.sha }}
+          RUN_BACKEND: ${{ needs.detect.outputs.run_backend }}
+          BACKEND_ALIAS_SHA: ${{ needs.detect.outputs.backend_alias_sha }}
+          BACKEND_DIGEST: ${{ needs.build-backend.outputs.digest }}
+          TEST_BACKEND_RESULT: ${{ needs.test-backend.result }}
+          BUILD_BACKEND_RESULT: ${{ needs.build-backend.result }}
+          RUN_FRONTEND: ${{ needs.detect.outputs.run_frontend }}
+          FRONTEND_ALIAS_SHA: ${{ needs.detect.outputs.frontend_alias_sha }}
+          FRONTEND_DIGEST: ${{ needs.build-frontend.outputs.digest }}
+          TEST_FRONTEND_RESULT: ${{ needs.test-frontend.result }}
+          BUILD_FRONTEND_RESULT: ${{ needs.build-frontend.result }}
+        run: |
+          set -euo pipefail
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]]
+
+          resolve_src() {
+            local svc="$1" run_flag="$2" test_res="$3" build_res="$4" digest="$5" alias_sha="$6"
+            local repo="ghcr.io/wubin19920612/taoli1-${svc}"
+            if [[ "$run_flag" == "true" ]]; then
+              [[ "$test_res" == "success" ]] || { echo "Refusing to promote ${svc}: test=${test_res}" >&2; exit 1; }
+              [[ "$build_res" == "success" ]] || { echo "Refusing to promote ${svc}: build=${build_res}" >&2; exit 1; }
+              [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "Invalid ${svc} digest: ${digest}" >&2; exit 1; }
+              printf '%s\n' "${repo}@${digest}"
+            elif [[ "$run_flag" == "false" ]]; then
+              [[ "$test_res" == "skipped" ]] || { echo "Refusing to alias ${svc}: unexpected test=${test_res}" >&2; exit 1; }
+              [[ "$build_res" == "skipped" ]] || { echo "Refusing to alias ${svc}: unexpected build=${build_res}" >&2; exit 1; }
+              [[ "$alias_sha" =~ ^[0-9a-f]{40}$ ]] || { echo "Missing ${svc} alias SHA" >&2; exit 1; }
+              printf '%s\n' "${repo}:sha-${alias_sha}"
+            else
+              echo "Unexpected run flag for ${svc}: ${run_flag}" >&2
+              exit 1
+            fi
+          }
+
+          # 先严格预校验双侧参数，再执行任何 tag 写入，杜绝半套孤立 tag
+          BACKEND_SRC="$(resolve_src backend "$RUN_BACKEND" "$TEST_BACKEND_RESULT" "$BUILD_BACKEND_RESULT" "$BACKEND_DIGEST" "$BACKEND_ALIAS_SHA")"
+          FRONTEND_SRC="$(resolve_src frontend "$RUN_FRONTEND" "$TEST_FRONTEND_RESULT" "$BUILD_FRONTEND_RESULT" "$FRONTEND_DIGEST" "$FRONTEND_ALIAS_SHA")"
+
+          echo "### Published production images" >> "$GITHUB_STEP_SUMMARY"
+          for pair in "backend|${BACKEND_SRC}" "frontend|${FRONTEND_SRC}"; do
+            svc="${pair%%|*}"
+            src="${pair#*|}"
+            target="ghcr.io/wubin19920612/taoli1-${svc}:sha-${SHA}"
+            docker buildx imagetools create -t "$target" "$src"
+            docker buildx imagetools inspect "$target" >/dev/null
+            echo "- \`${target}\` <- \`${src}\`" >> "$GITHUB_STEP_SUMMARY"
+          done

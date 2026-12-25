@@ -35,7 +35,7 @@ export default defineConfig(({ mode }) => {
     environment: "jsdom",
     globals: true,
     setupFiles: ["./tests/setup.ts"],
-    css: true
+    css: false
   }
 } as ViteConfig;
 });
