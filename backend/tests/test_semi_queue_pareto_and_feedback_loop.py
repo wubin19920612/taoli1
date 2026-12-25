@@ -1392,6 +1392,7 @@ async def test_12_hotfix_db_path_and_nonblocking_3000_opp_perf():
 
     main_src = (Path(__file__).resolve().parents[1] / "app" / "main.py").read_text(encoding="utf-8")
     assert "semi_db_path" not in main_src
+    assert "from pathlib import Path" in main_src
 
     db = await aiosqlite.connect(":memory:")
     db.row_factory = aiosqlite.Row

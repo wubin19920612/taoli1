@@ -8,6 +8,7 @@ import os
 import sqlite3
 from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from time import monotonic
 from typing import AsyncIterator, Iterator
 from uuid import NAMESPACE_URL, uuid4, uuid5
