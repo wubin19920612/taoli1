@@ -12,8 +12,9 @@ def test_signal_validation_notional_defaults_to_1000_usdt() -> None:
     assert RiskSettings().signal_validation_notional_usdt == 1000
 
 
-def test_orderbook_depth_band_defaults_to_0_1_pct() -> None:
-    assert RiskSettings().orderbook_depth_band_pct == 0.1
+def test_orderbook_depth_band_defaults_to_0_6_pct() -> None:
+    # Huice v2.3 m03: 默认盘口深度统计带由 0.1% 放宽至 0.60%（60bp，匹配 Top-20 深度聚合）
+    assert RiskSettings().orderbook_depth_band_pct == 0.60
 
 
 def opportunity(**overrides) -> Opportunity:
