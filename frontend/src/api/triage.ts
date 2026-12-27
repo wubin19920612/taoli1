@@ -1522,6 +1522,7 @@ async function requestJson<T>(
     body?: unknown;
     signal?: AbortSignal;
     timeoutMs?: number;
+    redirectOnUnauthorized?: boolean;
   } = {}
 ): Promise<T> {
   const url = buildApiUrl(path, options.params);
@@ -1555,7 +1556,9 @@ async function requestJson<T>(
     body: options.body !== undefined ? JSON.stringify(options.body) : undefined
   };
   try {
-    const response = await sessionFetch(url, init);
+    const response = await sessionFetch(url, init, {
+      redirectOnUnauthorized: options.redirectOnUnauthorized
+    });
     if (!response.ok) {
       const text = await response.text();
       throw parseStructuredError(text, response.status);
@@ -1808,11 +1811,16 @@ export interface AstroDraftClearFinishedResponse {
   remaining: number;
 }
 
-export function listAstroDrafts(limit = 30, signal?: AbortSignal): Promise<AstroDraftRecord[]> {
+export function listAstroDrafts(
+  limit = 30,
+  signal?: AbortSignal,
+  options?: { redirectOnUnauthorized?: boolean }
+): Promise<AstroDraftRecord[]> {
   return requestJson<AstroDraftRecord[]>("/astro/drafts", {
     params: { limit },
     signal,
-    timeoutMs: DEFAULT_TRIAGE_LIST_TIMEOUT_MS
+    timeoutMs: DEFAULT_TRIAGE_LIST_TIMEOUT_MS,
+    redirectOnUnauthorized: options?.redirectOnUnauthorized
   });
 }
 

@@ -1214,7 +1214,7 @@ export function TriagePage() {
     try {
       const [sigResp, draftsResp, mutesResp] = await Promise.all([
         listTriageSignals({ active_only: true, include_watch: true, limit: 60 }, controller.signal),
-        listAstroDrafts(50, controller.signal).catch(() => null),
+        listAstroDrafts(50, controller.signal, { redirectOnUnauthorized: false }).catch(() => null),
         opts.skipMutes || queueOnlyMode ? Promise.resolve(null) : listTriageMutes(controller.signal).catch(() => null)
       ]);
       if (seq !== signalsSeqRef.current) return;

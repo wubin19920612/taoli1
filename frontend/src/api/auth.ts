@@ -28,10 +28,14 @@ export function loginReturnPath(): string {
   }
 }
 
-export async function sessionFetch(input: string, options: RequestInit = {}): Promise<Response> {
+export async function sessionFetch(
+  input: string,
+  options: RequestInit = {},
+  config?: { redirectOnUnauthorized?: boolean }
+): Promise<Response> {
   const url = new URL(input, window.location.origin);
   if (url.origin !== window.location.origin) throw new Error("仅允许同源请求");
   const response = await fetch(url.toString(), { ...options, credentials: "same-origin" });
-  if (response.status === 401) redirectToLogin();
+  if (response.status === 401 && config?.redirectOnUnauthorized !== false) redirectToLogin();
   return response;
 }
