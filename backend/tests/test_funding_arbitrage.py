@@ -578,17 +578,17 @@ def test_fee_settings_round_trip_cost_applies_to_ff_sf_and_custom_fee_for() -> N
         next_time=now + timedelta(minutes=30),
     )
 
-    # 默认 FeeSettings（含 Lighter 统一保守 Taker，无 0 费率特例，且不重复扣 safety_slippage_pct）
+    # 默认 FeeSettings 按 Huice v2.3 m03 实盘费率表：Lighter 0-fee + Bitget 5.0bp = 单边 0.05%，且不重复扣 safety_slippage_pct
     [ff_default] = build_funding_arbitrage_preview(
         [lighter_long, bitget_short],
         f_settings,
         now=now,
         fee_settings=FeeSettings(spot_fee_pct=0.1, future_fee_pct=0.05, safety_slippage_pct=0.99),
     ).candidates
-    assert ff_default.estimated_open_cost_pct == pytest.approx(0.10)
-    assert ff_default.estimated_close_cost_pct == pytest.approx(0.10)
+    assert ff_default.estimated_open_cost_pct == pytest.approx(0.05)
+    assert ff_default.estimated_close_cost_pct == pytest.approx(0.05)
     assert ff_default.slippage_buffer_pct == pytest.approx(0.05)
-    expected_without_adl = 0.30 - 0.10 - 0.10 - 0.05
+    expected_without_adl = 0.30 - 0.05 - 0.05 - 0.05
     assert ff_default.expected_cycle_pnl_pct == pytest.approx(
         expected_without_adl - ff_default.adl_risk_penalty_pct
     )
@@ -608,7 +608,7 @@ def test_fee_settings_round_trip_cost_applies_to_ff_sf_and_custom_fee_for() -> N
     ).candidates
     assert ff_custom.estimated_open_cost_pct == pytest.approx(0.08)
     assert ff_custom.estimated_close_cost_pct == pytest.approx(0.08)
-    assert ff_custom.expected_cycle_pnl_pct > ff_default.expected_cycle_pnl_pct
+    assert ff_custom.expected_cycle_pnl_pct < ff_default.expected_cycle_pnl_pct
 
 
 def test_adverse_entry_basis_deducted_but_positive_basis_not_credited() -> None:
@@ -673,4 +673,5 @@ def test_evaluate_funding_arbitrage_pair_preserves_requested_direction_when_fund
     assert cand.long_exchange == "lighter"
     assert cand.short_exchange == "bitget"
     assert cand.next_funding_edge_pct == pytest.approx(-0.24)
-    assert cand.expected_cycle_pnl_pct < -0.40
+    # Huice v2.3 m03: lighter 0-fee + bitget 0.05%×2 往返费 0.10% + 滑点 0.05% -> -0.24 - 0.15 - adl < -0.35
+    assert cand.expected_cycle_pnl_pct < -0.35

@@ -37,9 +37,9 @@ def _leg_fee_pct(
 ) -> float:
     """与 triage_dossier / triage_equilibrium 同源的单腿费率读取，优先对齐 Huice v2.3 真实所×(TT/MT/USDC-M)费率表。"""
     fee_for = getattr(fee_settings, "fee_for", None)
-    # 若显式配置了非默认自定义费率，尊重用户配置；否则优先按 Huice v2.3 实盘费率表（含 Lighter 0/0 与 BN USDC 0-Maker）
+    # 若显式配置了非默认自定义费率或子类覆写了 fee_for，尊重用户配置；否则优先按 Huice v2.3 实盘费率表（含 Lighter 0/0 与 BN USDC 0-Maker）
     is_default_cfg = (
-        isinstance(fee_settings, FeeSettings)
+        type(fee_settings) is FeeSettings
         and abs(fee_settings.spot_fee_pct - 0.1) < 1e-9
         and abs(fee_settings.future_fee_pct - 0.05) < 1e-9
         and not getattr(fee_settings, "exchange_fees", None)
