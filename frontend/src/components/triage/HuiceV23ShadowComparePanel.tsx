@@ -150,8 +150,14 @@ export function HuiceV23ShadowComparePanel({
   const isRowSelected = (routeKey: string, route: HuiceV23RouteMeta): boolean => {
     if (!selectedRouteKey) return false;
     if (routeKey === selectedRouteKey) return true;
-    const loose = `${(route.symbol || "").toUpperCase()}|${(route.buy_exchange || "").toLowerCase()}|${(route.sell_exchange || "").toLowerCase()}`;
-    return loose === selectedRouteKey;
+    // 仅当 selectedRouteKey 是不含 raw_symbol 的 7 元回退键时按市场类型+DEX 兜底，避免同所双稳币/子 DEX 误多选高亮
+    if (selectedRouteKey.includes("->")) return false;
+    const bEx = (route.buy_exchange || "").trim().toLowerCase();
+    const sEx = (route.sell_exchange || "").trim().toLowerCase();
+    const bDex = bEx === "hyperliquid" ? (route.buy_hl_dex || "main").trim().toLowerCase() : "";
+    const sDex = sEx === "hyperliquid" ? (route.sell_hl_dex || "main").trim().toLowerCase() : "";
+    const scoped = `${(route.symbol || "").trim().toUpperCase()}|${bEx}|${String(route.buy_market_type || "future").toLowerCase()}|${bDex}|${sEx}|${String(route.sell_market_type || "future").toLowerCase()}|${sDex}`;
+    return scoped === selectedRouteKey;
   };
 
   // 若用户未手动切页，自动落到首个非空对照桶，避免首屏空白
@@ -174,10 +180,15 @@ export function HuiceV23ShadowComparePanel({
     return Array.from(counts.entries());
   }, [added]);
 
+  const effectiveTrackFilter = useMemo(() => {
+    if (trackFilter === "ALL") return "ALL";
+    return availableTracks.some(([key]) => key === trackFilter) ? trackFilter : "ALL";
+  }, [trackFilter, availableTracks]);
+
   const filteredAdded = useMemo(() => {
-    if (trackFilter === "ALL") return added;
-    return added.filter((row) => (row.v23.sub_track || "MODE1_PULSE") === trackFilter);
-  }, [added, trackFilter]);
+    if (effectiveTrackFilter === "ALL") return added;
+    return added.filter((row) => (row.v23.sub_track || "MODE1_PULSE") === effectiveTrackFilter);
+  }, [added, effectiveTrackFilter]);
 
   const isModeActive = shadow.mode === "active";
 
@@ -609,7 +620,7 @@ export function HuiceV23ShadowComparePanel({
         {activeTab === "added" && availableTracks.length > 1 ? (
           <div className="hv23-sb-tracks">
             <Tag.CheckableTag
-              checked={trackFilter === "ALL"}
+              checked={effectiveTrackFilter === "ALL"}
               onChange={() => setTrackFilter("ALL")}
             >
               全部({added.length})
@@ -617,7 +628,7 @@ export function HuiceV23ShadowComparePanel({
             {availableTracks.map(([key, info]) => (
               <Tag.CheckableTag
                 key={key}
-                checked={trackFilter === key}
+                checked={effectiveTrackFilter === key}
                 onChange={() => setTrackFilter(key)}
               >
                 {info.badge}({info.count})
@@ -734,7 +745,7 @@ export function HuiceV23ShadowComparePanel({
             {activeTab === "added" && availableTracks.length > 0 ? (
               <Space wrap size={4} className="hv23-track-filters">
                 <Tag.CheckableTag
-                  checked={trackFilter === "ALL"}
+                  checked={effectiveTrackFilter === "ALL"}
                   onChange={() => setTrackFilter("ALL")}
                 >
                   全部 ({added.length})
@@ -742,7 +753,7 @@ export function HuiceV23ShadowComparePanel({
                 {availableTracks.map(([key, info]) => (
                   <Tag.CheckableTag
                     key={key}
-                    checked={trackFilter === key}
+                    checked={effectiveTrackFilter === key}
                     onChange={() => setTrackFilter(key)}
                   >
                     {info.badge} ({info.count})

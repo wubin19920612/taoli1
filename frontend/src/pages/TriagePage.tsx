@@ -2687,32 +2687,143 @@ export function TriagePage() {
     }
   };
 
-  const huiceShadowLookup = useMemo(() => {
-    const blockedByKey = new Map<string, HuiceV23BlockedRow>();
-    const matchedByKey = new Map<string, HuiceV23MatchedRow>();
-    const addedByKey = new Map<string, HuiceV23AddedRow>();
-    if (!huiceShadow?.enabled) {
-      return { blockedByKey, matchedByKey, addedByKey };
+  // 若后端关闭 v2.3 开关，自动将停留在 v2.3 的页签回退至待判，避免误落 watch
+  useEffect(() => {
+    if (queueTab === "v23" && huiceShadow !== null && !huiceShadow.enabled) {
+      setQueueTab("actionable");
     }
-    const looseKey = (sym?: string | null, buyEx?: string | null, sellEx?: string | null) =>
-      `${(sym || "").trim().toUpperCase()}|${(buyEx || "").trim().toLowerCase()}|${(sellEx || "").trim().toLowerCase()}`;
+  }, [queueTab, huiceShadow]);
 
-    for (const row of huiceShadow.legacy_only_blocked ?? []) {
-      blockedByKey.set(row.route_key, row);
-      const lk = looseKey(row.route.symbol || row.symbol, row.route.buy_exchange, row.route.sell_exchange);
-      if (!blockedByKey.has(lk)) blockedByKey.set(lk, row);
+  const huiceShadowLookup = useMemo(() => {
+    const blockedExact = new Map<string, HuiceV23BlockedRow>();
+    const matchedExact = new Map<string, HuiceV23MatchedRow>();
+    const addedExact = new Map<string, HuiceV23AddedRow>();
+    const blockedScoped = new Map<string, HuiceV23BlockedRow[]>();
+    const matchedScoped = new Map<string, HuiceV23MatchedRow[]>();
+    const addedScoped = new Map<string, HuiceV23AddedRow[]>();
+
+    const makeScopedKey = (
+      sym?: string | null,
+      buyEx?: string | null,
+      buyMt?: string | null,
+      buyDex?: string | null,
+      sellEx?: string | null,
+      sellMt?: string | null,
+      sellDex?: string | null
+    ) => {
+      const bEx = (buyEx || "").trim().toLowerCase();
+      const sEx = (sellEx || "").trim().toLowerCase();
+      const bD = bEx === "hyperliquid" ? (buyDex || "main").trim().toLowerCase() : "";
+      const sD = sEx === "hyperliquid" ? (sellDex || "main").trim().toLowerCase() : "";
+      return `${(sym || "").trim().toUpperCase()}|${bEx}|${String(buyMt || "future").trim().toLowerCase()}|${bD}|${sEx}|${String(sellMt || "future").trim().toLowerCase()}|${sD}`;
+    };
+
+    const rawCompatible = (queryRaw?: string | null, candRaw?: string | null) => {
+      const q = (queryRaw || "").trim().toUpperCase();
+      const c = (candRaw || "").trim().toUpperCase();
+      return !q || !c || q === c;
+    };
+
+    if (huiceShadow?.enabled) {
+      for (const row of huiceShadow.legacy_only_blocked ?? []) {
+        blockedExact.set(row.route_key, row);
+        const sk = makeScopedKey(
+          row.route.symbol || row.symbol,
+          row.route.buy_exchange,
+          String(row.route.buy_market_type || "future"),
+          row.route.buy_hl_dex,
+          row.route.sell_exchange,
+          String(row.route.sell_market_type || "future"),
+          row.route.sell_hl_dex
+        );
+        const arr = blockedScoped.get(sk) ?? [];
+        arr.push(row);
+        blockedScoped.set(sk, arr);
+      }
+      for (const row of huiceShadow.both_matched ?? []) {
+        matchedExact.set(row.route_key, row);
+        const sk = makeScopedKey(
+          row.route.symbol || row.symbol,
+          row.route.buy_exchange,
+          String(row.route.buy_market_type || "future"),
+          row.route.buy_hl_dex,
+          row.route.sell_exchange,
+          String(row.route.sell_market_type || "future"),
+          row.route.sell_hl_dex
+        );
+        const arr = matchedScoped.get(sk) ?? [];
+        arr.push(row);
+        matchedScoped.set(sk, arr);
+      }
+      for (const row of huiceShadow.v23_only_added ?? []) {
+        addedExact.set(row.route_key, row);
+        const sk = makeScopedKey(
+          row.route.symbol || row.symbol,
+          row.route.buy_exchange,
+          String(row.route.buy_market_type || "future"),
+          row.route.buy_hl_dex,
+          row.route.sell_exchange,
+          String(row.route.sell_market_type || "future"),
+          row.route.sell_hl_dex
+        );
+        const arr = addedScoped.get(sk) ?? [];
+        arr.push(row);
+        addedScoped.set(sk, arr);
+      }
     }
-    for (const row of huiceShadow.both_matched ?? []) {
-      matchedByKey.set(row.route_key, row);
-      const lk = looseKey(row.route.symbol || row.symbol, row.route.buy_exchange, row.route.sell_exchange);
-      if (!matchedByKey.has(lk)) matchedByKey.set(lk, row);
-    }
-    for (const row of huiceShadow.v23_only_added ?? []) {
-      addedByKey.set(row.route_key, row);
-      const lk = looseKey(row.route.symbol || row.symbol, row.route.buy_exchange, row.route.sell_exchange);
-      if (!addedByKey.has(lk)) addedByKey.set(lk, row);
-    }
-    return { blockedByKey, matchedByKey, addedByKey };
+
+    const resolve = (params: {
+      exactKey?: string | null;
+      symbol?: string | null;
+      buyExchange?: string | null;
+      buyMarketType?: string | null;
+      buyRawSymbol?: string | null;
+      buyHlDex?: string | null;
+      sellExchange?: string | null;
+      sellMarketType?: string | null;
+      sellRawSymbol?: string | null;
+      sellHlDex?: string | null;
+    }) => {
+      if (!huiceShadow?.enabled) return { blocked: null, matched: null, added: null };
+      const ek = (params.exactKey || "").trim();
+      // 第一阶段：全三桶精确 routeKey 命中，任一桶命中即直接返回，严禁跨桶模糊串标
+      if (ek) {
+        const mExact = matchedExact.get(ek) ?? null;
+        const bExact = blockedExact.get(ek) ?? null;
+        const aExact = addedExact.get(ek) ?? null;
+        if (mExact || bExact || aExact) {
+          return { blocked: bExact, matched: mExact, added: aExact };
+        }
+      }
+      // 第二阶段：仅当任一腿缺 raw_symbol 时按 7 元键兜底（含 market_type + hl_dex 且拒绝已知冲突 raw_symbol）
+      if (params.buyRawSymbol && params.sellRawSymbol) {
+        return { blocked: null, matched: null, added: null };
+      }
+      const sk = makeScopedKey(
+        params.symbol,
+        params.buyExchange,
+        params.buyMarketType,
+        params.buyHlDex,
+        params.sellExchange,
+        params.sellMarketType,
+        params.sellHlDex
+      );
+      const pick = <T extends { route: { buy_raw_symbol?: string | null; sell_raw_symbol?: string | null } }>(
+        list: T[] | undefined
+      ): T | null =>
+        (list ?? []).find(
+          (row) =>
+            rawCompatible(params.buyRawSymbol, row.route.buy_raw_symbol) &&
+            rawCompatible(params.sellRawSymbol, row.route.sell_raw_symbol)
+        ) ?? null;
+      return {
+        blocked: pick(blockedScoped.get(sk)),
+        matched: pick(matchedScoped.get(sk)),
+        added: pick(addedScoped.get(sk))
+      };
+    };
+
+    return { resolve };
   }, [huiceShadow]);
 
   const activeSelectedLooseOrCanonicalKey = useMemo(() => {
@@ -2720,7 +2831,23 @@ export function TriagePage() {
     const sym = (activeQuery.symbol || "").trim().toUpperCase();
     const buyEx = (activeQuery.buy_exchange || "").trim().toLowerCase();
     const sellEx = (activeQuery.sell_exchange || "").trim().toLowerCase();
-    return sym && buyEx && sellEx ? `${sym}|${buyEx}|${sellEx}` : null;
+    if (!sym || !buyEx || !sellEx) return null;
+    if (activeQuery.buy_raw_symbol || activeQuery.sell_raw_symbol) {
+      return buildCanonicalRouteKey({
+        symbol: sym,
+        buy_exchange: buyEx,
+        buy_market_type: activeQuery.buy_market_type || "future",
+        buy_raw_symbol: activeQuery.buy_raw_symbol,
+        buy_hl_dex: activeQuery.buy_hl_dex,
+        sell_exchange: sellEx,
+        sell_market_type: activeQuery.sell_market_type || "future",
+        sell_raw_symbol: activeQuery.sell_raw_symbol,
+        sell_hl_dex: activeQuery.sell_hl_dex
+      });
+    }
+    const bDex = buyEx === "hyperliquid" ? (activeQuery.buy_hl_dex || "main").trim().toLowerCase() : "";
+    const sDex = sellEx === "hyperliquid" ? (activeQuery.sell_hl_dex || "main").trim().toLowerCase() : "";
+    return `${sym}|${buyEx}|${String(activeQuery.buy_market_type || "future").toLowerCase()}|${bDex}|${sellEx}|${String(activeQuery.sell_market_type || "future").toLowerCase()}|${sDex}`;
   }, [activeQuery]);
 
   const activeDossierShadowMatch = useMemo(() => {
@@ -2730,27 +2857,44 @@ export function TriagePage() {
     const buyEx = (r?.buy_exchange || activeQuery?.buy_exchange || "").trim().toLowerCase();
     const sellEx = (r?.sell_exchange || activeQuery?.sell_exchange || "").trim().toLowerCase();
     if (!sym || !buyEx || !sellEx) return { blocked: null, matched: null, added: null };
+    const buyMt = String(r?.buy_market_type || activeQuery?.buy_market_type || "future");
+    const sellMt = String(r?.sell_market_type || activeQuery?.sell_market_type || "future");
+    const buyRaw = r?.buy_raw_symbol || activeQuery?.buy_raw_symbol;
+    const sellRaw = r?.sell_raw_symbol || activeQuery?.sell_raw_symbol;
+    const buyDex = r?.buy_hl_dex || activeQuery?.buy_hl_dex;
+    const sellDex = r?.sell_hl_dex || activeQuery?.sell_hl_dex;
     const exactKey = buildCanonicalRouteKey({
       symbol: sym,
       buy_exchange: buyEx,
-      buy_market_type: String(r?.buy_market_type || activeQuery?.buy_market_type || "future"),
-      buy_raw_symbol: r?.buy_raw_symbol || activeQuery?.buy_raw_symbol,
-      buy_hl_dex: r?.buy_hl_dex || activeQuery?.buy_hl_dex,
+      buy_market_type: buyMt,
+      buy_raw_symbol: buyRaw,
+      buy_hl_dex: buyDex,
       sell_exchange: sellEx,
-      sell_market_type: String(r?.sell_market_type || activeQuery?.sell_market_type || "future"),
-      sell_raw_symbol: r?.sell_raw_symbol || activeQuery?.sell_raw_symbol,
-      sell_hl_dex: r?.sell_hl_dex || activeQuery?.sell_hl_dex
+      sell_market_type: sellMt,
+      sell_raw_symbol: sellRaw,
+      sell_hl_dex: sellDex
     });
-    const lk = `${sym}|${buyEx}|${sellEx}`;
-    return {
-      blocked: huiceShadowLookup.blockedByKey.get(exactKey) ?? huiceShadowLookup.blockedByKey.get(lk) ?? null,
-      matched: huiceShadowLookup.matchedByKey.get(exactKey) ?? huiceShadowLookup.matchedByKey.get(lk) ?? null,
-      added: huiceShadowLookup.addedByKey.get(exactKey) ?? huiceShadowLookup.addedByKey.get(lk) ?? null
-    };
+    return huiceShadowLookup.resolve({
+      exactKey,
+      symbol: sym,
+      buyExchange: buyEx,
+      buyMarketType: buyMt,
+      buyRawSymbol: buyRaw,
+      buyHlDex: buyDex,
+      sellExchange: sellEx,
+      sellMarketType: sellMt,
+      sellRawSymbol: sellRaw,
+      sellHlDex: sellDex
+    });
   }, [huiceShadow?.enabled, huiceShadowLookup, dossier?.route, activeQuery]);
 
   const filteredSignals = useMemo(() => {
-    const list = queueTab === "actionable" ? actionable : queueTab === "pinned" ? pinnedQueue : watchQueue;
+    const list =
+      queueTab === "actionable" || queueTab === "v23"
+        ? actionable
+        : queueTab === "pinned"
+          ? pinnedQueue
+          : watchQueue;
     const kw = searchKeyword.trim().toUpperCase();
     return list.filter((item) => {
       if (queueTab !== "pinned" && strategyFilter !== "ALL" && item.strategy_type !== strategyFilter) return false;
@@ -3776,6 +3920,8 @@ export function TriagePage() {
                 selectedRouteKey={activeSelectedLooseOrCanonicalKey}
                 onSelectRoute={(nextQuery) => {
                   const destination = buildFullTriageUrlForQuery(nextQuery);
+                  setActiveQuery(nextQuery);
+                  setSelectedDraft(null);
                   if (queueOnlyMode) {
                     openFullTriageFromQueue(destination);
                     return;
@@ -3784,8 +3930,6 @@ export function TriagePage() {
                     setDetailHidden(false);
                     writeBoolStorage(TRIAGE_DETAIL_HIDDEN_STORAGE_KEY, false);
                   }
-                  setActiveQuery(nextQuery);
-                  setSelectedDraft(null);
                   window.history.replaceState({}, "", destination);
                 }}
               />
@@ -4230,13 +4374,20 @@ export function TriagePage() {
                         ) : null}
                       </div>
                       {!stealthMode && !isOfflinePin && huiceShadow?.enabled ? (() => {
-                        const looseKey = `${sig.symbol.trim().toUpperCase()}|${sig.route.buy_exchange.trim().toLowerCase()}|${sig.route.sell_exchange.trim().toLowerCase()}`;
-                        const blockedHit =
-                          huiceShadowLookup.blockedByKey.get(routeKey) ??
-                          huiceShadowLookup.blockedByKey.get(looseKey);
-                        const matchedHit =
-                          huiceShadowLookup.matchedByKey.get(routeKey) ??
-                          huiceShadowLookup.matchedByKey.get(looseKey);
+                        const shadowMatch = huiceShadowLookup.resolve({
+                          exactKey: routeKey,
+                          symbol: sig.route.symbol || sig.symbol,
+                          buyExchange: sig.route.buy_exchange,
+                          buyMarketType: String(sig.route.buy_market_type || "future"),
+                          buyRawSymbol: sig.route.buy_raw_symbol,
+                          buyHlDex: sig.route.buy_hl_dex,
+                          sellExchange: sig.route.sell_exchange,
+                          sellMarketType: String(sig.route.sell_market_type || "future"),
+                          sellRawSymbol: sig.route.sell_raw_symbol,
+                          sellHlDex: sig.route.sell_hl_dex
+                        });
+                        const blockedHit = shadowMatch.blocked;
+                        const matchedHit = shadowMatch.matched;
                         if (blockedHit) {
                           return (
                             <div

@@ -1602,7 +1602,7 @@ class HuiceV23ShadowEvaluator:
                 "score": _safe_float(sig.get("score")),
                 "exec_mode": "TT",
                 "leverage": _safe_float(sig_metrics.get("recommended_leverage"), 2.0),
-                "tranches": sig_metrics.get("recommended_steps") or 3,
+                "tranches": max(1, int(round(_safe_float(sig_metrics.get("recommended_steps"), 3.0) or 3.0))),
             }
 
             if buy_leg is None or sell_leg is None:

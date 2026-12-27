@@ -1515,8 +1515,6 @@ class AstroCardGateMonitor:
         supervisor = getattr(self.state, "task_supervisor", None)
         while not stop_event.is_set():
             settings = self._settings()
-            if supervisor is not None:
-                supervisor.beat(ASTRO_CARD_GATE_TASK_NAME, True)
             tick_ok = True
             if settings.astro_card_gate_monitor_enabled:
                 try:
