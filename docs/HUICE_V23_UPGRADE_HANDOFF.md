@@ -17,11 +17,18 @@
 2. **第二层（三态双轨开关，默认 `shadow`）**
    - 环境变量：`HUICE_V23_STRATEGY_MODE = "off" | "shadow" | "active"`（默认 `"shadow"`）。
    - `shadow`：旧引擎原推荐照常输出，同拍内存并行运行 `HuiceV23ShadowEvaluator`（`m04` 新 S/J/O 阈值、`ETA_PROD_TABLE` × `HORIZON_ALPHAS_BY_REGIME`、`H*(x)`、`Core_45` 召回 + `m05` 同所 UTA / 跨所双 USDC + `RESOLVPERP` / Lighter 0-Fee / `[T-45m, T-15m]` 拍前锁息，隔离 `HPERP/PNUT/IP`）。
-   - 接口：`GET /api/triage/signals`（附 `huice_v23_mode` / `huice_v23_shadow`）、`GET /api/triage/huice-v23-shadow`、`GET /api/triage/dossier`（附 `huice_v23_eval`）。
-   - 前端：`HuiceV23ShadowComparePanel` 在半自动研判台顶部直接呈现「① 旧推·新拦 / ② 新旧双命中 / ③ 旧漏·v2.3 新增」三类对照，点击任意项直达研判单。
+   - 接口：Web 端 `GET /api/triage/signals`（附 `huice_v23_mode` / `huice_v23_shadow`）、`GET /api/triage/huice-v23-shadow`、`GET /api/triage/dossier`（附 `huice_v23_eval`）；移动端 `GET /api/mobile/triage/signals`、`GET /api/mobile/triage/huice-v23-shadow`、`GET /api/mobile/triage/dossier`（统一走 `attach_huice_v23_dossier_eval`）。
+   - Web 与桌面客户端（`taoli1-desktop`）：保持「左队列 + 右研判单」一屏布局，顶栏仅挂紧凑状态胶囊，左侧「机会与草案队列」新增 `v2.3` 页签（`新拦 / 双中 / 新增` 三切页 + 子轨过滤 + 两阶段精确防串标路由匹配）并在旧队列卡片底部内联 1 行裁决条，右侧研判单展示 `HuiceV23DossierCompareStrip`；桌面端 360px 独立队列小窗（`queueOnlyMode`）点击 `v2.3` 卡片经 `openFullTriageFromQueue` 直接唤起主窗跳转。`taoli1-desktop` 为瘦客户端壳层（`origin/main@39c8ab8`），服务端发版即自动生效，无需改 Rust 代码。
+   - Android 手机 App（`astro-mobile`，`0.22.18 / vc58`）：同步支持 `huice_v23_shadow` / `huice_v23_eval`（含浮点杠杆兼容与两阶段防串标匹配）、队列 `v2.3` 页签、旧队列内联裁决条与研判单 `HuiceV23DossierCompareCard`。
+   - 独立哨兵（`D:/taoli/arb-sentinel`，`main@600eac3`）：同步统一 `L207/L211/L215` 中点分母、解耦 `S6` 窗口（默认关、`:55~:59` 硬冻结、`:07/:12` `S6c`）及独立 4h 结算前整点（`UTC 03/07/11/15/19/23` 的 `:15~:35`）锁息窗。
    - 切换与回滚：确认满意后改 `HUICE_V23_STRATEGY_MODE=active` 接管主队列；异常时改 `HUICE_V23_STRATEGY_MODE=off` 秒级回滚至纯旧策略。
 
 ## 二、安全边界与验收入账
 
 - `SEMI_AUTO_PUSH_ENABLED=false` 时，即便 `shadow` 模式下主循环评估内存队列，`main.py` 与 `SemiSignalDispatcher` 均双重阻断一切 PingDeck/飞书外部推送。
-- 实测回归：后端核心+集成套件（含 `test_huice_v23_master_upgrade.py`、红队回归、`cache_census`、`spot_exit`、`web_astro_cards`、`semi_queue_pareto`）全绿；`verify_taoli1_v23_master_bundle.py` `PASS (9/9 gates passed)`；前端 Vitest 87/87 通过、`tsc -b && vite build` 构建成功；L2 独立红队（`gemini-4-carbon-high`）1 P0 / 4 P1 / 1 P2 全部清零复验。
+- 实测回归：
+  - `taoli1` 后端核心+移动端+实机回归全绿（含 `test_huice_v23_master_upgrade.py`、`test_astro_card_gate_monitor.py`、`test_triage_signals_live_metrics.py`、`cache_census`、`spot_exit`、`web_astro_cards`、`semi_queue_pareto`）；`verify_taoli1_v23_master_bundle.py` `PASS (9/9 gates passed)`；
+  - `taoli1` 前端 Vitest 全绿（`HuiceV23ShadowComparePanel.test.tsx` + `TriagePage.test.tsx` 52 passed，`AstroCardsPage` + `SpotExitPriceLimitGuard` 回归全绿），`tsc -b && vite build` 零错；
+  - `astro-mobile` Gradle 离线编译与全量 JUnit **`52 files / 587 tests / 0 failures`**；
+  - `taoli1-desktop` `cargo test routing::tests` **`5 passed`**；`arb-sentinel` `pytest test_sentinel.py` **`6 passed`**；
+  - 两轮 L2 独立只读红队盲审（`gemini-4-carbon-high`，严格 0 耗 Opus）：第一轮 1 P0 / 4 P1 / 1 P2 + 第二轮（含客户端/App/哨兵）1 P0 / 2 P1 / 3 P2 全部清零复验。
