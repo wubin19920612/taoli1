@@ -259,6 +259,202 @@
   color: #ef4444;
 }
 
+/* 左侧队列内嵌侧栏模式（不占首屏高度，与待判/观察视觉统一） */
+.hv23-sidebar-root {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+.hv23-sb-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--triage-muted, #64748b);
+  padding: 2px 2px 0;
+}
+
+.hv23-sb-mode-chip {
+  font-weight: 600;
+  color: #7c3aed;
+  background: rgba(124, 58, 237, 0.1);
+  border-radius: 4px;
+  padding: 1px 6px;
+  white-space: nowrap;
+}
+
+.hv23-sidebar-root.is-active-mode .hv23-sb-mode-chip {
+  color: #059669;
+  background: rgba(16, 185, 129, 0.12);
+}
+
+.hv23-sb-cov {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.hv23-sb-blackout {
+  font-size: 11px;
+  font-weight: 600;
+  color: #dc2626;
+  background: rgba(239, 68, 68, 0.1);
+  border: 1px solid rgba(239, 68, 68, 0.25);
+  border-radius: 6px;
+  padding: 4px 8px;
+}
+
+.hv23-sb-subtabs .ant-segmented-item-label {
+  padding: 0 4px;
+  font-size: 11.5px;
+}
+
+.hv23-sb-tracks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.hv23-sb-cards {
+  display: grid;
+  gap: 8px;
+}
+
+.hv23-card.is-sidebar-card {
+  width: 100%;
+  text-align: left;
+  cursor: pointer;
+  padding: 8px 9px;
+  background: var(--triage-surface, #ffffff);
+  transition: border-color 0.15s ease, box-shadow 0.15s ease, background 0.15s ease;
+}
+
+.hv23-card.is-sidebar-card:hover {
+  background: var(--triage-subtle, #f8fafc);
+  border-color: #cbd5e1;
+}
+
+.hv23-card.is-sidebar-card.is-selected {
+  border-color: #10b981;
+  box-shadow: 0 0 0 1px rgba(16, 185, 129, 0.35);
+  background: rgba(16, 185, 129, 0.04);
+}
+
+.hv23-sb-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.hv23-sb-left {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-width: 0;
+}
+
+.hv23-sb-pill {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 4px;
+  white-space: nowrap;
+}
+
+.hv23-sb-pill.is-legacy {
+  color: #2563eb;
+  background: rgba(37, 99, 235, 0.1);
+}
+
+.hv23-sb-pill.is-added {
+  color: #7c3aed;
+  background: rgba(124, 58, 237, 0.12);
+}
+
+.hv23-sb-spread {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--triage-text, #0f172a);
+  white-space: nowrap;
+}
+
+.hv23-sb-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  font-size: 11px;
+  color: var(--triage-text, #334155);
+}
+
+.hv23-sb-ab {
+  display: grid;
+  gap: 3px;
+  font-size: 11px;
+}
+
+.hv23-sb-ab-line {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 2px 5px;
+  border-radius: 4px;
+}
+
+.hv23-sb-ab-line.is-legacy {
+  background: var(--triage-subtle, #f8fafc);
+  color: var(--triage-muted, #64748b);
+}
+
+.hv23-sb-ab-line.is-v23 {
+  background: rgba(16, 185, 129, 0.08);
+  color: var(--triage-text, #0f172a);
+}
+
+.hv23-clamp-2 {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+/* 右侧研判单精简对照条 */
+.hv23-dossier-strip {
+  background: var(--triage-subtle, #f8fafc);
+  border: 1px solid var(--triage-border, #e2e8f0);
+  border-left: 3px solid #7c3aed;
+  border-radius: 6px;
+  padding: 7px 10px;
+  display: grid;
+  gap: 6px;
+}
+
+.hv23-dossier-strip.is-blocked {
+  border-left-color: #ef4444;
+  background: rgba(239, 68, 68, 0.04);
+}
+
+.hv23-dossier-strip.is-matched {
+  border-left-color: #10b981;
+  background: rgba(16, 185, 129, 0.04);
+}
+
+.hv23-ds-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.hv23-ds-preset {
+  font-size: 11.5px;
+  color: var(--triage-muted, #475569);
+}
+
 .hv23-dossier-strip {
   display: flex;
   align-items: center;

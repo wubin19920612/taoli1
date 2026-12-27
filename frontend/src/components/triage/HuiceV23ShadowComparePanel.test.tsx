@@ -1,7 +1,7 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import type { HuiceV23ShadowComparison } from "../../api/triage";
-import { HuiceV23ShadowComparePanel } from "./HuiceV23ShadowComparePanel";
+import { HuiceV23DossierCompareStrip, HuiceV23ShadowComparePanel } from "./HuiceV23ShadowComparePanel";
 
 const MOCK_SHADOW: HuiceV23ShadowComparison = {
   enabled: true,
@@ -276,5 +276,31 @@ describe("HuiceV23ShadowComparePanel", () => {
         sell_raw_symbol: "TRUMPUSDT"
       })
     );
+  });
+
+  it("supports left-sidebar compact mode with whole-card selection and dossier compare strip", () => {
+    const onSelectRoute = vi.fn();
+    render(
+      <>
+        <HuiceV23ShadowComparePanel
+          variant="sidebar"
+          shadow={MOCK_SHADOW}
+          searchKeyword="TRUMP"
+          onSelectRoute={onSelectRoute}
+        />
+        <HuiceV23DossierCompareStrip matched={MOCK_SHADOW.both_matched[0]} />
+      </>
+    );
+
+    // 侧栏模式按关键字过滤后自动命中 TRUMP 新增卡，整卡点击即跳转研判
+    expect(screen.getByTestId("hv23-added-card")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("hv23-added-card"));
+    expect(onSelectRoute).toHaveBeenCalledWith(
+      expect.objectContaining({ symbol: "TRUMPUSDT", buy_exchange: "lighter" })
+    );
+
+    // 右侧研判单精简对比条正常展示
+    expect(screen.getByTestId("hv23-dossier-compare-strip")).toBeTruthy();
+    expect(screen.getByText("Huice v2.3 双命中对照")).toBeTruthy();
   });
 });

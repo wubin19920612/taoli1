@@ -12,6 +12,7 @@ import { useMemo, useState } from "react";
 import type {
   HuiceV23AddedRow,
   HuiceV23BlockedRow,
+  HuiceV23EvalDetail,
   HuiceV23MatchedRow,
   HuiceV23RouteMeta,
   HuiceV23ShadowComparison,
@@ -24,6 +25,9 @@ type CompareTab = "blocked" | "matched" | "added";
 interface Props {
   shadow: HuiceV23ShadowComparison;
   onSelectRoute: (query: TriageDossierQuery) => void;
+  variant?: "banner" | "sidebar";
+  searchKeyword?: string;
+  selectedRouteKey?: string | null;
 }
 
 const SUB_TRACK_TAG_COLOR: Record<string, string> = {
@@ -86,15 +90,69 @@ function toDossierQuery(
   };
 }
 
-export function HuiceV23ShadowComparePanel({ shadow, onSelectRoute }: Props) {
+export function HuiceV23ShadowComparePanel({
+  shadow,
+  onSelectRoute,
+  variant = "banner",
+  searchKeyword = "",
+  selectedRouteKey = null
+}: Props) {
   const [expanded, setExpanded] = useState(true);
   const [userTab, setUserTab] = useState<CompareTab | null>(null);
   const [trackFilter, setTrackFilter] = useState<string>("ALL");
 
+  const isSidebar = variant === "sidebar";
   const summary = shadow.summary;
-  const blocked = shadow.legacy_only_blocked ?? [];
-  const matched = shadow.both_matched ?? [];
-  const added = shadow.v23_only_added ?? [];
+  const kw = searchKeyword.trim().toLowerCase();
+
+  const matchesKeyword = (
+    symbol: string,
+    route: HuiceV23RouteMeta,
+    extraTokens: Array<string | undefined | null>
+  ): boolean => {
+    if (!kw) return true;
+    const hay = [
+      symbol,
+      route.buy_exchange,
+      route.sell_exchange,
+      route.buy_raw_symbol,
+      route.sell_raw_symbol,
+      ...extraTokens
+    ]
+      .filter(Boolean)
+      .join(" ")
+      .toLowerCase();
+    return hay.includes(kw);
+  };
+
+  const blocked = useMemo(
+    () =>
+      (shadow.legacy_only_blocked ?? []).filter((r) =>
+        matchesKeyword(r.symbol, r.route, [...(r.reject_badges ?? []), ...(r.reject_codes ?? [])])
+      ),
+    [shadow.legacy_only_blocked, kw]
+  );
+  const matched = useMemo(
+    () =>
+      (shadow.both_matched ?? []).filter((r) =>
+        matchesKeyword(r.symbol, r.route, [r.v23.sub_track, r.v23.sub_track_badge, r.v23.preset_card_id])
+      ),
+    [shadow.both_matched, kw]
+  );
+  const added = useMemo(
+    () =>
+      (shadow.v23_only_added ?? []).filter((r) =>
+        matchesKeyword(r.symbol, r.route, [r.v23.sub_track, r.v23.sub_track_badge, r.v23.preset_card_id])
+      ),
+    [shadow.v23_only_added, kw]
+  );
+
+  const isRowSelected = (routeKey: string, route: HuiceV23RouteMeta): boolean => {
+    if (!selectedRouteKey) return false;
+    if (routeKey === selectedRouteKey) return true;
+    const loose = `${(route.symbol || "").toUpperCase()}|${(route.buy_exchange || "").toLowerCase()}|${(route.sell_exchange || "").toLowerCase()}`;
+    return loose === selectedRouteKey;
+  };
 
   // 若用户未手动切页，自动落到首个非空对照桶，避免首屏空白
   const activeTab: CompareTab = useMemo(() => {
@@ -123,7 +181,54 @@ export function HuiceV23ShadowComparePanel({ shadow, onSelectRoute }: Props) {
 
   const isModeActive = shadow.mode === "active";
 
-  const renderBlockedCard = (row: HuiceV23BlockedRow) => (
+  const renderBlockedCard = (row: HuiceV23BlockedRow) => {
+    const query = toDossierQuery(
+      row.route,
+      row.symbol,
+      row.pair_type,
+      row.legacy.strategy_type,
+      row.legacy.trigger_mode
+    );
+    const selected = isRowSelected(row.route_key, row.route);
+    if (isSidebar) {
+      return (
+        <button
+          key={row.route_key}
+          type="button"
+          className={`hv23-card is-blocked is-sidebar-card${selected ? " is-selected" : ""}`}
+          data-testid="hv23-blocked-card"
+          onClick={() => onSelectRoute(query)}
+        >
+          <div className="hv23-sb-row">
+            <div className="hv23-sb-left">
+              <strong className="hv23-sym">{row.symbol.replace(/USDT$/i, "")}</strong>
+              <span className="hv23-sb-pill is-legacy">
+                旧·{row.legacy.legacy_queue === "actionable" ? "待判" : "观察"}
+              </span>
+            </div>
+            <span className="hv23-route hv23-mono">{fmtRouteLabel(row.route)}</span>
+          </div>
+          <div className="hv23-reject-row">
+            {row.reject_badges.map((badge, idx) => (
+              <Tag key={`${row.route_key}-rj-${idx}`} color="red" icon={<StopOutlined />} style={{ marginInlineEnd: 0 }}>
+                {badge}
+              </Tag>
+            ))}
+          </div>
+          <div className="hv23-sb-metrics hv23-mono">
+            <span>旧 {row.legacy.tier} V*{fmtSignedPct(row.legacy.v_star)}</span>
+            <span>→ v2.3 V*{fmtSignedPct(row.v23.v_star)}</span>
+            <span>开 {fmtSignedPct(row.legacy.open_spread_pct)}</span>
+          </div>
+          {row.v23.rejects && row.v23.rejects.length > 0 ? (
+            <div className="hv23-detail-note hv23-clamp-2">
+              {row.v23.rejects.map((r) => r.detail).join("；")}
+            </div>
+          ) : null}
+        </button>
+      );
+    }
+    return (
     <div key={row.route_key} className="hv23-card is-blocked" data-testid="hv23-blocked-card">
       <div className="hv23-card-top">
         <div className="hv23-card-title">
@@ -135,11 +240,7 @@ export function HuiceV23ShadowComparePanel({ shadow, onSelectRoute }: Props) {
         <Button
           size="small"
           type="link"
-          onClick={() =>
-            onSelectRoute(
-              toDossierQuery(row.route, row.symbol, row.pair_type, row.legacy.strategy_type, row.legacy.trigger_mode)
-            )
-          }
+          onClick={() => onSelectRoute(query)}
         >
           打开研判
         </Button>
@@ -173,10 +274,68 @@ export function HuiceV23ShadowComparePanel({ shadow, onSelectRoute }: Props) {
         </div>
       ) : null}
     </div>
-  );
+    );
+  };
 
   const renderMatchedCard = (row: HuiceV23MatchedRow) => {
     const vDelta = row.deltas.v_star_delta_pct;
+    const query = toDossierQuery(
+      row.route,
+      row.symbol,
+      row.pair_type,
+      row.legacy.strategy_type,
+      row.v23.trigger_mode
+    );
+    const selected = isRowSelected(row.route_key, row.route);
+    if (isSidebar) {
+      return (
+        <button
+          key={row.route_key}
+          type="button"
+          className={`hv23-card is-matched is-sidebar-card${selected ? " is-selected" : ""}`}
+          data-testid="hv23-matched-card"
+          onClick={() => onSelectRoute(query)}
+        >
+          <div className="hv23-sb-row">
+            <div className="hv23-sb-left">
+              <strong className="hv23-sym">{row.symbol.replace(/USDT$/i, "")}</strong>
+              <Tag color="green" style={{ marginInlineEnd: 0 }}>
+                双中·{row.v23.tier}
+              </Tag>
+              {row.v23.sub_track_badge ? (
+                <Tag
+                  color={SUB_TRACK_TAG_COLOR[row.v23.sub_track || ""] || "blue"}
+                  style={{ marginInlineEnd: 0 }}
+                >
+                  {row.v23.sub_track_badge}
+                </Tag>
+              ) : null}
+            </div>
+            <span className="hv23-route hv23-mono">{fmtRouteLabel(row.route)}</span>
+          </div>
+          <div className="hv23-sb-ab hv23-mono">
+            <div className="hv23-sb-ab-line is-legacy">
+              <span>旧</span>
+              <span>
+                {row.legacy.tier} · V*{fmtSignedPct(row.legacy.v_star)} · {row.legacy.h_star} · {row.legacy.exec_mode} · {row.legacy.leverage ?? "—"}x
+              </span>
+            </div>
+            <div className="hv23-sb-ab-line is-v23">
+              <span>新</span>
+              <span>
+                {row.v23.tier} · V*{fmtSignedPct(row.v23.v_star)}
+                {vDelta !== null ? (
+                  <strong className={`hv23-delta ${vDelta >= 0 ? "is-pos" : "is-neg"}`}>
+                    ({vDelta >= 0 ? "+" : ""}{vDelta.toFixed(2)}%)
+                  </strong>
+                ) : null}
+                {" "}· H*={row.v23.h_star || "—"} · {row.v23.exec_mode} · {row.v23.leverage_int ?? 2}x {fmtWeights(row.v23.tranche_weights)}
+              </span>
+            </div>
+          </div>
+        </button>
+      );
+    }
     return (
       <div key={row.route_key} className="hv23-card is-matched" data-testid="hv23-matched-card">
         <div className="hv23-card-top">
@@ -196,11 +355,7 @@ export function HuiceV23ShadowComparePanel({ shadow, onSelectRoute }: Props) {
           <Button
             size="small"
             type="link"
-            onClick={() =>
-              onSelectRoute(
-                toDossierQuery(row.route, row.symbol, row.pair_type, row.legacy.strategy_type, row.v23.trigger_mode)
-              )
-            }
+            onClick={() => onSelectRoute(query)}
           >
             打开研判
           </Button>
@@ -274,7 +429,65 @@ export function HuiceV23ShadowComparePanel({ shadow, onSelectRoute }: Props) {
     );
   };
 
-  const renderAddedCard = (row: HuiceV23AddedRow) => (
+  const renderAddedCard = (row: HuiceV23AddedRow) => {
+    const query = toDossierQuery(
+      row.route,
+      row.symbol,
+      row.pair_type,
+      row.v23.sub_track === "SAME_EXCHANGE_USDC_CARRY" || row.v23.sub_track === "UNPRICED_LOCKED_TWAP"
+        ? "FUNDING_CARRY"
+        : "SPREAD_REVERSION",
+      row.v23.trigger_mode
+    );
+    const selected = isRowSelected(row.route_key, row.route);
+    if (isSidebar) {
+      return (
+        <button
+          key={row.route_key}
+          type="button"
+          className={`hv23-card is-added is-sidebar-card${selected ? " is-selected" : ""}`}
+          data-testid="hv23-added-card"
+          onClick={() => onSelectRoute(query)}
+        >
+          <div className="hv23-sb-row">
+            <div className="hv23-sb-left">
+              <strong className="hv23-sym">{row.symbol.replace(/USDT$/i, "")}</strong>
+              <Tag color={row.v23.tier === "S" ? "green" : "gold"} style={{ marginInlineEnd: 0 }}>
+                {row.v23.tier} 级
+              </Tag>
+              {row.v23.sub_track_badge ? (
+                <Tag
+                  color={SUB_TRACK_TAG_COLOR[row.v23.sub_track || ""] || "purple"}
+                  style={{ marginInlineEnd: 0 }}
+                >
+                  {row.v23.sub_track_badge}
+                </Tag>
+              ) : null}
+            </div>
+            <span className="hv23-sb-pill is-added">{row.shadow_badge || "[v2.3 新增]"}</span>
+          </div>
+          <div className="hv23-sb-row">
+            <span className="hv23-route hv23-mono">{fmtRouteLabel(row.route)}</span>
+            <span className="hv23-mono hv23-sb-spread">
+              {fmtSignedPct(row.v23.open_spread_pct)} / {fmtSignedPct(row.v23.close_spread_pct)}
+            </span>
+          </div>
+          <div className="hv23-sb-metrics hv23-mono">
+            <span>V* <strong>{fmtSignedPct(row.v23.v_star)}</strong></span>
+            <span>8h息 {fmtSignedBp(row.v23.carry_8h_bp)}</span>
+            <span>H*={row.v23.h_star || "—"}</span>
+            <span>{row.v23.exec_mode || "MT"} · {row.v23.leverage_int ?? 2}x</span>
+          </div>
+          {row.v23.reasons && row.v23.reasons.length > 0 ? (
+            <div className="hv23-detail-note hv23-clamp-2">
+              <ThunderboltOutlined style={{ marginRight: 3 }} />
+              {row.v23.reasons.join(" ｜ ")}
+            </div>
+          ) : null}
+        </button>
+      );
+    }
+    return (
     <div key={row.route_key} className="hv23-card is-added" data-testid="hv23-added-card">
       <div className="hv23-card-top">
         <div className="hv23-card-title">
@@ -294,19 +507,7 @@ export function HuiceV23ShadowComparePanel({ shadow, onSelectRoute }: Props) {
           size="small"
           type="primary"
           ghost
-          onClick={() =>
-            onSelectRoute(
-              toDossierQuery(
-                row.route,
-                row.symbol,
-                row.pair_type,
-                row.v23.sub_track === "SAME_EXCHANGE_USDC_CARRY" || row.v23.sub_track === "UNPRICED_LOCKED_TWAP"
-                  ? "FUNDING_CARRY"
-                  : "SPREAD_REVERSION",
-                row.v23.trigger_mode
-              )
-            )
-          }
+          onClick={() => onSelectRoute(query)}
         >
           打开研判
         </Button>
@@ -342,7 +543,111 @@ export function HuiceV23ShadowComparePanel({ shadow, onSelectRoute }: Props) {
         </div>
       ) : null}
     </div>
-  );
+    );
+  };
+
+  if (isSidebar) {
+    return (
+      <div
+        className={`hv23-sidebar-root${isModeActive ? " is-active-mode" : " is-shadow-mode"}`}
+        data-testid="huice-v23-shadow-panel"
+      >
+        <div className="hv23-sb-meta hv23-mono">
+          <Tooltip
+            title={`legacy:${summary.legacy_params_hash} vs v2.3:${summary.v23_params_hash} | Policy SHA256: ${summary.frozen_policy_sha256 || "185ff75fdd7df411"} | 拍 #${summary.tick_count}`}
+          >
+            <span className="hv23-sb-mode-chip">
+              {isModeActive ? "ACTIVE" : "SHADOW"} · {summary.session}
+            </span>
+          </Tooltip>
+          <span className="hv23-sb-cov" title="新解锁合约覆盖数">
+            PERP {summary.bybit_perp_count} · USDC {summary.binance_usdc_count} · LT {summary.lighter_count}
+          </span>
+        </div>
+
+        {summary.blackout_active ? (
+          <div className="hv23-sb-blackout">⛔ 黑洞禁入窗：{summary.blackout_reason}</div>
+        ) : null}
+
+        <Segmented
+          block
+          size="small"
+          className="hv23-sb-subtabs"
+          value={activeTab}
+          onChange={(val) => setUserTab(val as CompareTab)}
+          options={[
+            {
+              value: "blocked",
+              label: (
+                <span className="hv23-tab-item">
+                  <span>新拦</span>
+                  <span className="hv23-tab-badge is-blocked hv23-mono">{blocked.length}</span>
+                </span>
+              )
+            },
+            {
+              value: "matched",
+              label: (
+                <span className="hv23-tab-item">
+                  <span>双中</span>
+                  <span className="hv23-tab-badge is-matched hv23-mono">{matched.length}</span>
+                </span>
+              )
+            },
+            {
+              value: "added",
+              label: (
+                <span className="hv23-tab-item">
+                  <span>新增</span>
+                  <span className="hv23-tab-badge is-added hv23-mono">{added.length}</span>
+                </span>
+              )
+            }
+          ]}
+        />
+
+        {activeTab === "added" && availableTracks.length > 1 ? (
+          <div className="hv23-sb-tracks">
+            <Tag.CheckableTag
+              checked={trackFilter === "ALL"}
+              onChange={() => setTrackFilter("ALL")}
+            >
+              全部({added.length})
+            </Tag.CheckableTag>
+            {availableTracks.map(([key, info]) => (
+              <Tag.CheckableTag
+                key={key}
+                checked={trackFilter === key}
+                onChange={() => setTrackFilter(key)}
+              >
+                {info.badge}({info.count})
+              </Tag.CheckableTag>
+            ))}
+          </div>
+        ) : null}
+
+        <div className="hv23-sb-cards">
+          {activeTab === "blocked" ? (
+            blocked.length > 0 ? (
+              blocked.map(renderBlockedCard)
+            ) : (
+              <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无「旧推·新拦」" />
+            )
+          ) : activeTab === "matched" ? (
+            matched.length > 0 ? (
+              matched.map(renderMatchedCard)
+            ) : (
+              <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无「新旧双命中」" />
+            )
+          ) : filteredAdded.length > 0 ? (
+            filteredAdded.map(renderAddedCard)
+          ) : (
+            <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无「旧漏·v2.3 新增」" />
+          )}
+        </div>
+      </div>
+    );
+  }
 
   return (
     <section
@@ -484,4 +789,140 @@ export function HuiceV23ShadowComparePanel({ shadow, onSelectRoute }: Props) {
       ) : null}
     </section>
   );
+}
+
+interface DossierStripProps {
+  blocked?: HuiceV23BlockedRow | null;
+  matched?: HuiceV23MatchedRow | null;
+  added?: HuiceV23AddedRow | null;
+  routeEval?: HuiceV23EvalDetail | null;
+}
+
+export function HuiceV23DossierCompareStrip({ blocked, matched, added, routeEval }: DossierStripProps) {
+  if (matched) {
+    const vDelta = matched.deltas.v_star_delta_pct;
+    return (
+      <div className="hv23-dossier-strip is-matched" data-testid="hv23-dossier-compare-strip">
+        <div className="hv23-ds-head">
+          <Tag color="green" icon={<CheckCircleOutlined />} style={{ marginInlineEnd: 0 }}>
+            Huice v2.3 双命中对照
+          </Tag>
+          {matched.v23.sub_track_badge ? (
+            <Tag
+              color={SUB_TRACK_TAG_COLOR[matched.v23.sub_track || ""] || "blue"}
+              style={{ marginInlineEnd: 0 }}
+            >
+              {matched.v23.sub_track_badge}
+            </Tag>
+          ) : null}
+          <span className="hv23-mono hv23-ds-preset">{matched.v23.preset_card_id || matched.v23.sub_track}</span>
+        </div>
+        <div className="hv23-ab-grid">
+          <div className="hv23-ab-col is-legacy">
+            <div className="hv23-ab-head">旧引擎 ({matched.legacy.params_hash})</div>
+            <div className="hv23-ab-kv hv23-mono">
+              <span>层 / V*</span>
+              <strong>{matched.legacy.tier} / {fmtSignedPct(matched.legacy.v_star)}</strong>
+            </div>
+            <div className="hv23-ab-kv hv23-mono">
+              <span>视界 / 路由</span>
+              <span>{matched.legacy.h_star} · {matched.legacy.exec_mode} · {matched.legacy.leverage ?? "—"}x/{matched.legacy.tranches}阶</span>
+            </div>
+          </div>
+          <div className="hv23-ab-col is-v23">
+            <div className="hv23-ab-head">Huice v2.3 ({matched.v23.params_hash})</div>
+            <div className="hv23-ab-kv hv23-mono">
+              <span>层 / V*</span>
+              <strong>
+                {matched.v23.tier} / {fmtSignedPct(matched.v23.v_star)}
+                {vDelta !== null ? (
+                  <span className={`hv23-delta ${vDelta >= 0 ? "is-pos" : "is-neg"}`}>
+                    {" "}({vDelta >= 0 ? "+" : ""}{vDelta.toFixed(2)}%)
+                  </span>
+                ) : null}
+              </strong>
+            </div>
+            <div className="hv23-ab-kv hv23-mono">
+              <span>H* / 路由 / 杠杆</span>
+              <span>
+                {matched.v23.h_star || "—"}({matched.v23.hold_min ?? "—"}m) · {matched.v23.exec_mode} · int {matched.v23.leverage_int ?? 2}x {fmtWeights(matched.v23.tranche_weights)} · stepClose=[]
+              </span>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (blocked) {
+    return (
+      <div className="hv23-dossier-strip is-blocked" data-testid="hv23-dossier-compare-strip">
+        <div className="hv23-ds-head">
+          <Tag color="red" icon={<StopOutlined />} style={{ marginInlineEnd: 0 }}>
+            旧推 · v2.3 拦截
+          </Tag>
+          {blocked.reject_badges.map((b, i) => (
+            <Tag key={`ds-rj-${i}`} color="red" style={{ marginInlineEnd: 0 }}>
+              {b}
+            </Tag>
+          ))}
+          <span className="hv23-mono hv23-ds-preset">
+            旧 {blocked.legacy.tier} V*{fmtSignedPct(blocked.legacy.v_star)} → v2.3 V*{fmtSignedPct(blocked.v23.v_star)}
+          </span>
+        </div>
+        {blocked.v23.rejects && blocked.v23.rejects.length > 0 ? (
+          <div className="hv23-detail-note">{blocked.v23.rejects.map((r) => r.detail).join("；")}</div>
+        ) : null}
+      </div>
+    );
+  }
+
+  if (added) {
+    return (
+      <div className="hv23-dossier-strip is-added" data-testid="hv23-dossier-compare-strip">
+        <div className="hv23-ds-head">
+          <Tag color="purple" icon={<PlusCircleOutlined />} style={{ marginInlineEnd: 0 }}>
+            {added.shadow_badge || "[v2.3 影子新增]"}
+          </Tag>
+          {added.v23.sub_track_badge ? (
+            <Tag
+              color={SUB_TRACK_TAG_COLOR[added.v23.sub_track || ""] || "cyan"}
+              style={{ marginInlineEnd: 0 }}
+            >
+              {added.v23.sub_track_badge}
+            </Tag>
+          ) : null}
+          <span className="hv23-mono hv23-ds-preset">
+            {added.v23.tier} 级 · V* {fmtSignedPct(added.v23.v_star)} · H*={added.v23.h_star || "—"}({added.v23.hold_min ?? "—"}m) · {added.v23.exec_mode || "MT"} · int {added.v23.leverage_int ?? 2}x {fmtWeights(added.v23.tranche_weights)} · stepClose=[]
+          </span>
+        </div>
+        {added.v23.reasons && added.v23.reasons.length > 0 ? (
+          <div className="hv23-detail-note">
+            <ThunderboltOutlined style={{ marginRight: 4 }} />
+            {added.v23.reasons.join(" ｜ ")}
+          </div>
+        ) : null}
+      </div>
+    );
+  }
+
+  if (routeEval && !routeEval.passed && routeEval.rejects && routeEval.rejects.length > 0) {
+    return (
+      <div className="hv23-dossier-strip is-blocked" data-testid="hv23-dossier-compare-strip">
+        <div className="hv23-ds-head">
+          <Tag color="red" icon={<StopOutlined />} style={{ marginInlineEnd: 0 }}>
+            v2.3 评估拦截
+          </Tag>
+          {routeEval.rejects.map((r, i) => (
+            <Tag key={`ev-rj-${i}`} color="red" style={{ marginInlineEnd: 0 }}>
+              {r.label}
+            </Tag>
+          ))}
+        </div>
+        <div className="hv23-detail-note">{routeEval.rejects.map((r) => r.detail).join("；")}</div>
+      </div>
+    );
+  }
+
+  return null;
 }

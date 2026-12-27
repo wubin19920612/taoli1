@@ -80,6 +80,9 @@ import {
   type AstroDraftRecord,
   type AstroExistingCardBrief,
   type EventIntelHealth,
+  type HuiceV23AddedRow,
+  type HuiceV23BlockedRow,
+  type HuiceV23MatchedRow,
   type HuiceV23ShadowComparison,
   type TriageAltRoute,
   type TriageDepthTier,
@@ -98,7 +101,10 @@ import {
   type VenueAnchorEntry
 } from "../api/triage";
 import { TriageIndexImpactDrawer } from "../components/triage/TriageIndexImpactDrawer";
-import { HuiceV23ShadowComparePanel } from "../components/triage/HuiceV23ShadowComparePanel";
+import {
+  HuiceV23DossierCompareStrip,
+  HuiceV23ShadowComparePanel
+} from "../components/triage/HuiceV23ShadowComparePanel";
 import type {
   IndexComponent,
   IndexComponentAutoWatchStatus,
@@ -312,7 +318,7 @@ function isEditableKeyboardTarget(target: EventTarget | null): boolean {
   return Boolean(target.closest("[contenteditable='true']"));
 }
 
-type QueueTab = "actionable" | "watch" | "pinned" | "drafts";
+type QueueTab = "actionable" | "watch" | "v23" | "pinned" | "drafts";
 type StrategyFilter = "ALL" | "SPREAD_REVERSION" | "FUNDING_CARRY" | "EVENT_DRIVEN";
 
 const STRATEGY_LABEL: Record<string, string> = {
@@ -2681,6 +2687,68 @@ export function TriagePage() {
     }
   };
 
+  const huiceShadowLookup = useMemo(() => {
+    const blockedByKey = new Map<string, HuiceV23BlockedRow>();
+    const matchedByKey = new Map<string, HuiceV23MatchedRow>();
+    const addedByKey = new Map<string, HuiceV23AddedRow>();
+    if (!huiceShadow?.enabled) {
+      return { blockedByKey, matchedByKey, addedByKey };
+    }
+    const looseKey = (sym?: string | null, buyEx?: string | null, sellEx?: string | null) =>
+      `${(sym || "").trim().toUpperCase()}|${(buyEx || "").trim().toLowerCase()}|${(sellEx || "").trim().toLowerCase()}`;
+
+    for (const row of huiceShadow.legacy_only_blocked ?? []) {
+      blockedByKey.set(row.route_key, row);
+      const lk = looseKey(row.route.symbol || row.symbol, row.route.buy_exchange, row.route.sell_exchange);
+      if (!blockedByKey.has(lk)) blockedByKey.set(lk, row);
+    }
+    for (const row of huiceShadow.both_matched ?? []) {
+      matchedByKey.set(row.route_key, row);
+      const lk = looseKey(row.route.symbol || row.symbol, row.route.buy_exchange, row.route.sell_exchange);
+      if (!matchedByKey.has(lk)) matchedByKey.set(lk, row);
+    }
+    for (const row of huiceShadow.v23_only_added ?? []) {
+      addedByKey.set(row.route_key, row);
+      const lk = looseKey(row.route.symbol || row.symbol, row.route.buy_exchange, row.route.sell_exchange);
+      if (!addedByKey.has(lk)) addedByKey.set(lk, row);
+    }
+    return { blockedByKey, matchedByKey, addedByKey };
+  }, [huiceShadow]);
+
+  const activeSelectedLooseOrCanonicalKey = useMemo(() => {
+    if (!activeQuery) return null;
+    const sym = (activeQuery.symbol || "").trim().toUpperCase();
+    const buyEx = (activeQuery.buy_exchange || "").trim().toLowerCase();
+    const sellEx = (activeQuery.sell_exchange || "").trim().toLowerCase();
+    return sym && buyEx && sellEx ? `${sym}|${buyEx}|${sellEx}` : null;
+  }, [activeQuery]);
+
+  const activeDossierShadowMatch = useMemo(() => {
+    if (!huiceShadow?.enabled) return { blocked: null, matched: null, added: null };
+    const r = dossier?.route;
+    const sym = (r?.symbol || activeQuery?.symbol || "").trim().toUpperCase();
+    const buyEx = (r?.buy_exchange || activeQuery?.buy_exchange || "").trim().toLowerCase();
+    const sellEx = (r?.sell_exchange || activeQuery?.sell_exchange || "").trim().toLowerCase();
+    if (!sym || !buyEx || !sellEx) return { blocked: null, matched: null, added: null };
+    const exactKey = buildCanonicalRouteKey({
+      symbol: sym,
+      buy_exchange: buyEx,
+      buy_market_type: String(r?.buy_market_type || activeQuery?.buy_market_type || "future"),
+      buy_raw_symbol: r?.buy_raw_symbol || activeQuery?.buy_raw_symbol,
+      buy_hl_dex: r?.buy_hl_dex || activeQuery?.buy_hl_dex,
+      sell_exchange: sellEx,
+      sell_market_type: String(r?.sell_market_type || activeQuery?.sell_market_type || "future"),
+      sell_raw_symbol: r?.sell_raw_symbol || activeQuery?.sell_raw_symbol,
+      sell_hl_dex: r?.sell_hl_dex || activeQuery?.sell_hl_dex
+    });
+    const lk = `${sym}|${buyEx}|${sellEx}`;
+    return {
+      blocked: huiceShadowLookup.blockedByKey.get(exactKey) ?? huiceShadowLookup.blockedByKey.get(lk) ?? null,
+      matched: huiceShadowLookup.matchedByKey.get(exactKey) ?? huiceShadowLookup.matchedByKey.get(lk) ?? null,
+      added: huiceShadowLookup.addedByKey.get(exactKey) ?? huiceShadowLookup.addedByKey.get(lk) ?? null
+    };
+  }, [huiceShadow?.enabled, huiceShadowLookup, dossier?.route, activeQuery]);
+
   const filteredSignals = useMemo(() => {
     const list = queueTab === "actionable" ? actionable : queueTab === "pinned" ? pinnedQueue : watchQueue;
     const kw = searchKeyword.trim().toUpperCase();
@@ -3348,6 +3416,20 @@ export function TriagePage() {
           </Typography.Title>
           {renderEventIntelHealthTag(intelHealth)}
           <Tag color={stealthMode ? "default" : "blue"}>执行端：Astro 安全暂停卡（不自动开仓）</Tag>
+          {huiceShadow?.enabled ? (
+            <Tooltip
+              title={`Huice v2.3 (${huiceShadow.mode}) | ${huiceShadow.summary.session} · ${huiceShadow.summary.settle_tier} | Bybit*PERP ${huiceShadow.summary.bybit_perp_count} · BN*USDC ${huiceShadow.summary.binance_usdc_count} · Lighter ${huiceShadow.summary.lighter_count} | ${huiceShadow.summary.legacy_params_hash} vs ${huiceShadow.summary.v23_params_hash}（点击切到左侧 v2.3 队列）`}
+            >
+              <button
+                type="button"
+                className={`triage-v23-topbar-badge${huiceShadow.mode === "active" ? " is-active" : ""}${queueTab === "v23" ? " is-current" : ""}`}
+                data-testid="topbar-huice-v23-badge"
+                onClick={() => setQueueTab("v23")}
+              >
+                {huiceShadow.mode === "active" ? "v2.3 接管" : "v2.3 影子"} · 拦{huiceShadow.summary.legacy_only_blocked_count} / 双{huiceShadow.summary.both_matched_count} / 增{huiceShadow.summary.v23_only_added_count}
+              </button>
+            </Tooltip>
+          ) : null}
           {activeSentinels.length > 0 ? (
             <button
               type="button"
@@ -3414,19 +3496,6 @@ export function TriagePage() {
       ) : null}
 
       {signalsError ? <Alert type="warning" showIcon message={`信号队列刷新异常：${signalsError}`} /> : null}
-
-      {!queueOnlyMode && huiceShadow && huiceShadow.enabled ? (
-        <HuiceV23ShadowComparePanel
-          shadow={huiceShadow}
-          onSelectRoute={(nextQuery) => {
-            if (detailHidden) {
-              setDetailHidden(false);
-              writeBoolStorage(TRIAGE_DETAIL_HIDDEN_STORAGE_KEY, false);
-            }
-            setActiveQuery(nextQuery);
-          }}
-        />
-      ) : null}
 
       <div className={`triage-layout${hideDetail ? " is-detail-hidden" : ""}`}>
         {/* 左侧：活跃机会队列 / 观察池 / 近期草案 */}
@@ -3583,6 +3652,23 @@ export function TriagePage() {
                 ),
                 value: "watch"
               },
+              ...(huiceShadow?.enabled
+                ? [
+                    {
+                      label: (
+                        <span className="triage-queue-tab-label" data-testid="triage-tab-v23">
+                          <span>v2.3</span>
+                          <span className={`triage-queue-tab-count triage-mono${stealthMode ? " is-stealth" : " is-v23"}`}>
+                            {(huiceShadow.summary.legacy_only_blocked_count ?? 0) +
+                              (huiceShadow.summary.both_matched_count ?? 0) +
+                              (huiceShadow.summary.v23_only_added_count ?? 0)}
+                          </span>
+                        </span>
+                      ),
+                      value: "v23" as const
+                    }
+                  ]
+                : []),
               {
                 label: (
                   <span className="triage-queue-tab-label">
@@ -3656,15 +3742,15 @@ export function TriagePage() {
           ) : null}
 
           {queueTab !== "drafts" ? (
-            <div className={`triage-queue-filter-row${queueTab === "pinned" ? " is-single" : ""}`}>
+            <div className={`triage-queue-filter-row${queueTab === "pinned" || queueTab === "v23" ? " is-single" : ""}`}>
               <Input
                 allowClear
                 size="small"
-                placeholder="搜币种 / 交易所"
+                placeholder={queueTab === "v23" ? "搜币种 / 交易所 / 拒因 / 子轨" : "搜币种 / 交易所"}
                 value={searchKeyword}
                 onChange={(e) => setSearchKeyword(e.target.value)}
               />
-              {queueTab !== "pinned" ? (
+              {queueTab !== "pinned" && queueTab !== "v23" ? (
                 <Select
                   size="small"
                   className="triage-queue-strategy-select"
@@ -3682,7 +3768,21 @@ export function TriagePage() {
           ) : null}
 
           <div className="triage-queue-list">
-            {queueTab === "drafts" ? (
+            {queueTab === "v23" && huiceShadow?.enabled ? (
+              <HuiceV23ShadowComparePanel
+                variant="sidebar"
+                shadow={huiceShadow}
+                searchKeyword={searchKeyword}
+                selectedRouteKey={activeSelectedLooseOrCanonicalKey}
+                onSelectRoute={(nextQuery) => {
+                  if (detailHidden) {
+                    setDetailHidden(false);
+                    writeBoolStorage(TRIAGE_DETAIL_HIDDEN_STORAGE_KEY, false);
+                  }
+                  setActiveQuery(nextQuery);
+                }}
+              />
+            ) : queueTab === "drafts" ? (
               recentDrafts.length === 0 ? (
                 <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无近期 Astro 暂停卡草案" />
               ) : (
@@ -4122,6 +4222,36 @@ export function TriagePage() {
                           <span className="triage-2a-sync-hint">{pinnedSourceHint}</span>
                         ) : null}
                       </div>
+                      {!stealthMode && !isOfflinePin && huiceShadow?.enabled ? (() => {
+                        const looseKey = `${sig.symbol.trim().toUpperCase()}|${sig.route.buy_exchange.trim().toLowerCase()}|${sig.route.sell_exchange.trim().toLowerCase()}`;
+                        const blockedHit =
+                          huiceShadowLookup.blockedByKey.get(routeKey) ??
+                          huiceShadowLookup.blockedByKey.get(looseKey);
+                        const matchedHit =
+                          huiceShadowLookup.matchedByKey.get(routeKey) ??
+                          huiceShadowLookup.matchedByKey.get(looseKey);
+                        if (blockedHit) {
+                          return (
+                            <div
+                              className="triage-2a-v23-inline is-blocked"
+                              title={`v2.3 实算 V* ${fmtSignedPct(blockedHit.v23.v_star)}：${(blockedHit.v23.rejects ?? []).map((r) => r.detail).join("；")}`}
+                            >
+                              ⛔ v2.3 拦：{blockedHit.reject_badges.join(" / ")}
+                            </div>
+                          );
+                        }
+                        if (matchedHit) {
+                          return (
+                            <div
+                              className="triage-2a-v23-inline is-matched triage-mono"
+                              title={`Huice v2.3 (${matchedHit.v23.preset_card_id || matchedHit.v23.sub_track})`}
+                            >
+                              ✓ v2.3 双中 · {matchedHit.v23.tier} · V*{fmtSignedPct(matchedHit.v23.v_star)} · H*={matchedHit.v23.h_star || "—"} · {matchedHit.v23.exec_mode}
+                            </div>
+                          );
+                        }
+                        return null;
+                      })() : null}
                       {!stealthMode && !isOfflinePin && rawDefects.length > 0 ? (
                         <div className="triage-2a-defects-row">
                           {rawDefects.slice(0, 3).map((d, dIdx) => (
@@ -4708,6 +4838,15 @@ export function TriagePage() {
                       </Button>
                     ) : null}
                   </div>
+                ) : null}
+
+                {huiceShadow?.enabled ? (
+                  <HuiceV23DossierCompareStrip
+                    blocked={activeDossierShadowMatch.blocked}
+                    matched={activeDossierShadowMatch.matched}
+                    added={activeDossierShadowMatch.added}
+                    routeEval={dossier.huice_v23_eval}
+                  />
                 ) : null}
 
                 {reviewBundle.delistAlerts.map((delistAlert, idx) => (
