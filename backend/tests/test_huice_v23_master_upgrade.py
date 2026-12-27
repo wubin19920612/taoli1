@@ -616,3 +616,27 @@ def test_runtime_live_probe_fixes_supervisor_beat_and_dossier_eval_lookup() -> N
     assert body["huice_v23_eval"] is not None
     assert body["huice_v23_eval"]["passed"] is False
     assert body["huice_v23_eval"]["rejects"][0]["code"] == "V23_TRADFI_CLOSED"
+
+    # 3) 移动端 /api/mobile/triage/huice-v23-shadow 与 /api/mobile/triage/dossier 同步透传 v2.3 对照与评估
+    from app.api.routes_mobile import router as mobile_router
+    from app.core.security import require_session
+
+    app.include_router(mobile_router, prefix="/api")
+    app.dependency_overrides[require_session] = lambda: None
+    mob_shadow = client.get("/api/mobile/triage/huice-v23-shadow")
+    assert mob_shadow.status_code == 200
+    assert mob_shadow.json()["mode"] == "shadow"
+    mob_dossier = client.get(
+        "/api/mobile/triage/dossier",
+        params={
+            "symbol": "NVDUSDT",
+            "buy_exchange": "okx",
+            "sell_exchange": "bitget",
+            "buy_market_type": "future",
+            "sell_market_type": "future",
+        },
+    )
+    assert mob_dossier.status_code == 200
+    mob_body = mob_dossier.json()
+    assert mob_body["huice_v23_mode"] == "shadow"
+    assert mob_body["huice_v23_eval"]["rejects"][0]["code"] == "V23_TRADFI_CLOSED"

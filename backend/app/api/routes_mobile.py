@@ -47,6 +47,8 @@ from app.api.routes_triage import (
     TriagePinnedRouteRequest,
     TriageUnmuteRequest,
     _triage_service,
+    attach_huice_v23_dossier_eval,
+    get_huice_v23_shadow_comparison,
     get_triage_price_performance,
     list_triage_mutes,
     list_triage_signals,
@@ -594,6 +596,12 @@ async def mobile_triage_signals(
     return await list_triage_signals(request, active_only=active_only, include_watch=include_watch, limit=limit)
 
 
+@router.get("/triage/huice-v23-shadow", dependencies=[Depends(require_session)])
+async def mobile_triage_huice_v23_shadow(request: Request):
+    """手机端只读查询 Huice v2.3 双轨影子实时对照快照（① 旧推·新拦 / ② 新旧双命中 / ③ 旧漏·v2.3 新增）。"""
+    return await get_huice_v23_shadow_comparison(request)
+
+
 @router.post("/triage/pinned-routes", dependencies=[Depends(require_session)])
 async def mobile_triage_pinned_routes(
     payload: TriagePinnedRouteRequest,
@@ -642,13 +650,14 @@ async def mobile_triage_dossier(
         strategy_type=strategy_type,
         trigger_mode=trigger_mode,
     )
-    return await _triage_service(request).build_dossier(
+    dossier = await _triage_service(request).build_dossier(
         request.app.state,
         spec,
         hours=hours,
         target_rr=target_rr,
         force_refresh=force_refresh,
     )
+    return attach_huice_v23_dossier_eval(request, spec, dossier)
 
 
 @router.get("/triage/price-performance", dependencies=[Depends(require_session)])

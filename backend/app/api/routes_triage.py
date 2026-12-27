@@ -1199,6 +1199,58 @@ async def get_huice_v23_shadow_comparison(request: Request) -> dict:
     return shadow_svc.get_comparison_payload()
 
 
+def attach_huice_v23_dossier_eval(
+    request: Request,
+    spec: DossierRouteSpec,
+    dossier: dict,
+) -> dict:
+    """为 Web/Mobile 研判单统一挂载 Huice v2.3 评估结果（优先按 dossier.route 已解析 raw_symbol 查表）。"""
+    shadow_svc: HuiceV23ShadowEvaluator | None = getattr(request.app.state, "huice_v23_shadow", None)
+    if shadow_svc is None or not isinstance(dossier, dict):
+        return dossier
+    route_out = dossier.get("route") if isinstance(dossier.get("route"), dict) else {}
+    buy_ex = str(route_out.get("buy_exchange") or spec.buy_exchange)
+    sell_ex = str(route_out.get("sell_exchange") or spec.sell_exchange)
+    buy_mt = str(route_out.get("buy_market_type") or spec.buy_market_type.value)
+    sell_mt = str(route_out.get("sell_market_type") or spec.sell_market_type.value)
+    buy_raw = route_out.get("buy_raw_symbol") or spec.buy_raw_symbol
+    sell_raw = route_out.get("sell_raw_symbol") or spec.sell_raw_symbol
+    buy_dex = route_out.get("buy_hl_dex") or spec.buy_hl_dex
+    sell_dex = route_out.get("sell_hl_dex") or spec.sell_hl_dex
+    if buy_ex.strip().lower() == "hyperliquid" and not buy_dex:
+        buy_dex = "main"
+    if sell_ex.strip().lower() == "hyperliquid" and not sell_dex:
+        sell_dex = "main"
+    rk = canonical_triage_route_key(
+        symbol=str(route_out.get("symbol") or spec.symbol),
+        buy_exchange=buy_ex,
+        buy_market_type=buy_mt,
+        buy_raw_symbol=buy_raw,
+        buy_hl_dex=buy_dex,
+        sell_exchange=sell_ex,
+        sell_market_type=sell_mt,
+        sell_raw_symbol=sell_raw,
+        sell_hl_dex=sell_dex,
+    )
+    v23_eval = shadow_svc.lookup_route_eval(rk)
+    if v23_eval is None:
+        rk_spec = canonical_triage_route_key(
+            symbol=spec.symbol,
+            buy_exchange=spec.buy_exchange,
+            buy_market_type=spec.buy_market_type.value,
+            buy_raw_symbol=spec.buy_raw_symbol,
+            buy_hl_dex=spec.buy_hl_dex,
+            sell_exchange=spec.sell_exchange,
+            sell_market_type=spec.sell_market_type.value,
+            sell_raw_symbol=spec.sell_raw_symbol,
+            sell_hl_dex=spec.sell_hl_dex,
+        )
+        v23_eval = shadow_svc.lookup_route_eval(rk_spec)
+    dossier["huice_v23_mode"] = shadow_svc.mode
+    dossier["huice_v23_eval"] = v23_eval
+    return dossier
+
+
 @router.get("/dossier")
 async def get_triage_dossier(
     request: Request,
@@ -1244,49 +1296,7 @@ async def get_triage_dossier(
         target_rr=target_rr,
         force_refresh=force_refresh,
     )
-    shadow_svc: HuiceV23ShadowEvaluator | None = getattr(request.app.state, "huice_v23_shadow", None)
-    if shadow_svc is not None and isinstance(dossier, dict):
-        route_out = dossier.get("route") if isinstance(dossier.get("route"), dict) else {}
-        buy_ex = str(route_out.get("buy_exchange") or spec.buy_exchange)
-        sell_ex = str(route_out.get("sell_exchange") or spec.sell_exchange)
-        buy_mt = str(route_out.get("buy_market_type") or spec.buy_market_type.value)
-        sell_mt = str(route_out.get("sell_market_type") or spec.sell_market_type.value)
-        buy_raw = route_out.get("buy_raw_symbol") or spec.buy_raw_symbol
-        sell_raw = route_out.get("sell_raw_symbol") or spec.sell_raw_symbol
-        buy_dex = route_out.get("buy_hl_dex") or spec.buy_hl_dex
-        sell_dex = route_out.get("sell_hl_dex") or spec.sell_hl_dex
-        if buy_ex.strip().lower() == "hyperliquid" and not buy_dex:
-            buy_dex = "main"
-        if sell_ex.strip().lower() == "hyperliquid" and not sell_dex:
-            sell_dex = "main"
-        rk = canonical_triage_route_key(
-            symbol=str(route_out.get("symbol") or spec.symbol),
-            buy_exchange=buy_ex,
-            buy_market_type=buy_mt,
-            buy_raw_symbol=buy_raw,
-            buy_hl_dex=buy_dex,
-            sell_exchange=sell_ex,
-            sell_market_type=sell_mt,
-            sell_raw_symbol=sell_raw,
-            sell_hl_dex=sell_dex,
-        )
-        v23_eval = shadow_svc.lookup_route_eval(rk)
-        if v23_eval is None:
-            rk_spec = canonical_triage_route_key(
-                symbol=spec.symbol,
-                buy_exchange=spec.buy_exchange,
-                buy_market_type=spec.buy_market_type.value,
-                buy_raw_symbol=spec.buy_raw_symbol,
-                buy_hl_dex=spec.buy_hl_dex,
-                sell_exchange=spec.sell_exchange,
-                sell_market_type=spec.sell_market_type.value,
-                sell_raw_symbol=spec.sell_raw_symbol,
-                sell_hl_dex=spec.sell_hl_dex,
-            )
-            v23_eval = shadow_svc.lookup_route_eval(rk_spec)
-        dossier["huice_v23_mode"] = shadow_svc.mode
-        dossier["huice_v23_eval"] = v23_eval
-    return dossier
+    return attach_huice_v23_dossier_eval(request, spec, dossier)
 
 
 @router.get("/price-performance")

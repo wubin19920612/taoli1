@@ -3775,11 +3775,18 @@ export function TriagePage() {
                 searchKeyword={searchKeyword}
                 selectedRouteKey={activeSelectedLooseOrCanonicalKey}
                 onSelectRoute={(nextQuery) => {
+                  const destination = buildFullTriageUrlForQuery(nextQuery);
+                  if (queueOnlyMode) {
+                    openFullTriageFromQueue(destination);
+                    return;
+                  }
                   if (detailHidden) {
                     setDetailHidden(false);
                     writeBoolStorage(TRIAGE_DETAIL_HIDDEN_STORAGE_KEY, false);
                   }
                   setActiveQuery(nextQuery);
+                  setSelectedDraft(null);
+                  window.history.replaceState({}, "", destination);
                 }}
               />
             ) : queueTab === "drafts" ? (
