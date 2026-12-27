@@ -167,7 +167,13 @@ def fixed_clock(monkeypatch):
 
 
 def make_service(cls, scenario="plain", mode="shadow"):
-    rows = [market(), market("hyperliquid", "io:PRL", dex="io")]
+    # Huice v2.3 m03: HL/Lighter 永续标价锚定 USD 恒守 1.0；fx* 场景改用真 USDC 定价盘口（binance PRLUSDC）验证 FX 折算与缓存路径
+    second_row = (
+        market("binance", "PRLUSDC")
+        if scenario.startswith("fx")
+        else market("hyperliquid", "io:PRL", dex="io")
+    )
+    rows = [market(), second_row]
     if scenario == "cleared_collision":
         rows = [r.model_copy(update={"identity_collision": True}) for r in rows]
     if scenario == "reference":

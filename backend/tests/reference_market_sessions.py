@@ -93,14 +93,16 @@ def _previous_trading_day(day: date, holidays: set[date]) -> date:
 
 
 def _early_close_dates(local_date: date, holidays: set[date]) -> set[date]:
+    _ = holidays
     thanksgiving = _nth_weekday(local_date.year, 11, 3, 4)
-    independence_observed = _observed_fixed_holiday(local_date.year, 7, 4)
-    christmas_observed = _observed_fixed_holiday(local_date.year, 12, 25)
-    return {
-        thanksgiving + timedelta(days=1),  # Black Friday
-        _previous_trading_day(independence_observed, holidays),
-        _previous_trading_day(christmas_observed, holidays),
-    }
+    early_closes = {thanksgiving + timedelta(days=1)}  # Black Friday
+    july4 = date(local_date.year, 7, 4)
+    if july4.weekday() in (1, 2, 3, 4):
+        early_closes.add(date(local_date.year, 7, 3))
+    dec24 = date(local_date.year, 12, 24)
+    if dec24.weekday() in (0, 1, 2, 3, 4):
+        early_closes.add(dec24)
+    return early_closes
 
 
 def us_stock_session_close(local_date: date) -> time | None:

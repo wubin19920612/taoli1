@@ -398,7 +398,12 @@ def make_pair(cls, **kwargs):
 @pytest.mark.parametrize("fx", [False, True])
 @pytest.mark.parametrize("source", ["upstream", "received"])
 async def test_full_return_and_top_cache_produce_identical_rows(multiplier, fx, source):
-    row = market("hyperliquid", "xyz:PRL", price=100, dex="xyz").model_copy(
+    # Huice v2.3 m03: HL/Lighter 永续标价锚定 USD 恒守 1.0；FX 折算路径改用真 USDC 定价盘口（binance PRLUSDC）验证
+    row = (
+        market("binance", "PRLUSDC", price=100)
+        if fx
+        else market("hyperliquid", "xyz:PRL", price=100, dex="xyz")
+    ).model_copy(
         update={"quote_kind": "reference", "estimated_fields": ["bid", "ask", "volume"]}
     )
     old = make_service(LegacyCacheService, [row], multiplier=multiplier, fx=fx, source=source)
@@ -429,7 +434,7 @@ async def test_full_return_and_top_cache_produce_identical_rows(multiplier, fx, 
     expected_row = old._cached_book(annotated, NOW, 30)
     actual_row = new._cached_book(annotated, NOW, 30)
     assert actual_row == expected_row
-    assert actual_row.data_source == "hyperliquid + exact l2Book"
+    assert actual_row.data_source == f"{row.exchange} + exact l2Book"
     assert actual_row.quote_kind == "book" and actual_row.book_timestamp == NOW
     assert actual_row.quote_time_source == source
     assert actual_row.estimated_fields == ["volume"]

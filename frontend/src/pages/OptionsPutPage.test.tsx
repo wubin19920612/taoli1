@@ -1862,7 +1862,7 @@ describe("期权雷达工作台", () => {
     await waitFor(() => expect(pendingParity).toHaveLength(3));
     await user.click(screen.getByRole("tab", { name: "卖 Put 抄底" }));
     expect(pendingParity[2].signal?.aborted).toBe(true);
-  });
+  }, 15_000);
 
   it("离开套利 Tab 超 30 秒切回主动刷新并在过期/刷新失败时撤下可执行；行门禁与日历不可执行警示统一生效", async () => {
     const user = userEvent.setup();

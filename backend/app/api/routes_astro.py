@@ -328,9 +328,8 @@ async def _manual_astro_card_settings(
 
 
 def _resolve_validation_service(request: Request):
-    validation_service = getattr(request.app.state, "market_validation", None)
-    if validation_service is not None:
-        return validation_service
+    if hasattr(request.app.state, "market_validation"):
+        return request.app.state.market_validation
     astro_alert_service = getattr(request.app.state, "astro_alert_service", None)
     return getattr(astro_alert_service, "market_validation", None)
 

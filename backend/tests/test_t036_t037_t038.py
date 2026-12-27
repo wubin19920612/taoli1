@@ -469,6 +469,30 @@ async def test_t036_direct_preview_confirm_kill_and_concurrent_tighten(mobile_ap
     app.state.astro_client.add_pair = AsyncMock(side_effect=fake_add)
     app.state.mobile_push.send_urgent = AsyncMock()
 
+    # 7f339e3 起 preview_paused_draft 强制对回退双腿走实时盘口复核；为无后台采集器的 mobile_app 注入离线双腿盘口适配器
+    from app.models.orderbook import OrderBookLevel, OrderBookSnapshot
+
+    class _StubBookAdapter:
+        def __init__(self, name: str, bid: float, ask: float) -> None:
+            self.name = name
+            self._bid = bid
+            self._ask = ask
+
+        async def fetch_order_book(self, symbol, market_type, raw_symbol, limit=20):
+            return OrderBookSnapshot(
+                exchange=self.name,
+                symbol=symbol,
+                market_type=market_type,
+                raw_symbol=raw_symbol,
+                bids=[OrderBookLevel(price=self._bid, size=1000.0)],
+                asks=[OrderBookLevel(price=self._ask, size=1000.0)],
+                timestamp=datetime.now(UTC),
+            )
+
+    app.state.market_validation.set_adapters(
+        [_StubBookAdapter("okx", 100.0, 100.1), _StubBookAdapter("bitget", 101.0, 101.1)]
+    )
+
     preview_body = {
         "symbol": "SOLUSDT",
         "pair_type": "FF",

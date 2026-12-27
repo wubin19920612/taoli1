@@ -271,20 +271,28 @@ class MarketValidationService:
         while len(cache) > limit:
             cache.popitem(last=False)
 
-    def _apply_fx(self, row, now):
+    @staticmethod
+    def _is_usd_anchored_usdc_perp(row) -> bool:
         if row.original_quote_currency != "USDC":
-            return row
+            return False
         from app.services.huice_v23.m03_orderbook_fx_and_mt_router import (
             USD_ANCHORED_USDC_MARGIN_EXCHANGES,
         )
 
-        # Huice v2.3 m03 铁律：Hyperliquid / Lighter 永续盘口标价锚定 USD，严禁乘 USDC/USDT FX 注入 +8~10bp 假溢价
         ex_low = str(getattr(row, "exchange", "") or "").strip().lower()
         mt_val = getattr(row, "market_type", None)
         is_future = mt_val == MarketType.FUTURE or str(mt_val).lower() == "future"
-        if is_future and ex_low in USD_ANCHORED_USDC_MARGIN_EXCHANGES:
+        return is_future and ex_low in USD_ANCHORED_USDC_MARGIN_EXCHANGES
+
+    def _apply_fx(self, row, now):
+        if row.original_quote_currency != "USDC":
+            return row
+        # Huice v2.3 m03 铁律：Hyperliquid / Lighter 永续盘口标价锚定 USD，严禁乘 USDC/USDT FX 注入 +8~10bp 假溢价；
+        # 有效截止期锚定行情自身时间戳以保证未变更快照重复 annotate 的严格确定性
+        if self._is_usd_anchored_usdc_perp(row):
             old_bid = row.quote_conversion_bid if row.quote_conversion_source else 1.0
             old_ask = row.quote_conversion_ask if row.quote_conversion_source else 1.0
+            anchor_ts = utc(row.book_timestamp or row.upstream_timestamp or row.timestamp)
             return row.model_copy(
                 update={
                     "bid": row.bid / old_bid if old_bid else row.bid,
@@ -293,7 +301,7 @@ class MarketValidationService:
                     "quote_conversion_ask": 1.0,
                     "quote_conversion_rate": 1.0,
                     "quote_conversion_source": "USD-anchored USDC-margin perp (1.0 parity)",
-                    "quote_conversion_valid_until": now + timedelta(seconds=FX_TTL_SECONDS),
+                    "quote_conversion_valid_until": anchor_ts + timedelta(days=365),
                 }
             )
         if not self.fx:
@@ -362,7 +370,11 @@ class MarketValidationService:
     ):
         now = datetime.now(UTC)
         if (
-            any(row.original_quote_currency == "USDC" for row in annotated_markets)
+            any(
+                row.original_quote_currency == "USDC"
+                and not self._is_usd_anchored_usdc_perp(row)
+                for row in annotated_markets
+            )
             and now >= self.fx_retry_at
             and (not self.fx or (utc(self.fx[3]) - now).total_seconds() < min_remaining_seconds)
             and (self.fx_task is None or self.fx_task.done())
@@ -739,7 +751,8 @@ class MarketValidationService:
         raw_a, raw_b = a, b
         now = datetime.now(UTC)
         needs_usdc_fx = any(
-            self.registry.annotate(row, now).original_quote_currency == "USDC"
+            (ann := self.registry.annotate(row, now)).original_quote_currency == "USDC"
+            and not self._is_usd_anchored_usdc_perp(ann)
             for row in (raw_a, raw_b)
         )
         if needs_usdc_fx:
@@ -795,6 +808,7 @@ class MarketValidationService:
                         row.quote_conversion_valid_until
                         for row in (a, b)
                         if row.original_quote_currency == "USDC"
+                        and not self._is_usd_anchored_usdc_perp(row)
                     ]
                     fx_low = (
                         not self.fx
@@ -819,6 +833,7 @@ class MarketValidationService:
                             != (self.fx[0], self.fx[1], self.fx[3])
                             for row in (a, b)
                             if row.original_quote_currency == "USDC"
+                            and not self._is_usd_anchored_usdc_perp(row)
                         )
                     )
                     if fx_low or fx_changed:

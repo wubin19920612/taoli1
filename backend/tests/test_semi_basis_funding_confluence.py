@@ -1299,7 +1299,7 @@ async def test_a3_triage_dossier_and_recommender_trigger_mode_end_to_end() -> No
     assert rec_censored.close_spread_pct > 1.0
     assert not any("平衡点引擎警示" in w for w in rec_censored.warnings)
 
-    # 2c) 传统单期 FUNDING_CARRY 仍保留原 3x 上限与原平衡点红警契约
+    # 2c) 传统单期 FUNDING_CARRY 受 Huice v2.3 m06 Layer-1 P0 2x 双级正整数上限收口，同时保留原平衡点红警契约
     rec_legacy = recommend_astro_params(
         opp,
         strategy_type="FUNDING_CARRY",
@@ -1307,7 +1307,7 @@ async def test_a3_triage_dossier_and_recommender_trigger_mode_end_to_end() -> No
         equilibrium=neg_eq,
         trigger_mode=SINGLE_CARRY_TRIGGER_MODE,
     )
-    assert rec_legacy.leverage == 3
+    assert rec_legacy.leverage == 2
     assert any("平衡点引擎警示" in w for w in rec_legacy.warnings)
 
     # 3) TriageDossierService 缓存键隔离 trigger_mode

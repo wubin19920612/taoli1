@@ -489,7 +489,8 @@ async def test_configured_leverage_limit(unlocked, monkeypatch):
 async def test_missing_old_amounts_and_large_finite_values_have_no_money_cap(unlocked):
     app, client = unlocked
     astro = app.state.astro_client
-    pair = dict(CARD, maxTradeUSDT=None, minNotional=None, maxNotional=None, leverage="1.5")
+    # 停开仓态（disableOpen=True）校验极大有限金额的精确序列化；可开仓态扩仓由 Huice v2.3 m07 净空悬崖 409 硬锁拦截
+    pair = dict(CARD, disableOpen=True, maxTradeUSDT=None, minNotional=None, maxNotional=None, leverage="1.5")
     _set_stateful_card(astro, pair)
     large = 10**35 + 1
     changes = {"max_trade_usdt": large, "min_notional": 5e-10, "leverage": 2}

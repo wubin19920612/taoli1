@@ -145,15 +145,15 @@ async def test_market_validation_hl_lighter_review_matches_raw_spread(reverse):
         rows.reverse()
     buy, sell = await review_pair(rows, now)
 
+    # Huice v2.3 m03: Hyperliquid / Lighter 永续标价锚定 USD，恒守 1.0 平价且严禁乘 USDC/USDT FX
     for raw, reviewed in zip(rows, (buy, sell), strict=True):
         assert reviewed.original_quote_currency == "USDC"
-        assert reviewed.bid == pytest.approx(raw.bid * FX_BID)
-        assert reviewed.ask == pytest.approx(raw.ask * FX_ASK)
+        assert reviewed.bid == pytest.approx(raw.bid)
+        assert reviewed.ask == pytest.approx(raw.ask)
+        assert reviewed.quote_conversion_rate == pytest.approx(1.0)
     actual = build_directional_opportunity(buy, sell, mode="FF").open_spread_pct
     raw_spread = 200 * (rows[1].bid - rows[0].ask) / (rows[1].bid + rows[0].ask)
-    assert abs(actual - raw_spread) < 0.002
-    # The residual comes from the FX bid-ask spread.
-    assert abs(actual - raw_spread) <= (FX_ASK / FX_BID - 1) * 100 + 1e-9
+    assert actual == pytest.approx(raw_spread, abs=1e-10)
 
 
 @pytest.mark.asyncio
@@ -165,14 +165,16 @@ async def test_market_validation_lighter_binance_review_matches_fx_calculation(r
     rows = [binance, lighter] if reverse else [lighter, binance]
     buy, sell = await review_pair(rows, now)
 
+    # Huice v2.3 m03: Lighter 永续锚定 USD 1.0 平价，消除对币安 USDT 注入的 +8~10bp 假溢价
     reviewed = {row.exchange: row for row in (buy, sell)}
-    assert reviewed["lighter"].bid == pytest.approx(lighter.bid * FX_BID)
-    assert reviewed["lighter"].ask == pytest.approx(lighter.ask * FX_ASK)
+    assert reviewed["lighter"].bid == pytest.approx(lighter.bid)
+    assert reviewed["lighter"].ask == pytest.approx(lighter.ask)
+    assert reviewed["lighter"].quote_conversion_rate == pytest.approx(1.0)
     assert reviewed["binance"].bid == binance.bid
     assert reviewed["binance"].ask == binance.ask
     assert reviewed["binance"].quote_conversion_source is None
-    buy_ask = binance.ask if reverse else lighter.ask * FX_ASK
-    sell_bid = lighter.bid * FX_BID if reverse else binance.bid
+    buy_ask = binance.ask if reverse else lighter.ask
+    sell_bid = lighter.bid if reverse else binance.bid
     expected = 200 * (sell_bid - buy_ask) / (sell_bid + buy_ask)
     actual = build_directional_opportunity(buy, sell, mode="FF").open_spread_pct
     assert actual == pytest.approx(expected, abs=1e-10)

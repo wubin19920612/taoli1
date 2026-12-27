@@ -450,7 +450,7 @@ def test_param_recommender_semantics_adaptive_caps_and_negative_basis_funding() 
     )
     rec = recommend_astro_params(opp, card_settings=prod_settings, ladder=deep_ladder)
     assert rec.card_variant == "gc"  # 跟随全局 gc 偏好
-    assert rec.leverage == 3  # 从 5x 保守收紧至 3x
+    assert rec.leverage == 2  # Huice v2.3 m06 Layer-1 P0: 从 5x 保守收紧至 2x 双级上限
     assert rec.max_trade_usdt == 650.0  # 受盘口容量 650U 与 1000U 软顶约束
     assert rec.min_notional == 20.0 and rec.max_notional == 30.0
     assert rec.min_notional <= rec.max_notional <= rec.max_trade_usdt
@@ -1592,7 +1592,7 @@ async def test_delisting_announcement_warning_filters_noise_and_surfaces_across_
         )
         assert flag_gua is not None
         assert flag_gua["code"] == DELISTING_FLAG_CODE
-        assert flag_gua["severity"] == "warning"  # 不静默吞单，保持可研判提醒
+        assert flag_gua["severity"] == "hard"  # Huice v2.3 m01: 命中当前路由腿升格为硬阻断
         assert flag_gua["on_route_leg"] is True
         assert "Gate" in flag_gua["title"] and "币安" in flag_gua["title"]
         assert "12-16 16:00" in flag_gua["title"]  # UTC+8 北京时间
