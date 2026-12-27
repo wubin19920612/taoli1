@@ -1,0 +1,963 @@
+{
+  "schema_version": "huice.v23.execution_timing_and_horizon_rules.v23",
+  "generated_utc": "2026-12-26T16:00:00Z",
+  "generated_by": "Huice v2.3 Master Assembly Pipeline (Frozen W2-D H*(x) SHA256=185ff75fdd7df411 + Reset Windows + OFF_PEAK + T_settle+90m + COST_OPTIMAL_MT_TT + LPP=24h)",
+  "cutoff_ts_ms": 1793068500000,
+  "cutoff_utc": "2026-10-27T01:15:00Z",
+  "zero_holdout_leakage": true,
+  "taoli1_sdk_baseline": "origin/main@a2fb511",
+  "companion_files": {
+    "master_playbook": "docs/TAOLI1_V23_MASTER_UPGRADE_PLAYBOOK.md",
+    "portfolio_risk_and_venue_quotas": "portfolio_risk_and_venue_quotas_v23.json",
+    "astro_card_presets": "astro_card_presets_v23.json",
+    "operational_asset_lists": "asset_operational_lists_v23.json"
+  },
+  "data_provenance": {
+    "depth20_rounds": 25,
+    "depth20_rows": 20820,
+    "depth20_non_reset_perp_rows": 18525,
+    "depth20_strict20_clean_rounds": "R23-R25 (3,572 perp rows, zero Bitget/Lighter untruncated inflation)",
+    "radar_slip_rows": 157910,
+    "opportunity_history_rows": 78955,
+    "opportunity_fe_matched_rows": 75145,
+    "deconvolved_single_leg_rows": 25800,
+    "bars_1m_pre_holdout_rows": 24545149,
+    "bars_1m_perp_session_rows": 17249291,
+    "bars_5m_pre_holdout_waves": 28212,
+    "bars_5m_actionable_waves": 753,
+    "bars_5m_actionable_assets": 88,
+    "bars_5m_broad_waves": 4905,
+    "bars_1h_hip3_assets": 85,
+    "seoul_blind_test_gap_days": 62.38
+  },
+  "session_definitions": {
+    "timezone_us_rth": "America/New_York",
+    "US_RTH": "America/New_York 09:30-16:00 (DST-aware; Winter 14:30-21:00 UTC, Summer 13:30-20:00 UTC)",
+    "EU_LONDON": "08:00-14:30 UTC excluding US_RTH",
+    "ASIA": "00:00-08:00 UTC",
+    "OFF_PEAK": "Remaining hours (Winter 21:00-00:00 UTC, Summer 20:00-00:00 UTC)"
+  },
+  "session_position_multipliers": {
+    "description": "Effective notional cap = min(base_q * min(mult[buy_ex][sess], mult[sell_ex][sess]), tier_cap[tier][sess], max_pct_of_depth20 * min(depth20_buy, depth20_sell))",
+    "hyperliquid_off_peak_slip_mult": 1.12,
+    "by_exchange": {
+      "binance": {
+        "US_RTH": 1.0,
+        "EU_LONDON": 0.9,
+        "ASIA": 0.85,
+        "OFF_PEAK": 0.7,
+        "off_peak_bars1m_vol_ratio": 0.473,
+        "off_peak_depth20_matched_ratio": 0.873,
+        "off_peak_s1500_ratio": 1.106,
+        "force_maker_only_rule": "TIER3_LONGTAIL and OFF_PEAK when Q > 1500U or depth20 < 15000U"
+      },
+      "bybit": {
+        "US_RTH": 1.0,
+        "EU_LONDON": 0.9,
+        "ASIA": 0.85,
+        "OFF_PEAK": 0.7,
+        "off_peak_bars1m_vol_ratio": 0.618,
+        "off_peak_depth20_matched_ratio": 0.961,
+        "off_peak_top20_depth_ratio": 0.799,
+        "off_peak_s1500_ratio": 1.107,
+        "force_maker_only_rule": "TIER3_LONGTAIL when Q > 1000U or OFF_PEAK when depth20 < 15000U"
+      },
+      "okx": {
+        "US_RTH": 0.9,
+        "EU_LONDON": 0.8,
+        "ASIA": 0.75,
+        "OFF_PEAK": 0.5,
+        "off_peak_bars1m_vol_ratio": 0.515,
+        "off_peak_depth20_matched_ratio": 0.894,
+        "off_peak_s1500_ratio": 1.119,
+        "strict20_longtail_depth_p50_usdt": 7400.0,
+        "force_maker_only_rule": "ALWAYS Maker-first on TIER3_LONGTAIL (Q > 500U) and OFF_PEAK TIER2 when depth20 < 20000U"
+      },
+      "bitget": {
+        "US_RTH": 1.0,
+        "EU_LONDON": 0.8,
+        "ASIA": 0.75,
+        "OFF_PEAK": 0.5,
+        "off_peak_bars1m_vol_ratio": 0.228,
+        "asia_bars1m_vol_ratio": 0.299,
+        "eu_bars1m_vol_ratio": 0.359,
+        "strict20_depth_p50_usdt": 98200.0,
+        "post_reset_01_p90_slip_mult": 3.08,
+        "force_maker_only_rule": "OFF_PEAK when Q > 1500U (especially TIER2/TIER3) due to -77.2% normal-day turnover collapse"
+      },
+      "gate": {
+        "US_RTH": 0.85,
+        "EU_LONDON": 0.8,
+        "ASIA": 0.7,
+        "OFF_PEAK": 0.5,
+        "off_peak_bars1m_vol_ratio": 0.545,
+        "longtail_h0_p50_bp": 16.69,
+        "longtail_s1500_p50_bp": 37.43,
+        "longtail_5k_breach_rate": 0.348,
+        "force_maker_only_rule": "MANDATORY Post-Only Maker-first on TIER2 (Q > 1000U) and ALL TIER3_LONGTAIL across all sessions"
+      },
+      "hyperliquid": {
+        "US_RTH": 1.0,
+        "EU_LONDON": 1.0,
+        "ASIA": 0.95,
+        "OFF_PEAK": 0.8,
+        "off_peak_depth20_matched_ratio": 0.976,
+        "off_peak_h0_ratio": 1.117,
+        "breach_3k_rate": 0.0,
+        "force_maker_only_rule": "TIER3_LONGTAIL only when Q > 3000U; apply 1.12x slip_mult in OFF_PEAK"
+      },
+      "aster": {
+        "US_RTH": 0.8,
+        "EU_LONDON": 0.75,
+        "ASIA": 0.65,
+        "OFF_PEAK": 0.5,
+        "off_peak_bars1m_vol_ratio": 0.462,
+        "midcap_h0_p50_bp": 7.81,
+        "longtail_h0_p50_bp": 12.55,
+        "longtail_5k_breach_rate": 0.257,
+        "force_maker_only_rule": "MANDATORY Post-Only Half-Spread Maker-first across ALL sessions for Midcap & Longtail (except emergency hedge)"
+      },
+      "lighter": {
+        "US_RTH": 1.0,
+        "EU_LONDON": 1.0,
+        "ASIA": 0.95,
+        "OFF_PEAK": 0.9,
+        "off_peak_bars1m_vol_ratio": 0.947,
+        "strict20_depth_p50_usdt": 145700.0,
+        "strict20_longtail_depth_p50_usdt": 75500.0,
+        "pre_reset_59_vol_ratio": 1.48,
+        "force_maker_only_rule": "None for Top-20/Midcap (retain 0-fee Taker hedge advantage); Maker only on Longtail when depth20 < 20000U"
+      }
+    },
+    "notional_hard_caps_by_tier_usdt": {
+      "TIER1_TOP20": {
+        "US_RTH": 5000.0,
+        "EU_LONDON": 5000.0,
+        "ASIA": 4000.0,
+        "OFF_PEAK": 3000.0,
+        "max_pct_of_depth20": 0.15
+      },
+      "TIER2_MIDCAP": {
+        "US_RTH": 3000.0,
+        "EU_LONDON": 2500.0,
+        "ASIA": 2000.0,
+        "OFF_PEAK": 1500.0,
+        "max_pct_of_depth20": 0.15
+      },
+      "TIER3_LONGTAIL": {
+        "US_RTH": 1500.0,
+        "EU_LONDON": 1200.0,
+        "ASIA": 1000.0,
+        "OFF_PEAK": 750.0,
+        "max_pct_of_depth20": 0.1
+      }
+    }
+  },
+  "reset_window_minute_rules": {
+    "baseline_window": ":15-:44 (M_reset = 1.00)",
+    "settle_tier_definition": {
+      "8H_MAJOR": "target_hour % 8 == 0 (00/08/16 UTC)",
+      "4H_MID": "target_hour % 4 == 0 and target_hour % 8 != 0 (04/12/20 UTC)",
+      "1H_MINOR": "remaining UTC hours"
+    },
+    "key_finding": "Pre-reset :56-:59 is a volume-freeze calm (-19% to -22% vol, -14% to -18% sigma, Lighter starts pre-running 1.48x at :59); true liquidity vacuum and stampede erupts post-reset at :00-:01 (8H sigma 1.49x, vol 1.49x, settling pair spread p50 1.131x / p90 1.786x, p=3.29e-21).",
+    "windows": [
+      {
+        "name": "GOLDEN_OPEN_SNIPE",
+        "minutes": [
+          42,
+          43,
+          44,
+          45,
+          46,
+          47,
+          48,
+          49,
+          50,
+          51,
+          52,
+          53,
+          54
+        ],
+        "primary_open_minutes": [
+          42,
+          43,
+          44,
+          45,
+          46,
+          47,
+          48,
+          49,
+          50,
+          51,
+          52
+        ],
+        "s6_snipe_minutes": [
+          46,
+          47,
+          48,
+          49,
+          50,
+          51,
+          52,
+          53,
+          54
+        ],
+        "action_open": "ALLOW_FULL",
+        "action_close": "ALLOW_FULL",
+        "slip_mult_1h": 1.0,
+        "slip_mult_4h": 1.0,
+        "slip_mult_8h": 1.0,
+        "extra_edge_pad_bp": 0.0
+      },
+      {
+        "name": "PRE_FREEZE_CAUTION",
+        "minutes": [
+          55,
+          56,
+          57
+        ],
+        "action_open": "ALLOW_TT_OR_FAST_MT_TTL45S_NO_CHASE",
+        "action_close": "ALLOW_FULL",
+        "maker_max_ttl_seconds": 45,
+        "slip_mult_1h": 1.05,
+        "slip_mult_4h": 1.08,
+        "slip_mult_8h": 1.12,
+        "extra_edge_pad_bp": 3.0
+      },
+      {
+        "name": "PRE_RESET_NO_NEW_OPEN",
+        "minutes": [
+          58,
+          59
+        ],
+        "action_open": "BLOCK_NEW_OPEN_IF_SETTLING_OR_LIGHTER_ELSE_PAD",
+        "action_close": "ALLOW_REDUCE_ONLY_NO_MAKER_HANG",
+        "slip_mult_1h": 1.1,
+        "slip_mult_4h": 1.18,
+        "slip_mult_8h": 1.25,
+        "extra_edge_pad_bp": 8.0
+      },
+      {
+        "name": "POST_RESET_STAMPEDE_BLACKOUT",
+        "minutes": [
+          0,
+          1
+        ],
+        "action_open": "HARD_BLOCK_ALL_SETTLING_AND_HIGH_RISK_EX",
+        "action_close": "HARD_BLOCK_NON_EMERGENCY_STOP_ONLY",
+        "slip_mult_1h": 1.25,
+        "slip_mult_4h": 1.4,
+        "slip_mult_8h": 1.65,
+        "p90_tail_mult_8h": 1.85,
+        "extra_edge_pad_bp": 15.0
+      },
+      {
+        "name": "POST_RESET_AFTERSHOCK_BUFFER",
+        "minutes": [
+          2,
+          3
+        ],
+        "action_open": "ALLOW_WITH_PAD_BLOCK_8H_LONGTAIL",
+        "action_close": "ALLOW_LIMIT_MAKER_OR_PADDED_TT",
+        "slip_mult_1h": 1.15,
+        "slip_mult_4h": 1.22,
+        "slip_mult_8h": 1.35,
+        "extra_edge_pad_bp": 8.0
+      },
+      {
+        "name": "POST_RESET_DECOMPRESSION",
+        "minutes": [
+          4,
+          5,
+          6
+        ],
+        "action_open": "ALLOW_FULL_1H_4H_PAD_8H",
+        "action_close": "ALLOW_FULL_1H_4H_CAUTIOUS_8H_MIN05",
+        "slip_mult_1h": 1.05,
+        "slip_mult_4h": 1.08,
+        "slip_mult_8h": 1.18,
+        "slip_mult_8h_non05": 1.12,
+        "extra_edge_pad_bp": 3.0
+      },
+      {
+        "name": "GOLDEN_POST_CLOSE_WINDOW",
+        "minutes": [
+          7,
+          8,
+          9,
+          10,
+          11,
+          12,
+          13,
+          14
+        ],
+        "optimal_1h_4h_close_minutes": [
+          7,
+          8,
+          9
+        ],
+        "optimal_8h_close_minutes": [
+          12,
+          13,
+          14
+        ],
+        "action_open": "ALLOW_FULL",
+        "action_close": "ALLOW_FULL",
+        "slip_mult_1h": 1.0,
+        "slip_mult_4h": 1.02,
+        "slip_mult_8h": 1.05,
+        "extra_edge_pad_bp": 0.0
+      }
+    ],
+    "post_reset_high_risk_exchanges": [
+      "bitget",
+      "aster",
+      "gate",
+      "okx",
+      "bybit"
+    ],
+    "exchange_post_reset_00_01_tail_multipliers": {
+      "bitget": {
+        "p50_mult": 1.1,
+        "p90_mult": 2.25,
+        "depth20_r10_p90": 3.08,
+        "depth20_r10_p25_drain_pct": -0.302,
+        "action": "HARD_BLOCK_00_02"
+      },
+      "aster": {
+        "p50_mult": 1.2,
+        "p90_mult": 2.02,
+        "bars1m_sig_00": 1.35,
+        "action": "HARD_BLOCK_00_02"
+      },
+      "gate": {
+        "p50_mult": 1.18,
+        "p90_mult": 1.88,
+        "bars1m_sig_00": 1.205,
+        "action": "HARD_BLOCK_00_02"
+      },
+      "okx": {
+        "p50_mult": 1.05,
+        "p90_mult": 2.11,
+        "bars1m_vol_00": 1.4,
+        "action": "HARD_BLOCK_00_01_PAD_02"
+      },
+      "bybit": {
+        "p50_mult": 1.05,
+        "p90_mult": 2.0,
+        "bars1m_vol_00": 1.79,
+        "action": "HARD_BLOCK_00_01_PAD_02"
+      },
+      "hyperliquid": {
+        "p50_mult": 1.02,
+        "p90_mult": 1.89,
+        "depth20_r10_p90": 1.5,
+        "action": "PAD_00_01"
+      },
+      "binance": {
+        "p50_mult": 1.02,
+        "p90_mult": 2.02,
+        "bars1m_sig_00": 1.268,
+        "action": "PAD_00_01"
+      },
+      "lighter": {
+        "p50_mult": 1.05,
+        "p90_mult": 1.42,
+        "bars1m_vol_59": 1.48,
+        "action": "PAD_59_01"
+      }
+    },
+    "sentinel_s6_patch": {
+      "target_locations": [
+        "D:/taoli/arb-sentinel/sentinel.py:L816-L843",
+        "backend/app/services/arb_sentinel.py:L2340-L2392"
+      ],
+      "legacy_s6a_minutes_range": [
+        49,
+        57
+      ],
+      "recommended_s6a_snipe_minutes_range": [
+        46,
+        54
+      ],
+      "recommended_general_open_minutes_range": [
+        42,
+        52
+      ],
+      "hard_chase_ban_minutes_range": [
+        55,
+        59
+      ],
+      "default_enabled": false,
+      "whitelist_gate_required": "MODE2_UNPRICED_LOCKED_TWAP (7-condition whitelist)",
+      "post_reset_exit_ready_alert": {
+        "event_code": "S6c_POST_RESET_EXIT_READY",
+        "minute_1h_4h": 7,
+        "minute_8h_major": 12,
+        "suppress_non_emergency_close_minutes": [
+          0,
+          1
+        ]
+      }
+    },
+    "golden_open_window_label": ":42~:52",
+    "blackout_window_label": ":58~:01",
+    "golden_post_close_1h_4h_label": ":07~:09",
+    "golden_post_close_8h_label": ":12~:14",
+    "sentinel_s6_v23_decoupled_policy": {
+      "default_enable_s6_pre_hour_snipe": false,
+      "iv_1h_locked_twap_window_utc_min": [
+        46,
+        47,
+        48
+      ],
+      "iv_1h_s6_snipe_max_window_utc_min": [
+        46,
+        47,
+        48,
+        49,
+        50,
+        51,
+        52,
+        53,
+        54
+      ],
+      "iv_4h_locked_twap_decoupled_window_utc_min": [
+        15,
+        20,
+        25,
+        30,
+        35
+      ],
+      "pre_freeze_chase_ban_utc_min": [
+        55,
+        56,
+        57,
+        58,
+        59
+      ],
+      "post_reset_blackout_utc_min": [
+        0,
+        1
+      ],
+      "s6c_post_reset_exit_ready_min": {
+        "1H_4H": 7,
+        "8H_MAJOR": 12
+      }
+    }
+  },
+  "post_settlement_exit_regimes": {
+    "mark_price_lag_guard": {
+      "ban_mark_price_tp_seconds_after_reset": 60,
+      "required_valuation_source": "live_orderbook_bid_ask",
+      "observed_trade_minus_mark_lag_bp_range": [
+        -33.7,
+        -22.6
+      ],
+      "reason": "During [0s, +60s] post-settlement, trade_close gaps ahead of mark_close by 22.6-33.7 bp; mark_price valuation systematically overstates realizable exit PnL."
+    },
+    "regimes": {
+      "A_NORMAL_HIGH_OR_4H8H": {
+        "label": "Normal high FR (0.25%-1.00%) or 4h/8h interval (>=0.50%)",
+        "optimal_exit_minutes": [
+          1,
+          2
+        ],
+        "avoid_or_rebound_minutes": [
+          4,
+          5,
+          6
+        ],
+        "empirical_eta_p50_at_opt": 0.354,
+        "empirical_net_pnl_bp_at_opt": 40.6,
+        "empirical_4h8h_net_pnl_bp_at_opt": 55.6,
+        "policy": "Exit quickly at +1m to +2m using live bid/ask (or after :07 if liquidity vacuum on Bitget/Aster/Gate dominates) to avoid +4m to +6m secondary rebound where eta rises to 0.47-0.50."
+      },
+      "B1_EXTREME_FR_100_202BP_OR_1H_OR_SCE": {
+        "label": "Extreme FR (1.00%-2.02%), 1h high FR (>=0.50%), or Silent Cap Expansion (>=50bp)",
+        "forbid_exit_minutes": [
+          0,
+          1,
+          2
+        ],
+        "optimal_exit_minutes": [
+          9,
+          10,
+          11,
+          12
+        ],
+        "avoid_or_rebound_minutes": [
+          13,
+          14
+        ],
+        "empirical_100_202bp_opt_m": 10,
+        "empirical_100_202bp_eta_p50": 0.1,
+        "empirical_100_202bp_net_pnl_bp": 91.9,
+        "empirical_1h_opt_m": 12,
+        "empirical_1h_eta_p50": -0.021,
+        "empirical_sce_opt_m": 10,
+        "empirical_sce_eta_p50": 0.036,
+        "policy": "Forbid panic exit during +0m to +2m impact trough; harvest primary rebound peak in +9m to +12m before +13m to +14m secondary pullback."
+      },
+      "B2_SUPER_CAP_EXPANSION_GT_202BP": {
+        "label": "Super Cap Expansion (|FR| > 2.02%)",
+        "optimal_exit_minutes": [
+          14,
+          15
+        ],
+        "hold_through_next_settle_allowed": true,
+        "extended_hold_max_minutes": 60,
+        "temporary_dip_minutes": [
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "empirical_5m_60m_net_pnl_bp": 368.7,
+        "empirical_5m_60m_wr": 0.95,
+        "policy": "Do not rush exit at +1m; hold to +14m/+15m or through +60m next settlement when funding persists."
+      },
+      "C_INTERVAL_ACCEL_8H4H_TO_1H": {
+        "label": "First settlement after interval acceleration (8h/4h -> 1h)",
+        "optimal_exit_minutes": [
+          5,
+          6
+        ],
+        "secondary_collapse_start_minute": 7,
+        "severe_collapse_minutes": [
+          13,
+          14
+        ],
+        "empirical_opt_m6_eta_p50": -0.031,
+        "empirical_opt_m6_net_pnl_p50_bp": 89.4,
+        "empirical_m14_eta_p50": 0.999,
+        "policy": "Lock profit strictly at +5m to +6m; +7m reverses sharply and by +14m eta surges to 0.999 wiping out median gains."
+      },
+      "D_INTERVAL_DECEL_1H_TO_4H8H": {
+        "label": "Interval deceleration (1h -> 4h/8h)",
+        "optimal_exit_minutes": [
+          -5,
+          -1
+        ],
+        "hold_through_settlement_allowed": false,
+        "empirical_m60_wr": 0.0,
+        "policy": "Unconditionally close BEFORE settlement; never hold through deceleration settlement."
+      }
+    }
+  },
+  "microstructure_event_guards": {
+    "delisting_guard": {
+      "target_file": "backend/app/services/delisting_context.py",
+      "route_hit_perp_severity": "hard",
+      "global_contagion_exchanges": [
+        "binance",
+        "okx",
+        "bybit",
+        "upbit",
+        "bithumb",
+        "coinbase"
+      ],
+      "force_exit_before_perp_delist_hours": 12.0,
+      "force_exit_rule_code": "FORCE_EXIT_PRE_DELIST_12H",
+      "other_venue_perp_delist_cooldown_minutes": 240,
+      "other_venue_perp_delist_max_idx_div_bp": 35.0,
+      "true_spot_delist_allow_convergence": {
+        "enabled": true,
+        "require_perp_surviving": true,
+        "min_abs_initial_spread_bp": 30.0,
+        "max_idx_div_bp": 35.0,
+        "require_withdraw_deposit_or_borrow_verified_on_discount": true,
+        "empirical_240m_wr_range": [
+          0.814,
+          0.891
+        ],
+        "empirical_240m_ev_bp_range": [
+          65.51,
+          87.08
+        ]
+      }
+    },
+    "index_integrity_guard": {
+      "corrupt_index_quarantine_window_hours": 24,
+      "corrupt_index_median_abs_basis_max_bp": 1500.0,
+      "corrupt_index_rule_code": "CORRUPT_INDEX_QUARANTINE",
+      "require_native_index_src_for_divergence": 0,
+      "synthetic_fallback_index_src_code": 1,
+      "native_divergence_min_bp": 80.0
+    },
+    "hip3_collar_bidir_block": {
+      "rule_code": "HIP3_COLLAR_BIDIR_BLOCK",
+      "native_premium_block_threshold_pct": -4.85,
+      "block_short_hl": true,
+      "block_contrarian_long_hl": true,
+      "empirical_off_rth_share": 0.8824,
+      "empirical_contrarian_12h_wr": 0.1,
+      "empirical_contrarian_24h_ev_bp": -54.7,
+      "strict_exception_requires_all": {
+        "is_rth_or_24x7_crypto": true,
+        "min_cross_venue_spread_bp": 200.0,
+        "require_positive_net_funding": true
+      }
+    },
+    "cex_neg_basis_pair_reversal": {
+      "rule_code": "CEX_NEG_BASIS_PAIR_REVERSAL",
+      "trigger_deep_basis_bp": -500.0,
+      "trigger_strong_basis_bp": -300.0,
+      "require_paired_cross_venue_hedge": true,
+      "ban_naked_single_leg_long": true,
+      "min_vol_1m_usdt": 500.0,
+      "max_leverage_recommended": 2,
+      "max_leverage_hard_cap": 3,
+      "pyramid_tranches_bp_and_weight": [
+        {
+          "basis_bp": -300.0,
+          "weight": 0.3
+        },
+        {
+          "basis_bp": -500.0,
+          "weight": 0.5
+        },
+        {
+          "basis_bp": -700.0,
+          "weight": 0.2
+        }
+      ],
+      "crypto_empirical_deep_240m_ev_bp": 443.9,
+      "crypto_empirical_deep_240m_wr": 0.837,
+      "crypto_empirical_deep_240m_mae95_bp": -1230.0,
+      "tradfi_rwa_max_hold_minutes_optimal": 60,
+      "tradfi_rwa_max_hold_minutes_hard": 240,
+      "tradfi_rwa_ban_overnight": true
+    }
+  },
+  "optimal_horizon_policy": {
+    "policy_name": "OPT_HORIZON_4TIER_V22",
+    "policy_sha256": "185ff75fdd7df411",
+    "all_split_half_gates_passed": true,
+    "split_half_gates_passed_count": 12,
+    "split_half_gates_total": 12,
+    "utility_function": {
+      "formula": "U(r, H) = V(r, H) / (H ** gamma)",
+      "gamma": 0.5,
+      "horizon_hours_map": {
+        "15m": 0.25,
+        "1h": 1.0,
+        "4h": 4.0,
+        "8h": 8.0
+      }
+    },
+    "HORIZON_ALPHAS_BY_REGIME": {
+      "PULSE_FAST": {
+        "15m": 0.85,
+        "1h": 0.92,
+        "4h": 0.95,
+        "8h": 0.96,
+        "settle": 0.85
+      },
+      "SLOW_OR_MID_TW": {
+        "15m": 0.25,
+        "1h": 0.45,
+        "4h": 0.75,
+        "8h": 0.85,
+        "settle": 0.5
+      },
+      "CARRY_PRICED_IN": {
+        "15m": 0.05,
+        "1h": 0.16,
+        "4h": 0.48,
+        "8h": 0.68,
+        "settle": 0.35
+      }
+    },
+    "priority_order": [
+      "D4_CARRY_HOLD_480M",
+      "D3_SQUEEZE_GUARD_240M",
+      "D3_SLOW_REVERT_240M",
+      "D1_SCALP_FAST_15M",
+      "D2_PULSE_STD_60M"
+    ],
+    "tiers": {
+      "D4_CARRY_HOLD_480M": {
+        "horizon_m": 480,
+        "allowed_horizons": [
+          "4h",
+          "8h"
+        ],
+        "rule": "(carry_8h_bp >= 45.0 and not (kind == 'SF' and fast_iv_h <= 1)) or (carry_8h_bp >= 30.0 and is_iv_mismatch and streak_k >= 2)",
+        "frozen_core": true
+      },
+      "D3_SQUEEZE_GUARD_240M": {
+        "horizon_m": 240,
+        "allowed_horizons": [
+          "4h"
+        ],
+        "rule": "carry_8h_bp < -10.0 and s_open_bp >= 300.0",
+        "frozen_core": false,
+        "prospective_v22_guard": true,
+        "require_5m_early_tp_and_hard_stop": true,
+        "hard_stop_adverse_bp": 300.0
+      },
+      "D3_SLOW_REVERT_240M": {
+        "horizon_m": 240,
+        "allowed_horizons": [
+          "1h",
+          "4h"
+        ],
+        "rule": "(25.0 <= carry_8h_bp < 45.0) or (carry_8h_bp >= -10.0 and counter_tier == 'Tier-3' and s_open_bp >= 150.0) or (kind == 'SF' and fast_iv_h >= 8 and carry_8h_bp >= -10.0)",
+        "frozen_core": true
+      },
+      "D1_SCALP_FAST_15M": {
+        "horizon_m": 15,
+        "allowed_horizons": [
+          "15m",
+          "1h"
+        ],
+        "rule": "(carry_8h_bp < -10.0 and s_open_bp < 300.0) or (carry_8h_bp < 25.0 and kind == 'SF' and fast_iv_h <= 1) or (carry_8h_bp < 25.0 and counter_tier == 'Tier-1' and s_open_bp < 150.0) or (carry_8h_bp < 15.0 and s_open_bp < 120.0)",
+        "frozen_core": true
+      },
+      "D2_PULSE_STD_60M": {
+        "horizon_m": 60,
+        "allowed_horizons": [
+          "1h",
+          "4h"
+        ],
+        "rule": "default fallback for remaining non-strong-tailwind pulses",
+        "frozen_core": true
+      }
+    },
+    "thresholds": {
+      "d4_carry_8h_min_bp": 45.0,
+      "d4_mismatch_carry_8h_min_bp": 30.0,
+      "d4_mismatch_min_streak_k": 2,
+      "squeeze_guard_s_open_min_bp": 300.0,
+      "squeeze_guard_carry_8h_max_bp": -10.0,
+      "d3_mid_carry_8h_min_bp": 25.0,
+      "d3_tier3_s_open_min_bp": 150.0,
+      "d1_headwind_max_carry_8h_bp": -10.0,
+      "d1_tier1_max_s_open_bp": 150.0,
+      "d1_neutral_max_carry_8h_bp": 15.0,
+      "d1_neutral_max_s_open_bp": 120.0
+    },
+    "early_take_profit_rule": {
+      "enabled_for_5m_execution": true,
+      "min_hold_min": 10.0,
+      "rev_frac_trigger": 0.75,
+      "require_net_pnl_positive": true,
+      "pre_settle_protect_carry_8h_min_bp": 40.0,
+      "pre_settle_protect_window_min": 25.0,
+      "anchor_denom_floor_bp": 25.0
+    },
+    "wave_thesis_countdown_alerts": {
+      "green_early_tp": {
+        "code": "EARLY_TP_READY",
+        "color": "green",
+        "min_elapsed_min": 10.0,
+        "min_rev_frac": 0.75,
+        "require_live_net_pnl_gt_zero": true,
+        "defer_if_pre_settle_lock_window": true
+      },
+      "yellow_halfway_decay": {
+        "code": "HALFWAY_DECAY_WARN",
+        "color": "yellow",
+        "min_elapsed_ratio": 0.5,
+        "max_rev_frac_for_warn": 0.25,
+        "also_trigger_on_tailwind_flip_to_headwind": true
+      },
+      "red_horizon_expired": {
+        "code": "HORIZON_EXPIRED",
+        "color": "red",
+        "elapsed_ratio_trigger": 1.0,
+        "forbid_extension_on_d1_headwind": true
+      }
+    }
+  },
+  "post_entry_guardian_and_margin_lock": {
+    "crossex_and_pool_margin_lock": {
+      "hot_buffer_parity_ratio": 0.2,
+      "step_open_concurrency_factor": 0.75,
+      "crossex_pool_id": "gate_crossex",
+      "crossex_pool_net_short_cap_ratio": 0.65,
+      "native_pool_id_pattern": "native:{exchange}",
+      "hard_block_http_status": 409,
+      "hard_block_issue_codes": [
+        "GC_ACCOUNT_LEVERAGE_EXCEEDS_CAP",
+        "LEVERAGE_EXCEEDS_CAP",
+        "GC_SYMBOL_SUSPENDED",
+        "POOL_MARGIN_OVERCOMMITTED"
+      ],
+      "gc_mmr_spike_warn_pct": 10.0,
+      "gc_mmr_spike_critical_pct": 25.0,
+      "gc_account_mmr_ratio_warn": 1.5,
+      "gc_account_mmr_ratio_critical": 1.25
+    },
+    "liq_stress_model_v22": {
+      "default_est_mmr_pct": 2.5,
+      "enable_scenario_ab_all_venues": true,
+      "funding_bleed_lookahead_hours": 4.0,
+      "tier_jump_mmr_mult": 1.5,
+      "tier_jump_k_up_trigger": 1.5,
+      "hl_mark_source_priority": "positionValue_over_szi_then_raw_unfx_mark_price",
+      "hl_subdex_passive_poll_seconds": 180,
+      "hl_subdex_max_active_count": 8,
+      "hl_dex_gap_seconds": 1.5,
+      "astro_pairs_cache_max_age_seconds": 30.0,
+      "bitget_product_types": [
+        "USDT-FUTURES",
+        "USDC-FUTURES"
+      ],
+      "phase2_new_fetchers": [
+        "lighter",
+        "aster"
+      ],
+      "default_alert_thresholds": {
+        "account_mmr_pct": {
+          "p1": 45.0,
+          "p0": 70.0,
+          "critical": 85.0
+        },
+        "single_pos_liq_dist_pct": {
+          "p1": 15.0,
+          "p0": 8.0,
+          "critical": 4.0
+        },
+        "scenario_a_move_pct": {
+          "p1": 80.0,
+          "p0": 35.0,
+          "critical": 15.0
+        },
+        "scenario_b_spread_pct": {
+          "p1": 15.0,
+          "p0": 8.0
+        }
+      }
+    },
+    "guardian_exit_rules": {
+      "position_guardian_push_enabled_prod": true,
+      "R6_MODE2_FADE": {
+        "rule_code": "R6-MODE2-FADE",
+        "severity": "yellow",
+        "fast_pass_red": false,
+        "net_fr_hourly_pct_threshold": 0.015,
+        "net_fr_hourly_bp_threshold": 1.5,
+        "hl_net_fr_hourly_pct_threshold": 0.002,
+        "hl_net_fr_hourly_bp_threshold": 0.2,
+        "had_carry_peak_min_hourly_pct": 0.025,
+        "f24_lower_exclusive_pct": -0.4,
+        "near_target_spread_buffer_pct": 0.25
+      },
+      "R7_MODE3_SLOWLEG": {
+        "rule_code": "R7-MODE3-SLOWLEG",
+        "severity": "red",
+        "fast_pass_red": true,
+        "retreat_window_ms": 3600000,
+        "imminent_fallback_window_ms": 7200000,
+        "min_asym_interval_diff_hours": 2.0,
+        "trigger_phases": [
+          "ESCALATING",
+          "JUST_ESCALATED"
+        ],
+        "trigger_urgencies": [
+          "locked_imminent",
+          "imminent"
+        ]
+      },
+      "R8_S2B_SQUEEZE_AND_S4_CAP": {
+        "s2b_rule_code": "R8-S2B-SQUEEZE",
+        "s4_rule_code": "R8-S4-CAP",
+        "severity": "red",
+        "s4_fast_pass_red": true,
+        "s2b_min_adverse_pct": 1.8,
+        "s2b_min_adverse_bp": 180.0,
+        "s2b_never_relaxed_floor_pct": 0.5,
+        "s2b_max_retrace_ratio": 0.2,
+        "s2b_window_min_span_minutes": 55.0,
+        "s2b_adverse_ring_maxlen": 240,
+        "s4_hard_cap_ff_pct": 3.5,
+        "s4_hard_cap_sf_pct": 3.0,
+        "locked_twap_4h_guard_minutes": 90.0
+      }
+    },
+    "feedback_loop_closure": {
+      "target_store": "backend/app/services/semi_feedback_store.py",
+      "close_event_type": "CLOSE",
+      "tracked_exit_rules": [
+        "R6-MODE2-FADE",
+        "R7-MODE3-SLOWLEG",
+        "R8-S2B-SQUEEZE",
+        "R8-S4-CAP",
+        "EARLY_TP_READY",
+        "HORIZON_EXPIRED",
+        "FORCE_EXIT_PRE_DELIST_12H",
+        "SAFE_CLOSE"
+      ],
+      "zero_schema_migration": true
+    }
+  },
+  "pre_holdout_cutoff_ms": 1793068500000,
+  "taoli1_target_commit": "a2fb511",
+  "lpp_takeover_window_hours": 24.0,
+  "v23_router_and_execution_rules": {
+    "lpp_takeover_window_hours": 24.0,
+    "fx_normalization_rules": {
+      "usd_anchored_usdc_margin_exchanges": [
+        "hyperliquid",
+        "lighter"
+      ],
+      "restore_legacy_parquet_div_fx": true,
+      "only_divide_native_index_src_0": true,
+      "forbid_dividing_spot_median_index_src_1": true,
+      "forbid_double_fx_multiplication_in_scorer": true,
+      "same_exchange_or_dual_usdc_fx_fee_bp": 0.0,
+      "binance_perp_usdc_fee_bp": {
+        "taker": 4.0,
+        "maker": 0.0
+      }
+    },
+    "cost_optimal_mt_tt_zero_fee_inversion": {
+      "rule_id": "Rule_2.5_COST_OPTIMAL_MT_TT",
+      "zero_fee_venues": [
+        "lighter"
+      ],
+      "objective": "argmin(C_TT, C_MT_BUY, C_MT_SELL)",
+      "invert_maker_to_non_zero_fee_leg_if": "AS_other <= slip_other + fee_save_other + 0.5bp AND slip_lighter <= slip_other + fee_save_other + 1.5bp",
+      "auto_switch_tt_if": "AS_other > slip_other + fee_save_other (protects high-vol liquid majors like PEPE/DOGE)",
+      "fallback_lighter_maker_if": "slip_lighter > slip_other + fee_save_other + 1.5bp"
+    },
+    "same_exchange_usdc_execution_laws": {
+      "pulse_exec_mode": "MT_USDC_MAKER",
+      "pulse_rule": "Always post Maker on thin USDC (*PERP/*USDC) leg and hedge Taker on deep USDT leg; never Taker-hit thin USDC leg",
+      "carry_exec_mode": "MM_UTA",
+      "carry_rule": "Post-only Maker on both legs (BN 9.6bp / Bybit 14.0bp RT), ban X1_P25 early exit, exit on 72h rolling net carry < 0bp/h",
+      "bybit_anti_stale_print_rule": "Never trigger from trade_open (100% carry-forward on zero-vol 5m bars); require P_sync mark/BBO + both-leg volume > 0 + G85 + gap <= 12bp"
+    },
+    "locked_twap_aftershock_and_guardrails": {
+      "granularity_lock": "5m_only_bar_ms_le_300000",
+      "native_mark_index_dominant_venues": [
+        "binance",
+        "bybit",
+        "bitget",
+        "aster",
+        "okx"
+      ],
+      "forbidden_dominant_venues": [
+        "gate",
+        "lighter"
+      ],
+      "require_dom_le_opp_iv": true,
+      "forbid_8h_dominant": true,
+      "min_lindy_streak_k": 3,
+      "max_f_rt_bp": 100.0,
+      "min_first_beat_edge_bp": 25.0,
+      "min_exp_4h_net_bp": 35.0,
+      "forbid_4h_tt_below_s_bp": 100.0,
+      "iv_4h_aftershock_guard_anchor": "T_settle + 90m (NOT ts_open + 90m)",
+      "iv_4h_aftershock_guard_minutes": 90.0,
+      "forbid_early_tp_before_first_settle": true,
+      "post_settle_early_reversion_pct": 0.75,
+      "max_post_settle_1h_min": 180.0,
+      "max_post_settle_4h_min": 240.0
+    }
+  }
+}

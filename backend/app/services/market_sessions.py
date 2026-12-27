@@ -95,14 +95,11 @@ def _previous_trading_day(day: date, holidays: set[date]) -> date:
 
 
 def _early_close_dates(local_date: date, holidays: set[date]) -> set[date]:
-    thanksgiving = _nth_weekday(local_date.year, 11, 3, 4)
-    independence_observed = _observed_fixed_holiday(local_date.year, 7, 4)
-    christmas_observed = _observed_fixed_holiday(local_date.year, 12, 25)
-    return {
-        thanksgiving + timedelta(days=1),  # Black Friday
-        _previous_trading_day(independence_observed, holidays),
-        _previous_trading_day(christmas_observed, holidays),
-    }
+    """Huice v2.3 m02 修复：仅当 7/4 落在周二~周五时 7/3 为半日市（2026-07-02 恢复全日市），不回退到周四。"""
+    from app.services.huice_v23.m02_tradfi_calendar_and_session_reset import nyse_early_close_dates
+
+    _ = holidays
+    return nyse_early_close_dates(local_date.year)
 
 
 @lru_cache(maxsize=128)
@@ -136,6 +133,43 @@ def is_bitget_rtoken_spot_open(
     if not is_bitget_rtoken_spot(exchange, market_type, raw_symbol, canonical_symbol):
         return True
     return is_us_stock_market_open(at)
+
+
+def is_tradfi_symbol_session_open(
+    symbol: str,
+    at: datetime | None = None,
+    *,
+    close_buffer_min: int = 30,
+    idx_range_60m_bp: float | None = None,
+) -> tuple[bool, str | None]:
+    """Huice v2.3 m02 全 8 所 TradFi / KRX / TSE 休市硬门禁（非 TradFi 标的恒返 True, None）。"""
+    from app.services.huice_v23.bundle_loader import get_operational_pools, strip_quote_base
+    from app.services.huice_v23.m02_tradfi_calendar_and_session_reset import (
+        is_krx_or_tse_open,
+        is_tradfi_us_rth_open,
+    )
+
+    base = strip_quote_base(symbol)
+    if not base:
+        return True, None
+    pools = get_operational_pools()
+    dt_utc = _as_utc(at or datetime.now(UTC))
+    if base in pools.krx_symbols:
+        if not is_krx_or_tse_open(dt_utc, "KRX", close_buffer_min=close_buffer_min, idx_range_60m_bp=idx_range_60m_bp):
+            return False, "TRADFI_KRX_CLOSED"
+        return True, None
+    if base in pools.tse_symbols:
+        if not is_krx_or_tse_open(dt_utc, "TSE", close_buffer_min=close_buffer_min, idx_range_60m_bp=idx_range_60m_bp):
+            return False, "TRADFI_TSE_CLOSED"
+        return True, None
+    if base in pools.tradfi_us_symbols:
+        dt_ny = dt_utc.astimezone(US_STOCK_TIMEZONE)
+        if us_stock_session_close(dt_ny.date()) is None:
+            return False, "TRADFI_US_HOLIDAY_OR_WEEKEND"
+        if not is_tradfi_us_rth_open(dt_utc, close_buffer_min=close_buffer_min, idx_range_60m_bp=idx_range_60m_bp):
+            return False, "TRADFI_US_RTH_CLOSED"
+        return True, None
+    return True, None
 
 
 def is_market_snapshot_tradable(

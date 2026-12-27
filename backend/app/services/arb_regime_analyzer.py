@@ -51,7 +51,7 @@ PURE_IMPULSE_MIN_HOURLY_NET_FUNDING_PCT = -0.05
 PURE_IMPULSE_MAX_ABS_HOURLY_NET_FUNDING_PCT = 0.10
 PURE_IMPULSE_MIN_EXPECTED_4H_FUNDING_PCT = -0.25
 PURE_IMPULSE_MAX_ABS_PREMIUM_PCT = 1.00
-PURE_IMPULSE_MAX_ABS_P50_PCT = 0.50
+PURE_IMPULSE_MAX_ABS_P50_PCT = 0.45
 
 _PF_BUCKET_SECONDS = 60
 _PF_WINDOW_BUCKETS = 65  # 保留约 65 分钟 1m 桶
@@ -370,6 +370,7 @@ class _MarketPFRing:
         cap_pct: float | None = None,
         now_s: int | None = None,
         enable_recent_denoise: bool = False,
+        allow_no_cap_interval: bool = False,
     ) -> None:
         p_val = float(prem) if _is_finite_num(prem) else _NAN
         f_val = float(fr) if _is_finite_num(fr) else _NAN
@@ -429,7 +430,8 @@ class _MarketPFRing:
                 bucket_p_val = _median_float(same_bucket_vals)
             elif out_of_order:
                 bucket_p_val = _NAN
-        if has_real_cap and i_val > 0:
+        # Huice v2.3: 解耦无 cap 上报的 DEX (Lighter/HL) 周期追踪，CEX 仍保持实源 cap_pct 防抖门禁
+        if i_val > 0 and (has_real_cap or allow_no_cap_interval):
             if self.confirmed_iv <= 0:
                 self.confirmed_iv = i_val
                 self.pending_iv = 0
@@ -457,6 +459,7 @@ class _MarketPFRing:
                         self.pending_iv_first_ts = 0
                         self.pending_iv_last_ts = 0
 
+        if has_real_cap and i_val > 0:
             if isnan(self.confirmed_cap) or self.confirmed_cap <= 0.0:
                 self.confirmed_cap = c_val
                 self.pending_cap = _NAN
@@ -574,6 +577,7 @@ class RollingPremiumFundingMemory:
                 m.exchange.strip().lower() in INSTANT_IMPACT_PREMIUM_EXCHANGES
                 and src == "exchange_premium"
             )
+            allow_no_cap_iv = m.exchange.strip().lower() in {"lighter", "rh-lighter", "hyperliquid"}
             ring.observe(
                 bucket,
                 prem,
@@ -583,6 +587,7 @@ class RollingPremiumFundingMemory:
                 cap_pct=m.funding_cap_pct,
                 now_s=now_s,
                 enable_recent_denoise=enable_denoise,
+                allow_no_cap_interval=allow_no_cap_iv,
             )
             observed += 1
         return observed

@@ -1,5 +1,8 @@
 .env
 data/
+!backend/app/data/
+!backend/app/data/huice_v23/
+!backend/app/data/huice_v23/*.json
 docs/superpowers/plans/
 backend/data/
 backups/

@@ -297,6 +297,7 @@ class WebAstroIntervalTransition(BaseModel):
     window_qualified_hours: float | None = None
     window_required_hours: float | None = None
     earliest_switch_cst: str | None = None
+    earliest_switch_at_ms: int | None = None
     switch_overdue: bool = False
     anchor_exchange: str | None = None
     history_ready: bool = False

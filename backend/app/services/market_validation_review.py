@@ -12,6 +12,7 @@ from time import monotonic
 
 import httpx
 
+from app.models.market import MarketType
 from app.models.market_identity import MarketKey, MarketValidationSettings, utc
 from app.models.settings import RiskSettings
 from app.runtime.cooperative import YieldBudget
@@ -136,6 +137,7 @@ class ManualReview:
                 [_LimitedBookAdapter(adapter, self.service)
                  for adapter in validator.adapters.values()],
                 limit=validator.limit,
+                market_validation=self.service,
             )
         return OrderBookDepthValidator([_BookAdapter(a, self.books), _BookAdapter(b, self.books)])
 
@@ -270,7 +272,31 @@ class MarketValidationService:
             cache.popitem(last=False)
 
     def _apply_fx(self, row, now):
-        if row.original_quote_currency != "USDC" or not self.fx:
+        if row.original_quote_currency != "USDC":
+            return row
+        from app.services.huice_v23.m03_orderbook_fx_and_mt_router import (
+            USD_ANCHORED_USDC_MARGIN_EXCHANGES,
+        )
+
+        # Huice v2.3 m03 铁律：Hyperliquid / Lighter 永续盘口标价锚定 USD，严禁乘 USDC/USDT FX 注入 +8~10bp 假溢价
+        ex_low = str(getattr(row, "exchange", "") or "").strip().lower()
+        mt_val = getattr(row, "market_type", None)
+        is_future = mt_val == MarketType.FUTURE or str(mt_val).lower() == "future"
+        if is_future and ex_low in USD_ANCHORED_USDC_MARGIN_EXCHANGES:
+            old_bid = row.quote_conversion_bid if row.quote_conversion_source else 1.0
+            old_ask = row.quote_conversion_ask if row.quote_conversion_source else 1.0
+            return row.model_copy(
+                update={
+                    "bid": row.bid / old_bid if old_bid else row.bid,
+                    "ask": row.ask / old_ask if old_ask else row.ask,
+                    "quote_conversion_bid": 1.0,
+                    "quote_conversion_ask": 1.0,
+                    "quote_conversion_rate": 1.0,
+                    "quote_conversion_source": "USD-anchored USDC-margin perp (1.0 parity)",
+                    "quote_conversion_valid_until": now + timedelta(seconds=FX_TTL_SECONDS),
+                }
+            )
+        if not self.fx:
             return row
         bid, ask, _observed, expiry = self.fx
         if now >= expiry:

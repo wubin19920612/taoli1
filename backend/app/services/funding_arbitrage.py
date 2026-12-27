@@ -27,9 +27,35 @@ POOR_REWARD_RISK_LABEL = "POOR_REWARD_RISK"
 OFFHOURS_HALF_PREMIUM_TAG = "OFFHOURS_HALF_PREMIUM"
 
 
-def _leg_fee_pct(fee_settings: FeeSettings, exchange: str, market_type: MarketType) -> float:
-    """与 triage_dossier / triage_equilibrium 同源的单腿保守 Taker 费率读取（兼容自定义 fee_for）。"""
+def _leg_fee_pct(
+    fee_settings: FeeSettings,
+    exchange: str,
+    market_type: MarketType,
+    *,
+    quote_currency: str = "USDT",
+    maker: bool = False,
+) -> float:
+    """与 triage_dossier / triage_equilibrium 同源的单腿费率读取，优先对齐 Huice v2.3 真实所×(TT/MT/USDC-M)费率表。"""
     fee_for = getattr(fee_settings, "fee_for", None)
+    # 若显式配置了非默认自定义费率，尊重用户配置；否则优先按 Huice v2.3 实盘费率表（含 Lighter 0/0 与 BN USDC 0-Maker）
+    is_default_cfg = (
+        isinstance(fee_settings, FeeSettings)
+        and abs(fee_settings.spot_fee_pct - 0.1) < 1e-9
+        and abs(fee_settings.future_fee_pct - 0.05) < 1e-9
+        and not getattr(fee_settings, "exchange_fees", None)
+    )
+    if is_default_cfg or maker:
+        from app.services.huice_v23.m03_orderbook_fx_and_mt_router import EXCHANGE_FEE_BP
+
+        ex_low = (exchange or "").strip().lower().removeprefix("gc-")
+        mkt_key = "spot" if market_type == MarketType.SPOT else "perp"
+        q_up = (quote_currency or "USDT").strip().upper()
+        if mkt_key == "perp" and q_up == "USDC" and (ex_low, "perp_usdc") in EXCHANGE_FEE_BP:
+            taker_bp, maker_bp = EXCHANGE_FEE_BP[(ex_low, "perp_usdc")]
+            return (maker_bp if maker else taker_bp) / 100.0
+        if (ex_low, mkt_key) in EXCHANGE_FEE_BP:
+            taker_bp, maker_bp = EXCHANGE_FEE_BP[(ex_low, mkt_key)]
+            return (maker_bp if maker else taker_bp) / 100.0
     if callable(fee_for):
         return float(fee_for(exchange, market_type))
     return float(

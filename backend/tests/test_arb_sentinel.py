@@ -760,12 +760,28 @@ def test_p1_2_s2_s3_s4_s5_s6_state_machine_rules() -> None:
     evs_s2b, _, _ = svc.evaluate_symbol(st_s2b, _mk_view(ts=base_ts + 60.0, perps={"bybit": SentinelPerpQuote("bybit", "INITUSDT", 0.18, 0.181, 0.1854, 0.18, 3.0, -0.5, 4.0)}), item)
     assert len(evs_s2b) == 1 and evs_s2b[0].code == "S2_PREM_SNAP_BYBIT" and evs_s2b[0].kind == "arb_sentinel"
 
-    # --- S6a Fail-Closed：充提空白/仅1所停/孤岛所未知/任意所开放/虚高空腿 均严禁触发 ---
-    t_snipe = datetime(2026, 12, 22, 6, 52, 0, tzinfo=UTC).timestamp()  # :52 在 :49~:57 内
+    # --- S6a Fail-Closed（Huice v2.3 m02 C-03：默认关闭 S6；开启后 1h 窗 :46~:54 放行，:55~:59 硬静默） ---
+    t_snipe = datetime(2026, 12, 22, 6, 47, 0, tzinfo=UTC).timestamp()  # :47 在 1h 白名单 :46~:48 内
     snipe_perps = {
         "hyperliquid": SentinelPerpQuote("hyperliquid", "INIT", 0.162, 0.163, 0.1625, 0.165, -1.5, -1.8, 1.0),
         "okx": SentinelPerpQuote("okx", "INIT-USDT-SWAP", 0.160, 0.161, 0.1605, 0.164, -2.1, -0.1, 4.0),
     }
+    # 0) 默认开关关闭时，即使条件满足也严禁触发 S6a
+    st_s6_off = SymbolSentinelState(symbol="INIT", initialized=True, isolated_spots={"gate": 0.25})
+    evs_off, _, _ = svc.evaluate_symbol(st_s6_off, _mk_view(ts=t_snipe, perps=snipe_perps, spots={"gate": 0.245}, dw_venues={
+        "binance": SentinelDwVenue("binance", "ok", "disabled", "disabled", True),
+        "gate": SentinelDwVenue("gate", "ok", "disabled", "disabled", True),
+    }), item)
+    assert evs_off == []
+    # 开启 S6 特性开关后校验 Fail-Closed 门禁与 :55~:59 硬静默
+    svc.settings = SimpleNamespace(enable_s6_pre_hour_snipe=True)
+    t_freeze = datetime(2026, 12, 22, 6, 56, 0, tzinfo=UTC).timestamp()  # :56 命中 :55~:59 硬静默
+    st_s6_freeze = SymbolSentinelState(symbol="INIT", initialized=True, isolated_spots={"gate": 0.25})
+    evs_freeze, _, _ = svc.evaluate_symbol(st_s6_freeze, _mk_view(ts=t_freeze, perps=snipe_perps, spots={"gate": 0.245}, dw_venues={
+        "binance": SentinelDwVenue("binance", "ok", "disabled", "disabled", True),
+        "gate": SentinelDwVenue("gate", "ok", "disabled", "disabled", True),
+    }), item)
+    assert evs_freeze == []
     # 1) 空 dw_venues -> Fail-Closed 不发
     st_s6_1 = SymbolSentinelState(symbol="INIT", initialized=True, isolated_spots={"gate": 0.25})
     evs_fc1, _, _ = svc.evaluate_symbol(st_s6_1, _mk_view(ts=t_snipe, perps=snipe_perps, spots={"gate": 0.245}, dw_venues={}), item)

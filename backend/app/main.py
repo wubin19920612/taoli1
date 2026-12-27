@@ -142,6 +142,7 @@ from app.services.event_intel_context import EventIntelContextReader
 from app.services.exchange_open_gate import ExchangeOpenGateIndex
 from app.services.fake_opportunity import FakeOpportunityScorer
 from app.services.funding_interval_transition import FundingIntervalTransitionTracker
+from app.services.huice_v23_shadow import HuiceV23ShadowEvaluator
 from app.services.semi_feedback_store import SemiFeedbackStore
 from app.services.semi_signal_engine import (
     RollingSpreadBaseline,
@@ -1465,6 +1466,11 @@ def create_app(
             base_url=app_settings.pingdeck_base_url,
             hook_token=app_settings.pingdeck_semi_opp_token,
             web_base_url=app_settings.semi_triage_web_base_url,
+            push_enabled=app_settings.semi_auto_push_enabled,
+        )
+        app.state.huice_v23_shadow = HuiceV23ShadowEvaluator(
+            mode=app_settings.huice_v23_strategy_mode,
+            account_equity_usdt=app_settings.huice_v23_account_equity_usdt,
         )
         app.state.delisting_context = DelistingContextIndex()
         app.state.premium_funding_memory = RollingPremiumFundingMemory()
@@ -1473,6 +1479,7 @@ def create_app(
         # astro_alert_service 在 create_app() 同步阶段创建，须在此处后置注入避免构造期倒挂。
         if getattr(app.state, "astro_alert_service", None) is not None:
             app.state.astro_alert_service.open_gate_index = app.state.exchange_open_gate
+            app.state.astro_alert_service.gate_monitor = getattr(app.state, "astro_card_gate_monitor", None)
         app.state.interval_transition_tracker = FundingIntervalTransitionTracker(
             store=store,
             premium_funding_memory=app.state.premium_funding_memory,
@@ -1978,7 +1985,10 @@ def create_app(
                     _start_background_task(
                         supervisor, lambda consumer=consumer: consumer.run(stop_event), name=name,
                     )
-            app.state.orderbook_validator = OrderBookDepthValidator(exchange_adapters)
+            app.state.orderbook_validator = OrderBookDepthValidator(
+                exchange_adapters,
+                market_validation=app.state.market_validation,
+            )
             app.state.semi_signal_engine.orderbook_validator = app.state.orderbook_validator
             if start_background_workers or app_settings.semi_auto_push_enabled:
                 async def _run_semi_signal_loop() -> None:
@@ -2001,7 +2011,11 @@ def create_app(
                                 logger.exception("semi-signal-loop announcement context refresh failed")
                             app.state.exchange_open_gate.sync_from_adapters(exchange_adapters)
                             app.state.semi_signal_engine.observe_markets(markets, risk, now=now)
-                            if app_settings.semi_auto_push_enabled:
+                            eval_queue_active = bool(
+                                app_settings.semi_auto_push_enabled
+                                or app_settings.huice_v23_strategy_mode in ("shadow", "active")
+                            )
+                            if eval_queue_active:
                                 try:
                                     spread_sched_cache = getattr(app.state, "binance_trading_schedule_cache", None)
                                     spread_schedule = spread_sched_cache.get_cached() if spread_sched_cache is not None else None
@@ -2095,12 +2109,39 @@ def create_app(
                                     raise
                                 except Exception:
                                     logger.exception("semi-signal-loop reconcile failed")
-                                try:
-                                    await app.state.semi_signal_dispatcher.flush_pending()
-                                except asyncio.CancelledError:
-                                    raise
-                                except Exception:
-                                    logger.exception("semi-signal-loop dispatch flush failed")
+                                # Huice v2.3 双轨影子/接管引擎：同拍内存并行计算，零外部推送
+                                if app_settings.huice_v23_strategy_mode in ("shadow", "active"):
+                                    try:
+                                        now_ms_tick = int(now.timestamp() * 1000)
+                                        legacy_act = await app.state.semi_signal_repo.list_recent(
+                                            active_only=True, limit=50, now_ms=now_ms_tick,
+                                        )
+                                        legacy_wat = list(getattr(app.state.semi_signal_engine, "watch_queue", ()) or ())
+                                        app.state.huice_v23_shadow.evaluate_tick(
+                                            opportunities=opps,
+                                            markets=markets,
+                                            legacy_actionable=legacy_act,
+                                            legacy_watch=legacy_wat,
+                                            baseline=app.state.semi_spread_baseline,
+                                            delisting_context=app.state.delisting_context,
+                                            interval_transition_tracker=app.state.interval_transition_tracker,
+                                            excluded_exchanges=sorted(
+                                                getattr(app.state.semi_signal_engine, "excluded_signal_exchanges", ()) or ()
+                                            ),
+                                            now=now,
+                                        )
+                                    except asyncio.CancelledError:
+                                        raise
+                                    except Exception:
+                                        logger.exception("semi-signal-loop huice_v23 shadow evaluation failed")
+                                # 外推门禁严格与内存队列解耦：仅当 SEMI_AUTO_PUSH_ENABLED=true 才发往 PingDeck
+                                if app_settings.semi_auto_push_enabled:
+                                    try:
+                                        await app.state.semi_signal_dispatcher.flush_pending()
+                                    except asyncio.CancelledError:
+                                        raise
+                                    except Exception:
+                                        logger.exception("semi-signal-loop dispatch flush failed")
                             else:
                                 app.state.semi_signal_engine.observe_baseline(opps, risk, now=now)
                         except asyncio.CancelledError:

@@ -18,6 +18,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 import secrets
 import time
@@ -2814,6 +2815,56 @@ class WebAstroCardService:
                         403,
                         "当前未开启 WEB_ASTRO_ALLOW_ENABLE_LIVE 子开关，禁止从网页将卡片切入可开仓实盘态",
                     )
+
+                # Huice v2.3 m07 控制面 HTTP 409 母池并发锁 + 8 所 20%/25% E 净空悬崖硬阻断
+                gate_mon = getattr(self.state, "astro_card_gate_monitor", None)
+                will_live_open = bool(updated_pair.get("status")) and not bool(updated_pair.get("disableOpen"))
+
+                def _as_finite(val: Any, default: float = 0.0) -> float:
+                    try:
+                        n = float(val)
+                        return n if math.isfinite(n) else default
+                    except (TypeError, ValueError):
+                        return default
+
+                old_max_u = _as_finite(pair.get("maxTradeUSDT"), 0.0)
+                new_max_u = _as_finite(updated_pair.get("maxTradeUSDT"), 0.0)
+                old_lev = max(1, int(round(_as_finite(pair.get("leverage"), 1.0))))
+                new_lev = max(1, int(round(_as_finite(updated_pair.get("leverage"), 1.0))))
+                entering_or_expanding = (
+                    (not is_live_switches_open(pair) and will_live_open)
+                    or (will_live_open and (new_max_u > old_max_u + 1e-6 or new_lev > old_lev))
+                )
+                if gate_mon is not None and entering_or_expanding and callable(getattr(gate_mon, "check_card_open_admission", None)):
+                    from app.services.astro_card_gate_monitor import infer_leg_quote_ccy
+
+                    admitted, adm_issues = gate_mon.check_card_open_admission(
+                        card_id=str(updated_pair.get("id") or card_id),
+                        wants_auto_open=True,
+                        card_leverage=max(1, new_lev),
+                        max_trade_usdt=max(0.0, new_max_u),
+                        buy_exchange=str(updated_pair.get("buyEx") or fresh_card.buy_ex),
+                        sell_exchange=str(updated_pair.get("sellEx") or fresh_card.sell_ex),
+                        pair_type=str(updated_pair.get("type") or fresh_card.type or "FF"),
+                        buy_quote_ccy=infer_leg_quote_ccy(
+                            str(updated_pair.get("buyEx") or fresh_card.buy_ex),
+                            getattr(fresh_card, "raw_symbol_a", None) or getattr(fresh_card, "symbol_a", None),
+                        ),
+                        sell_quote_ccy=infer_leg_quote_ccy(
+                            str(updated_pair.get("sellEx") or fresh_card.sell_ex),
+                            getattr(fresh_card, "raw_symbol_b", None) or getattr(fresh_card, "symbol_b", None),
+                        ),
+                        buy_leg_notional_usdt=float(fresh_card.leg_a_notional or 0.0),
+                        sell_leg_notional_usdt=float(fresh_card.leg_b_notional or 0.0),
+                    )
+                    if not admitted:
+                        hard_iss = next((i for i in adm_issues if i.severity == "blocked"), adm_issues[0])
+                        raise WebAstroConflictError(
+                            409,
+                            hard_iss.code,
+                            f"Huice v2.3 母池/净空准入拦截（HTTP 409）：{hard_iss.detail}",
+                            card=fresh_card,
+                        )
 
                 # 防同级穿透：新增任意风险标签或风险等级升高 → 409 重新预览
                 tok_flags = set(tok.get("risk_flag_codes") or ())

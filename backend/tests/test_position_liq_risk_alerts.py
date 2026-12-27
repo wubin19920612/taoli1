@@ -589,7 +589,12 @@ def test_gc_stress_model_all_branches_and_scenario_b_inflation() -> None:
     )
     res_bal = compute_cross_stress(acct, [_pos("long", 10000.0, 150.0), _pos("short", 10000.0, 2000.0)])
     assert res_bal.exposure_direction == "balanced_or_short"
-    assert res_bal.scenario_a_up_pct == pytest.approx(185.71, abs=0.05)
+    # Huice v2.3 m08: k_up_raw=1000/350=2.857 > 1.5 -> 按 1.5x 跳档 MMR 重估: 1000/(350*1.5) - 1 = 90.48%
+    assert res_bal.scenario_a_up_pct == pytest.approx(90.48, abs=0.05)
+    res_bal_linear = compute_cross_stress(
+        acct, [_pos("long", 10000.0, 150.0), _pos("short", 10000.0, 2000.0)], tier_jump_mmr_mult=1.0
+    )
+    assert res_bal_linear.scenario_a_up_pct == pytest.approx(185.71, abs=0.05)
     assert res_bal.scenario_a_down_pct is None
     assert res_bal.weighted_short_mmr == pytest.approx(0.20)
     assert res_bal.scenario_b_account_spread_pct == pytest.approx(650.0 / (10000.0 * 1.2) * 100.0, abs=0.02)

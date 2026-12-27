@@ -1039,6 +1039,12 @@ def _to_web_interval_transition(state: Any) -> WebAstroIntervalTransition | None
             window_qualified_hours=raw.get("window_qualified_hours"),
             window_required_hours=raw.get("window_required_hours"),
             earliest_switch_cst=raw.get("earliest_switch_cst"),
+            earliest_switch_at_ms=(
+                int(raw["earliest_switch_at_ms"])
+                if isinstance(raw.get("earliest_switch_at_ms"), (int, float))
+                and not isinstance(raw.get("earliest_switch_at_ms"), bool)
+                else None
+            ),
             switch_overdue=bool(raw.get("switch_overdue", False)),
             anchor_exchange=raw.get("anchor_exchange"),
             history_ready=bool(raw.get("history_ready", False)),
@@ -1056,7 +1062,7 @@ def project_web_astro_card(
     *,
     now: datetime | None = None,
     stale_after: float = 120.0,
-    est_mmr_pct: float = 1.0,
+    est_mmr_pct: float = 2.5,
     cache_age_ms: int | None = None,
     unresolved_op_id: str | None = None,
     upstream_order: int | None = None,

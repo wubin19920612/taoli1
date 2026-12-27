@@ -16,7 +16,7 @@ from __future__ import annotations
 import asyncio
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 import logging
 from math import isfinite
@@ -45,6 +45,9 @@ from app.services.guardian_rules import (
     GuardianEvalOutput,
     canonical_venue,
     evaluate_position_guardian,
+)
+from app.services.huice_v23.m09_guardian_r6_r7_r8_and_feedback_loop import (
+    AdverseDevRollingWindow,
 )
 from app.services.liq_stress_model import extract_canonical_base_and_multiplier
 from app.services.position_liq_monitor import _format_pingdeck_alert
@@ -143,6 +146,8 @@ class GuardianCardAlertState:
     prev_deposit_state_b: str = ""
     last_dw_refresh_mono: float = 0.0
     last_touched_mono: float = 0.0
+    adverse_window: AdverseDevRollingWindow = field(default_factory=AdverseDevRollingWindow)
+    peak_hourly_net_fr_pct: float | None = None
 
 
 @dataclass(slots=True)
@@ -1415,9 +1420,11 @@ class PositionGuardianService:
                 interval_transition_a_phase=(tr_a.phase if tr_a is not None else None),
                 interval_transition_a_target_h=(tr_a.target_interval_hours if tr_a is not None else None),
                 interval_transition_a_within_8h=bool(rat.includes_interval_switch) if rat is not None else False,
+                interval_transition_a_switch_at_ms=(tr_a.earliest_switch_at_ms if tr_a is not None else None),
                 interval_transition_b_phase=(tr_b.phase if tr_b is not None else None),
                 interval_transition_b_target_h=(tr_b.target_interval_hours if tr_b is not None else None),
                 interval_transition_b_within_8h=bool(rat.includes_interval_switch) if rat is not None else False,
+                interval_transition_b_switch_at_ms=(tr_b.earliest_switch_at_ms if tr_b is not None else None),
                 leg_a_constituents=prof_a,
                 leg_b_constituents=prof_b,
                 dw_a=dw_a_inp,
@@ -1444,9 +1451,17 @@ class PositionGuardianService:
                 safe_close_block_reason=sc_reason,
                 active_safe_close_status=sc_status,
                 hygiene_message=sc_hygiene,
+                **self._build_v23_eval_extras(card, st, real_open_spread, now_dt, now_m),
             )
 
             out = evaluate_position_guardian(eval_inp)
+            # 更新 Huice v2.3 m09 60m 有界逆向偏离环形窗与峰值小时净息
+            if out.accounting.adverse_dev_pct is not None:
+                st.adverse_window.push(now_m, float(out.accounting.adverse_dev_pct))
+            if out.accounting.f24_pct is not None:
+                hr_net = float(out.accounting.f24_pct) / 24.0
+                if st.peak_hourly_net_fr_pct is None or hr_net > st.peak_hourly_net_fr_pct:
+                    st.peak_hourly_net_fr_pct = hr_net
 
             # 更新锚定恢复跨拍状态
             anc = self._prev_anchor_state.get(card.id)
@@ -1488,6 +1503,64 @@ class PositionGuardianService:
 
         await self._deliver_pushes(pending_pushes)
         return True
+
+    def _build_v23_eval_extras(
+        self,
+        card: WebAstroCard,
+        st: GuardianCardAlertState,
+        real_open_spread: float | None,
+        now_dt: datetime,
+        now_m: float,
+    ) -> dict[str, Any]:
+        """提取 Huice v2.3 m01/m09 所需的 60m 环形窗统计、开仓策略上下文与 12h 永续下架倒计时。"""
+        _ = (real_open_spread, now_m)
+        adv_min, adv_peak, adv_span = st.adverse_window.stats()
+        opened_at_ms: int | None = None
+        locked_first_settle_ms: int | None = None
+        open_strat: str | None = None
+        open_tmode: str | None = None
+        journal = getattr(self.state, "astro_trade_journal", None)
+        if journal is not None and card.id:
+            open_rounds = getattr(journal, "_open_rounds", None)
+            if isinstance(open_rounds, dict):
+                ost = open_rounds.get(card.id)
+                if ost is not None:
+                    opened_at_ms = getattr(ost, "opened_at_ms", None)
+                    locked_first_settle_ms = getattr(ost, "locked_first_settle_ms", None)
+                    open_strat = getattr(ost, "open_signal_strategy", None)
+                    open_tmode = getattr(ost, "open_signal_trigger_mode", None)
+        hours_to_delist: float | None = None
+        delist_ctx = getattr(self.state, "delisting_context", None)
+        if delist_ctx is not None:
+            try:
+                buy_mt = "spot" if (card.type or "").upper().startswith("S") else "future"
+                sell_mt = "spot" if len((card.type or "")) >= 2 and (card.type or "").upper()[1] == "S" else "future"
+                flag = delist_ctx.build_red_flag(
+                    card.symbol_a or card.name,
+                    buy_exchange=canonical_venue(card.buy_ex)[0],
+                    buy_market_type=buy_mt,
+                    sell_exchange=canonical_venue(card.sell_ex)[0],
+                    sell_market_type=sell_mt,
+                    buy_raw_symbol=card.raw_symbol_a,
+                    sell_raw_symbol=card.raw_symbol_b,
+                    now=now_dt,
+                    has_holding=True,
+                )
+                if isinstance(flag, dict) and flag.get("force_exit_12h") and flag.get("hours_to_delist") is not None:
+                    hours_to_delist = float(flag["hours_to_delist"])
+            except Exception:  # noqa: BLE001
+                hours_to_delist = None
+        return {
+            "opened_at_ms": opened_at_ms,
+            "locked_first_settle_ms": locked_first_settle_ms,
+            "open_signal_strategy": open_strat,
+            "open_signal_trigger_mode": open_tmode,
+            "adverse_60m_min_pct": adv_min,
+            "adverse_60m_peak_pct": adv_peak,
+            "adverse_60m_span_minutes": adv_span,
+            "peak_hourly_net_fr_pct": st.peak_hourly_net_fr_pct,
+            "hours_to_route_perp_delist": hours_to_delist,
+        }
 
     async def _sleep_or_wakeup(self, stop_event: asyncio.Event, timeout: float) -> None:
         if stop_event.is_set():

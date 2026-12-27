@@ -1,0 +1,65 @@
+{
+  "schema_version": "huice.v23.master_bundle_manifest.v1",
+  "run_id": "final_v23_production",
+  "generated_at_utc": "2026-12-26T21:42:39.135720+00:00",
+  "taoli1_target_commit": "a2fb511",
+  "cutoff_ts_ms": 1793068500000,
+  "pre_holdout_cutoff_ms": 1793068500000,
+  "zero_holdout_leakage": true,
+  "files": [
+    {
+      "path": "TAOLI1_V23_MASTER_UPGRADE_PLAYBOOK.md",
+      "bytes": 117632,
+      "size_bytes": 117632,
+      "sha256": "2dd97332204029e5464ec180a045b096ce1c909c5d05b431bd1557f8ca57c9f9"
+    },
+    {
+      "path": "asset_operational_lists_v23.json",
+      "bytes": 1370995,
+      "size_bytes": 1370995,
+      "sha256": "4c7c259d9aed942a0e4b3b4a344fe5f7e6140346ef1e35a65d98822bc4eb6cd8"
+    },
+    {
+      "path": "astro_card_presets_v23.json",
+      "bytes": 69054,
+      "size_bytes": 69054,
+      "sha256": "c87630590989d9a1fc2aa487d92a312b9a176b5ef9ce074c93515023a5b02813"
+    },
+    {
+      "path": "execution_timing_and_horizon_rules_v23.json",
+      "bytes": 30954,
+      "size_bytes": 30954,
+      "sha256": "07b85ec07ee19a9cd116bc3846be0fb223684baeafdd45a3218d0255de07edd1"
+    },
+    {
+      "path": "portfolio_risk_and_venue_quotas_v23.json",
+      "bytes": 25572,
+      "size_bytes": 25572,
+      "sha256": "78cc23f779913d3a48127daea1273224b1884dfc33c2bd214b1480d4b56aa792"
+    },
+    {
+      "path": "shadow_replay_ab_report.md",
+      "bytes": 5403,
+      "size_bytes": 5403,
+      "sha256": "d0621eeba51b7cfaf09dc0c48ef1ca7eea1c14c724305a00592610929b07cbf2"
+    },
+    {
+      "path": "taoli1_exact_constants_upgrade.md",
+      "bytes": 18048,
+      "size_bytes": 18048,
+      "sha256": "ff7e6de7ff81fd33d07e6ea4da930634218d60a9fb974e1b708e3d97626557bb"
+    },
+    {
+      "path": "taoli1_prescription_v2.json",
+      "bytes": 480344,
+      "size_bytes": 480344,
+      "sha256": "7eda8754da0623b01713e2eb71132043af31fcb9c6d8c66675c2e88254e21b15"
+    },
+    {
+      "path": "verify_taoli1_v23_master_bundle.py",
+      "bytes": 59517,
+      "size_bytes": 59517,
+      "sha256": "a707a6d9b61d28e1e0849c3469c487fd2a12277a7cd6ea59b6e0c6abef3badee"
+    }
+  ]
+}

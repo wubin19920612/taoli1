@@ -579,6 +579,27 @@ class MobileCardControl:
             updated = dict(pair, **{field: change.value})
             if is_live_openable(updated) and (not is_live_openable(pair)):
                 _check_spread_order(updated, {})
+                gate_mon = getattr(self.state, "astro_card_gate_monitor", None)
+                if gate_mon is not None and callable(getattr(gate_mon, "check_card_open_admission", None)):
+                    from app.services.astro_card_gate_monitor import infer_leg_quote_ccy
+
+                    admitted, adm_issues = gate_mon.check_card_open_admission(
+                        card_id=str(updated.get("id") or change.card_id),
+                        wants_auto_open=True,
+                        card_leverage=max(1, int(float(updated.get("leverage") or 1))),
+                        max_trade_usdt=float(updated.get("maxTradeUSDT") or 0.0),
+                        buy_exchange=str(updated.get("buyEx") or ""),
+                        sell_exchange=str(updated.get("sellEx") or ""),
+                        pair_type=str(updated.get("type") or "FF"),
+                        buy_quote_ccy=infer_leg_quote_ccy(str(updated.get("buyEx") or ""), str(updated.get("aSymbol") or "")),
+                        sell_quote_ccy=infer_leg_quote_ccy(str(updated.get("sellEx") or ""), str(updated.get("bSymbol") or "")),
+                    )
+                    if not admitted:
+                        hard_iss = next((i for i in adm_issues if getattr(i, "severity", "") == "blocked"), adm_issues[0])
+                        raise HTTPException(
+                            409,
+                            f"Huice v2.3 母池/净空准入拦截：[{hard_iss.code}] {hard_iss.detail}",
+                        )
             await client.update_pair(normalize_astro_update_payload(updated))
             remote_pair, recheck_err = await _recheck_latest_pair(client, change.card_id)
             if remote_pair is None:
@@ -672,6 +693,34 @@ class MobileCardControl:
             method = await self._write_method(session, change)
             if not changed:
                 return result
+            # Huice v2.3 m07 [P0]: 手机端改参在可开仓态扩仓或升杠杆时强制走母池/8所净空 409 硬锁
+            if is_live_openable(updated):
+                old_max_u = float(pair.get("maxTradeUSDT") or 0.0)
+                new_max_u = float(updated.get("maxTradeUSDT") or 0.0)
+                old_lev = max(1, int(float(pair.get("leverage") or 1)))
+                new_lev = max(1, int(float(updated.get("leverage") or 1)))
+                if new_max_u > old_max_u + 1e-6 or new_lev > old_lev:
+                    gate_mon = getattr(self.state, "astro_card_gate_monitor", None)
+                    if gate_mon is not None and callable(getattr(gate_mon, "check_card_open_admission", None)):
+                        from app.services.astro_card_gate_monitor import infer_leg_quote_ccy
+
+                        admitted, adm_issues = gate_mon.check_card_open_admission(
+                            card_id=str(updated.get("id") or change.card_id),
+                            wants_auto_open=True,
+                            card_leverage=new_lev,
+                            max_trade_usdt=max(0.0, new_max_u),
+                            buy_exchange=str(updated.get("buyEx") or ""),
+                            sell_exchange=str(updated.get("sellEx") or ""),
+                            pair_type=str(updated.get("type") or "FF"),
+                            buy_quote_ccy=infer_leg_quote_ccy(str(updated.get("buyEx") or ""), str(updated.get("aSymbol") or "")),
+                            sell_quote_ccy=infer_leg_quote_ccy(str(updated.get("sellEx") or ""), str(updated.get("bSymbol") or "")),
+                        )
+                        if not admitted:
+                            hard_iss = next((i for i in adm_issues if getattr(i, "severity", "") == "blocked"), adm_issues[0])
+                            raise HTTPException(
+                                409,
+                                f"Huice v2.3 母池/净空准入拦截：[{hard_iss.code}] {hard_iss.detail}",
+                            )
             name = pair["name"]
             title = f"{name} 参数已修改"
             audit, body = _param_notice(current, change.changes, changed)

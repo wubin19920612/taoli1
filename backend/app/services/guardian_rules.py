@@ -258,6 +258,19 @@ class GuardianEvalInput:
     active_safe_close_status: SafeCloseTrackStatus = "none"
     hygiene_message: str = ""
 
+    # Huice v2.3 m09 / m01 持仓护航扩展字段（全标量、可选默认以兼容旧调用方）
+    opened_at_ms: int | None = None
+    locked_first_settle_ms: int | None = None
+    open_signal_strategy: str | None = None
+    open_signal_trigger_mode: str | None = None
+    interval_transition_a_switch_at_ms: int | None = None
+    interval_transition_b_switch_at_ms: int | None = None
+    adverse_60m_min_pct: float | None = None
+    adverse_60m_peak_pct: float | None = None
+    adverse_60m_span_minutes: float = 0.0
+    peak_hourly_net_fr_pct: float | None = None
+    hours_to_route_perp_delist: float | None = None
+
 
 @dataclass(frozen=True, slots=True)
 class GuardianEvalOutput:
@@ -1832,6 +1845,96 @@ def evaluate_position_guardian(inp: GuardianEvalInput) -> GuardianEvalOutput:
                 pushable=False,
             )
         )
+
+    # 7.1 Huice v2.3 m01 持仓永续腿 <= 12h 下架无条件清仓红警
+    if (
+        inp.holding
+        and inp.hours_to_route_perp_delist is not None
+        and isfinite(inp.hours_to_route_perp_delist)
+    ):
+        from app.services.huice_v23.m01_delisting_and_micro_event_guard import (
+            evaluate_delisting_route_policy,
+        )
+
+        delist_v = evaluate_delisting_route_policy(
+            delist_kind="TRUE_PERP_DELIST",
+            on_route_leg=True,
+            hit_exchanges={canon_a, canon_b},
+            hours_to_delist=float(inp.hours_to_route_perp_delist),
+            minutes_since_notice=60.0,
+            idx_div_bp=0.0,
+            abs_initial_spread_bp=0.0,
+            has_holding=True,
+        )
+        if delist_v.code == "FORCE_EXIT_PRE_DELIST_12H":
+            fast_pass_red = True
+            hard_event_keys.add("FORCE_EXIT_PRE_DELIST_12H")
+            evidences.append(
+                GuardianEvidenceItem(
+                    rule_code="R1-DELIST-12H",
+                    category="delisting",
+                    severity="red",
+                    title="持仓永续腿距下架 ≤12h（无条件清仓）",
+                    detail=delist_v.detail,
+                    source="announcement",
+                    hit_scope="BOTH_LEGS",
+                    observed_at=now_u,
+                    pushable=True,
+                )
+            )
+
+    # 7.2 Huice v2.3 m09 持仓退出护栏：R6-MODE2-FADE / R7-MODE3-SLOWLEG / R8-S4-CAP / R8-S2B-SQUEEZE
+    if inp.holding:
+        from app.services.huice_v23.m09_guardian_r6_r7_r8_and_feedback_loop import (
+            GuardianEvalInputV23,
+            evaluate_v23_post_entry_exit_rules,
+        )
+
+        v23_items, v23_fast_red = evaluate_v23_post_entry_exit_rules(
+            inp=GuardianEvalInputV23(
+                holding=inp.holding,
+                pair_type=inp.pair_type,
+                is_spot_a=(mt_a == MarketType.SPOT),
+                is_spot_b=(mt_b == MarketType.SPOT),
+                canon_a=canon_a,
+                canon_b=canon_b,
+                funding_interval_h_a=inp.funding_interval_h_a,
+                funding_interval_h_b=inp.funding_interval_h_b,
+                opened_at_ms=inp.opened_at_ms,
+                locked_first_settle_ms=inp.locked_first_settle_ms,
+                open_signal_strategy=inp.open_signal_strategy,
+                open_signal_trigger_mode=inp.open_signal_trigger_mode,
+                interval_transition_a_phase=inp.interval_transition_a_phase,
+                interval_transition_a_switch_at_ms=inp.interval_transition_a_switch_at_ms,
+                interval_transition_b_phase=inp.interval_transition_b_phase,
+                interval_transition_b_switch_at_ms=inp.interval_transition_b_switch_at_ms,
+                adverse_60m_min_pct=inp.adverse_60m_min_pct,
+                adverse_60m_peak_pct=inp.adverse_60m_peak_pct,
+                adverse_60m_span_minutes=inp.adverse_60m_span_minutes,
+                peak_hourly_net_fr_pct=inp.peak_hourly_net_fr_pct,
+            ),
+            f24_pct=f24_pct,
+            adverse_dev=adverse_dev,
+            now_ms=now_ms,
+        )
+        if v23_fast_red:
+            fast_pass_red = True
+        for v_item in v23_items:
+            if v_item.severity == "red":
+                hard_event_keys.add(v_item.rule_code)
+            evidences.append(
+                GuardianEvidenceItem(
+                    rule_code=v_item.rule_code,
+                    category="funding" if v_item.rule_code.startswith(("R6", "R7")) else "exec_guard",
+                    severity="red" if v_item.severity == "red" else "yellow",
+                    title=v_item.title,
+                    detail=v_item.detail,
+                    source="huice_v23_m09",
+                    hit_scope="BOTH_LEGS",
+                    observed_at=now_u,
+                    pushable=True,
+                )
+            )
 
     # 8. 排序证据链 & 聚合结论（§3.4 Fail-Closed）
     evidences.sort(key=lambda e: (-_sev_rank(e.severity), e.rule_code, e.title))

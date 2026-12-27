@@ -746,7 +746,14 @@ class DelistingContextIndex:
         buy_raw_symbol: str | None = None,
         sell_raw_symbol: str | None = None,
         now: datetime | None = None,
+        has_holding: bool = False,
+        idx_div_bp: float = 0.0,
+        abs_initial_spread_bp: float = 40.0,
     ) -> dict[str, Any] | None:
+        from app.services.huice_v23.m01_delisting_and_micro_event_guard import (
+            evaluate_delisting_route_policy,
+        )
+
         current = _as_utc(now) or datetime.now(UTC)
         route_hits, other_hits = self.match_route(
             symbol,
@@ -773,6 +780,41 @@ class DelistingContextIndex:
             (n.event_time for n in all_hits if n.event_time is not None),
             default=None,
         )
+        hours_to_delist = (
+            (earliest_evt - current).total_seconds() / 3600.0
+            if earliest_evt is not None
+            else None
+        )
+        newest_pub = max((n.published_at for n in all_hits), default=current)
+        minutes_since_notice = max(0.0, (current - newest_pub).total_seconds() / 60.0)
+
+        # Huice v2.3 m01 三分域判定：区分永续真下架 vs 纯现货下架（永续存活）
+        has_perp_delist = any(n.market_scope in {"futures", "all"} for n in all_hits)
+        buy_mt = str(buy_market_type or "future").strip().lower()
+        sell_mt = str(sell_market_type or "future").strip().lower()
+        spot_hits_route_spot_leg = any(
+            n.market_scope == "spot"
+            and (
+                (n.exchange == (buy_exchange or "").strip().lower() and buy_mt == "spot")
+                or (n.exchange == (sell_exchange or "").strip().lower() and sell_mt == "spot")
+            )
+            for n in route_hits
+        )
+        delist_kind = (
+            "TRUE_PERP_DELIST"
+            if (has_perp_delist or spot_hits_route_spot_leg)
+            else "TRUE_SPOT_DELIST"
+        )
+        verdict = evaluate_delisting_route_policy(
+            delist_kind=delist_kind,
+            on_route_leg=bool(route_hits),
+            hit_exchanges=set(exchanges),
+            hours_to_delist=hours_to_delist,
+            minutes_since_notice=minutes_since_notice,
+            idx_div_bp=idx_div_bp,
+            abs_initial_spread_bp=abs_initial_spread_bp,
+            has_holding=has_holding,
+        )
 
         if route_hits:
             leg_summary = "、".join(_compact_entry(n) for n in route_hits[:2])
@@ -793,14 +835,20 @@ class DelistingContextIndex:
         if lead_title:
             detail_parts.append(f"公告：{lead_title[:70]}")
 
+        flag_severity = "hard" if verdict.severity == "hard" else "warning"
         return {
             "code": DELISTING_FLAG_CODE,
-            "severity": "warning",
+            "severity": flag_severity,
             "title": title[:96],
             "detail": " | ".join(detail_parts)[:240],
             "on_route_leg": bool(route_hits),
             "exchanges": exchanges,
             "earliest_event_time": earliest_evt.isoformat() if earliest_evt else None,
+            "hours_to_delist": round(hours_to_delist, 2) if hours_to_delist is not None else None,
+            "delist_kind": delist_kind,
+            "policy_code": verdict.code,
+            "forbid_s_tier_upgrade": verdict.forbid_s_tier_upgrade,
+            "force_exit_12h": verdict.code == "FORCE_EXIT_PRE_DELIST_12H",
         }
 
     def format_alert_line(

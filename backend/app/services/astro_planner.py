@@ -385,9 +385,18 @@ class AstroPairPlanner:
         ):
             blockers.append("Lighter 仅支持与已知 GC 交易所、Aster 或 Bitget 配对，未提交未知路由。")
 
+        from app.services.huice_v23.m06_astro_card_tranche_and_sdk_guard import (
+            resolve_effective_crossex_leverage,
+        )
+
         ex_max_lev = route_max_leverage.effective_max_leverage if route_max_leverage is not None else None
         req_lev = max(1, int(self.config.default_leverage if requested_leverage is None else requested_leverage))
-        applied_lev = max(1, min(req_lev, ex_max_lev)) if ex_max_lev is not None else req_lev
+        native_cap = ex_max_lev if ex_max_lev is not None else max(req_lev, 1)
+        applied_lev, _ = resolve_effective_crossex_leverage(
+            target_eff_leverage=float(req_lev),
+            max_trade_usdt=float(self.config.default_max_trade_usdt),
+            native_max_leverage=native_cap,
+        )
         leverage_clamp_warning = (
             route_max_leverage.format_clamp_warning(req_lev, applied_lev)
             if (route_max_leverage is not None and applied_lev < req_lev)
@@ -497,6 +506,7 @@ class AstroPairPlanner:
             "startTime": "0",
             "minNotional": compact_decimal(self.config.default_min_notional),
             "maxNotional": compact_decimal(self.config.default_max_notional),
+            "stepClose": [],
         }
         if ref is not None:
             pair.update({"regressionValue": compact_decimal(ref), "rateMultiply": "1"})

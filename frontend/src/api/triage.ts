@@ -106,6 +106,162 @@ export interface TriageSignalItem {
   pinned_at_ms?: number;
   pinned_source?: "actionable" | "watch" | "offline" | string;
   route_key?: string;
+  engine_version?: "legacy" | "v2.3" | string;
+  params_hash?: string | null;
+  sub_track?: string | null;
+  sub_track_badge?: string | null;
+}
+
+export interface HuiceV23RejectItem {
+  code: string;
+  label: string;
+  detail: string;
+}
+
+export interface HuiceV23RouteMeta extends TriageSignalRoute {
+  buy_quote?: string | null;
+  sell_quote?: string | null;
+}
+
+export interface HuiceV23EvalDetail {
+  engine_version: string;
+  params_hash: string;
+  route_key?: string;
+  symbol?: string;
+  base_canon?: string;
+  pair_type?: string;
+  route?: HuiceV23RouteMeta;
+  passed?: boolean;
+  tier: string;
+  sub_track?: string;
+  sub_track_badge?: string;
+  trigger_mode?: string;
+  recalled_by?: string | null;
+  v_star: number | null;
+  h_star?: string;
+  hold_min?: number;
+  policy_tier?: string;
+  policy_label?: string;
+  regime?: string;
+  eta_prod?: number;
+  open_spread_pct?: number;
+  close_spread_pct?: number;
+  carry_8h_bp?: number;
+  min_vol_24h_usdt?: number | null;
+  max_bbo_bp?: number;
+  eff_cost_pct?: number;
+  exec_mode?: string;
+  maker_exchange?: string | null;
+  taker_exchange?: string | null;
+  limit_pricing?: string;
+  maker_ttl_sec?: number;
+  leverage_int?: number;
+  effective_leverage?: number;
+  notional_scale?: number;
+  tranche_weights?: number[];
+  step_close?: unknown[];
+  preset_card_id?: string;
+  preset_name?: string;
+  session?: string;
+  settle_tier?: string;
+  session_size_mult?: number;
+  aftershock_guard_anchor?: string;
+  minutes_to_settle?: number | null;
+  reasons?: string[];
+  rejects: HuiceV23RejectItem[];
+}
+
+export interface HuiceV23LegacySummary {
+  engine_version: string;
+  params_hash: string;
+  signal_id?: string | null;
+  legacy_queue: "actionable" | "watch" | string;
+  tier: string;
+  strategy_type: string;
+  trigger_mode: string;
+  v_star: number | null;
+  h_star: string;
+  open_spread_pct: number | null;
+  score: number | null;
+  exec_mode: string;
+  leverage: number | null;
+  tranches: number | string;
+}
+
+export interface HuiceV23BlockedRow {
+  comparison_type: "legacy_only_blocked";
+  route_key: string;
+  symbol: string;
+  pair_type: string;
+  route: HuiceV23RouteMeta;
+  legacy: HuiceV23LegacySummary;
+  v23: HuiceV23EvalDetail;
+  reject_codes: string[];
+  reject_badges: string[];
+}
+
+export interface HuiceV23MatchedRow {
+  comparison_type: "both_matched";
+  route_key: string;
+  symbol: string;
+  pair_type: string;
+  route: HuiceV23RouteMeta;
+  legacy: HuiceV23LegacySummary;
+  v23: HuiceV23EvalDetail;
+  deltas: {
+    v_star_delta_pct: number | null;
+    exec_mode_changed: boolean;
+    horizon_changed: boolean;
+    leverage_changed: boolean;
+  };
+}
+
+export interface HuiceV23AddedRow {
+  comparison_type: "v23_only_added";
+  shadow_badge: string;
+  route_key: string;
+  symbol: string;
+  pair_type: string;
+  route: HuiceV23RouteMeta;
+  v23: HuiceV23EvalDetail;
+}
+
+export interface HuiceV23ShadowSummary {
+  mode: "off" | "shadow" | "active" | string;
+  legacy_engine_version: string;
+  legacy_params_hash: string;
+  v23_engine_version: string;
+  v23_params_hash: string;
+  frozen_policy_sha256?: string;
+  lpp_takeover_window_hours?: number;
+  evaluated_at_ms: number;
+  tick_count: number;
+  session: string;
+  settle_tier: string;
+  blackout_active: boolean;
+  blackout_reason: string | null;
+  legacy_actionable_count: number;
+  legacy_watch_count: number;
+  v23_total_count: number;
+  legacy_only_blocked_count: number;
+  both_matched_count: number;
+  v23_only_added_count: number;
+  by_sub_track: Record<string, number>;
+  by_reject_code: Record<string, number>;
+  markets_seen: number;
+  opps_seen: number;
+  bybit_perp_count: number;
+  binance_usdc_count: number;
+  lighter_count: number;
+}
+
+export interface HuiceV23ShadowComparison {
+  enabled: boolean;
+  mode: "off" | "shadow" | "active" | string;
+  summary: HuiceV23ShadowSummary;
+  legacy_only_blocked: HuiceV23BlockedRow[];
+  both_matched: HuiceV23MatchedRow[];
+  v23_only_added: HuiceV23AddedRow[];
 }
 
 export interface TriageSignalsResponse {
@@ -116,6 +272,8 @@ export interface TriageSignalsResponse {
   pinned?: TriageSignalItem[];
   watched_symbols?: string[];
   disfavored_exchanges?: string[];
+  huice_v23_mode?: "off" | "shadow" | "active" | string;
+  huice_v23_shadow?: HuiceV23ShadowComparison | null;
 }
 
 export interface TriagePinnedRoutePayload {
@@ -897,6 +1055,8 @@ export interface TriageDossierResponse {
   price_performance?: TriagePricePerformanceBlock | null;
   funding_and_events: TriageFundingAndEventsBlock;
   astro_context: TriageAstroContextBlock;
+  huice_v23_mode?: string;
+  huice_v23_eval?: HuiceV23EvalDetail | null;
 }
 
 export interface TriageDossierQuery {
@@ -1601,6 +1761,13 @@ export function removeTriageMute(payload: TriageUnmuteRequest): Promise<TriageUn
 
 export function listTriageSentinels(signal?: AbortSignal): Promise<ArbSentinelsListResponse> {
   return requestJson<ArbSentinelsListResponse>("/triage/sentinels", {
+    signal,
+    timeoutMs: DEFAULT_TRIAGE_LIST_TIMEOUT_MS
+  });
+}
+
+export function getHuiceV23ShadowComparison(signal?: AbortSignal): Promise<HuiceV23ShadowComparison> {
+  return requestJson<HuiceV23ShadowComparison>("/triage/huice-v23-shadow", {
     signal,
     timeoutMs: DEFAULT_TRIAGE_LIST_TIMEOUT_MS
   });

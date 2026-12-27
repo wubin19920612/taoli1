@@ -27,8 +27,9 @@ class BinanceAdapter(ExchangeAdapter):
     spot_base_url = "https://data-api.binance.vision"
     futures_base_url = "https://fapi.binance.com"
 
-    def __init__(self, *args, **kwargs) -> None:
+    def __init__(self, *args, include_usdc_perps: bool | None = None, **kwargs) -> None:
         super().__init__(*args, **kwargs)
+        self._include_usdc_perps = include_usdc_perps
         self._open_rules: dict[tuple[str, str], ContractOpenRule] = {}
         self._last_known_funding_meta: dict[str, tuple[int | None, float | None, float | None]] = {}
 
@@ -159,7 +160,8 @@ class BinanceAdapter(ExchangeAdapter):
         raw_symbol: str,
         limit: int = 20,
     ) -> OrderBookSnapshot | None:
-        raw = compact_usdt_symbol(symbol, raw_symbol)
+        raw_up = (raw_symbol or "").strip().upper()
+        raw = raw_up if raw_up.endswith("USDC") else compact_usdt_symbol(symbol, raw_symbol)
         if market_type == MarketType.SPOT:
             url = f"{self.spot_base_url}/api/v3/depth?symbol={raw}&limit={limit}"
         else:
@@ -213,9 +215,28 @@ class BinanceAdapter(ExchangeAdapter):
     def _parse_book_tickers(self, data: list[dict], market_type: MarketType) -> list[MarketSnapshot]:
         rows: list[MarketSnapshot] = []
         now = utc_now()
+        allow_usdc_perp = self._include_usdc_perps
+        if allow_usdc_perp is None:
+            from app.core.config import get_settings
+
+            allow_usdc_perp = get_settings().huice_v23_strategy_mode != "off"
+        _banned_usdc_base = frozenset({
+            "USDT", "USDC", "FDUSD", "BUSD", "TUSD", "USDP", "EUR", "USDE", "PNUT", "IP",
+        })
         for item in data:
-            raw_symbol = item.get("symbol", "")
-            if not raw_symbol.endswith("USDT"):
+            raw_symbol = str(item.get("symbol", "") or "").strip().upper()
+            orig_quote: str | None = None
+            if raw_symbol.endswith("USDT"):
+                symbol, base, quote = normalize_usdt_symbol(raw_symbol)
+            elif allow_usdc_perp and market_type == MarketType.FUTURE and raw_symbol.endswith("USDC"):
+                base_cand = raw_symbol[:-4]
+                if not base_cand or base_cand in _banned_usdc_base or not base_cand.isalnum():
+                    continue
+                base = base_cand
+                symbol = f"{base}USDT"
+                quote = "USDT"
+                orig_quote = "USDC"
+            else:
                 continue
             bid = parse_float(item.get("bidPrice"))
             ask = parse_float(item.get("askPrice"))
@@ -223,7 +244,6 @@ class BinanceAdapter(ExchangeAdapter):
             ask_size = parse_float(item.get("askQty"))
             if not bid or not ask:
                 continue
-            symbol, base, quote = normalize_usdt_symbol(raw_symbol)
             book_ts = parse_datetime_ms(item.get("time"))
             rows.append(
                 MarketSnapshot(
@@ -240,6 +260,7 @@ class BinanceAdapter(ExchangeAdapter):
                     book_timestamp=book_ts,
                     quote_time_source="upstream" if book_ts is not None else "received",
                     raw_symbol=raw_symbol,
+                    original_quote_currency=orig_quote,
                     data_source="Binance public bookTicker",
                 )
             )

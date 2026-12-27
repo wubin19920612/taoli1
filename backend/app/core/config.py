@@ -123,12 +123,15 @@ class Settings:
     position_guardian_poll_seconds: float = 15.0
     web_astro_max_leverage: int = 0
     web_astro_large_cap_usdt: float = 5000.0
-    web_astro_est_mmr_pct: float = 1.0
+    web_astro_est_mmr_pct: float = 2.5
     astro_card_gate_monitor_enabled: bool = True
     astro_card_gate_poll_seconds: float = 20.0
     gate_crossex_readonly_api_key: str = field(default="", repr=False)
     gate_crossex_readonly_api_secret: str = field(default="", repr=False)
     gate_crossex_account_connection_id: str = ""
+    huice_v23_strategy_mode: Literal["off", "shadow", "active"] = "shadow"
+    huice_v23_account_equity_usdt: float = 30_000.0
+    enable_s6_pre_hour_snipe: bool = False
     astro_alert_auto_create: bool = False
     astro_manual_card_create: bool = False
     astro_default_max_trade_usdt: float = 10.0
@@ -333,6 +336,15 @@ class Settings:
             or not 10.0 <= gate_poll <= 120.0
         ):
             raise ValueError("ASTRO_CARD_GATE_POLL_SECONDS must be finite and between 10 and 120")
+        if self.huice_v23_strategy_mode not in ("off", "shadow", "active"):
+            raise ValueError("HUICE_V23_STRATEGY_MODE must be one of 'off', 'shadow', 'active'")
+        if (
+            isinstance(self.huice_v23_account_equity_usdt, bool)
+            or not isinstance(self.huice_v23_account_equity_usdt, (int, float))
+            or not math.isfinite(self.huice_v23_account_equity_usdt)
+            or self.huice_v23_account_equity_usdt <= 0
+        ):
+            raise ValueError("HUICE_V23_ACCOUNT_EQUITY_USDT must be a positive finite number")
 
     @property
     def effective_web_astro_max_leverage(self) -> int:
@@ -596,12 +608,15 @@ def get_settings() -> Settings:
         position_guardian_poll_seconds=float(os.getenv("POSITION_GUARDIAN_POLL_SECONDS", "15")),
         web_astro_max_leverage=int(os.getenv("WEB_ASTRO_MAX_LEVERAGE", "0")),
         web_astro_large_cap_usdt=float(os.getenv("WEB_ASTRO_LARGE_CAP_USDT", "5000")),
-        web_astro_est_mmr_pct=float(os.getenv("WEB_ASTRO_EST_MMR_PCT", "1.0")),
+        web_astro_est_mmr_pct=float(os.getenv("WEB_ASTRO_EST_MMR_PCT", "2.5")),
         astro_card_gate_monitor_enabled=bool_env("ASTRO_CARD_GATE_MONITOR_ENABLED", True),
         astro_card_gate_poll_seconds=float(os.getenv("ASTRO_CARD_GATE_POLL_SECONDS", "20")),
         gate_crossex_readonly_api_key=os.getenv("GATE_CROSSEX_READONLY_API_KEY", "").strip(),
         gate_crossex_readonly_api_secret=os.getenv("GATE_CROSSEX_READONLY_API_SECRET", "").strip(),
         gate_crossex_account_connection_id=os.getenv("GATE_CROSSEX_ACCOUNT_CONNECTION_ID", "").strip(),
+        huice_v23_strategy_mode=(os.getenv("HUICE_V23_STRATEGY_MODE") or "shadow").strip().lower(),  # type: ignore[arg-type]
+        huice_v23_account_equity_usdt=float(os.getenv("HUICE_V23_ACCOUNT_EQUITY_USDT", "30000")),
+        enable_s6_pre_hour_snipe=bool_env("ENABLE_S6_PRE_HOUR_SNIPE", False),
         astro_alert_auto_create=bool_env("ASTRO_ALERT_AUTO_CREATE", False),
         astro_manual_card_create=bool_env("ASTRO_MANUAL_CARD_CREATE", False),
         astro_default_max_trade_usdt=float(os.getenv("ASTRO_DEFAULT_MAX_TRADE_USDT", "10")),

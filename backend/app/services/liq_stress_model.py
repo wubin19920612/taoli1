@@ -86,6 +86,7 @@ class AccountMarginSnapshot:
     cross_mm_usd: float | None = None
     mmr_usage_pct: float | None = None
     isolated_reserve_usd: float = 0.0
+    available_margin_usd: float | None = None
     non_stable_net_usd: float = 0.0
     has_unpriced_non_stable: bool = False
     has_liabilities: bool = False
@@ -117,6 +118,7 @@ class VenuePositionRisk:
     liq_dist_pct: float | None = None
     position_mm_usd: float | None = None
     position_mmr_pct: float | None = None
+    hourly_funding_bleed_usd: float = 0.0
     account_label: str = ""
     isolated_margin_usd: float | None = None
     inst_type: str = "SWAP"
@@ -267,8 +269,10 @@ def compute_cross_stress(
     positions: list[VenuePositionRisk],
     *,
     default_short_mmr: float = DEFAULT_SHORT_MMR_FALLBACK,
+    funding_lookahead_hours: float = 4.0,
+    tier_jump_mmr_mult: float = 1.5,
 ) -> CrossStressResult:
-    """计算全仓（含 GC 跨所账户）情景 A（抗涨/抗跌）与情景 B（整户抗价差扩大）。"""
+    """计算全仓（含 7 路 CEX/HL/GC 跨所账户）情景 A（抗涨/抗跌）与情景 B（整户抗价差扩大），含 4h 逆风扣息与跳档重估。"""
     cross_positions = [p for p in positions if p.margin_mode == "cross"]
     iso_reserve = _safe_nonneg(account.isolated_reserve_usd)
     if iso_reserve == 0.0:
@@ -280,11 +284,17 @@ def compute_cross_stress(
             pos_upnl = _safe_nonneg(pos.unrealized_pnl_usd)
             iso_reserve += iso_margin + pos_upnl
 
+    # Huice v2.3 m08：扣除 4h 逆风资金费流血（若持仓提供 hourly_funding_bleed_usd）
+    funding_bleed_4h = sum(
+        max(0.0, float(getattr(pos, "hourly_funding_bleed_usd", 0.0) or 0.0))
+        for pos in cross_positions
+    ) * max(0.0, float(funding_lookahead_hours))
+
     if account.cross_equity_usd is not None and isfinite(account.cross_equity_usd):
-        e_cross = max(0.0, float(account.cross_equity_usd))
+        e_cross = max(0.0, float(account.cross_equity_usd) - funding_bleed_4h)
     else:
         raw_eq = account.equity_usd if (account.equity_usd is not None and isfinite(account.equity_usd)) else 0.0
-        e_cross = max(0.0, float(raw_eq) - iso_reserve)
+        e_cross = max(0.0, max(0.0, float(raw_eq) - iso_reserve) - funding_bleed_4h)
 
     if account.cross_mm_usd is not None and isfinite(account.cross_mm_usd):
         mm_cross = max(0.0, float(account.cross_mm_usd))
@@ -383,7 +393,12 @@ def compute_cross_stress(
         )
 
     if net_exposure < mm_cross:
-        k_up = (e_cross - net_exposure) / (mm_cross - net_exposure)
+        k_up_raw = (e_cross - net_exposure) / (mm_cross - net_exposure)
+        # Huice v2.3 m08：k_up > 1.5 时按跳档 MMR 倍数重估，消除 Net≈0 线性 +1,900% 假安全幻觉
+        if k_up_raw > 1.5 and tier_jump_mmr_mult > 1.0 and (mm_cross * tier_jump_mmr_mult - net_exposure) > 1e-6:
+            k_up = min(k_up_raw, (e_cross - net_exposure) / (mm_cross * tier_jump_mmr_mult - net_exposure))
+        else:
+            k_up = k_up_raw
         up_pct = round(max(0.0, (k_up - 1.0) * 100.0), 2)
         return CrossStressResult(
             cross_equity_usd=round(e_cross, 2),

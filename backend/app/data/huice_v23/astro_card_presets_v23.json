@@ -1,0 +1,1962 @@
+{
+  "schema_version": "huice.v23.astro_card_presets.v23",
+  "generated_utc": "2026-12-26T16:00:00Z",
+  "generated_by": "Huice v2.3 Master Assembly Pipeline (14-Card Production Catalog, SDK-Safe int Leverage & stepClose=[], Zero PNUT/HPERP)",
+  "cutoff_ts_ms": 1793068500000,
+  "pre_holdout_cutoff_ms": 1793068500000,
+  "cutoff_utc": "2026-10-27T01:15:00Z",
+  "zero_holdout_leakage": true,
+  "taoli1_target_commit": "a2fb511",
+  "taoli1_sdk_baseline": "origin/main@a2fb511",
+  "companion_files": {
+    "portfolio_risk_and_venue_quotas": "portfolio_risk_and_venue_quotas_v23.json",
+    "operational_asset_lists": "asset_operational_lists_v23.json",
+    "execution_timing_and_horizon_rules": "execution_timing_and_horizon_rules_v23.json",
+    "master_playbook": "docs/TAOLI1_V23_MASTER_UPGRADE_PLAYBOOK.md"
+  },
+  "evidence_scope": {
+    "track_a_taoli_audit": "100% read-only AST & static audit of D:/taoli/taoli1@a2fb511 (#T040/#T042 Safe Close & integer leverage contract)",
+    "track_c_mode3_5m": "305.41d pre-holdout bars_5m (N=454) + bars_1h 8-venue supplement (N=2,500) + 99 silent cap-expansion (>2.02%) waves",
+    "track_d_mt_microstructure": "25-round 8-venue depth20 (20,820 rows) + 57 bars_1m files (30,412 signals) + 45-asset bars_5m validation (27,111 signals)",
+    "track_e_pyramid_tranche": "120 clean crypto assets, 480 routes (296 FF + 184 SF), 71,216 wave trajectories, Train 150d / Val 155.24d strict CAP=1,500 U",
+    "track_f_same_venue_and_dex": "305d Binance same-venue USDT vs USDC (10 assets + 59 Bybit *PERP catalog) + Lighter (0-fee) / Hyperliquid (1h) USD-raw normalized",
+    "track_g_lossless_recall": "305d 2,200 pre-holdout episodes + frozen single-shot blind test on Seoul radar_snapshot.db (6,524 snapshots, 1,944 outcomes)",
+    "track_h_twap_lockin": "148 clean crypto assets, 1,920,352 T1/T2 funding rows, 19,236 TWAP lock observations, 1,804 dedup pre-settlement events",
+    "track_i_portfolio_sizing": "216 crypto assets 305d bars_1h + R23-R25 strict Top-20 depth20 (3,592 rows) + 10k-path short-squeeze Monte Carlo + $10k/$30k/$100k simulation",
+    "v23_w1_bybit_usdc_perp_62": "62/62 ACTIVE Bybit *PERP unit_verified=1, 305.4d pre-holdout funding+1h+5m; 58/61 net positive UTA carry, MT>=35bp WR 82.7%, RESOLVPERP ace route",
+    "v23_w3_same_exchange_and_fx": "Full-chain FX forensic fix (HL/Lighter /fx restoring +8~10bp ghost edge, zero double-FX in eval scorer, BN USDC 0/4bp, 0bp same-ex/dual-USDC FX); 6-Fold UTA Pulse +371.4U (WR 92.3%, Sh +10.53, 6/6) + Carry +71.7U (PF 11.39, 5/6)",
+    "v23_w4_lighter_hl_dex": "HL 1h T3->T2 fix, depth20 P90 bucket calibration, COST_OPTIMAL_MT_TT 0-fee inversion, G85; 6-Fold Dev +241.4U (95t, WR 70.5%, PF 2.87, Sh +4.42, 6/6) + Blind PEPE +15.8U (23t, PF 1.76)",
+    "v23_w5_locked_twap": "5m native Mark+Index whitelist + 3 physical guardrails (co-settle TWAP, dom<=opp, f_rt<=100bp/edge>=25bp & T_settle+90m aftershock guard); 6-Fold OOS P90 WR 88.9%, PF 241.08, +63.1U (P50 WR 100%, +77.2U)"
+  },
+  "sdk_compatibility_contract": {
+    "target_commit": "a2fb511",
+    "leverage_must_be_positive_int": true,
+    "leverage_encoding_rule": "target_effective_leverage = astro_sdk_leverage_int * notional_scale_factor (e.g., 1.5x -> astro_sdk_leverage_int=2, notional_scale_factor=0.75)",
+    "step_close_hard_disabled": true,
+    "step_close_disable_rationale": "Prevents #T042 409 STEP_CLOSE_UNSUPPORTED lockup of Position Guardian Safe Close (astro_card_core.py:L355-361) AND eliminates -37% to -56% (-433 U to -776 U) LIFO drawer profit destruction proven in Track-E Law E2",
+    "safe_close_execution_boundary": "Astro SDK update_pair atomic 5-field full-close mutation only (disableOpen=true, openPosition='Infinity', disableClose=false, status=true, closePosition=encoded); requires stepClose=null and non-zero dual legs",
+    "add_pair_restarts_astro_core": true,
+    "web_astro_est_mmr_pct": 2.5,
+    "legacy_v2_mmr_pct_replaced": 1.0,
+    "semi_queue_valuator_exact_constants": {
+      "S_ENTER_V_STAR_PCT": 1.05,
+      "S_KEEP_V_STAR_PCT": 0.7,
+      "J_ENTER_V_STAR_PCT": 0.8,
+      "J_KEEP_V_STAR_PCT": 0.55,
+      "O_ENTER_V_STAR_PCT": 0.55,
+      "O_KEEP_V_STAR_PCT": 0.35,
+      "HORIZON_ALPHAS_key_type": "string_keys ('1h','4h','8h','settle')",
+      "fix_hardcoded_045_locations": [
+        "backend/app/services/semi_signal_engine.py:L13114",
+        "backend/app/services/semi_signal_engine.py:L13702"
+      ]
+    },
+    "step_close_json_value_contract": "MUST be explicit empty JSON array [] (never null or non-empty) to guarantee #T042 Safe Close compatibility and clear legacy tiers on update_pair",
+    "zero_delisted_live_assets_contract": "PNUT (D4_DELISTED) and HPERP (H#conflict_bybit CONFLICT) strictly forbidden from all active card pools"
+  },
+  "card_id_aliases": {
+    "ASTRO_BLUE_HIGH_FREQ": "ASTRO_BLUE_70",
+    "ASTRO_SILVER_CORE": "ASTRO_SILVER_90",
+    "ASTRO_GOLD_SNIPER": "ASTRO_GOLD_120",
+    "ASTRO_SF_PRO": "ASTRO_SF_PRO",
+    "MODE2_CONFLUENCE": "ASTRO_MODE2_CONFLUENCE_V21",
+    "MODE3_INTERMEDIATE_HARVEST": "ASTRO_MODE3_INTERMEDIATE_HARVEST",
+    "TRACKF_BN_SAME_PULSE": "ASTRO_BN_SAME_VENUE_USDC_PULSE",
+    "TRACKF_LIGHTER_LOW_TH": "ASTRO_LIGHTER_ZERO_FEE_20BP",
+    "TRACKF_HL_LIGHTER_CROSS_DEX": "ASTRO_HL_LIGHTER_CROSS_DEX_20BP",
+    "ASTRO_MODE2_CONFLUENCE_V21": "ASTRO_MODE2_CONFLUENCE_V23",
+    "ASTRO_MODE3_INTERMEDIATE_HARVEST": "ASTRO_MODE3_INTERMEDIATE_HARVEST_V23",
+    "ASTRO_BN_SAME_VENUE_USDC_PULSE": "ASTRO_SAME_EXCHANGE_USDC_PULSE_V23",
+    "ASTRO_LIGHTER_ZERO_FEE_20BP": "ASTRO_LIGHTER_ZERO_FEE_25BP_V23",
+    "ASTRO_HL_LIGHTER_CROSS_DEX_20BP": "ASTRO_HL_LIGHTER_CROSS_DEX_25BP_V23"
+  },
+  "global_pre_entry_hard_gates": {
+    "anchor_cleanliness": {
+      "max_abs_p50_24h_bp": 45.0,
+      "strict_clean_p50_24h_bp": 30.0
+    },
+    "anti_sae_surge_and_velocity": {
+      "max_abs_ret_60m_pct": 6.0,
+      "max_spread_vel_15m_bp": 35.0,
+      "max_vel_1m_spread_bp": 15.0,
+      "max_vel_1m_spread_pulse_loose_bp": 20.0,
+      "max_vel_1m_spread_carry_relaxed_bp": 25.0,
+      "exclude_interval_switch_hours": 72
+    },
+    "anti_stale_liquidity_guardrail": {
+      "primary_rule": "confirm2 (2 consecutive 5m bars OR live BBO sustained >= 15-30s with depth_verified=true) AND min_vol_5m_usdt >= 5000",
+      "fast_override_rule": "min_vol_5m_usdt >= 20000 AND depth_verified=true",
+      "min_leg_vol_24h_usdt_recommended": 3000000,
+      "min_leg_vol_24h_usdt_hard_floor": 200000,
+      "mode1_standard_vol_24h_floor_usdt": 1000000,
+      "tt_cliff_vol_24h_usdt": 5000000
+    },
+    "funding_data_and_floor": {
+      "max_funding_source_tier": 2,
+      "block_inferred_tier3_funding": true,
+      "min_net_fr_h_bp": -3.0,
+      "bybit_mark_premium_scaling": "single_period_direct_do_not_multiply_by_iv_div_8"
+    },
+    "dex_fx_and_orderbook_normalization": {
+      "lighter_and_hl_price_anchor": "USD_RAW_DO_NOT_MULTIPLY_BY_USDCUSDT",
+      "convert_usdc_orderbook_in_validator": true,
+      "unified_spread_denominator": "midpoint_2*(sell-buy)/(sell+buy)",
+      "enforce_orderbook_top20_slice": true,
+      "orderbook_depth_band_pct_recommended": 0.5
+    },
+    "route_asymmetry_adjustment": {
+      "preferred_direction": "MainCEX (Binance/Bybit/Bitget) -> Gate (short Gate retail premium)",
+      "reverse_direction_penalty_bp": {
+        "Gate -> MainCEX": [
+          20,
+          30
+        ],
+        "require_confirm2": true
+      }
+    },
+    "asset_and_event_exclusions": {
+      "exclude_tradfi_off_hours_and_holidays": true,
+      "tradfi_enforce_all_8_venues_perps": true,
+      "tradfi_allowed_window_utc": "Mon-Fri 13:30-20:00 UTC (US RTH only; never during dividends)",
+      "delisting_flag_severity_must_be_hard": true,
+      "external_spot_delisting_hard_block_venues": [
+        "upbit",
+        "bithumb",
+        "coinbase"
+      ],
+      "ticker_collision_symbols": [
+        "AIUSDT",
+        "UPUSDT",
+        "LABUSDT",
+        "STX",
+        "BB",
+        "ON",
+        "DRV",
+        "U",
+        "PRL",
+        "G",
+        "CAT",
+        "DOG",
+        "GAME",
+        "HOLD",
+        "LIT",
+        "HOT"
+      ],
+      "freeze_after_event_announcements_hours": 72,
+      "frozen_event_types": [
+        "LPP_INDEX_REBALANCE",
+        "DELIST_SQUEEZE",
+        "ABNORMAL_POLARITY_TRAP",
+        "DIVIDEND_CORP_ACTION",
+        "WITHDRAW_SUSPEND",
+        "PREIPO_SYNTHETIC_ISLAND"
+      ]
+    },
+    "settlement_microstructure_blackouts": {
+      "disable_sentinel_s6_pre_hour_snipe": true,
+      "ban_p2_pre_settle_scalp_without_crossing": true,
+      "adverse_funding_no_open_before_settle_min": {
+        "15_to_60bp": 15,
+        "ge_60bp": 30
+      },
+      "heavy_tailwind_no_chase_before_settle_min": {
+        "default_non_whitelisted_pre_cf_ge_20bp": 15,
+        "optimal_post_settle_dip_window_min": [
+          5,
+          15
+        ],
+        "sole_pre_settle_exception": "UNPRICED_LOCKED_TWAP (7-gate + 3-guardrail whitelist in execution_timing_and_horizon_rules_v23.json; 8h permanently banned)"
+      },
+      "post_settle_no_taker_vacuum_min": 2,
+      "adverse_silent_cap_expansion_gt_202bp_force_close_sec": 60
+    },
+    "v23_fx_and_data_hygiene": {
+      "usd_anchored_usdc_margin_exchanges": [
+        "hyperliquid",
+        "lighter"
+      ],
+      "price_fx_multiplier_for_usd_dex": 1.0,
+      "same_exchange_or_dual_usdc_fx_fee_bp": 0.0,
+      "bybit_perp_require_psync_mark_or_bbo": true,
+      "forbid_trade_open_stale_print_signal": true,
+      "lpp_takeover_window_hours": 24.0
+    },
+    "v23_mandatory_live_exclusions": [
+      "PNUT",
+      "IP",
+      "HPERP",
+      "H#conflict_bybit"
+    ]
+  },
+  "global_mt_microstructure_policy": {
+    "maker_leg_policy": "THIN_EXPENSIVE_LEG_FIRST_EXCEPT_LIGHTER_MAJOR",
+    "maker_leg_selection_formula": "Score(leg) = slip_1500U_bp(leg) + (fee_taker_bp - fee_maker_bp); if |Score_A - Score_B| >= 3.0bp choose higher score leg as Maker; tie-break by lower 60m median vol (ratio >= 1.5) then higher 3m shock leg; Lighter major (0/0 fee, slip gap < 3.0bp) sets CEX as Maker and Lighter as 0-fee Taker",
+    "limit_offset_bp": 0.0,
+    "ban_passive_backoff_ge_bp": 2.0,
+    "collinearity_backoff_as_slope_bp_per_bp": 1.397,
+    "wide_spread_half_tick_post_only": {
+      "enabled": true,
+      "trigger_h0_ge_bp": 6.0,
+      "placement": "POST_ONLY_INSIDE_MID_HALF_SPREAD",
+      "empirical_fill_rate_lift_pct": [
+        10.6,
+        15.8
+      ]
+    },
+    "maker_ttl_sec_by_regime": {
+      "pulse_mode1": 75,
+      "pulse_mode1_range": [
+        60,
+        90
+      ],
+      "carry_mode2_mode3": 150,
+      "carry_mode2_mode3_range": [
+        120,
+        180
+      ],
+      "timeout_open_action": "CANCEL_AND_REASSESS_NEVER_CHASE_TAKER",
+      "timeout_close_action": "RETRY_MAKER_THEN_ESCALATE_TAKER_ON_GUARDRAIL"
+    },
+    "max_vel_1m_spread_bp": 15.0,
+    "adverse_selection_calibrated_model": {
+      "anchor_mid_formula": "5.51 + 1.23*I(v>=1) + 1.92*I(v==2) + 0.081*clip(max(0,vel_1m_sp),0,80) + 0.143*clip(offset,-10,10)",
+      "anchor_mid_oos_wmae_bp": 1.37,
+      "anchor_bbo_formula": "4.17 + 0.62*I(v>=1) + 2.77*I(v==2) + 3.67*(4-lb) + 0.117*clip(max(0,vel_1m_sp),0,80) + 1.397*clip(offset,-10,10)",
+      "anchor_bbo_oos_wmae_bp": 1.83
+    },
+    "reset_window_pm2m_slip_multiplier": 1.3,
+    "v23_cost_optimal_mt_tt_rule": "argmin(C_TT, C_MT_BUY, C_MT_SELL); for Lighter 0-fee pairs invert maker to CEX/HL (saving 2.7~3.0bp) unless AS_other > slip_other + fee_save + 0.5bp (auto-switch TT) or slip_lighter exceeds gap+1.5bp",
+    "v23_same_exchange_maker_rule": "SAME_EXCHANGE_USDC_PULSE strictly MT_USDC_MAKER (thin USDC Maker + deep USDT Taker); SAME_EXCHANGE_USDC_CARRY strictly MM_UTA (post-only both legs, 9.6~14.0bp RT)"
+  },
+  "tradfi_rth_calendar_rules": {
+    "us_equity_etf_rth_utc": "Mon-Fri 13:30-20:00 UTC",
+    "ban_nyse_nasdaq_holidays": true,
+    "fix_2026_07_02_full_day_bug": true,
+    "ban_ex_dividend_and_corp_action_window_h": 24,
+    "ban_off_hours_and_weekend_carry": true,
+    "force_close_before_rth_close_min": 15,
+    "apply_to_all_8_venues_perps": true,
+    "hip3_collar_rth_soft_hard_pct": [
+      -3.5,
+      -4.0
+    ],
+    "hip3_collar_offhours_soft_hard_pct": [
+      -3.0,
+      -3.5
+    ],
+    "asia_equity_warning": "Add KRX(00:00-06:30 UTC)/TSE(00:00-06:00 UTC)/HKEX(01:30-08:00 UTC) calendars; ban SKHYNIX/SAMSUNG (20% WR)"
+  },
+  "cards": {
+    "ASTRO_BLUE_70": {
+      "card_id": "ASTRO_BLUE_70",
+      "legacy_card_id": "ASTRO_BLUE_HIGH_FREQ",
+      "status": "UPGRADED_V21",
+      "aliases": [
+        "ASTRO_BLUE_70",
+        "ASTRO_BLUE_HIGH_FREQ"
+      ],
+      "name": "高频蓝卡 v2.1 (High-Frequency Blue Card - 3-Step Inverted Pyramid)",
+      "tier": "TIER_B",
+      "portfolio_sizing_tier": "Tier_B",
+      "target_profile": "中位回归<=60m 高频清洁脉冲（共享资金池 3 阶递增倒金字塔）",
+      "astro_sdk_leverage_int": 2,
+      "notional_scale_factor": 1.0,
+      "target_effective_leverage": 2.0,
+      "high_vol_or_thin_notional_scale_factor": 0.75,
+      "high_vol_or_thin_effective_leverage": 1.5,
+      "stepClose": [],
+      "tranche_weights": [
+        0.2,
+        0.3,
+        0.5
+      ],
+      "right_confirm_enabled": false,
+      "right_confirm_pullback_bp": null,
+      "maker_leg_policy": "THIN_EXPENSIVE_LEG_FIRST_EXCEPT_LIGHTER_MAJOR",
+      "limit_offset_bp": 0.0,
+      "wide_spread_half_tick_post_only": true,
+      "maker_ttl_sec": 75,
+      "max_vel_1m_spread_bp": 15.0,
+      "route_scope": {
+        "market_types": [
+          "FF",
+          "SF_CROSS_HIGH_LIQ"
+        ],
+        "preferred_pairs": [
+          "FF:Binance->Gate",
+          "FF:Bybit->Gate",
+          "FF:Bitget->Gate"
+        ],
+        "reverse_penalty_bp": 25
+      },
+      "entry": {
+        "anchor": "p50_24h",
+        "offset_bp": 70.0,
+        "openPosition_formula": "max(p50_24h + 70bp, f_rt_bp + 45bp)",
+        "openPosition_pct_offset": 0.7,
+        "stepOpen_bp": 50.0,
+        "stepOpen_pct": 0.5,
+        "maxSteps": 3,
+        "recommended_default_steps": 3,
+        "tranche_weights": [
+          0.2,
+          0.3,
+          0.5
+        ],
+        "right_confirm_enabled": false,
+        "right_confirm_pullback_bp": null,
+        "alt_2step_right_confirm_topology": {
+          "maxSteps": 2,
+          "tranche_weights": [
+            0.35,
+            0.65
+          ],
+          "stepOpen_bp": 50.0,
+          "large_cap_stepOpen_bp": 70.0,
+          "right_confirm_enabled": true,
+          "right_confirm_pullback_bp": 15.0,
+          "note": "High-activity regime alt: TRAIN +46.7 U vs left-side, PF 2.06, CVaR95 -31%"
+        },
+        "confirm_rule": "confirm2 AND min_vol_5m >= 5000U (or min_vol_5m >= 20000U) AND vel_1m_spread <= 15bp/m"
+      },
+      "exit": {
+        "primary_tp_mode": "TP_P50",
+        "closePosition_formula": "min(p50_24h + 5~10bp, avg_entry_spread - f_rt_bp - 10bp)",
+        "stepClose": null,
+        "drawer_lifo_grid_enabled": false,
+        "trailing_tp": {
+          "enabled": true,
+          "activate_pnl_bp": 80.0,
+          "pullback_dd_bp": 35.0,
+          "note": "Triggers only on rapid 60m overshoot; managed via single full closePosition mutation"
+        },
+        "maxHold_hours": 8.0
+      },
+      "liquidity_and_execution": {
+        "min_vol_5m_usdt": 5000,
+        "fast_override_vol_5m_usdt": 20000,
+        "min_vol_24h_hard_floor_usdt": 1000000,
+        "min_vol_24h_recommended_usdt": 3000000,
+        "tt_cliff_vol_24h_usdt": 5000000,
+        "default_execution_mode": "MT_PREFERRED_THIN_MAKER",
+        "maker_leg_policy": "THIN_EXPENSIVE_LEG_FIRST_EXCEPT_LIGHTER_MAJOR",
+        "limit_offset_bp": 0.0,
+        "wide_spread_half_tick_post_only": {
+          "enabled": true,
+          "trigger_h0_ge_bp": 6.0
+        },
+        "maker_ttl_sec": 75,
+        "max_vel_1m_spread_bp": 15.0,
+        "tt_allowed_condition": "thin_vol_24h >= 5,000,000 AND (not gate_perp OR open_exec >= F_rt_p90)"
+      },
+      "risk_control": {
+        "hard_widen_sl": "SL_NONE",
+        "hard_widen_sl_bp": null,
+        "funding_reversal_exit": {
+          "net_fr_h_lt_bp": -8.0,
+          "consecutive_bars_5m": 2
+        },
+        "time_decay_s3_hours": 8.0,
+        "astro_sdk_leverage_int": 2,
+        "notional_scale_factor": 1.0,
+        "high_vol_thin_notional_scale_factor": 0.75,
+        "web_astro_est_mmr_pct": 2.5,
+        "margin_reserve_pool_pct": 50.0,
+        "position_guardian_liq_buffer_pct": 8.0,
+        "position_guardian_liq_warn_pct": 12.0,
+        "catastrophe_sl_floor_formula": "-max(200bp, 1.5 * s_open_bp) [5m_close_or_median_filter]"
+      },
+      "empirical_benchmark_v21": {
+        "track_e_mt_T3_Pyr3_s50": {
+          "train_n": 295,
+          "train_net_u": 633.0,
+          "train_dep_u_per_day": 66.5,
+          "train_pf": 1.86,
+          "val_n": 56,
+          "val_net_u": 12.0,
+          "val_pf": 1.12,
+          "val_delta_vs_T0_u": 224.3,
+          "drawer_loss_avoided_u": 432.7
+        }
+      },
+      "maxSteps": 3
+    },
+    "ASTRO_SILVER_90": {
+      "card_id": "ASTRO_SILVER_90",
+      "legacy_card_id": "ASTRO_SILVER_CORE",
+      "status": "UPGRADED_V21",
+      "aliases": [
+        "ASTRO_SILVER_90",
+        "ASTRO_SILVER_CORE"
+      ],
+      "name": "核心银卡 v2.1 (Core Silver Card - Mode 1 Primary Inverted Pyramid)",
+      "tier": "TIER_A",
+      "portfolio_sizing_tier": "Tier_A",
+      "target_profile": "核心 Mode① 平衡主力（3 阶 20/30/50 共享池日化之王；单卡备选 2 阶 35/65）",
+      "astro_sdk_leverage_int": 2,
+      "notional_scale_factor": 1.0,
+      "target_effective_leverage": 2.0,
+      "high_vol_or_thin_notional_scale_factor": 0.75,
+      "high_vol_or_thin_effective_leverage": 1.5,
+      "stepClose": [],
+      "tranche_weights": [
+        0.2,
+        0.3,
+        0.5
+      ],
+      "right_confirm_enabled": false,
+      "right_confirm_pullback_bp": null,
+      "maker_leg_policy": "THIN_EXPENSIVE_LEG_FIRST_EXCEPT_LIGHTER_MAJOR",
+      "limit_offset_bp": 0.0,
+      "wide_spread_half_tick_post_only": true,
+      "maker_ttl_sec": 75,
+      "max_vel_1m_spread_bp": 15.0,
+      "route_scope": {
+        "market_types": [
+          "FF"
+        ],
+        "preferred_pairs": [
+          "FF:Binance->Gate",
+          "FF:Bybit->Gate",
+          "FF:Bitget->Gate",
+          "FF:CEX-CEX_ACTIVE"
+        ],
+        "reverse_penalty_bp": 25
+      },
+      "entry": {
+        "anchor": "p50_24h",
+        "offset_bp": 90.0,
+        "openPosition_formula": "max(p50_24h + 90bp, f_rt_bp + 60bp)",
+        "openPosition_pct_offset": 0.9,
+        "stepOpen_bp": 35.0,
+        "stepOpen_range_bp": [
+          35.0,
+          40.0
+        ],
+        "stepOpen_pct": 0.35,
+        "maxSteps": 3,
+        "recommended_default_steps": 3,
+        "tranche_weights": [
+          0.2,
+          0.3,
+          0.5
+        ],
+        "right_confirm_enabled": false,
+        "right_confirm_pullback_bp": null,
+        "alt_2step_single_card_topology": {
+          "maxSteps": 2,
+          "tranche_weights": [
+            0.35,
+            0.65
+          ],
+          "stepOpen_bp": 60.0,
+          "stepOpen_range_bp": [
+            55.0,
+            70.0
+          ],
+          "right_confirm_enabled": false,
+          "note": "Single-card net profit balance: TRAIN +1,124~1,165 U, VAL +44.9~46.2 U, PF 2.23~2.27"
+        },
+        "confirm_rule": "confirm2 AND min_vol_5m >= 5000U AND min_vol_24h >= 3000000U AND vel_1m_spread <= 15bp/m"
+      },
+      "exit": {
+        "primary_tp_mode": "TP_P50_OR_MANAGED_TRAILING_TP_NO_STEPCLOSE",
+        "closePosition_formula": "p50_24h + 10bp (or managed full trailing exit to p25_24h + 10bp without using Astro stepClose)",
+        "stepClose": null,
+        "drawer_lifo_grid_enabled": false,
+        "trailing_tp": {
+          "enabled": true,
+          "activate_pnl_bp": 80.0,
+          "pullback_dd_bp": [
+            35.0,
+            40.0
+          ],
+          "peak_harvest_window_min": [
+            120,
+            180
+          ]
+        },
+        "maxHold_hours": 24.0,
+        "early_s3_if_no_tailwind_hours": 16.0
+      },
+      "liquidity_and_execution": {
+        "min_vol_5m_usdt": 5000,
+        "fast_override_vol_5m_usdt": 20000,
+        "min_vol_24h_hard_floor_usdt": 1000000,
+        "min_vol_24h_recommended_usdt": 3000000,
+        "tt_cliff_vol_24h_usdt": 5000000,
+        "default_execution_mode": "MT_PREFERRED_THIN_MAKER",
+        "maker_leg_policy": "THIN_EXPENSIVE_LEG_FIRST_EXCEPT_LIGHTER_MAJOR",
+        "limit_offset_bp": 0.0,
+        "wide_spread_half_tick_post_only": {
+          "enabled": true,
+          "trigger_h0_ge_bp": 6.0
+        },
+        "maker_ttl_sec": 75,
+        "max_vel_1m_spread_bp": 15.0,
+        "tt_allowed_condition": "thin_vol_24h >= 5,000,000 AND (not gate_perp OR open_exec >= F_rt_p90)"
+      },
+      "risk_control": {
+        "hard_widen_sl": "SL_NONE",
+        "hard_widen_sl_bp": null,
+        "funding_reversal_exit": {
+          "net_fr_h_lt_bp": -8.0,
+          "consecutive_bars_5m": 2
+        },
+        "time_decay_s3_hours": 24.0,
+        "astro_sdk_leverage_int": 2,
+        "notional_scale_factor": 1.0,
+        "high_vol_thin_notional_scale_factor": 0.75,
+        "web_astro_est_mmr_pct": 2.5,
+        "margin_reserve_pool_pct": 50.0,
+        "position_guardian_liq_buffer_pct": 8.0,
+        "position_guardian_liq_warn_pct": 12.0,
+        "catastrophe_sl_floor_formula": "-max(200bp, 1.5 * s_open_bp) [5m_close_or_median_filter]"
+      },
+      "empirical_benchmark_v21": {
+        "track_e_mt_T3_Pyr3_s35": {
+          "train_n": 155,
+          "train_net_u": 1049.6,
+          "train_dep_u_per_day": 108.0,
+          "train_pf": 3.5,
+          "val_n": 15,
+          "val_net_u": 53.1,
+          "val_dep_u_per_day": 91.0,
+          "val_pf": 3.75,
+          "val_cvar95_u": -6.3,
+          "tt_stress_train_net_u": 595.6,
+          "tt_stress_vs_T0_mult": 5.12,
+          "drawer_loss_avoided_u": 512.5
+        }
+      },
+      "maxSteps": 3
+    },
+    "ASTRO_GOLD_120": {
+      "card_id": "ASTRO_GOLD_120",
+      "legacy_card_id": "ASTRO_GOLD_SNIPER",
+      "status": "UPGRADED_V21",
+      "aliases": [
+        "ASTRO_GOLD_120",
+        "ASTRO_GOLD_SNIPER"
+      ],
+      "name": "狙击金卡 v2.1 (Sniper Gold Card - S+ Heavy Cannon 35/65 Inverted Pyramid)",
+      "tier": "TIER_S",
+      "portfolio_sizing_tier": "Tier_S",
+      "target_profile": "S+ 大基差重炮狙击（35/65 倒金字塔 + 左侧 Maker 挂单 + 1.5x 等效杠杆编码）",
+      "astro_sdk_leverage_int": 2,
+      "notional_scale_factor": 0.75,
+      "target_effective_leverage": 1.5,
+      "stepClose": [],
+      "tranche_weights": [
+        0.35,
+        0.65
+      ],
+      "right_confirm_enabled": false,
+      "right_confirm_pullback_bp": null,
+      "maker_leg_policy": "THIN_EXPENSIVE_LEG_FIRST_EXCEPT_LIGHTER_MAJOR",
+      "limit_offset_bp": 0.0,
+      "wide_spread_half_tick_post_only": true,
+      "maker_ttl_sec": 75,
+      "max_vel_1m_spread_bp": 15.0,
+      "route_scope": {
+        "market_types": [
+          "FF",
+          "MODE4_LPP_POST_STABILIZATION"
+        ],
+        "preferred_pairs": [
+          "ALL_VERIFIED_CRYPTO_FF",
+          "CROSS_INTERVAL_HIGH_BASIS_PULSE"
+        ],
+        "v_star_min_pct": 1.05
+      },
+      "entry": {
+        "anchor": "p50_24h",
+        "offset_bp": 120.0,
+        "openPosition_formula": "max(p50_24h + 120bp, f_rt_bp + 90bp)",
+        "openPosition_pct_offset": 1.2,
+        "stepOpen_bp": 70.0,
+        "stepOpen_range_bp": [
+          65.0,
+          70.0
+        ],
+        "stepOpen_pct": 0.7,
+        "maxSteps": 2,
+        "recommended_default_steps": 2,
+        "tranche_weights": [
+          0.35,
+          0.65
+        ],
+        "right_confirm_enabled": false,
+        "right_confirm_pullback_bp": null,
+        "alt_3step_low_dd_topology": {
+          "maxSteps": 3,
+          "tranche_weights": [
+            0.2,
+            0.3,
+            0.5
+          ],
+          "stepOpen_bp": 35.0,
+          "right_confirm_enabled": false,
+          "ultra_conservative_right_confirm_option": {
+            "stepOpen_bp": 50.0,
+            "right_confirm_enabled": true,
+            "right_confirm_pullback_bp": 15.0,
+            "train_pf": 10.85,
+            "train_cvar95_u": -14.8
+          }
+        },
+        "confirm_rule": "confirm2 AND announcement_clean (no delist/LPP/poison) AND min_vol_5m >= 5000U AND vel_1m_spread <= 15bp/m"
+      },
+      "exit": {
+        "primary_tp_mode": "TP_P50_WITH_MANAGED_TRAILING_NO_STEPCLOSE",
+        "closePosition_formula": "p50_24h + 10bp (with trailing TP +100bp / -40~50bp; stepClose strictly null)",
+        "stepClose": null,
+        "drawer_lifo_grid_enabled": false,
+        "trailing_tp": {
+          "enabled": true,
+          "activate_pnl_bp": 100.0,
+          "pullback_dd_bp": [
+            40.0,
+            50.0
+          ],
+          "peak_harvest_window_min": [
+            120,
+            180
+          ],
+          "expected_extra_lock_bp": 181.5
+        },
+        "maxHold_hours": 24.0
+      },
+      "liquidity_and_execution": {
+        "min_vol_5m_usdt": 5000,
+        "fast_override_vol_5m_usdt": 20000,
+        "min_vol_24h_hard_floor_usdt": 1000000,
+        "min_vol_24h_recommended_usdt": 3000000,
+        "tt_cliff_vol_24h_usdt": 5000000,
+        "default_execution_mode": "MT_PREFERRED_OR_TT_ON_DEEP_BOOK",
+        "maker_leg_policy": "THIN_EXPENSIVE_LEG_FIRST_EXCEPT_LIGHTER_MAJOR",
+        "limit_offset_bp": 0.0,
+        "wide_spread_half_tick_post_only": {
+          "enabled": true,
+          "trigger_h0_ge_bp": 6.0
+        },
+        "maker_ttl_sec": 75,
+        "max_vel_1m_spread_bp": 15.0,
+        "tt_allowed_condition": "thin_vol_24h >= 5,000,000 AND open_exec >= F_rt_p90"
+      },
+      "risk_control": {
+        "hard_widen_sl": "SL_NONE",
+        "hard_widen_sl_bp": null,
+        "funding_reversal_exit": {
+          "net_fr_h_lt_bp": -8.0,
+          "consecutive_bars_5m": 2,
+          "heavy_adverse_carry_rule": "If entry carry_8h < -100bp, enforce strict trailing TP exit; never hold passively across multiple settlements"
+        },
+        "time_decay_s3_hours": 24.0,
+        "astro_sdk_leverage_int": 2,
+        "notional_scale_factor": 0.75,
+        "target_effective_leverage": 1.5,
+        "web_astro_est_mmr_pct": 2.5,
+        "margin_reserve_pool_pct": 50.0,
+        "position_guardian_liq_buffer_pct": 8.0,
+        "position_guardian_liq_warn_pct": 12.0,
+        "catastrophe_sl_floor_formula": "-max(200bp, 1.5 * s_open_bp) [5m_close_or_median_filter]"
+      },
+      "empirical_benchmark_v21": {
+        "track_e_mt_T2_Inv2_s70": {
+          "train_n": 88,
+          "train_net_u": 1276.2,
+          "train_dep_u_per_day": 146.9,
+          "train_pf": 8.93,
+          "val_n": 6,
+          "val_net_u": 59.4,
+          "val_dep_u_per_day": 122.1,
+          "val_pf": 6.48,
+          "val_delta_vs_T0_u": 187.4,
+          "drawer_loss_avoided_u": 497.8
+        }
+      },
+      "maxSteps": 2
+    },
+    "ASTRO_SF_PRO": {
+      "card_id": "ASTRO_SF_PRO",
+      "legacy_card_id": "ASTRO_SF_PRO",
+      "status": "UPGRADED_V21",
+      "aliases": [
+        "ASTRO_SF_PRO"
+      ],
+      "name": "期现 SF 专卡 v2.1 (Spot-Futures Dedicated - 2-Step Right-Confirm + SL_300)",
+      "tier": "TIER_A",
+      "portfolio_sizing_tier": "Tier_A",
+      "target_profile": "期现专打（含正费率静默扩上限专轨；严禁 3 阶与左侧接飞刀，强制 stepClose=null 解锁 Safe Close）",
+      "astro_sdk_leverage_int": 2,
+      "notional_scale_factor": 0.75,
+      "target_effective_leverage": 1.5,
+      "spot_leg_leverage_int": 1,
+      "combined_equivalent_leverage": 1.2,
+      "stepClose": [],
+      "tranche_weights": [
+        0.5,
+        0.5
+      ],
+      "right_confirm_enabled": true,
+      "right_confirm_pullback_bp": 15.0,
+      "maker_leg_policy": "THIN_EXPENSIVE_LEG_FIRST_EXCEPT_LIGHTER_MAJOR",
+      "limit_offset_bp": 0.0,
+      "wide_spread_half_tick_post_only": true,
+      "maker_ttl_sec": 75,
+      "max_vel_1m_spread_bp": 15.0,
+      "route_scope": {
+        "market_types": [
+          "SF"
+        ],
+        "strict_direction": "buy=spot, sell=perp ONLY",
+        "allowed_pairs": [
+          "SF:Binance(spot)->Gate(perp)",
+          "SF:Binance(spot)->Binance(perp)",
+          "SF:OKX/Binance(spot)->Bybit/Bitget(perp)_POSITIVE_CAP_EXPANSION"
+        ],
+        "forbidden_pairs": [
+          "SF:any_thin_spot->DEX/Hyperliquid (Seoul live 0/40 WR, med -94.2bp)"
+        ]
+      },
+      "entry": {
+        "anchor": "p50_24h",
+        "offset_bp": 90.0,
+        "live_recommended_min_open_exec_bp": 100.0,
+        "positive_cap_expansion_min_open_bp": 80.0,
+        "positive_cap_expansion_min_fr_bp": 100.0,
+        "openPosition_formula": "max(p50_24h + 90bp, f_rt_bp + 60bp)",
+        "openPosition_pct_offset": 0.9,
+        "stepOpen_bp": 50.0,
+        "stepOpen_pct": 0.5,
+        "maxSteps": 2,
+        "recommended_default_steps": 2,
+        "tranche_weights": [
+          0.5,
+          0.5
+        ],
+        "blue_chip_alt_tranche_weights": [
+          0.6,
+          0.4
+        ],
+        "right_confirm_enabled": true,
+        "right_confirm_pullback_bp": 15.0,
+        "ban_3step_rationale": "Clean SF VAL rarely hits step 2 (0%); 3-step 20% probe wastes 78% clean profit while left-side averaging into perp short squeeze hits SL_300",
+        "confirm_rule": "confirm2 AND depth_verified=true AND min_vol_5m >= 20000U AND min_vol_24h >= 5000000U (cap-exp >=1M) AND net_fr_h >= 0bp/h AND vel_1m_spread <= 15bp/m",
+        "min_open_exec_mt_formula": "max(90bp, F_rt_MT_p50 + 40bp)",
+        "min_open_exec_tt_formula": "max(115bp, F_rt_p90 + 30bp)"
+      },
+      "exit": {
+        "primary_tp_mode": "TP_P25_ANTI_DRIFT",
+        "closePosition_formula": "min(p25_24h + 10bp, avg_entry_spread - f_rt_bp - 10bp)",
+        "stepClose": null,
+        "drawer_lifo_grid_enabled": false,
+        "trailing_tp": {
+          "enabled": true,
+          "activate_pnl_bp": 80.0,
+          "pullback_dd_bp": 35.0
+        },
+        "maxHold_hours": 8.0,
+        "positive_cap_expansion_maxHold_hours": 24.0
+      },
+      "liquidity_and_execution": {
+        "min_vol_5m_usdt": 20000,
+        "min_vol_24h_hard_floor_usdt": 1000000,
+        "min_vol_24h_recommended_usdt": 5000000,
+        "tt_cliff_vol_24h_usdt": 5000000,
+        "default_execution_mode": "MT_MANDATORY_SPOT_MAKER",
+        "spot_leg_execution_mode": "MT_MANDATORY",
+        "maker_leg_policy": "THIN_EXPENSIVE_LEG_FIRST_EXCEPT_LIGHTER_MAJOR",
+        "limit_offset_bp": 0.0,
+        "wide_spread_half_tick_post_only": {
+          "enabled": true,
+          "trigger_h0_ge_bp": 6.0
+        },
+        "maker_ttl_sec": 75,
+        "max_vel_1m_spread_bp": 15.0,
+        "tt_allowed_condition": "open_exec >= max(115bp, F_rt_p90 + 30bp) AND thin_vol_24h >= 5,000,000 AND depth_verified == true"
+      },
+      "risk_control": {
+        "hard_widen_sl": "SL_300",
+        "hard_widen_sl_bp": 300.0,
+        "sl_rationale": "Golden catastrophe SL validated in v2.0 (1.4% hit) AND Track-C SF cap-expansion (lifts H24 CalMT90 +84.0 -> +132.6bp, PF 1.95, cuts CVaR95 by 692bp)",
+        "funding_reversal_exit": {
+          "net_fr_h_lt_bp": -5.0,
+          "consecutive_bars_5m": 2,
+          "pure_carry_net_fr_h_lt_bp": -3.0
+        },
+        "time_decay_s3_hours": 8.0,
+        "astro_sdk_leverage_int": 2,
+        "notional_scale_factor": 0.75,
+        "target_effective_leverage": 1.5,
+        "web_astro_est_mmr_pct": 2.5,
+        "margin_reserve_pool_pct": 50.0,
+        "position_guardian_liq_buffer_pct": 8.0,
+        "position_guardian_liq_warn_pct": 12.0
+      },
+      "empirical_benchmark_v21": {
+        "track_e_mt_T5_Right2_50_50": {
+          "val_n": 19,
+          "val_dep_u_per_day": 187.8,
+          "val_pf": 99.55,
+          "train_mae95_reduction_pct": -38.2,
+          "train_cvar95_reduction_pct": -24.6
+        },
+        "track_c_sf_cap_expansion_sl300": {
+          "n": 18,
+          "h24_cal_mt90_bp": 132.6,
+          "wr": 0.722,
+          "pf": 1.95,
+          "cvar95_improvement_bp": 692.3
+        }
+      },
+      "maxSteps": 2
+    },
+    "ASTRO_MODE2_CONFLUENCE_V23": {
+      "card_id": "ASTRO_MODE2_CONFLUENCE_V23",
+      "status": "NEW_V21",
+      "aliases": [
+        "ASTRO_MODE2_CONFLUENCE_V21",
+        "MODE2_CONFLUENCE"
+      ],
+      "name": "Mode② 双正共振专卡 v2.1 (Basis+Funding Confluence + Right-Confirm 3-Step + Unpriced Locked-TWAP)",
+      "tier": "TIER_S",
+      "portfolio_sizing_tier": "Tier_S",
+      "target_profile": "Mode② 双正共振与拍前未计价锁息白名单（强制右侧 15bp 拐头确认加仓 + 严禁抽屉平仓丢资费）",
+      "astro_sdk_leverage_int": 2,
+      "notional_scale_factor": 0.75,
+      "target_effective_leverage": 1.5,
+      "stepClose": [],
+      "tranche_weights": [
+        0.2,
+        0.3,
+        0.5
+      ],
+      "right_confirm_enabled": true,
+      "right_confirm_pullback_bp": 15.0,
+      "maker_leg_policy": "THIN_EXPENSIVE_LEG_FIRST_EXCEPT_LIGHTER_MAJOR",
+      "limit_offset_bp": 0.0,
+      "wide_spread_half_tick_post_only": true,
+      "maker_ttl_sec": 150,
+      "max_vel_1m_spread_bp": 15.0,
+      "route_scope": {
+        "market_types": [
+          "FF",
+          "FF_CEX_DEX"
+        ],
+        "preferred_pairs": [
+          "FF:Binance/Bybit/Bitget/OKX/Gate_LINDY_K3",
+          "FF:Binance<->Hyperliquid(1h_T1T2_MT_DP10_20)"
+        ],
+        "exclude_tradfi_and_preipo": true
+      },
+      "entry": {
+        "anchor": "zero_or_p50_24h",
+        "min_s_open_bp": 45.0,
+        "standard_s_open_bp": 50.0,
+        "min_net_fr_1h_bp": 2.0,
+        "min_carry_8h_bp": 18.0,
+        "min_causal_lindy_k": 3,
+        "max_funding_source_tier": 2,
+        "stepOpen_bp": 50.0,
+        "stepOpen_pct": 0.5,
+        "maxSteps": 3,
+        "recommended_default_steps": 3,
+        "tranche_weights": [
+          0.2,
+          0.3,
+          0.5
+        ],
+        "alt_2step_topology": {
+          "maxSteps": 2,
+          "tranche_weights": [
+            0.35,
+            0.65
+          ],
+          "stepOpen_bp": 50.0,
+          "right_confirm_enabled": true,
+          "right_confirm_pullback_bp": 15.0
+        },
+        "right_confirm_enabled": true,
+        "right_confirm_pullback_bp": 15.0,
+        "right_confirm_min_residual_over_entry0_bp": 25.0,
+        "hl_1h_confluence_subtrack": {
+          "route": "Binance<->Hyperliquid (MT) or All-5-CEX<->HL (MT, exclude Gate TT)",
+          "min_carry_24h_bp_per_h": 1.5,
+          "min_consecutive_tailwind_h": 8,
+          "min_open_spread_dp_bp": {
+            "binance_hl": 10.0,
+            "all_5_cex_hl": 20.0
+          }
+        },
+        "unpriced_locked_twap_pre_settle_channel": {
+          "channel_id": "MODE2_UNPRICED_LOCKED_TWAP",
+          "enabled": true,
+          "ban_8h_cycle_permanently": true,
+          "allowed_dom_iv_hours": [
+            1,
+            4
+          ],
+          "iv_1h_gate": {
+            "entry_window_before_settle_min": [
+              12,
+              15
+            ],
+            "min_net_fr_pred_bp": 40.0,
+            "min_s_now_bp": 15.0
+          },
+          "iv_4h_gate": {
+            "entry_window_before_settle_min": [
+              30,
+              45
+            ],
+            "min_net_fr_pred_bp": 40.0,
+            "min_s_now_bp": 40.0,
+            "no_tight_sl_post_settle_min": 90,
+            "min_hold_post_settle_min": 240
+          },
+          "full_7_condition_spec_ref": "data/meta/portfolio_risk_and_venue_quotas_v21.json#mode2_unpriced_locked_twap_whitelist"
+        }
+      },
+      "exit": {
+        "primary_tp_mode": "TP_P25_OR_P50_PLUS_CARRY_DECAY",
+        "closePosition_formula": "Close when s <= p25_24h + 10bp OR (s <= p50_24h + 10bp AND net_fr_1h < 1.5bp/h)",
+        "carry_decay_exit_net_fr_1h_lt_bp": 1.5,
+        "hl_carry_decay_exit_net_fr_1h_lt_bp": 0.2,
+        "stepClose": null,
+        "drawer_lifo_grid_enabled": false,
+        "maxHold_hours": 36.0,
+        "locked_twap_4h_min_hold_hours": 4.0
+      },
+      "liquidity_and_execution": {
+        "min_vol_24h_hard_floor_usdt": 200000,
+        "min_vol_24h_tier_s_usdt": 1000000,
+        "cexdex_min_vol_24h_usdt": 5000000,
+        "default_execution_mode": "MT_MANDATORY_THIN_MAKER",
+        "maker_leg_policy": "THIN_EXPENSIVE_LEG_FIRST_EXCEPT_LIGHTER_MAJOR",
+        "limit_offset_bp": 0.0,
+        "wide_spread_half_tick_post_only": {
+          "enabled": true,
+          "trigger_h0_ge_bp": 6.0
+        },
+        "maker_ttl_sec": 150,
+        "recheck_spread_every_sec": 30,
+        "max_vel_1m_spread_bp": 15.0,
+        "carry_relaxed_vel_1m_cap_bp": 25.0
+      },
+      "risk_control": {
+        "hard_widen_sl": "SL_NONE",
+        "hard_widen_sl_bp": null,
+        "funding_reversal_exit": {
+          "net_fr_h_lt_bp": -3.0,
+          "consecutive_bars_5m": 2
+        },
+        "adverse_cap_expansion_gt_202bp_force_close_sec": 60,
+        "astro_sdk_leverage_int": 2,
+        "notional_scale_factor": 0.75,
+        "target_effective_leverage": 1.5,
+        "web_astro_est_mmr_pct": 2.5,
+        "margin_reserve_pool_pct": 50.0,
+        "position_guardian_liq_buffer_pct": 8.0,
+        "position_guardian_liq_warn_pct": 12.0,
+        "catastrophe_sl_floor_formula": "-max(200bp, 1.5 * s_open_bp) [5m_close_or_median_filter]"
+      },
+      "empirical_benchmark_v21": {
+        "track_e_mt_T5_Right3_s50_pb15": {
+          "train_n": 864,
+          "train_net_u": 1722.0,
+          "train_dep_u_per_day": 59.6,
+          "dep_efficiency_lift_vs_T0_pct": 133.7,
+          "train_pf": 2.6,
+          "train_mae95_u": -9.9,
+          "val_n": 83,
+          "val_net_u": -4.3,
+          "val_delta_vs_left_T3_u": 61.4,
+          "drawer_loss_avoided_u": 776.3
+        },
+        "track_h_unpriced_locked_twap": {
+          "iv_1h_kge3_p1_240m_mt_bp": 382.6,
+          "iv_1h_wr": 0.933,
+          "iv_1h_pf": 17.73,
+          "iv_4h_sge40_p1_240m_mt_bp": 97.6,
+          "iv_4h_wr": 0.838,
+          "iv_4h_pf": 6.97
+        },
+        "track_f_bn_hl_1h_mt_dp10": {
+          "n": 22,
+          "wr": 0.773,
+          "ev_bp": 30.81,
+          "pf": 7.73,
+          "daily_sharpe": 3.44
+        }
+      },
+      "legacy_card_id": "ASTRO_MODE2_CONFLUENCE_V21",
+      "maxSteps": 3,
+      "guardian_exit_hook": "R6-MODE2-FADE (<+1.5bp/h CEX, <+0.2bp/h HL) + R8-S2B/S4"
+    },
+    "ASTRO_MODE3_INTERMEDIATE_HARVEST_V23": {
+      "card_id": "ASTRO_MODE3_INTERMEDIATE_HARVEST_V23",
+      "status": "NEW_V21",
+      "aliases": [
+        "ASTRO_MODE3_INTERMEDIATE_HARVEST",
+        "MODE3_INTERMEDIATE_HARVEST",
+        "MODE3_C"
+      ],
+      "name": "Mode③-C 5m 中间单腿收息专卡 v2.1 (Post-Shared-Major 1h vs 4h Intermediate Harvest)",
+      "tier": "TIER_S",
+      "portfolio_sizing_tier": "Tier_S",
+      "target_profile": "共享大整点后 +10~+15m 入场吃满 3 拍快腿息、T_slow -55m~-15m 逃顶（仅 5m 提纯轨准入，严禁 1h 粗放版）",
+      "astro_sdk_leverage_int": 2,
+      "notional_scale_factor": 0.75,
+      "target_effective_leverage": 1.5,
+      "stepClose": [],
+      "tranche_weights": [
+        0.35,
+        0.65
+      ],
+      "right_confirm_enabled": false,
+      "right_confirm_pullback_bp": null,
+      "maker_leg_policy": "THIN_EXPENSIVE_LEG_FIRST_EXCEPT_LIGHTER_MAJOR",
+      "limit_offset_bp": 0.0,
+      "wide_spread_half_tick_post_only": true,
+      "maker_ttl_sec": 150,
+      "max_vel_1m_spread_bp": 15.0,
+      "route_scope": {
+        "market_types": [
+          "FF"
+        ],
+        "min_granularity": "5m",
+        "hard_lock_m5_bar_ms": 300000,
+        "allowed_interval_pairs_h": [
+          [
+            1,
+            4
+          ],
+          [
+            2,
+            4
+          ]
+        ],
+        "ban_1h_vs_8h_unless_s_open_ge_bp": 35.0,
+        "preferred_directed_pairs_fast_to_slow": [
+          "binance->okx",
+          "aster->okx",
+          "binance->gate",
+          "bybit->gate",
+          "binance->bitget",
+          "aster->bitget",
+          "gate->bitget",
+          "aster->gate",
+          "okx->aster"
+        ],
+        "blocked_directed_pairs_fast_to_slow": [
+          "gate->binance",
+          "gate->bybit",
+          "binance->bybit",
+          "bybit->binance",
+          "bybit->bitget",
+          "bybit->okx",
+          "hyperliquid->binance",
+          "hyperliquid->bybit",
+          "hyperliquid->bitget",
+          "hyperliquid->okx",
+          "hyperliquid->gate"
+        ],
+        "max_funding_source_tier": 2,
+        "require_causal_two_beat_dt_h_confirmation": true
+      },
+      "entry": {
+        "anchor": "shared_major_settlement_t0",
+        "entry_window_after_shared_major_min": [
+          10.0,
+          15.0
+        ],
+        "hard_max_entry_delay_min": 20.0,
+        "ban_late_entry_65m": true,
+        "min_s_open_bp": 0.0,
+        "tier_s_min_s_open_bp": 15.0,
+        "min_abs_fr_fast_bp": 15.0,
+        "tier_s_min_abs_fr_fast_bp": 30.0,
+        "min_runway_to_slow_settle_min": 180.0,
+        "stepOpen_bp": 25.0,
+        "stepOpen_pct": 0.25,
+        "maxSteps": 2,
+        "recommended_default_steps": 1,
+        "tranche_weights": [
+          0.35,
+          0.65
+        ],
+        "right_confirm_enabled": false,
+        "right_confirm_pullback_bp": null,
+        "slow_near_cap_guard": {
+          "cap_ratio_threshold": 0.85,
+          "notional_size_multiplier": 0.5,
+          "ban_add_steps": true,
+          "rationale": "Slow-leg mid-window surprise upgrade jumps 4.7x (16.9% vs 3.6%) when |FR_slow| >= 85% cap"
+        },
+        "silent_cap_expansion_ff_subrule": {
+          "min_s_open_bp": 15.0,
+          "execution_mode": "MT_MANDATORY",
+          "hard_widen_sl_bp": 200.0,
+          "adverse_existing_pos_force_close_sec": 60
+        }
+      },
+      "exit": {
+        "primary_tp_mode": "PRE_SLOW_HARVEST_EXIT",
+        "ban_exit_at_minus_60m": true,
+        "exit_maker_start_before_slow_min": 55.0,
+        "exit_force_taker_before_slow_min": 15.0,
+        "exit_absolute_deadline_before_slow_min": 5.0,
+        "stepClose": null,
+        "drawer_lifo_grid_enabled": false,
+        "maxHold_hours": 3.75,
+        "conditional_roll_to_B_whitelist": {
+          "enabled": true,
+          "require_slow_ex_not_in": [
+            "bitget"
+          ],
+          "min_residual_s_open_bp": 35.0,
+          "min_hourly_net_bp": 3.0,
+          "note": "Bitget slow leg and thin cushion (<35bp) MUST exit A (+81 to +118bp over holding B)"
+        },
+        "slow_leg_surprise_upgrade_guard": {
+          "trigger": "slow_leg next_funding_time countdown jumps <= 1h OR unexpected early settlement occurs",
+          "action": "30s thin-leg MT Maker retreat -> TWAP/market full close within 60s (never immediate blind TT panic dump)",
+          "cvar95_improvement": "-613.3bp -> -323.6bp (-47.2%)"
+        }
+      },
+      "liquidity_and_execution": {
+        "min_vol_24h_hard_floor_usdt": 200000,
+        "tt_cliff_vol_24h_usdt": 5000000,
+        "default_execution_mode": "MT_MANDATORY_THIN_MAKER",
+        "maker_leg_policy": "THIN_EXPENSIVE_LEG_FIRST_EXCEPT_LIGHTER_MAJOR",
+        "limit_offset_bp": 0.0,
+        "wide_spread_half_tick_post_only": {
+          "enabled": true,
+          "trigger_h0_ge_bp": 6.0
+        },
+        "maker_ttl_sec": 150,
+        "max_vel_1m_spread_bp": 15.0,
+        "carry_relaxed_vel_1m_cap_bp": 25.0,
+        "tt_allowed_condition": "min_vol_24h >= 5,000,000 AND ((|FR_fast| >= 60bp AND s_open >= 35bp) OR (|FR_fast| >= 30bp AND s_open >= 15bp AND slow_ex not in ['gate','aster']))"
+      },
+      "risk_control": {
+        "ban_tight_spread_sl_50_to_150bp": true,
+        "hard_widen_sl": "SL_300",
+        "hard_widen_sl_bp": 300.0,
+        "cap_expansion_ff_sl_bp": 200.0,
+        "adverse_cap_expansion_gt_202bp_force_close_sec": 60,
+        "astro_sdk_leverage_int": 2,
+        "notional_scale_factor": 0.75,
+        "target_effective_leverage": 1.5,
+        "web_astro_est_mmr_pct": 2.5,
+        "margin_reserve_pool_pct": 50.0,
+        "position_guardian_liq_buffer_pct": 8.0,
+        "position_guardian_liq_warn_pct": 12.0
+      },
+      "empirical_benchmark_v21": {
+        "track_c_5m_sweet_spot_15_to_m15": {
+          "filter": "s_open >= 0 & |FR_fast| >= 30bp",
+          "n": 111,
+          "cal_mt_p90_bp": 170.6,
+          "wr": 0.793,
+          "pf": 8.28,
+          "raw_mt_p90_bp": 68.0
+        },
+        "track_c_oos_h1_vs_h2_s15_fr30": {
+          "h1_n": 75,
+          "h1_cal_mt90_bp": 189.2,
+          "h1_pf": 5.7,
+          "h2_n": 24,
+          "h2_cal_mt90_bp": 100.9,
+          "h2_wr": 0.833,
+          "h2_pf": 50.99
+        }
+      },
+      "legacy_card_id": "ASTRO_MODE3_INTERMEDIATE_HARVEST",
+      "maxSteps": 2,
+      "lpp_takeover_window_hours": 24.0,
+      "guardian_exit_hook": "R7-MODE3-SLOWLEG (<=60m or JUST_ESCALATED fast-pass red)"
+    },
+    "ASTRO_MODE4_LPP_STABILIZATION_V23": {
+      "card_id": "ASTRO_MODE4_LPP_STABILIZATION_V23",
+      "status": "ACTIVE_V23",
+      "aliases": [
+        "LPP_POST_STABILIZATION_ARB"
+      ],
+      "name": "Mode④ 公告/LPP 企稳顺资费专卡 (24h 统一窗)",
+      "tier": "TIER_S",
+      "portfolio_sizing_tier": "Tier_S",
+      "target_profile": "LPP/指数改表公告后 180~240m 企稳且 idx_div>=25bp / std60<=35bp 后顺资费入场，路由级接管窗统一收口至 24h",
+      "astro_sdk_leverage_int": 2,
+      "notional_scale_factor": 0.75,
+      "target_effective_leverage": 1.5,
+      "maxSteps": 2,
+      "stepClose": [],
+      "tranche_weights": [
+        0.35,
+        0.65
+      ],
+      "right_confirm_enabled": true,
+      "right_confirm_pullback_bp": 15.0,
+      "maker_leg_policy": "THIN_EXPENSIVE_LEG_FIRST_EXCEPT_LIGHTER_MAJOR",
+      "limit_offset_bp": 0.0,
+      "maker_ttl_sec": 150,
+      "max_vel_1m_spread_bp": 25.0,
+      "route_scope": {
+        "market_types": [
+          "FF"
+        ],
+        "allowed_venues": [
+          "binance",
+          "bybit",
+          "okx",
+          "bitget",
+          "gate",
+          "hyperliquid"
+        ],
+        "forbidden_delisted_assets": [
+          "PNUT",
+          "HPERP"
+        ]
+      },
+      "entry": {
+        "stabilization_wait_min": 180,
+        "takeover_window_hours": 24.0,
+        "min_open_spread_bp": 60.0,
+        "min_idx_div_bp": 25.0,
+        "max_idx_div_std60_bp": 35.0,
+        "forbid_double_negative_funding": true
+      },
+      "exit": {
+        "s2_rebreak_stop_bp": 150.0,
+        "s4_hard_cap_bp": 350.0,
+        "max_hold_hours": 24.0,
+        "optimal_horizon_tier": "D3_SLOW_REVERT_240M"
+      }
+    },
+    "ASTRO_SAME_EXCHANGE_USDC_PULSE_V23": {
+      "card_id": "ASTRO_SAME_EXCHANGE_USDC_PULSE_V23",
+      "legacy_card_id": "ASTRO_BN_SAME_VENUE_USDC_PULSE",
+      "status": "ACTIVE_V23",
+      "aliases": [
+        "SAME_EXCHANGE_USDC_PULSE",
+        "V23_BYBIT_SAME_PULSE",
+        "V21_BN_SAME_PULSE"
+      ],
+      "name": "杀手锏①-A 同所 USDT/USDC 联合保证金零强平脉冲卡 (BN + Bybit UTA)",
+      "tier": "TIER_S",
+      "portfolio_sizing_tier": "Tier_S",
+      "target_profile": "同所 UTA/Multi-Assets 零单边强平脉冲；强制 MT_USDC_MAKER（薄腿 USDC 挂 Maker + 深盘 USDT Taker），0bp FX，P_sync/BBO 实时锚防僵死印价",
+      "astro_sdk_leverage_int": 2,
+      "notional_scale_factor": 1.0,
+      "target_effective_leverage": 2.0,
+      "maxSteps": 2,
+      "stepClose": [],
+      "tranche_weights": [
+        0.35,
+        0.65
+      ],
+      "right_confirm_enabled": false,
+      "right_confirm_pullback_bp": null,
+      "maker_leg_policy": "MT_USDC_MAKER_MANDATORY",
+      "forbid_tt_execution": true,
+      "limit_offset_bp": 0.0,
+      "wide_spread_half_tick_post_only": true,
+      "maker_ttl_sec": 75,
+      "max_vel_1m_spread_bp": 15.0,
+      "route_scope": {
+        "market_types": [
+          "FF_SAME_VENUE_CROSS_QUOTE"
+        ],
+        "allowed_venues": [
+          "binance",
+          "bybit"
+        ],
+        "forbidden_venues": [
+          "aster"
+        ],
+        "approved_pulse_assets": [
+          "ICNT",
+          "TRUMP",
+          "PUMPFUN",
+          "SPX",
+          "SEI",
+          "MOODENG",
+          "AVNT",
+          "STRK",
+          "ORDI",
+          "BONK",
+          "PEPE",
+          "WIF",
+          "NOT",
+          "MNT",
+          "KAS"
+        ],
+        "forbidden_zero_pulse_majors": [
+          "BTC",
+          "ETH",
+          "SOL",
+          "SUI"
+        ],
+        "forbidden_delisted_and_conflict_assets": [
+          "PNUT",
+          "IP",
+          "HPERP",
+          "H#conflict_bybit"
+        ],
+        "min_usdc_leg_vol_24h_usdt": 50000.0,
+        "recommended_usdc_leg_vol_24h_usdt": 80000.0,
+        "min_usdt_leg_vol_24h_usdt": 2000000.0,
+        "require_uta_or_multi_assets_mode": true,
+        "venue_net_short_delta_override": 0.0
+      },
+      "entry": {
+        "signal_price_anchor": "P_sync_mark_or_live_bbo_mid_forbid_trade_open",
+        "min_open_spread_bp_binance": 24.0,
+        "min_open_spread_bp_bybit": 35.0,
+        "min_open_spread_bp_bybit_thin": 45.0,
+        "offset_over_p50_24h_bp": 14.0,
+        "max_abs_p50_24h_bp": 30.0,
+        "max_rt_friction_bp": 35.0,
+        "g85_exec_open_recheck_ratio": 0.85,
+        "max_bar_open_gap_bp": 12.0,
+        "fx_conversion_fee_bp": 0.0
+      },
+      "exit": {
+        "anchor": "p50_24h",
+        "close_pad_bp": 2.0,
+        "s4_hard_cap_bp": 100.0,
+        "max_hold_hours": 12.0,
+        "uta_zero_single_leg_liquidation": true
+      },
+      "empirical_v23_benchmark": {
+        "w3_6fold_live_ex_pnut_s24": {
+          "n": 183,
+          "wr": 0.923,
+          "ev_bp": 13.53,
+          "net_u": 371.38,
+          "pf": 8.01,
+          "sharpe": 10.53,
+          "folds_positive": "6/6",
+          "liq": 0
+        },
+        "w1_bybit_5m_mt_th35": {
+          "n": 538,
+          "wr": 0.827,
+          "ev_bp": 16.0,
+          "sum_bp": 8608.3
+        }
+      }
+    },
+    "ASTRO_SAME_EXCHANGE_USDC_CARRY_V23": {
+      "card_id": "ASTRO_SAME_EXCHANGE_USDC_CARRY_V23",
+      "status": "ACTIVE_V23",
+      "aliases": [
+        "SAME_EXCHANGE_USDC_CARRY",
+        "V23_BYBIT_UTA_CARRY",
+        "V21_BN_SAME_CARRY"
+      ],
+      "name": "杀手锏①-B 同所 UTA MM_UTA 零强平底仓吃息卡 (3x~5x 联合保证金)",
+      "tier": "TIER_S",
+      "portfolio_sizing_tier": "Tier_S",
+      "target_profile": "双边 Post-Only MM_UTA 慢建仓 (BN 9.6bp / Bybit 14.0bp RT)，7d>=0.40bp/h 因果择向入场，禁用 X1_P25 价差早平，72h 滚息转负退出",
+      "astro_sdk_leverage_int": 3,
+      "notional_scale_factor": 1.0,
+      "target_effective_leverage": 3.0,
+      "uta_max_leverage_int": 5,
+      "maxSteps": 2,
+      "stepClose": [],
+      "tranche_weights": [
+        0.35,
+        0.65
+      ],
+      "right_confirm_enabled": false,
+      "right_confirm_pullback_bp": null,
+      "maker_leg_policy": "MM_UTA_BOTH_LEGS_POST_ONLY",
+      "forbid_tt_execution": true,
+      "limit_offset_bp": 0.0,
+      "maker_ttl_sec": 180,
+      "route_scope": {
+        "market_types": [
+          "FF_SAME_VENUE_CROSS_QUOTE"
+        ],
+        "allowed_venues": [
+          "bybit",
+          "binance"
+        ],
+        "forbidden_venues": [
+          "aster"
+        ],
+        "approved_evergreen_carry_assets": [
+          "XLM",
+          "LINK",
+          "AVNT",
+          "ONDO",
+          "PEPE",
+          "DOGE",
+          "BCH",
+          "XAUT",
+          "WLD",
+          "XPL",
+          "DOT",
+          "ASTER",
+          "WIF",
+          "ICP"
+        ],
+        "approved_dynamic_carry_assets": [
+          "ICNT",
+          "TRUMP",
+          "NIGHT",
+          "EIGEN",
+          "CRV",
+          "WLFI",
+          "PUMPFUN",
+          "BONK"
+        ],
+        "reverse_direction_watch_assets": [
+          "VIRTUAL"
+        ],
+        "forbidden_zero_carry_assets": [
+          "BTC",
+          "ETH",
+          "SUI"
+        ],
+        "forbidden_delisted_and_conflict_assets": [
+          "PNUT",
+          "HPERP",
+          "H#conflict_bybit"
+        ],
+        "min_usdc_leg_vol_24h_usdt": 50000.0,
+        "recommended_usdc_leg_vol_24h_usdt": 100000.0,
+        "require_uta_or_multi_assets_mode": true,
+        "venue_net_short_delta_override": 0.0
+      },
+      "entry": {
+        "auto_direction_by_7d_causal_carry": true,
+        "min_7d_hourly_net_carry_bp": 0.4,
+        "min_72h_hourly_net_carry_bp": 0.2,
+        "min_entry_sync_spread_bp": -5.0,
+        "max_24h_zero_vol_ratio": 0.25,
+        "fx_conversion_fee_bp": 0.0
+      },
+      "exit": {
+        "forbid_x1_p25_and_early_spread_tp": true,
+        "forbid_single_beat_negative_funding_stop": true,
+        "exit_on_72h_rolling_net_carry_lt_bp": 0.0,
+        "exit_on_24h_zero_vol_ratio_gt": 0.5,
+        "s4_hard_cap_bp": 100.0,
+        "allow_multi_day_hold_no_36h_trunc": true
+      },
+      "empirical_v23_benchmark": {
+        "w3_6fold_live_ex_pnut": {
+          "n": 13,
+          "wr": 0.769,
+          "ev_bp": 36.77,
+          "net_u": 71.7,
+          "pf": 11.39,
+          "sharpe": 2.67,
+          "folds_positive": "5/6",
+          "liq": 0
+        },
+        "w1_bybit_top14_evergreen_5x_apr_range_pct": [
+          14.8,
+          56.5
+        ]
+      }
+    },
+    "ASTRO_CROSS_VENUE_DUAL_USDC_ZERO_FX_V23": {
+      "card_id": "ASTRO_CROSS_VENUE_DUAL_USDC_ZERO_FX_V23",
+      "status": "ACTIVE_V23",
+      "aliases": [
+        "V23_CROSS_USDC_ZERO_FX"
+      ],
+      "name": "杀手锏①-C 跨所双 USDC 零 FX 套利卡 (Bybit *PERP ↔ Binance *USDC)",
+      "tier": "TIER_S",
+      "portfolio_sizing_tier": "Tier_S",
+      "target_profile": "利用 Binance USDC 0-Maker + 跨所同币种 0bp FX 摩擦优势，MM 8bp 吃息与 MT 30~35bp 高胜率脉冲双修",
+      "astro_sdk_leverage_int": 2,
+      "notional_scale_factor": 1.0,
+      "target_effective_leverage": 2.0,
+      "maxSteps": 2,
+      "stepClose": [],
+      "tranche_weights": [
+        0.35,
+        0.65
+      ],
+      "right_confirm_enabled": false,
+      "right_confirm_pullback_bp": null,
+      "maker_leg_policy": "THIN_BYBIT_OR_BN_ZERO_MAKER_COST_OPT",
+      "limit_offset_bp": 0.0,
+      "maker_ttl_sec": 90,
+      "max_vel_1m_spread_bp": 15.0,
+      "route_scope": {
+        "market_types": [
+          "FF_CROSS_VENUE_DUAL_USDC"
+        ],
+        "allowed_venues": [
+          "binance",
+          "bybit"
+        ],
+        "approved_evergreen_carry_assets": [
+          "BCH",
+          "PEPE",
+          "WLD",
+          "UNI",
+          "FIL",
+          "LINK",
+          "PENGU"
+        ],
+        "approved_pulse_assets": [
+          "PEPE",
+          "DOGE",
+          "AAVE",
+          "WIF",
+          "TRUMP",
+          "BCH",
+          "SOL",
+          "ETH"
+        ],
+        "forbidden_delisted_and_conflict_assets": [
+          "PNUT",
+          "HPERP",
+          "H#conflict_bybit"
+        ],
+        "fx_conversion_fee_bp": 0.0
+      },
+      "entry": {
+        "pulse_mt_threshold_bp": 30.0,
+        "pulse_mt_conservative_bp": 35.0,
+        "g85_exec_open_recheck_ratio": 0.85,
+        "carry_mm_rt_cost_bp": 8.0
+      },
+      "exit": {
+        "pulse_close_pad_bp": 2.0,
+        "s4_hard_cap_bp": 150.0,
+        "max_hold_hours": 12.0
+      },
+      "empirical_v23_benchmark": {
+        "w1_5m_mt_th30": {
+          "n": 20,
+          "wr": 1.0,
+          "ev_bp": 25.29,
+          "sum_bp": 505.8
+        },
+        "w1_1h_mt_th30": {
+          "n": 35,
+          "wr": 0.829,
+          "ev_bp": 8.5,
+          "sum_bp": 297.6
+        },
+        "w1_carry_net_positive_pairs": "25/27"
+      }
+    },
+    "ASTRO_LIGHTER_ZERO_FEE_25BP_V23": {
+      "card_id": "ASTRO_LIGHTER_ZERO_FEE_25BP_V23",
+      "legacy_card_id": "ASTRO_LIGHTER_ZERO_FEE_20BP",
+      "status": "ACTIVE_V23",
+      "aliases": [
+        "DEX_ZERO_FEE_PULSE",
+        "V21_LIGHTER_LOW_TH"
+      ],
+      "name": "杀手锏②-A Lighter 0费 × BN/OKX 紧盘 25bp 脉冲卡 (COST_OPTIMAL_MT_TT)",
+      "tier": "TIER_S",
+      "portfolio_sizing_tier": "Tier_S",
+      "target_profile": "Lighter Mode-0 全 0 费率 + 20档超深盘口；COST_OPTIMAL_MT_TT 反转将 CEX 挂 Maker 省 2.7~3.0bp、Lighter 0费 Taker 瞬时对冲，高波防 AS 自动切 TT",
+      "astro_sdk_leverage_int": 2,
+      "notional_scale_factor": 1.0,
+      "target_effective_leverage": 2.0,
+      "maxSteps": 2,
+      "stepClose": [],
+      "tranche_weights": [
+        0.35,
+        0.65
+      ],
+      "right_confirm_enabled": false,
+      "right_confirm_pullback_bp": null,
+      "maker_leg_policy": "COST_OPTIMAL_MT_TT_ZERO_FEE_INVERSION",
+      "limit_offset_bp": 0.0,
+      "maker_ttl_sec": 75,
+      "max_vel_1m_spread_bp": 15.0,
+      "route_scope": {
+        "market_types": [
+          "FF"
+        ],
+        "allowed_venues": [
+          "lighter",
+          "binance",
+          "okx"
+        ],
+        "approved_crypto_assets": [
+          "TRUMP",
+          "WIF",
+          "AAVE",
+          "DOGE",
+          "BTC",
+          "ETH",
+          "SOL",
+          "PEPE"
+        ],
+        "approved_rth_tradfi_assets": [
+          "MU",
+          "COIN",
+          "EWY",
+          "STRC",
+          "AAPL"
+        ],
+        "forbidden_wide_bbo_assets": [
+          "APEX",
+          "CTR",
+          "DATA",
+          "ARC",
+          "GMX",
+          "DRV",
+          "BMNR",
+          "GEV"
+        ],
+        "forbidden_delisted_and_conflict_assets": [
+          "PNUT",
+          "HPERP",
+          "H#conflict_bybit"
+        ],
+        "max_bbo_full_med_bp": 6.0,
+        "min_depth20_med_usdt": 20000.0,
+        "min_dv14_tight_book_usdt": 30000.0,
+        "usd_dex_price_fx_mult": 1.0
+      },
+      "entry": {
+        "threshold_bp": 25.0,
+        "conservative_threshold_bp": 30.0,
+        "g85_exec_open_recheck_ratio": 0.85,
+        "max_open_gap_bp": 15.0,
+        "max_abs_p50_24h_bp": 25.0,
+        "min_hourly_net_funding_bp": -3.0,
+        "tradfi_require_us_rth_buffer_min": 60
+      },
+      "exit": {
+        "close_pad_over_p50_bp": 2.0,
+        "min_net_profit_exit_pad_bp": 5.0,
+        "s2_widen_stop_bp": 100.0,
+        "s2_idx_div_stop_bp": 40.0,
+        "max_hold_hours": 12.0,
+        "tradfi_force_close_before_rth_close_min": 30
+      },
+      "empirical_v23_benchmark": {
+        "w4_f1_combined_dev_6fold": {
+          "n": 95,
+          "wr": 0.705,
+          "ev_bp": 16.94,
+          "net_u": 241.38,
+          "pf": 2.87,
+          "sharpe": 4.42,
+          "folds_positive": "6/6",
+          "liq": 0
+        },
+        "w4_f1_blind_pepe": {
+          "n": 23,
+          "wr": 0.652,
+          "ev_bp": 4.57,
+          "net_u": 15.77,
+          "pf": 1.76,
+          "sharpe": 1.33
+        },
+        "w4_r8_lt_cex_only": {
+          "n": 36,
+          "wr": 0.694,
+          "ev_bp": 7.96,
+          "net_u": 42.96,
+          "pf": 3.09,
+          "sharpe": 3.21
+        }
+      }
+    },
+    "ASTRO_HL_LIGHTER_CROSS_DEX_25BP_V23": {
+      "card_id": "ASTRO_HL_LIGHTER_CROSS_DEX_25BP_V23",
+      "legacy_card_id": "ASTRO_HL_LIGHTER_CROSS_DEX_20BP",
+      "status": "ACTIVE_V23",
+      "aliases": [
+        "CROSS_DEX_1H",
+        "DEX_ZERO_FEE_PULSE"
+      ],
+      "name": "杀手锏②-B Hyperliquid ↔ Lighter 跨 DEX 零汇差 25bp 脉冲卡",
+      "tier": "TIER_S",
+      "portfolio_sizing_tier": "Tier_S",
+      "target_profile": "双 1h 结算 + 双 USDC 0bp FX + 单腿 0-fee + HL 全网最低滑点；COST_OPTIMAL_MT_TT 将 HL 挂 Maker(1.5bp)、Lighter 0费 Taker 对冲",
+      "astro_sdk_leverage_int": 2,
+      "notional_scale_factor": 1.0,
+      "target_effective_leverage": 2.0,
+      "maxSteps": 2,
+      "stepClose": [],
+      "tranche_weights": [
+        0.35,
+        0.65
+      ],
+      "right_confirm_enabled": false,
+      "right_confirm_pullback_bp": null,
+      "maker_leg_policy": "COST_OPTIMAL_MT_TT_HL_MAKER_LT_TAKER",
+      "limit_offset_bp": 0.0,
+      "maker_ttl_sec": 75,
+      "max_vel_1m_spread_bp": 15.0,
+      "route_scope": {
+        "market_types": [
+          "FF"
+        ],
+        "allowed_venues": [
+          "hyperliquid",
+          "lighter"
+        ],
+        "approved_crypto_assets": [
+          "WIF",
+          "TRUMP",
+          "AAVE",
+          "DOGE",
+          "PEPE",
+          "BTC",
+          "ETH",
+          "SOL"
+        ],
+        "forbidden_wide_bbo_assets": [
+          "APEX",
+          "CTR",
+          "DATA",
+          "ARC",
+          "GMX",
+          "DRV"
+        ],
+        "forbidden_delisted_and_conflict_assets": [
+          "PNUT",
+          "HPERP",
+          "H#conflict_bybit"
+        ],
+        "max_bbo_full_med_bp": 6.0,
+        "min_depth20_med_usdt": 20000.0,
+        "fx_conversion_fee_bp": 0.0,
+        "usd_dex_price_fx_mult": 1.0
+      },
+      "entry": {
+        "threshold_bp": 25.0,
+        "g85_exec_open_recheck_ratio": 0.85,
+        "max_open_gap_bp": 15.0,
+        "max_abs_p50_24h_bp": 25.0,
+        "min_hourly_net_funding_bp": -3.0
+      },
+      "exit": {
+        "close_pad_over_p50_bp": 2.0,
+        "s2_widen_stop_bp": 100.0,
+        "max_hold_hours": 12.0
+      },
+      "empirical_v23_benchmark": {
+        "w4_r9_hl_lt_isolated": {
+          "n": 70,
+          "wr": 0.714,
+          "ev_bp": 22.16,
+          "net_u": 232.63,
+          "pf": 2.99,
+          "sharpe": 4.24,
+          "folds_positive": "4/4"
+        }
+      }
+    },
+    "ASTRO_UNPRICED_LOCKED_TWAP_V23": {
+      "card_id": "ASTRO_UNPRICED_LOCKED_TWAP_V23",
+      "status": "ACTIVE_V23",
+      "aliases": [
+        "UNPRICED_LOCKED_TWAP",
+        "MODE2_UNPRICED_LOCKED_TWAP"
+      ],
+      "name": "杀手锏③ [T-45m, T-15m] 拍前 TWAP 锁息白名单专卡 (5m 原生 Mark+Index)",
+      "tier": "TIER_S",
+      "portfolio_sizing_tier": "Tier_S",
+      "target_profile": "仅限纯加密 FF 5m 粒度，主导高息腿必为 5 大原生 Mark+Index 所，7 条件 AND + 3 项物理护栏 (同拍对侧 TWAP / dom<=opp / f_rt<=100bp & T_settle+90m 余震盾)",
+      "astro_sdk_leverage_int": 2,
+      "notional_scale_factor": 0.75,
+      "target_effective_leverage": 1.5,
+      "maxSteps": 2,
+      "stepClose": [],
+      "tranche_weights": [
+        0.35,
+        0.65
+      ],
+      "right_confirm_enabled": false,
+      "right_confirm_pullback_bp": null,
+      "maker_leg_policy": "ADAPTIVE_MT_FORBID_4H_TT_BELOW_100BP",
+      "limit_offset_bp": 0.0,
+      "maker_ttl_sec": 90,
+      "max_vel_1m_spread_bp": 25.0,
+      "route_scope": {
+        "market_types": [
+          "FF"
+        ],
+        "dominant_leg_native_mark_index_venues": [
+          "binance",
+          "bybit",
+          "bitget",
+          "aster",
+          "okx"
+        ],
+        "forbidden_dominant_leg_venues": [
+          "gate",
+          "lighter"
+        ],
+        "allowed_counter_venues": [
+          "binance",
+          "bybit",
+          "bitget",
+          "aster",
+          "okx",
+          "gate"
+        ],
+        "forbidden_delisted_and_conflict_assets": [
+          "PNUT",
+          "HPERP",
+          "H#conflict_bybit"
+        ],
+        "require_5m_granularity": true,
+        "min_leg_vol_24h_usdt": 200000.0
+      },
+      "entry": {
+        "allowed_dom_intervals_h": [
+          1,
+          4
+        ],
+        "permanently_banned_intervals_h": [
+          2,
+          8
+        ],
+        "require_dom_le_opp_iv": true,
+        "window_1h_rem_min": [
+          10.0,
+          20.0
+        ],
+        "window_4h_rem_min": [
+          25.0,
+          45.0
+        ],
+        "min_net_fr_pred_bp": 40.0,
+        "min_s_sync_1h_bp": 15.0,
+        "min_s_sync_4h_bp": 40.0,
+        "min_lindy_streak_k": 3,
+        "max_f_rt_bp": 100.0,
+        "min_first_beat_edge_bp": 25.0,
+        "min_exp_4h_net_bp": 35.0,
+        "bybit_direct_period_premium_fix": true
+      },
+      "exit": {
+        "forbid_early_tp_before_first_settle": true,
+        "iv_4h_aftershock_guard_anchor": "T_settle + 90m",
+        "iv_4h_aftershock_guard_minutes": 90.0,
+        "keep_catastrophe_s4_bp": 350.0,
+        "post_settle_early_reversion_pct": 0.75,
+        "max_post_settle_1h_min": 180.0,
+        "max_post_settle_4h_min": 240.0
+      },
+      "empirical_v23_benchmark": {
+        "w5_f1_p90_oos": {
+          "n": 9,
+          "wr": 0.889,
+          "ev_bp": 46.75,
+          "med_bp": 20.19,
+          "cvar95_bp": 4.5,
+          "pf": 241.08,
+          "net_u": 63.11,
+          "sharpe": 2.78,
+          "liq": 0
+        },
+        "w5_f4_p50_oos": {
+          "n": 9,
+          "wr": 1.0,
+          "ev_bp": 57.15,
+          "med_bp": 40.16,
+          "cvar95_bp": 21.5,
+          "net_u": 77.15,
+          "sharpe": 3.15,
+          "liq": 0
+        }
+      }
+    },
+    "ASTRO_RESOLVPERP_ACE_V23": {
+      "card_id": "ASTRO_RESOLVPERP_ACE_V23",
+      "status": "ACTIVE_V23",
+      "aliases": [
+        "RESOLVPERP_ACE_ROUTE"
+      ],
+      "name": "复活独苗 RESOLVPERP ↔ Binance/OKX/HL 王牌路由卡",
+      "tier": "TIER_S",
+      "portfolio_sizing_tier": "Tier_S",
+      "target_profile": "利用 v2.2/v2.3 symbols.py 修复复活的 bybit:perp::RESOLVPERP，打跨所纯 T1 吃息与 MT>=35bp 高胜率脉冲；严禁 bybit:spot 静态吃息 (-1591bp)",
+      "astro_sdk_leverage_int": 2,
+      "notional_scale_factor": 0.75,
+      "target_effective_leverage": 1.5,
+      "maxSteps": 2,
+      "stepClose": [],
+      "tranche_weights": [
+        0.35,
+        0.65
+      ],
+      "right_confirm_enabled": false,
+      "right_confirm_pullback_bp": null,
+      "maker_leg_policy": "BYBIT_RESOLVPERP_MAKER_FIRST",
+      "limit_offset_bp": 0.0,
+      "maker_ttl_sec": 90,
+      "max_vel_1m_spread_bp": 15.0,
+      "route_scope": {
+        "market_types": [
+          "FF"
+        ],
+        "primary_leg": "bybit:perp::RESOLVPERP",
+        "approved_counter_legs": [
+          "binance:perp::RESOLVUSDT",
+          "okx:perp::RESOLV-USDT-SWAP",
+          "hyperliquid:perp:main:RESOLV"
+        ],
+        "forbidden_counter_legs": [
+          "bybit:spot::RESOLVUSDT"
+        ],
+        "approved_assets": [
+          "RESOLV"
+        ],
+        "forbidden_delisted_and_conflict_assets": [
+          "PNUT",
+          "HPERP",
+          "H#conflict_bybit"
+        ]
+      },
+      "entry": {
+        "pulse_mt_threshold_bp": 35.0,
+        "g85_exec_open_recheck_ratio": 0.85,
+        "carry_preferred_direction": "Long_binance_Short_BybitPERP"
+      },
+      "exit": {
+        "close_pad_over_p50_bp": 5.0,
+        "s4_hard_cap_bp": 250.0,
+        "max_hold_hours": 24.0
+      },
+      "empirical_v23_benchmark": {
+        "w1_binance_carry_t1": {
+          "net_bp": 1330.3,
+          "apr_1x_pct": 16.0,
+          "sharpe": 4.68
+        },
+        "w1_binance_1h_mt_th35": {
+          "n": 93,
+          "wr": 0.903,
+          "ev_bp": 21.8,
+          "pf": 7.74
+        },
+        "w1_binance_5m_mt_th35": {
+          "n": 290,
+          "wr": 0.828,
+          "ev_bp": 9.8,
+          "pf": 2.41
+        },
+        "w1_okx_1h_mt_th35": {
+          "n": 92,
+          "wr": 0.88,
+          "ev_bp": 20.0,
+          "pf": 8.22
+        }
+      }
+    }
+  }
+}

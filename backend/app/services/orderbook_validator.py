@@ -11,6 +11,10 @@ from app.models.opportunity import Opportunity
 from app.models.orderbook import DepthValidationResult, OrderBookLevel, OrderBookSnapshot
 from app.models.settings import AstroCardSettings, RiskSettings
 from app.services.alert_metrics import funding_edge_pct
+from app.services.huice_v23.m03_orderbook_fx_and_mt_router import (
+    midpoint_spread_pct,
+    resolve_price_fx_rate,
+)
 from app.services.market_labels import market_leg_label
 
 EPSILON = 1e-9
@@ -26,15 +30,32 @@ def _normalize_orderbook_units(
     market_type: MarketType,
     contract_size_multiplier: float | None,
     price_multiplier: float = 1.0,
+    original_quote_currency: str = "USDT",
+    usdc_usdt_fx: float = 1.0,
 ) -> OrderBookSnapshot | None:
-    """统一将订单簿规整到「单币报价 + 标的数量」量纲（张数转币数 + 跨倍率/别名价格倍率归一），防双乘。"""
+    """统一将订单簿规整到「单币 USDT 报价 + 标的数量」量纲（Top-20 截断 + 张数转币数 + 别名倍率 + 真 USDC FX 折算），防双乘。"""
     if book is None:
         return None
-    bids = book.bids
-    asks = book.asks
+    bids = book.bids[:20]
+    asks = book.asks[:20]
     contract_applied = book.contract_size_applied
     price_applied = book.price_multiplier_applied
-    changed = False
+    changed = (len(bids) != len(book.bids)) or (len(asks) != len(book.asks))
+
+    # Huice v2.3 m03: 真 USDC 定价原始盘口 (BN *USDC / Bybit *PERP) 乘实时 FX；已由 market_validation 折算或 HL/Lighter 永续不重乘
+    eff_fx = resolve_price_fx_rate(exchange, original_quote_currency, usdc_usdt_fx)
+    if (not price_applied) and math.isfinite(eff_fx) and eff_fx > 0 and abs(eff_fx - 1.0) > EPSILON:
+        bids = [
+            OrderBookLevel(price=level.price * eff_fx, size=level.size)
+            for level in bids
+            if math.isfinite(level.price * eff_fx) and level.price * eff_fx > 0
+        ]
+        asks = [
+            OrderBookLevel(price=level.price * eff_fx, size=level.size)
+            for level in asks
+            if math.isfinite(level.price * eff_fx) and level.price * eff_fx > 0
+        ]
+        changed = True
 
     if (
         not contract_applied
@@ -466,13 +487,41 @@ class OrderBookDepthValidator:
         *,
         leg_timeout_seconds: float = 10.0,
         ladder_cache_ttl_seconds: float = 3.0,
+        market_validation: Any = None,
     ) -> None:
         self.adapters = {adapter.name.lower(): adapter for adapter in adapters}
         self.limit = limit
         self.leg_timeout_seconds = leg_timeout_seconds
         self.ladder_cache_ttl_seconds = ladder_cache_ttl_seconds
+        self.market_validation = market_validation
         self._ladder_cache: OrderedDict[tuple[object, ...], tuple[float, NotionalLadderResult]] = OrderedDict()
         self._ladder_flights: dict[tuple[object, ...], asyncio.Task[NotionalLadderResult]] = {}
+
+    def _resolve_leg_orderbook_fx(
+        self,
+        exchange: str,
+        raw_symbol: str | None,
+        *,
+        now_dt: datetime,
+    ) -> tuple[str, float, str | None]:
+        """解析订单簿单腿结算币种与实时 FX：HL/Lighter 恒 1.0；真 USDC 合约缺/过期 FX 时 fail-closed 拦截。"""
+        ex = (exchange or "").strip().lower()
+        raw = (raw_symbol or "").strip().upper()
+        if ex in {"hyperliquid", "hl", "lighter", "gc-lighter"}:
+            return "USDC", 1.0, None
+        is_cex_usdc = raw.endswith("USDC") or raw.endswith("PERP")
+        if not is_cex_usdc:
+            return "USDT", 1.0, None
+        fx_tuple = getattr(self.market_validation, "fx", None) if self.market_validation is not None else None
+        if not isinstance(fx_tuple, tuple) or len(fx_tuple) < 4:
+            return "USDC", 0.0, f"{exchange}:{raw} 为真 USDC 盘口但实时 USDC/USDT 汇率未就绪（fail-closed 拦截）"
+        fx_bid, fx_ask, _obs, fx_exp = fx_tuple[0], fx_tuple[1], fx_tuple[2], fx_tuple[3]
+        if not (isinstance(fx_exp, datetime) and fx_exp > now_dt):
+            return "USDC", 0.0, f"{exchange}:{raw} 实时 USDC/USDT 汇率已过期（fail-closed 拦截）"
+        fx_mid = 0.5 * (float(fx_bid) + float(fx_ask))
+        if not (math.isfinite(fx_mid) and 0.5 < fx_mid < 1.5):
+            return "USDC", 0.0, f"{exchange}:{raw} 实时 USDC/USDT 汇率异常（fail-closed 拦截）"
+        return "USDC", fx_mid, None
 
     async def _fetch_leg_book(
         self,
@@ -524,6 +573,7 @@ class OrderBookDepthValidator:
         if not normalized_notionals:
             normalized_notionals = DEFAULT_LADDER_NOTIONALS
         band_pct = risk_settings.orderbook_depth_band_pct
+        opp_cost_pct = round(_cost_pct(opportunity), 6)
         cache_key = (
             opportunity.symbol,
             opportunity.buy_exchange.lower(),
@@ -537,6 +587,7 @@ class OrderBookDepthValidator:
             opportunity.sell_contract_size_multiplier,
             opportunity.sell_price_multiplier,
             round(band_pct, 6),
+            opp_cost_pct,
             normalized_notionals,
         )
         now_mono = monotonic()
@@ -587,10 +638,31 @@ class OrderBookDepthValidator:
             buy_res, sell_res = await self._fetch_both_books(
                 opportunity, buy_adapter, sell_adapter, timeout_seconds=leg_timeout_seconds
             )
+            now_fx_dt = datetime.now(UTC)
+            buy_already_norm = isinstance(buy_res, OrderBookSnapshot) and bool(buy_res.price_multiplier_applied)
+            sell_already_norm = isinstance(sell_res, OrderBookSnapshot) and bool(sell_res.price_multiplier_applied)
+            if buy_already_norm:
+                buy_quote_ccy, buy_fx_rate, buy_fx_err = "USDT", 1.0, None
+            else:
+                buy_quote_ccy, buy_fx_rate, buy_fx_err = self._resolve_leg_orderbook_fx(
+                    opportunity.buy_exchange, buy_raw_symbol, now_dt=now_fx_dt
+                )
+            if sell_already_norm:
+                sell_quote_ccy, sell_fx_rate, sell_fx_err = "USDT", 1.0, None
+            else:
+                sell_quote_ccy, sell_fx_rate, sell_fx_err = self._resolve_leg_orderbook_fx(
+                    opportunity.sell_exchange, sell_raw_symbol, now_dt=now_fx_dt
+                )
+            if buy_fx_err:
+                blockers.append(buy_fx_err)
+            if sell_fx_err:
+                blockers.append(sell_fx_err)
             if isinstance(buy_res, BaseException):
                 if not isinstance(buy_res, Exception):
                     raise buy_res
                 blockers.append(f"买入侧订单簿请求失败：{buy_leg}，{_exception_message(buy_res)}")
+                buy_book = None
+            elif buy_fx_err:
                 buy_book = None
             else:
                 buy_book = _normalize_orderbook_units(
@@ -599,11 +671,15 @@ class OrderBookDepthValidator:
                     market_type=opportunity.buy_market_type,
                     contract_size_multiplier=opportunity.buy_contract_size_multiplier,
                     price_multiplier=opportunity.buy_price_multiplier,
+                    original_quote_currency=buy_quote_ccy,
+                    usdc_usdt_fx=buy_fx_rate,
                 )
             if isinstance(sell_res, BaseException):
                 if not isinstance(sell_res, Exception):
                     raise sell_res
                 blockers.append(f"卖出侧订单簿请求失败：{sell_leg}，{_exception_message(sell_res)}")
+                sell_book = None
+            elif sell_fx_err:
                 sell_book = None
             else:
                 sell_book = _normalize_orderbook_units(
@@ -612,6 +688,8 @@ class OrderBookDepthValidator:
                     market_type=opportunity.sell_market_type,
                     contract_size_multiplier=opportunity.sell_contract_size_multiplier,
                     price_multiplier=opportunity.sell_price_multiplier,
+                    original_quote_currency=sell_quote_ccy,
+                    usdc_usdt_fx=sell_fx_rate,
                 )
 
             if not blockers:
@@ -642,11 +720,11 @@ class OrderBookDepthValidator:
             sell_age_ms = max(0, int((now_dt - sell_book.timestamp).total_seconds() * 1000))
             cost = _cost_pct(opportunity)
             funding_edge = funding_edge_pct(opportunity)
-            # 同一次 depth20 顶档作为严格零滑点基准，彻底消除跨时间/跨分母公式导致的负滑点假象
+            # 同一次 depth20 顶档作为严格零滑点基准，采用中点分母与 spread_engine 严格对齐（消除买侧分母正偏）
             top_buy_ask = buy_book.asks[0].price
             top_sell_bid = sell_book.bids[0].price
             top_open_pct = (
-                (top_sell_bid - top_buy_ask) / top_buy_ask * 100.0
+                midpoint_spread_pct(top_buy_ask, top_sell_bid)
                 if top_buy_ask > 0 and top_sell_bid > 0
                 else None
             )
@@ -667,7 +745,7 @@ class OrderBookDepthValidator:
                 spread_net_edge: float | None = None
                 net_edge: float | None = None
                 if buy_fill.vwap is not None and sell_fill.vwap is not None and buy_fill.vwap > 0:
-                    exec_open = (sell_fill.vwap - buy_fill.vwap) / buy_fill.vwap * 100.0
+                    exec_open = midpoint_spread_pct(buy_fill.vwap, sell_fill.vwap)
                     slip_loss = max(0.0, top_open_pct - exec_open) if top_open_pct is not None else 0.0
                     spread_net_edge = exec_open - cost
                     net_edge = spread_net_edge + funding_edge
@@ -807,6 +885,25 @@ class OrderBookDepthValidator:
         buy_res, sell_res = await self._fetch_both_books(
             opportunity, buy_adapter, sell_adapter, timeout_seconds=self.leg_timeout_seconds
         )
+        now_fx_dt = datetime.now(UTC)
+        buy_already_norm = isinstance(buy_res, OrderBookSnapshot) and bool(buy_res.price_multiplier_applied)
+        sell_already_norm = isinstance(sell_res, OrderBookSnapshot) and bool(sell_res.price_multiplier_applied)
+        if buy_already_norm:
+            buy_quote_ccy, buy_fx_rate, buy_fx_err = "USDT", 1.0, None
+        else:
+            buy_quote_ccy, buy_fx_rate, buy_fx_err = self._resolve_leg_orderbook_fx(
+                opportunity.buy_exchange, buy_raw_symbol, now_dt=now_fx_dt
+            )
+        if sell_already_norm:
+            sell_quote_ccy, sell_fx_rate, sell_fx_err = "USDT", 1.0, None
+        else:
+            sell_quote_ccy, sell_fx_rate, sell_fx_err = self._resolve_leg_orderbook_fx(
+                opportunity.sell_exchange, sell_raw_symbol, now_dt=now_fx_dt
+            )
+        if buy_fx_err:
+            blockers.append(buy_fx_err)
+        if sell_fx_err:
+            blockers.append(sell_fx_err)
         if isinstance(buy_res, BaseException):
             if not isinstance(buy_res, Exception):
                 raise buy_res
@@ -814,13 +911,15 @@ class OrderBookDepthValidator:
                 f"买入侧订单簿请求失败："
                 f"{buy_leg}，{_exception_message(buy_res)}"
             )
-        else:
+        elif not buy_fx_err:
             buy_book = _normalize_orderbook_units(
                 buy_res,
                 exchange=opportunity.buy_exchange,
                 market_type=opportunity.buy_market_type,
                 contract_size_multiplier=opportunity.buy_contract_size_multiplier,
                 price_multiplier=opportunity.buy_price_multiplier,
+                original_quote_currency=buy_quote_ccy,
+                usdc_usdt_fx=buy_fx_rate,
             )
         if isinstance(sell_res, BaseException):
             if not isinstance(sell_res, Exception):
@@ -829,13 +928,15 @@ class OrderBookDepthValidator:
                 f"卖出侧订单簿请求失败："
                 f"{sell_leg}，{_exception_message(sell_res)}"
             )
-        else:
+        elif not sell_fx_err:
             sell_book = _normalize_orderbook_units(
                 sell_res,
                 exchange=opportunity.sell_exchange,
                 market_type=opportunity.sell_market_type,
                 contract_size_multiplier=opportunity.sell_contract_size_multiplier,
                 price_multiplier=opportunity.sell_price_multiplier,
+                original_quote_currency=sell_quote_ccy,
+                usdc_usdt_fx=sell_fx_rate,
             )
         if blockers:
             return self._result(
@@ -902,7 +1003,7 @@ class OrderBookDepthValidator:
         funding_edge = None
         slippage_buffer = None
         if buy_fill.vwap is not None and sell_fill.vwap is not None:
-            executable_open = (sell_fill.vwap - buy_fill.vwap) / buy_fill.vwap * 100
+            executable_open = midpoint_spread_pct(buy_fill.vwap, sell_fill.vwap)
             cost = _cost_pct(opportunity)
             funding_edge = funding_edge_pct(opportunity)
             slippage_buffer = risk_settings.signal_slippage_buffer_pct

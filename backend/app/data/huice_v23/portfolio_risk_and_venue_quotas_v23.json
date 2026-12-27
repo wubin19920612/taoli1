@@ -1,0 +1,823 @@
+{
+  "schema_version": "huice.v23.portfolio_risk_and_venue_quotas.v23",
+  "generated_utc": "2026-12-26T16:00:00Z",
+  "generated_by": "Huice v2.3 Master Assembly Pipeline (8-Venue Exact 1.00 Quotas, 20%/25% E Hot-Buffer Cliff, UTA 0-Delta, 38% Tier-B Throttle, T2 [0.35, 0.65] & CrossEx Pool Lock)",
+  "cutoff_ts_ms": 1793068500000,
+  "pre_holdout_cutoff_ms": 1793068500000,
+  "cutoff_utc": "2026-10-27T01:15:00Z",
+  "zero_holdout_leakage": true,
+  "taoli1_target_commit": "a2fb511",
+  "taoli1_sdk_baseline": "origin/main@a2fb511",
+  "unit_convention": "All *_pct and *_share fields are decimal fractions in [0.0, 1.0] (e.g., 0.20 = 20%, 0.15 = 15%) unless explicitly suffixed with _bp or _usdt",
+  "companion_files": {
+    "astro_card_presets": "astro_card_presets_v23.json",
+    "operational_asset_lists": "asset_operational_lists_v23.json",
+    "execution_timing_and_horizon_rules": "execution_timing_and_horizon_rules_v23.json",
+    "engine_controller": "huice/engine/venue_quota.py"
+  },
+  "v23_venue_quota_weights": {
+    "binance": 0.25,
+    "bybit": 0.22,
+    "okx": 0.14,
+    "hyperliquid": 0.14,
+    "lighter": 0.1,
+    "bitget": 0.08,
+    "gate": 0.04,
+    "aster": 0.03
+  },
+  "global_portfolio_risk_invariants": {
+    "active_im_hard_cap_pct": 0.5,
+    "mobile_margin_reserve_floor_pct": 0.5,
+    "high_water_tier_b_block_im_pct": 0.38,
+    "min_order_notional_usdt": 250.0,
+    "max_order_book_depth20_share": 0.15,
+    "max_thin_vol_24h_share": 0.0018,
+    "asset_level_mutex": true,
+    "hot_buffer_parity_rule": {
+      "enabled": true,
+      "definition": "Local static wallet quota on fragile short-heavy venues must cover max_net_short_per_venue_pct so the first 100% IM margin top-up executes locally in <5s with zero 5m cross-chain transfer gap",
+      "empirical_cliff_proof": "At <=0.20 E local hot buffer: +50% squeeze 0-Liq survival = 99.61%-99.93%, +80% = 96.18%-98.01%; exceeding local buffer drops +80% survival to 25.16% (L=2.0x); >=0.35 E (L=1.5x) / >=0.50 E (L=2.0x) collapses the 50% global reserve pool"
+    },
+    "fragile_short_venues": [
+      "gate",
+      "aster"
+    ],
+    "web_astro_est_mmr_pct": 2.5,
+    "max_leg_leverage_cap": {
+      "standard_alt_effective": 2.0,
+      "sniper_thin_or_squeeze_effective": 1.5,
+      "ban_3x_alt_shorts": true
+    },
+    "session_size_multipliers": {
+      "US_RTH": 1.0,
+      "EU_LONDON": 0.9,
+      "ASIA": 0.8,
+      "OFF_PEAK": 0.65,
+      "VACUUM_2230_2315_UTC": 0.5,
+      "RESET_WINDOW_PM120S": 0.4
+    },
+    "order_notional_formula": "Q_i = min(E_t * u_base(E_t) * m_tier(i) * k_session(t), Q_max_single(E_t), 0.15 * min(depth20_buy_long, depth20_sell_short), 0.0018 * thin_vol_24h, max(0, cap_venue_short(v_S)*E_t - net_short(v_S)), max(0, (0.50*E_t - active_IM)/im_per_q))",
+    "eight_venue_strict_top20_depth_profile_usdt": {
+      "source": "R23-R25 strict Top-20 truncated depth20 snapshots (3,592 rows)",
+      "lighter": {
+        "depth20_p25_p50_p75": [
+          52754,
+          97630,
+          194139
+        ],
+        "cap_15pct_p25_p50_p75": [
+          7913,
+          14644,
+          29121
+        ],
+        "slip_1k_3k_p50_bp": [
+          4.7,
+          5.83
+        ]
+      },
+      "bitget": {
+        "depth20_p25_p50_p75": [
+          46793,
+          96471,
+          229553
+        ],
+        "cap_15pct_p25_p50_p75": [
+          7019,
+          14471,
+          34433
+        ],
+        "slip_1k_3k_p50_bp": [
+          4.95,
+          6.48
+        ]
+      },
+      "binance": {
+        "depth20_p25_p50_p75": [
+          27639,
+          75306,
+          163351
+        ],
+        "cap_15pct_p25_p50_p75": [
+          4146,
+          11296,
+          24503
+        ],
+        "slip_1k_3k_p50_bp": [
+          3.57,
+          5.24
+        ]
+      },
+      "bybit": {
+        "depth20_p25_p50_p75": [
+          17141,
+          63786,
+          156213
+        ],
+        "cap_15pct_p25_p50_p75": [
+          2571,
+          9568,
+          23432
+        ],
+        "slip_1k_3k_p50_bp": [
+          4.73,
+          6.85
+        ]
+      },
+      "gate": {
+        "depth20_p25_p50_p75": [
+          11958,
+          25575,
+          60757
+        ],
+        "cap_15pct_p25_p50_p75": [
+          1794,
+          3836,
+          9114
+        ],
+        "slip_1k_3k_p50_bp": [
+          8.67,
+          13.11
+        ]
+      },
+      "hyperliquid": {
+        "depth20_p25_p50_p75": [
+          16965,
+          25058,
+          46784
+        ],
+        "cap_15pct_p25_p50_p75": [
+          2545,
+          3759,
+          7018
+        ],
+        "slip_1k_3k_p50_bp": [
+          2.73,
+          4.64
+        ]
+      },
+      "aster": {
+        "depth20_p25_p50_p75": [
+          15450,
+          23127,
+          44186
+        ],
+        "cap_15pct_p25_p50_p75": [
+          2318,
+          3469,
+          6628
+        ],
+        "slip_1k_3k_p50_bp": [
+          8.59,
+          11.7
+        ]
+      },
+      "okx": {
+        "depth20_p25_p50_p75": [
+          7587,
+          21387,
+          73096
+        ],
+        "cap_15pct_p25_p50_p75": [
+          1138,
+          3208,
+          10964
+        ],
+        "slip_1k_3k_p50_bp": [
+          4.39,
+          6.66
+        ]
+      }
+    },
+    "tier_b_margin_throttle_frac": 0.38,
+    "engine_min_notional_floor_usdt": 100.0,
+    "longtail_order_book_depth20_share": 0.1,
+    "tail_net_short_venues": [
+      "gate",
+      "aster"
+    ],
+    "tail_venue_net_short_cap_pct": 0.2,
+    "standard_venue_net_short_cap_pct": 0.25,
+    "same_exchange_uta_net_short_delta": 0.0,
+    "same_exchange_uta_tier_b_throttle_exempt": true,
+    "default_tranche_pyramid": {
+      "mode": "T2",
+      "weights": [
+        0.35,
+        0.65
+      ],
+      "stepClose": []
+    }
+  },
+  "crossex_pool_lock": {
+    "pool_id": "gate_crossex",
+    "native_pool_id_pattern": "native:{exchange}",
+    "hot_buffer_parity_ratio": 0.2,
+    "crossex_pool_net_short_cap_ratio": 0.65,
+    "step_open_concurrency_factor": 0.75,
+    "hard_block_http_status": 409,
+    "hard_block_issue_codes": [
+      "GC_ACCOUNT_LEVERAGE_EXCEEDS_CAP",
+      "LEVERAGE_EXCEEDS_CAP",
+      "GC_SYMBOL_SUSPENDED",
+      "POOL_MARGIN_OVERCOMMITTED"
+    ]
+  },
+  "purified_edge_cvar_dynamic_multipliers": {
+    "Tier_S": 1.45,
+    "Tier_A": 1.0,
+    "Tier_B": 0.6,
+    "Unpurified_Mode3_Raw": 0.0,
+    "tier_definitions": {
+      "Tier_S": {
+        "default_multiplier": 1.45,
+        "sub_tier_multipliers": {
+          "sniper_and_lpp_150": {
+            "multiplier": 1.5,
+            "cards_and_modes": [
+              "ASTRO_GOLD_120 (>=1M)",
+              "MODE4_LPP (>=90bp, >=1M)"
+            ]
+          },
+          "purified_carry_and_ih_140": {
+            "multiplier": 1.4,
+            "cards_and_modes": [
+              "ASTRO_MODE2_CONFLUENCE_V21 (s>=45bp, k>=3, >=1M)",
+              "ASTRO_MODE3_INTERMEDIATE_HARVEST (5m +10~+15m -> -55~-15m)"
+            ]
+          }
+        },
+        "qualification_bar": "Empirical PF >= 3.0 AND Edge/|CVaR95| >= 0.20",
+        "astro_sdk_leverage_int": 2,
+        "notional_scale_factor": 0.75,
+        "target_effective_leverage": 1.5
+      },
+      "Tier_A": {
+        "default_multiplier": 1.0,
+        "cards_and_modes": [
+          "ASTRO_SILVER_90 (>=1M)",
+          "ASTRO_SF_PRO (>=90bp, >=1M, MT)",
+          "ASTRO_BN_SAME_VENUE_USDC_PULSE",
+          "ASTRO_LIGHTER_ZERO_FEE_20BP",
+          "ASTRO_HL_LIGHTER_CROSS_DEX_20BP"
+        ],
+        "astro_sdk_leverage_int": 2,
+        "notional_scale_factor": 1.0,
+        "target_effective_leverage": 2.0
+      },
+      "Tier_B": {
+        "default_multiplier": 0.6,
+        "cards_and_modes": [
+          "ASTRO_BLUE_70",
+          "THIN_BOOK_PULSE (200K-1M, MT + 15% depth20 cap)",
+          "Gate->MainCEX (+25bp reverse penalty exempted)"
+        ],
+        "blocked_when_active_im_ge_pct": 0.38,
+        "astro_sdk_leverage_int": 2,
+        "notional_scale_factor": 1.0,
+        "thin_book_notional_scale_factor": 0.75,
+        "target_effective_leverage_standard": 2.0,
+        "target_effective_leverage_thin": 1.5
+      },
+      "Unpurified_Mode3_Raw": {
+        "default_multiplier": 0.0,
+        "action": "HARD_BLOCK_OR_ROUTE_TO_MODE3_INTERMEDIATE_HARVEST",
+        "rationale": "Raw 1h im=1 Mode 3 had EV=+3.98bp, CVaR95=-386.8bp (E/CVaR=0.010); giving it 1.5x cuts portfolio EV/Std by -29.3%; purifying lifts EV +42.2%, EV/Std +41.4%, and EV/|CVaR95| +58.0% to +98.0%"
+      }
+    },
+    "v23_sub_track_tiers": {
+      "SAME_EXCHANGE_USDC_PULSE": {
+        "tier": "Tier_S",
+        "multiplier": 1.5,
+        "uta_net_short_delta": 0.0
+      },
+      "SAME_EXCHANGE_USDC_CARRY": {
+        "tier": "Tier_S",
+        "multiplier": 1.4,
+        "uta_net_short_delta": 0.0
+      },
+      "DEX_ZERO_FEE_PULSE": {
+        "tier": "Tier_S",
+        "multiplier": 1.5,
+        "max_bbo_bp": 6.0
+      },
+      "UNPRICED_LOCKED_TWAP": {
+        "tier": "Tier_S",
+        "multiplier": 1.4,
+        "require_5m_native": true
+      },
+      "INTERMEDIATE_HARVEST": {
+        "tier": "Tier_A",
+        "multiplier": 1.0,
+        "lpp_window_h": 24.0
+      },
+      "STANDARD": {
+        "tier": "Tier_A",
+        "multiplier": 1.0
+      }
+    }
+  },
+  "account_tiers": {
+    "tier_10k": {
+      "account_equity_usdt": 10000,
+      "equity_range_usdt": [
+        0,
+        20000
+      ],
+      "profile_name": "轻骑兵档 ($10,000 · v2.3 8所配额与20%/25%E热备悬崖)",
+      "active_venue_count": 8,
+      "base_unit_pct": 0.1,
+      "target_single_leg_notional_usdt": {
+        "Tier_S": 1500.0,
+        "Tier_A": 1000.0,
+        "Tier_B": 600.0
+      },
+      "hard_single_cap_usdt": 2500.0,
+      "max_concurrent_positions": 5,
+      "max_same_dir_short_per_venue": 2,
+      "max_same_dir_long_per_venue": 3,
+      "max_net_short_per_venue_pct": {
+        "default": 0.25,
+        "gate": 0.2,
+        "aster": 0.2,
+        "fragile_venues_cap": 0.2
+      },
+      "venue_net_short_cap_usdt": {
+        "binance": 2500.0,
+        "bybit": 2500.0,
+        "okx": 2500.0,
+        "hyperliquid": 2500.0,
+        "lighter": 2500.0,
+        "bitget": 2500.0,
+        "gate": 2000.0,
+        "aster": 2000.0
+      },
+      "tier_b_margin_throttle_usdt": 3800.0,
+      "max_order_book_depth20_share": 0.15,
+      "longtail_depth20_share": 0.1,
+      "venue_static_quota_pct": {
+        "binance": 0.25,
+        "bybit": 0.22,
+        "okx": 0.14,
+        "hyperliquid": 0.14,
+        "lighter": 0.1,
+        "bitget": 0.08,
+        "gate": 0.04,
+        "aster": 0.03
+      },
+      "venue_wallet_quota_usdt": {
+        "binance": 2500.0,
+        "bybit": 2200.0,
+        "okx": 1400.0,
+        "hyperliquid": 1400.0,
+        "lighter": 1000.0,
+        "bitget": 800.0,
+        "gate": 400.0,
+        "aster": 300.0
+      },
+      "hub_reserve_pct": 0.0,
+      "quota_sum_check": 1.0,
+      "hot_buffer_parity_verified": true,
+      "uta_same_exchange_net_short_delta": 0.0,
+      "default_pyramid_tranche": {
+        "mode": "T2_INVERTED_PYRAMID",
+        "weights": [
+          0.35,
+          0.65
+        ],
+        "stepClose": []
+      }
+    },
+    "tier_30k": {
+      "account_equity_usdt": 30000,
+      "equity_range_usdt": [
+        20000,
+        65000
+      ],
+      "profile_name": "黄金甜点档 ($30,000 · v2.3 8所配额与20%/25%E热备悬崖)",
+      "active_venue_count": 8,
+      "base_unit_pct": 0.085,
+      "target_single_leg_notional_usdt": {
+        "Tier_S": 3825.0,
+        "Tier_A": 2550.0,
+        "Tier_B": 1530.0
+      },
+      "hard_single_cap_usdt": 6000.0,
+      "max_concurrent_positions": 8,
+      "max_same_dir_short_per_venue": 2,
+      "max_same_dir_long_per_venue": 3,
+      "max_net_short_per_venue_pct": {
+        "default": 0.25,
+        "gate": 0.2,
+        "aster": 0.2,
+        "fragile_venues_cap": 0.2
+      },
+      "venue_net_short_cap_usdt": {
+        "binance": 7500.0,
+        "bybit": 7500.0,
+        "okx": 7500.0,
+        "hyperliquid": 7500.0,
+        "lighter": 7500.0,
+        "bitget": 7500.0,
+        "gate": 6000.0,
+        "aster": 6000.0
+      },
+      "tier_b_margin_throttle_usdt": 11400.0,
+      "max_order_book_depth20_share": 0.15,
+      "longtail_depth20_share": 0.1,
+      "venue_static_quota_pct": {
+        "binance": 0.25,
+        "bybit": 0.22,
+        "okx": 0.14,
+        "hyperliquid": 0.14,
+        "lighter": 0.1,
+        "bitget": 0.08,
+        "gate": 0.04,
+        "aster": 0.03
+      },
+      "venue_wallet_quota_usdt": {
+        "binance": 7500.0,
+        "bybit": 6600.0,
+        "okx": 4200.0,
+        "hyperliquid": 4200.0,
+        "lighter": 3000.0,
+        "bitget": 2400.0,
+        "gate": 1200.0,
+        "aster": 900.0
+      },
+      "hub_reserve_pct": 0.0,
+      "quota_sum_check": 1.0,
+      "hot_buffer_parity_verified": true,
+      "uta_same_exchange_net_short_delta": 0.0,
+      "default_pyramid_tranche": {
+        "mode": "T2_INVERTED_PYRAMID",
+        "weights": [
+          0.35,
+          0.65
+        ],
+        "stepClose": []
+      }
+    },
+    "tier_100k": {
+      "account_equity_usdt": 100000,
+      "equity_range_usdt": [
+        65000,
+        500000
+      ],
+      "profile_name": "机构扩容档 ($100,000 · v2.3 全8所满编+D20护栏)",
+      "active_venue_count": 8,
+      "base_unit_pct": 0.065,
+      "target_single_leg_notional_usdt": {
+        "Tier_S": 9750.0,
+        "Tier_A": 6500.0,
+        "Tier_B": 3900.0
+      },
+      "hard_single_cap_usdt": 15000.0,
+      "max_concurrent_positions": 10,
+      "max_same_dir_short_per_venue": 3,
+      "max_same_dir_long_per_venue": 4,
+      "max_net_short_per_venue_pct": {
+        "default": 0.25,
+        "gate": 0.2,
+        "aster": 0.2,
+        "fragile_venues_cap": 0.2
+      },
+      "venue_net_short_cap_usdt": {
+        "binance": 25000.0,
+        "bybit": 25000.0,
+        "okx": 25000.0,
+        "hyperliquid": 25000.0,
+        "lighter": 25000.0,
+        "bitget": 25000.0,
+        "gate": 20000.0,
+        "aster": 20000.0
+      },
+      "tier_b_margin_throttle_usdt": 38000.0,
+      "max_order_book_depth20_share": 0.15,
+      "longtail_depth20_share": 0.1,
+      "venue_static_quota_pct": {
+        "binance": 0.25,
+        "bybit": 0.22,
+        "okx": 0.14,
+        "hyperliquid": 0.14,
+        "lighter": 0.1,
+        "bitget": 0.08,
+        "gate": 0.04,
+        "aster": 0.03
+      },
+      "venue_wallet_quota_usdt": {
+        "binance": 25000.0,
+        "bybit": 22000.0,
+        "okx": 14000.0,
+        "hyperliquid": 14000.0,
+        "lighter": 10000.0,
+        "bitget": 8000.0,
+        "gate": 4000.0,
+        "aster": 3000.0
+      },
+      "hub_reserve_pct": 0.0,
+      "quota_sum_check": 1.0,
+      "hot_buffer_parity_verified": true,
+      "uta_same_exchange_net_short_delta": 0.0,
+      "default_pyramid_tranche": {
+        "mode": "T2_INVERTED_PYRAMID",
+        "weights": [
+          0.35,
+          0.65
+        ],
+        "stepClose": []
+      }
+    }
+  },
+  "mode2_unpriced_locked_twap_whitelist": {
+    "channel_id": "MODE2_UNPRICED_LOCKED_TWAP",
+    "default_pre_settle_policy": "HARD_BLOCK 15m before settlement for all Mode 1 pulses, neutral/adverse funding, s_now below threshold, all SF, and all 8h-cycle assets; P2 pre-settle exit without crossing settlement is permanently banned (-27.9 to -56.4bp)",
+    "logic_operator": "AND (all 7 conditions mandatory)",
+    "conditions": [
+      {
+        "id": 1,
+        "name": "pure_crypto_ff_only",
+        "rule": "route.kind == FF AND pure crypto only (exclude TradFi, Pre-IPO, ticker collisions, delisting/LPP blackouts; SF permanently excluded)",
+        "params": {
+          "allowed_market_types": [
+            "FF"
+          ],
+          "exclude_sf": true,
+          "exclude_tradfi_and_preipo": true,
+          "max_funding_source_tier": 2
+        }
+      },
+      {
+        "id": 2,
+        "name": "dual_leg_liquidity_floor",
+        "rule": "Causal dual-leg 24h volume >= 1,000,000 USDT recommended (hard floor 200,000 USDT)",
+        "params": {
+          "recommended_min_vol_24h_usdt": 1000000,
+          "hard_floor_min_vol_24h_usdt": 200000
+        }
+      },
+      {
+        "id": 3,
+        "name": "settlement_interval_1h_or_4h_only_ban_8h",
+        "rule": "Dominant high-funding leg interval dom_iv in {1h, 4h}; dom_iv == 8h is PERMANENTLY HARD_REJECTED (ex-funding jump +98.9~+105.1bp wipes carry)",
+        "params": {
+          "allowed_dom_iv_hours": [
+            1,
+            4
+          ],
+          "permanently_banned_dom_iv_hours": [
+            8
+          ]
+        }
+      },
+      {
+        "id": 4,
+        "name": "twap_lock_window_and_unpriced_basis_cushion",
+        "rule": "1h: enter [T-15m, T-12m] (75-80% TWAP locked) with net_fr_pred >= +40bp AND s_now >= +15bp; 4h: enter [T-45m, T-30m] (81-88% TWAP locked) with net_fr_pred >= +40bp AND s_now >= +40bp; s_now < 0 always blocked",
+        "params": {
+          "iv_1h": {
+            "entry_before_settle_min": [
+              12,
+              15
+            ],
+            "twap_locked_weight_pct": [
+              0.75,
+              0.8
+            ],
+            "min_net_fr_pred_bp": 40.0,
+            "min_s_now_bp": 15.0
+          },
+          "iv_4h": {
+            "entry_before_settle_min": [
+              30,
+              45
+            ],
+            "twap_locked_weight_pct": [
+              0.81,
+              0.88
+            ],
+            "min_net_fr_pred_bp": 40.0,
+            "min_s_now_bp": 40.0
+          },
+          "bybit_mark_premium_formula_fix": "single_period_direct_cex_scale_ib_only"
+        }
+      },
+      {
+        "id": 5,
+        "name": "causal_lindy_persistence_streak",
+        "rule": "Dominant high-funding leg causal consecutive tailwind streak k >= 3 (relaxed minimum floor k >= 2; k == 1 blocked)",
+        "params": {
+          "target_min_lindy_k": 3,
+          "relaxed_floor_lindy_k": 2,
+          "ban_first_beat_k1": true
+        }
+      },
+      {
+        "id": 6,
+        "name": "mt_execution_routing_gate",
+        "rule": "Mandatory MT (thin/Gate leg Maker + deep leg Taker); TT allowed ONLY on 1h cycle OR (4h cycle AND s_now >= +100bp)",
+        "params": {
+          "default_execution_mode": "MT_MANDATORY",
+          "tt_allowed_if_1h": true,
+          "tt_allowed_if_4h_min_s_now_bp": 100.0
+        }
+      },
+      {
+        "id": 7,
+        "name": "post_settlement_aftershock_hold_discipline",
+        "rule": "1h may harvest at +10m or roll to +240m; 4h MUST disable normal tight SL for first 90m post-settlement (avoid +60m aftershock valley -7.7bp), keep catastrophe S4/S5 only, and hold >= +240m or until spread reversion",
+        "params": {
+          "iv_1h_harvest_window_min": [
+            10,
+            240
+          ],
+          "iv_4h_disable_tight_sl_first_min": 90,
+          "iv_4h_min_hold_post_settle_min": 240,
+          "keep_catastrophe_s4_s5": true
+        }
+      }
+    ],
+    "empirical_evidence_track_h": {
+      "iv_1h_kge3_sge15_p1_240m_mt": {
+        "n": 194,
+        "mean_bp": 382.6,
+        "wr": 0.933,
+        "pf": 17.73,
+        "beats_p3_paired_wr": 0.847
+      },
+      "iv_4h_sge40_p1_240m_mt": {
+        "n": 117,
+        "mean_bp": 97.6,
+        "wr": 0.838,
+        "pf": 6.97,
+        "beats_p3_paired_wr": 0.813
+      },
+      "iv_4h_no_2nd_beat_sge15_mt": {
+        "n": 144,
+        "mean_bp": 46.2,
+        "wr": 0.736,
+        "pf": 3.56
+      },
+      "iv_8h_sge15_reason_banned": {
+        "n": 17,
+        "ex_jump_bp": 98.9,
+        "p1_240m_median_bp": -47.5,
+        "wr": 0.353
+      }
+    },
+    "v23_three_physical_guardrails": {
+      "guardrail_a_cosettle_native_twap": "Shared hour settlement computes counter leg native TWAP; non-native counter (Gate) blocks if opp_last_cf < -15bp",
+      "guardrail_b_no_reverse_cadence": "dom_iv <= opp_iv mandatory (4h dominant vs 1h counter HARD BLOCKED)",
+      "guardrail_c_friction_and_aftershock": "f_rt <= 100bp, (s_sync + net_fr_pred) - f_rt >= 25bp, exp_4h_net >= 35bp, k >= 3, 4h guard anchored at T_settle + 90m"
+    },
+    "dominant_native_mark_index_venues": [
+      "binance",
+      "bybit",
+      "bitget",
+      "aster",
+      "okx"
+    ],
+    "forbidden_dominant_venues": [
+      "gate",
+      "lighter"
+    ]
+  },
+  "dual_channel_core_45_lossless_recall": {
+    "preset_id": "Dual_Channel_Core_45",
+    "applies_to": "Post-filter incremental layer on v2.0 O/DROPPED snapshots where v2_hard_rejected == false (zero penetration of HARD_REJECTED or NEG_SAMPLE)",
+    "six_shared_clean_guardrails": {
+      "exclude_tier_d_blacklist": true,
+      "tier_d_groups": [
+        "D1a",
+        "D2",
+        "D3",
+        "D5a",
+        "D5b"
+      ],
+      "require_no_interval_mismatch": true,
+      "require_interval_event_not_accel": true,
+      "max_price_surge_60m_pct": 0.06,
+      "max_abs_eff_anchor_pct": 0.0045,
+      "max_abs_eff_anchor_bp": 45.0,
+      "require_zero_fatal_majors": true,
+      "require_no_cap_soft_major": true,
+      "block_below_p90_unless_conservative_room_ge_bp": 150.0,
+      "min_open_exec_pct": 0.008,
+      "min_open_exec_bp": 80.0
+    },
+    "physical_mt_cost_model": {
+      "lambda_thin_sf": 0.75,
+      "lambda_thin_ff": 0.6,
+      "rt_maker_adverse_selection_pad_bp": 4.0,
+      "min_hedge_leg_friction_floor_bp": 6.0,
+      "max_mt_cost_saving_cap_bp": 30.0,
+      "formula": "cost_MT = max(fee_MT_rt + 6bp, cost_TT - min(30bp, fee_save + max(0, lambda_thin * implied_slip - 4bp)))"
+    },
+    "channel_1_mt_aware": {
+      "channel_id": "C1_MT_AWARE",
+      "eligibility_rule": "is_sf OR has_gate OR (200000 <= vol_min_24h_usdt < 5000000)",
+      "carry_8h_bp_min_inclusive": -24.0,
+      "carry_8h_bp_max_exclusive": 40.0,
+      "min_conservative_room_bp": 65.0,
+      "alpha_1h": 0.7,
+      "headwind_penalty_mult": 1.25,
+      "v_star_1h_mt_threshold_bp": 45.0,
+      "v_star_1h_mt_threshold_pct": 0.0045,
+      "v_star_formula": "0.70 * conservative_room + 1.25 * min(0, carry_8h / 8) - cost_MT >= 45bp",
+      "plateau_reference_thresholds_bp": {
+        "Strict_60": 60.0,
+        "Core_45": 45.0,
+        "Blue_35": 35.0
+      }
+    },
+    "channel_2_fast_impulse": {
+      "channel_id": "C2_FAST_IMPULSE",
+      "eligibility_rule": "All clean pool regardless of legacy family label (repairs pseudo-CARRY funnel bug when 0 < carry_8h <= 24bp)",
+      "min_eff_runway_to_settle_min": 25.0,
+      "missing_runway_causal_fallback": "60 - current_utc_minute",
+      "max_abs_carry_8h_bp": 24.0,
+      "min_conservative_room_bp": 65.0,
+      "strict_60_min_conservative_room_bp": 75.0,
+      "alpha_1h": 0.7,
+      "v_star_fast_threshold_bp": 45.0,
+      "v_star_fast_threshold_pct": 0.0045,
+      "v_star_formula": "0.70 * conservative_room - cost_eff >= 45bp"
+    },
+    "promotion_output_contract": {
+      "v2_mode": "SPREAD_REVERSION",
+      "promoted_tier": "J",
+      "preregistered_horizon_min": 60,
+      "execution_route_override": "MT_MANDATORY",
+      "sub_tracks": [
+        "V21_MT_AWARE_RECOVERY",
+        "V21_FAST_IMPULSE_BYPASS"
+      ]
+    },
+    "mode3a_k2_isolation_policy": {
+      "included_in_lossless_main_channel": false,
+      "rationale": "High SAE (37.5%-71.4%) and 60m volatility; isolated to dedicated 480m long-horizon sub-track requiring causal k >= 2 (k=1 banned), S_in >= 25bp, |cap_asym_4h| < 30bp"
+    },
+    "blind_verification_summary_track_g": {
+      "neg_sample_blocked": "1000/1000 (100.0%)",
+      "added_false_positives": 0,
+      "track1_dedup_waves": {
+        "60m": {
+          "tp_before_after": [
+            4,
+            9
+          ],
+          "recall_lift_pct": 1.25,
+          "fp": 4,
+          "hr_after": 0.6923,
+          "pf_after": 4.23,
+          "net_sum_bp_after": 1381.9
+        },
+        "240m": {
+          "tp_before_after": [
+            5,
+            9
+          ],
+          "recall_lift_pct": 0.8,
+          "fp": 2,
+          "hr_after": 0.8182,
+          "pf_after": 16.29,
+          "net_sum_bp_after": 2808.2
+        },
+        "480m": {
+          "tp_before_after": [
+            6,
+            10
+          ],
+          "recall_lift_pct": 0.667,
+          "fp": 1,
+          "hr_after": 0.9091,
+          "pf_after": 7.74,
+          "net_sum_bp_after": 2675.7
+        }
+      },
+      "track1_full_snapshots": {
+        "60m_cluster_boot_ci_vs_A_bp": [
+          1.38,
+          195.87
+        ],
+        "240m_hr": 0.9904,
+        "240m_pf": 821.21,
+        "240m_cvar95_bp": 17.95
+      },
+      "track2_219_dedup_waves": {
+        "selected_before_after": [
+          16,
+          21
+        ],
+        "added_5_waves_win_rate_all_horizons": 1.0,
+        "240m_net_sum_bp_before_after": [
+          3423.1,
+          3978.5
+        ],
+        "240m_cvar95_bp_before_after": [
+          -678.88,
+          -586.27
+        ]
+      }
+    }
+  }
+}

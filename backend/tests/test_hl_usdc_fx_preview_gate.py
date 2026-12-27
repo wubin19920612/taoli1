@@ -124,17 +124,18 @@ class _BookAdapter:
 @pytest.mark.asyncio
 async def test_expired_fx_triggers_single_on_demand_refresh_and_clears_fx_task():
     now = datetime.now(UTC)
-    hl = _mk_snapshot("hyperliquid", raw_symbol="xyz:SOFTBANK", dex="xyz", bid=100.0, ask=100.1, original_quote_currency="USDC", now=now)
+    # Huice v2.3 m03: 真 USDC 定价盘口 (binance *USDC) 走单飞 FX 折算；HL/Lighter 永续标价锚定 USD 恒守 1.0
+    bn_usdc = _mk_snapshot("binance", raw_symbol="SOFTBANKUSDC", bid=100.0, ask=100.1, original_quote_currency="USDC", now=now)
     okx = _mk_snapshot("okx", raw_symbol="SOFTBANK-USDT-SWAP", bid=100.4, ask=100.5, original_quote_currency="USDT", now=now)
     store = SnapshotStore()
-    store.set_all_markets([hl, okx])
+    store.set_all_markets([bn_usdc, okx])
     adapters = [
-        _BookAdapter("hyperliquid", {"xyz:SOFTBANK": (100.0, 100.1)}),
+        _BookAdapter("binance", {"SOFTBANKUSDC": (100.0, 100.1)}),
         _BookAdapter("okx", {"SOFTBANK-USDT-SWAP": (100.4, 100.5)}),
     ]
     service = MarketValidationService(None, store, adapters)
     service.registry = MarketIdentityRegistry(
-        [_mk_verified_binding(hl, "softbank", now), _mk_verified_binding(okx, "softbank", now)],
+        [_mk_verified_binding(bn_usdc, "softbank", now), _mk_verified_binding(okx, "softbank", now)],
         mode="shadow",
     )
     # Expired FX cache triggers on-demand refresh in _review()
@@ -149,7 +150,7 @@ async def test_expired_fx_triggers_single_on_demand_refresh_and_clears_fx_task()
 
     service._refresh_fx = fake_refresh  # type: ignore[method-assign]
     try:
-        result, buy, _sell = await service.review(hl, okx, RiskSettings())
+        result, buy, _sell = await service.review(bn_usdc, okx, RiskSettings())
         assert refresh_calls == 1
         assert "QUOTE_CONVERSION_UNVERIFIED" not in result.reason_codes
         assert result.capabilities.manual_card is True
@@ -158,6 +159,13 @@ async def test_expired_fx_triggers_single_on_demand_refresh_and_clears_fx_task()
         assert service.fx_task is None
         assert FX_TTL_SECONDS == 60
         assert FX_RETRY_BACKOFF_SECONDS == 5
+
+        # 验证 HL/Lighter 永续不乘 USDC/USDT FX，消除 +8~10bp 假溢价
+        hl_perp = _mk_snapshot("hyperliquid", raw_symbol="xyz:SOFTBANK", dex="xyz", bid=100.0, ask=100.1, original_quote_currency="USDC", now=now)
+        annotated_hl = service._apply_fx(hl_perp, now)
+        assert annotated_hl.bid == pytest.approx(100.0)
+        assert annotated_hl.ask == pytest.approx(100.1)
+        assert annotated_hl.quote_conversion_rate == pytest.approx(1.0)
     finally:
         await service.aclose()
 
@@ -166,27 +174,27 @@ async def test_expired_fx_triggers_single_on_demand_refresh_and_clears_fx_task()
 async def test_five_concurrent_reviews_coalesce_into_single_fx_refresh():
     now = datetime.now(UTC)
     pairs = []
-    hl_prices = {}
+    bn_prices = {}
     okx_prices = {}
     bindings = []
     all_rows = []
     for i in range(5):
         sym = f"COIN{i}USDT"
-        raw_hl = f"xyz:COIN{i}"
+        raw_bn = f"COIN{i}USDC"
         raw_okx = f"COIN{i}-USDT-SWAP"
-        hl = _mk_snapshot("hyperliquid", symbol=sym, raw_symbol=raw_hl, dex="xyz", bid=100.0 + i, ask=100.1 + i, original_quote_currency="USDC", now=now)
+        bn = _mk_snapshot("binance", symbol=sym, raw_symbol=raw_bn, bid=100.0 + i, ask=100.1 + i, original_quote_currency="USDC", now=now)
         okx = _mk_snapshot("okx", symbol=sym, raw_symbol=raw_okx, bid=100.3 + i, ask=100.4 + i, original_quote_currency="USDT", now=now)
-        pairs.append((hl, okx))
-        all_rows.extend([hl, okx])
-        hl_prices[raw_hl] = (100.0 + i, 100.1 + i)
+        pairs.append((bn, okx))
+        all_rows.extend([bn, okx])
+        bn_prices[raw_bn] = (100.0 + i, 100.1 + i)
         okx_prices[raw_okx] = (100.3 + i, 100.4 + i)
-        bindings.append(_mk_verified_binding(hl, f"coin{i}", now))
+        bindings.append(_mk_verified_binding(bn, f"coin{i}", now))
         bindings.append(_mk_verified_binding(okx, f"coin{i}", now))
 
     store = SnapshotStore()
     store.set_all_markets(all_rows)
     service = MarketValidationService(
-        None, store, [_BookAdapter("hyperliquid", hl_prices), _BookAdapter("okx", okx_prices)]
+        None, store, [_BookAdapter("binance", bn_prices), _BookAdapter("okx", okx_prices)]
     )
     service.registry = MarketIdentityRegistry(bindings, mode="shadow")
     service.fx = None
@@ -206,8 +214,8 @@ async def test_five_concurrent_reviews_coalesce_into_single_fx_refresh():
     service._refresh_fx = slow_refresh  # type: ignore[method-assign]
     try:
         tasks = [
-            asyncio.create_task(service.review(hl, okx, RiskSettings(), priority=True))
-            for hl, okx in pairs
+            asyncio.create_task(service.review(bn, okx, RiskSettings(), priority=True))
+            for bn, okx in pairs
         ]
         await started.wait()
         await asyncio.sleep(0.02)
@@ -224,17 +232,17 @@ async def test_five_concurrent_reviews_coalesce_into_single_fx_refresh():
 async def test_passes_two_refreshes_fx_consistently_across_rounds(monkeypatch):
     now = datetime.now(UTC)
     # Huge spread (>= 10%) forces passes=2
-    hl = _mk_snapshot("hyperliquid", raw_symbol="xyz:SOFTBANK", dex="xyz", bid=100.0, ask=100.1, original_quote_currency="USDC", now=now)
+    bn = _mk_snapshot("binance", raw_symbol="SOFTBANKUSDC", bid=100.0, ask=100.1, original_quote_currency="USDC", now=now)
     okx = _mk_snapshot("okx", raw_symbol="SOFTBANK-USDT-SWAP", bid=120.0, ask=120.1, original_quote_currency="USDT", now=now)
     store = SnapshotStore()
-    store.set_all_markets([hl, okx])
+    store.set_all_markets([bn, okx])
     adapters = [
-        _BookAdapter("hyperliquid", {"xyz:SOFTBANK": (100.0, 100.1)}),
+        _BookAdapter("binance", {"SOFTBANKUSDC": (100.0, 100.1)}),
         _BookAdapter("okx", {"SOFTBANK-USDT-SWAP": (120.0, 120.1)}),
     ]
     service = MarketValidationService(None, store, adapters)
     service.registry = MarketIdentityRegistry(
-        [_mk_verified_binding(hl, "softbank", now), _mk_verified_binding(okx, "softbank", now)],
+        [_mk_verified_binding(bn, "softbank", now), _mk_verified_binding(okx, "softbank", now)],
         mode="shadow",
     )
     # Pass 0 sees valid FX with 14s remaining (>= 12s, so no refresh before pass 0)
@@ -257,7 +265,7 @@ async def test_passes_two_refreshes_fx_consistently_across_rounds(monkeypatch):
 
     monkeypatch.setattr("app.services.market_validation_review.asyncio.sleep", fast_sleep)
     try:
-        result, buy, sell = await service.review(hl, okx, RiskSettings())
+        result, buy, sell = await service.review(bn, okx, RiskSettings())
         assert refresh_calls == 1
         assert all(adapter.calls == 2 for adapter in adapters)
         assert result.anomaly_status == "passed"
@@ -280,18 +288,18 @@ async def test_passes_two_refreshes_fx_consistently_across_rounds(monkeypatch):
 @pytest.mark.asyncio
 async def test_far_future_fx_retry_at_performs_zero_network_calls():
     now = datetime.now(UTC)
-    hl = _mk_snapshot("hyperliquid", raw_symbol="xyz:SOFTBANK", dex="xyz", bid=100.0, ask=100.1, original_quote_currency="USDC", now=now)
+    bn = _mk_snapshot("binance", raw_symbol="SOFTBANKUSDC", bid=100.0, ask=100.1, original_quote_currency="USDC", now=now)
     okx = _mk_snapshot("okx", raw_symbol="SOFTBANK-USDT-SWAP", bid=100.4, ask=100.5, original_quote_currency="USDT", now=now)
     store = SnapshotStore()
-    store.set_all_markets([hl, okx])
+    store.set_all_markets([bn, okx])
     service = MarketValidationService(None, store, [])
     service.fx = None
     service.fx_retry_at = now + timedelta(days=1)
     mock_refresh = AsyncMock()
     service._refresh_fx = mock_refresh  # type: ignore[method-assign]
     try:
-        service.schedule_fx_refresh_if_needed([hl, okx], min_remaining_seconds=20.0)
-        result, _, _ = await service.review(hl, okx, RiskSettings())
+        service.schedule_fx_refresh_if_needed([bn, okx], min_remaining_seconds=20.0)
+        result, _, _ = await service.review(bn, okx, RiskSettings())
         assert mock_refresh.await_count == 0
         assert service.fx_task is None
         assert "QUOTE_CONVERSION_UNVERIFIED" in result.reason_codes
@@ -657,18 +665,18 @@ async def test_redteam_p1_p2_regressions(monkeypatch, tmp_path):
     assert resp_missing.status_code == 422
     assert "缺少对应交易腿" in str(resp_missing.json()["detail"])
 
-    # 2) passes=2 期间若 collector 在 sleep(1) 窗口并发刷新了 self.fx，次轮须重同步新 FX 且零额外外网调用
-    sb_hl = _mk_snapshot("hyperliquid", symbol="SOFTBANKUSDT", raw_symbol="xyz:SOFTBANK", dex="xyz", bid=100.0, ask=100.1, original_quote_currency="USDC", now=now)
+    # 2) passes=2 期间若 collector 在 sleep(1) 窗口并发刷新了 self.fx，真 USDC 定价合约次轮须重同步新 FX 且零额外外网调用
+    sb_bn = _mk_snapshot("binance", symbol="SOFTBANKUSDT", raw_symbol="SOFTBANKUSDC", bid=100.0, ask=100.1, original_quote_currency="USDC", now=now)
     sb_okx = _mk_snapshot("okx", symbol="SOFTBANKUSDT", raw_symbol="SOFTBANK-USDT-SWAP", bid=120.0, ask=120.1, original_quote_currency="USDT", now=now)
     store2 = SnapshotStore()
-    store2.set_all_markets([sb_hl, sb_okx])
+    store2.set_all_markets([sb_bn, sb_okx])
     adapters2 = [
-        _BookAdapter("hyperliquid", {"xyz:SOFTBANK": (100.0, 100.1)}),
+        _BookAdapter("binance", {"SOFTBANKUSDC": (100.0, 100.1)}),
         _BookAdapter("okx", {"SOFTBANK-USDT-SWAP": (120.0, 120.1)}),
     ]
     svc2 = MarketValidationService(None, store2, adapters2)
     svc2.registry = MarketIdentityRegistry(
-        [_mk_verified_binding(sb_hl, "softbank", now), _mk_verified_binding(sb_okx, "softbank", now)],
+        [_mk_verified_binding(sb_bn, "softbank", now), _mk_verified_binding(sb_okx, "softbank", now)],
         mode="shadow",
     )
     svc2.fx = (0.9990, 0.9995, now, now + timedelta(seconds=16))
@@ -681,7 +689,7 @@ async def test_redteam_p1_p2_regressions(monkeypatch, tmp_path):
 
     monkeypatch.setattr("app.services.market_validation_review.asyncio.sleep", bg_collector_updates_fx)
     try:
-        res2, buy2, sell2 = await svc2.review(sb_hl, sb_okx, RiskSettings())
+        res2, buy2, sell2 = await svc2.review(sb_bn, sb_okx, RiskSettings())
         assert extra_refresh.await_count == 0
         assert res2.anomaly_status == "passed"
         assert buy2.quote_conversion_bid == pytest.approx(1.0015)

@@ -417,6 +417,39 @@ async def _build_astro_preview_reviewed(
         thresholds=thresholds,
         route_max_leverage=route_max_lev,
     )
+    # Huice v2.3 m07：若预览卡片处于自动开仓态，前置核验母池 20%E 热备并发锁与 8 所净空悬崖
+    gate_mon = getattr(request.app.state, "astro_card_gate_monitor", None)
+    if (
+        plan.pair
+        and bool(plan.pair.get("status"))
+        and not bool(plan.pair.get("disableOpen"))
+        and gate_mon is not None
+        and callable(getattr(gate_mon, "check_card_open_admission", None))
+    ):
+        from app.services.astro_card_gate_monitor import infer_leg_quote_ccy
+
+        admitted, adm_issues = gate_mon.check_card_open_admission(
+            card_id=f"preview:{opportunity.id}",
+            wants_auto_open=True,
+            card_leverage=max(1, int(float(plan.pair.get("leverage") or 1))),
+            max_trade_usdt=float(plan.pair.get("maxTradeUSDT") or 0.0),
+            buy_exchange=str(plan.pair.get("buyEx") or opportunity.buy_exchange),
+            sell_exchange=str(plan.pair.get("sellEx") or opportunity.sell_exchange),
+            pair_type=str(plan.pair.get("type") or "FF"),
+            buy_quote_ccy=infer_leg_quote_ccy(
+                str(plan.pair.get("buyEx") or opportunity.buy_exchange),
+                opportunity.buy_raw_symbol or str(plan.pair.get("aSymbol") or ""),
+            ),
+            sell_quote_ccy=infer_leg_quote_ccy(
+                str(plan.pair.get("sellEx") or opportunity.sell_exchange),
+                opportunity.sell_raw_symbol or str(plan.pair.get("bSymbol") or ""),
+            ),
+        )
+        if not admitted:
+            for iss in adm_issues:
+                if iss.severity == "blocked":
+                    plan.blockers.append(f"[{iss.code}] {iss.detail}")
+            plan.can_submit = False
     if futures_card_type == "FF" and plan.futures_card_type == "FR" and not plan.can_use_ff:
         plan.warnings.append("当前双腿标的或价格倍率要求比值卡，已强制使用 FR。")
     hl_gc_supported = await request.app.state.astro_hl_gc_catalog.supports_opportunity(opportunity)

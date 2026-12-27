@@ -39,6 +39,11 @@ from app.services.astro_card_projection import (
 )
 from app.services.delisting_context import DELISTING_FLAG_CODE, DelistingContextIndex
 from app.services.event_intel_context import EventIntelContextReader
+from app.services.huice_v23_shadow import (
+    LEGACY_ENGINE_VERSION,
+    LEGACY_PARAMS_HASH,
+    HuiceV23ShadowEvaluator,
+)
 from app.services.mobile_summary import difference, executable_price, spread_pct
 from app.services.semi_signal_engine import RollingSpreadBaseline, SemiSignalEngine, SemiSignalRepository
 from app.services.triage_dossier import DossierRouteSpec, TriageDossierService
@@ -256,6 +261,13 @@ async def resolve_dossier_spec(
                 sig = finder(signal_id)
             else:
                 sig = next((item for item in engine.watch_queue if item["signal_id"] == signal_id), None)
+        if sig is None and signal_id.startswith("v23:"):
+            shadow_svc: HuiceV23ShadowEvaluator | None = getattr(request.app.state, "huice_v23_shadow", None)
+            if shadow_svc is not None:
+                sig = next(
+                    (item for item in shadow_svc.get_active_queue_signals(limit=100) if item.get("signal_id") == signal_id),
+                    None,
+                )
         if sig is None:
             repo: SemiSignalRepository | None = getattr(request.app.state, "semi_signal_repo", None)
             if repo is not None:
@@ -1065,14 +1077,46 @@ async def list_triage_signals(
         q_tier = item.get("queue_tier") or m.get("queue_tier")
         is_watched = sym_u in watched_symbols
         is_pinned = rk in pinned_by_key
-        patched = {**item, "watched": is_watched, "pinned": is_pinned, "route_key": rk}
+        eng_ver = str(item.get("engine_version") or m.get("engine_version") or LEGACY_ENGINE_VERSION)
+        p_hash = str(item.get("params_hash") or m.get("params_hash") or LEGACY_PARAMS_HASH)
+        sub_track = item.get("sub_track") or m.get("sub_track") or m.get("trigger_mode") or item.get("strategy_type")
+        sub_badge = item.get("sub_track_badge") or m.get("sub_track_badge")
+        patched = {
+            **item,
+            "watched": is_watched,
+            "pinned": is_pinned,
+            "route_key": rk,
+            "engine_version": eng_ver,
+            "params_hash": p_hash,
+            "sub_track": str(sub_track) if sub_track else None,
+            "sub_track_badge": str(sub_badge) if sub_badge else None,
+        }
         if q_tier is not None and not patched.get("queue_tier"):
             patched["queue_tier"] = str(q_tier)
         if is_pinned:
             patched["pinned_at_ms"] = pinned_by_key[rk].pinned_at_ms
         return patched
 
-    actionable = [_inject_queue_meta(item) for item in actionable]
+    shadow_svc: HuiceV23ShadowEvaluator | None = getattr(request.app.state, "huice_v23_shadow", None)
+    huice_mode = shadow_svc.mode if shadow_svc is not None else "off"
+    if shadow_svc is not None and huice_mode == "active":
+        v23_active_raw = shadow_svc.get_active_queue_signals(limit=limit)
+        if delisting is not None:
+            v23_active_raw = [_enrich_signal_delisting_flag(item, delisting, now_dt) for item in v23_active_raw]
+        v23_active_raw = [
+            _enrich_signal_live_metrics(
+                item,
+                app_state=request.app.state,
+                store=store,
+                pf_mem=pf_mem,
+                now_dt=now_dt,
+                stale_after=stale_after,
+            )
+            for item in v23_active_raw
+        ]
+        actionable = [_inject_queue_meta(item) for item in v23_active_raw]
+    else:
+        actionable = [_inject_queue_meta(item) for item in actionable]
     watch = [_inject_queue_meta(item) for item in watch]
 
     # 仅存在 S/J 统一分层信号时启用分层置顶（S 绿卡 > J 黄卡 > 兼容旧记录），无分层时严格保留原序兼容旧客户端/单测
@@ -1141,7 +1185,18 @@ async def list_triage_signals(
         "pinned": pinned_items,
         "watched_symbols": sorted(watched_symbols),
         "disfavored_exchanges": disfavored_exchanges,
+        "huice_v23_mode": huice_mode,
+        "huice_v23_shadow": shadow_svc.get_comparison_payload() if shadow_svc is not None else None,
     }
+
+
+@router.get("/huice-v23-shadow")
+async def get_huice_v23_shadow_comparison(request: Request) -> dict:
+    """只读查询 Huice v2.3 双轨影子实时对照快照（① 旧推·新拦 / ② 新旧双命中 / ③ 旧漏·v2.3 新增）。"""
+    shadow_svc: HuiceV23ShadowEvaluator | None = getattr(request.app.state, "huice_v23_shadow", None)
+    if shadow_svc is None:
+        return {"enabled": False, "mode": "off", "summary": {"mode": "off"}, "legacy_only_blocked": [], "both_matched": [], "v23_only_added": []}
+    return shadow_svc.get_comparison_payload()
 
 
 @router.get("/dossier")
@@ -1182,13 +1237,29 @@ async def get_triage_dossier(
         strategy_type=strategy_type,
         trigger_mode=trigger_mode,
     )
-    return await _triage_service(request).build_dossier(
+    dossier = await _triage_service(request).build_dossier(
         request.app.state,
         spec,
         hours=hours,
         target_rr=target_rr,
         force_refresh=force_refresh,
     )
+    shadow_svc: HuiceV23ShadowEvaluator | None = getattr(request.app.state, "huice_v23_shadow", None)
+    if shadow_svc is not None and isinstance(dossier, dict):
+        rk = canonical_triage_route_key(
+            symbol=spec.symbol,
+            buy_exchange=spec.buy_exchange,
+            buy_market_type=spec.buy_market_type.value,
+            buy_raw_symbol=spec.buy_raw_symbol,
+            buy_hl_dex=spec.buy_hl_dex,
+            sell_exchange=spec.sell_exchange,
+            sell_market_type=spec.sell_market_type.value,
+            sell_raw_symbol=spec.sell_raw_symbol,
+            sell_hl_dex=spec.sell_hl_dex,
+        )
+        dossier["huice_v23_mode"] = shadow_svc.mode
+        dossier["huice_v23_eval"] = shadow_svc.lookup_route_eval(rk)
+    return dossier
 
 
 @router.get("/price-performance")

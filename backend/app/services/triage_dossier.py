@@ -72,7 +72,7 @@ from app.services.funding_interval_transition import (
 )
 from app.services.funding_edge import current_cycle_funding_edge_pct, next_cycle_funding_edge_pct
 from app.services.gate_crossex_hyperliquid import GateCrossExHyperliquidCatalog
-from app.services.market_sessions import is_opportunity_tradable
+from app.services.market_sessions import is_opportunity_tradable, is_tradfi_symbol_session_open
 from app.services.orderbook_validator import (
     DEFAULT_LADDER_NOTIONALS,
     NotionalLadderResult,
@@ -2425,8 +2425,14 @@ class TriageDossierService:
                 "detail": "该交易所上的此标的已被您加入研判黑名单（仅屏蔽该所该币，不影响其他所或其他币，可在「黑名单」中随时移除）",
             })
         if opp is not None:
-            if not is_opportunity_tradable(opp, now):
-                hard_flags.append({"code": "MARKET_CLOSED", "severity": "hard", "title": "标的当前休市", "detail": "不可开仓"})
+            tradfi_open, tradfi_reason = is_tradfi_symbol_session_open(opp.symbol, now)
+            if not is_opportunity_tradable(opp, now) or not tradfi_open:
+                hard_flags.append({
+                    "code": "MARKET_CLOSED",
+                    "severity": "hard",
+                    "title": "标的当前休市（全 8 所 TradFi/KRX/TSE 门禁）" if not tradfi_open else "标的当前休市",
+                    "detail": f"不可开仓 ({tradfi_reason})" if not tradfi_open else "不可开仓",
+                })
             is_frozen = "frozen_leg" in (opp.fake_reasons or ())
             if not is_frozen and fake_scorer is not None:
                 b_key, s_key = opportunity_keys(opp)

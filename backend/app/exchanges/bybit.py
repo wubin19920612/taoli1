@@ -33,8 +33,15 @@ _BYBIT_SYMBOL_RE = re.compile(r"^[A-Z0-9._-]{2,32}$")
 class BybitAdapter(ExchangeAdapter):
     name = "bybit"
 
-    def __init__(self, *args, open_rules_refresh_seconds: float = BYBIT_OPEN_RULES_REFRESH_SECONDS, **kwargs) -> None:
+    def __init__(
+        self,
+        *args,
+        open_rules_refresh_seconds: float = BYBIT_OPEN_RULES_REFRESH_SECONDS,
+        include_usdc_perps: bool | None = None,
+        **kwargs,
+    ) -> None:
         super().__init__(*args, **kwargs)
+        self._include_usdc_perps = include_usdc_perps
         self._open_rules: dict[tuple[str, str], ContractOpenRule] = {}
         self._open_rules_refreshed_at: float | None = None
         self._open_rules_retry_after: float = 0.0
@@ -222,7 +229,8 @@ class BybitAdapter(ExchangeAdapter):
         raw_symbol: str,
         limit: int = 20,
     ) -> OrderBookSnapshot | None:
-        raw = compact_usdt_symbol(symbol, raw_symbol)
+        raw_up = (raw_symbol or "").strip().upper()
+        raw = raw_up if raw_up.endswith(("PERP", "USDC")) else compact_usdt_symbol(symbol, raw_symbol)
         category = "spot" if market_type == MarketType.SPOT else "linear"
         payload = await self.get_json(
             f"https://api.bybit.com/v5/market/orderbook?category={category}&symbol={raw}&limit={limit}"
@@ -253,15 +261,36 @@ class BybitAdapter(ExchangeAdapter):
     def _parse(self, data: list[dict], market_type: MarketType) -> list[MarketSnapshot]:
         rows: list[MarketSnapshot] = []
         now = utc_now()
+        # Huice v2.3 m05：仅当 strategy_mode != "off" 时解锁 Bybit *PERP (USDC 结算永续)；严禁 HPERP/PNUT/IP
+        allow_usdc_perp = self._include_usdc_perps
+        if allow_usdc_perp is None:
+            from app.core.config import get_settings
+
+            allow_usdc_perp = get_settings().huice_v23_strategy_mode != "off"
+        _banned_perp_raw = frozenset({"HPERP", "PNUTPERP", "IPPERP", "USDTPERP", "USDCPERP"})
+        _banned_perp_base = frozenset({"H", "PNUT", "IP", "USDT", "USDC", "FDUSD", "USDE"})
         for item in data:
-            raw = item.get("symbol", "")
-            if not raw.endswith("USDT"):
+            raw = str(item.get("symbol", "") or "").strip().upper()
+            orig_quote: str | None = None
+            if raw.endswith("USDT"):
+                symbol, base, quote = normalize_usdt_symbol(raw)
+            elif allow_usdc_perp and market_type == MarketType.FUTURE and raw.endswith("PERP"):
+                if raw in _banned_perp_raw:
+                    continue
+                base_cand = raw[:-4]
+                if not base_cand or base_cand in _banned_perp_base or not base_cand.isalnum():
+                    continue
+                # 保留 1000PEPEPERP -> 1000PEPEUSDT 同倍率归一，避免 1000x 单位错位
+                base = base_cand
+                symbol = f"{base}USDT"
+                quote = "USDT"
+                orig_quote = "USDC"
+            else:
                 continue
             bid = parse_float(item.get("bid1Price"))
             ask = parse_float(item.get("ask1Price"))
             if not bid or not ask:
                 continue
-            symbol, base, quote = normalize_usdt_symbol(raw)
             funding = parse_float(item.get("fundingRate"))
             interval = parse_float(item.get("fundingIntervalHour"))
             turnover = parse_float(item.get("turnover24h"))
@@ -306,6 +335,7 @@ class BybitAdapter(ExchangeAdapter):
                     ),
                     timestamp=now,
                     raw_symbol=raw,
+                    original_quote_currency=orig_quote,
                 )
             )
         return rows

@@ -428,6 +428,10 @@ class _OpenRoundState:
     min_unrealized_usdt: float | None
     baseline_realized_profit: float | None
     last_db_sync_ms: int
+    open_signal_strategy: str | None = None
+    open_signal_trigger_mode: str | None = None
+    open_snapshot_id: int | None = None
+    locked_first_settle_ms: int | None = None
 
 
 class _TickSnapshotContext:
@@ -1524,11 +1528,24 @@ class AstroTradeJournalService:
         snapshot["open_fill_spread_pct"] = fill_spread
         snapshot["open_book_spread_pct"] = book_spread
         snapshot["alias_mult_a"] = mult_a
+        top_sig = matched_signals[0] if matched_signals else None
+        open_sig_strat = str(top_sig["strategy_type"]) if (top_sig and top_sig.get("strategy_type")) else None
+        open_sig_tm = str(top_sig["trigger_mode"]) if (top_sig and top_sig.get("trigger_mode")) else None
+        locked_settle_ms: int | None = None
+        for m_leg in (market_a, market_b):
+            if m_leg is not None and m_leg.funding_next_time is not None:
+                nt = m_leg.funding_next_time
+                nt_u = nt.replace(tzinfo=UTC) if nt.tzinfo is None else nt.astimezone(UTC)
+                nt_ms = int(nt_u.timestamp() * 1000)
+                if nt_ms >= now_ms and (locked_settle_ms is None or nt_ms < locked_settle_ms):
+                    locked_settle_ms = nt_ms
         snapshot["alias_mult_b"] = mult_b
         snapshot["baseline_realized_profit"] = _round_or_none(baseline_realized, 4)
+        snapshot["open_signal_strategy"] = open_sig_strat
+        snapshot["open_signal_trigger_mode"] = open_sig_tm
+        snapshot["locked_first_settle_ms"] = locked_settle_ms
         snapshot_json = _safe_json_dumps(snapshot)
 
-        top_sig = matched_signals[0] if matched_signals else None
         proposed_round_id = uuid4().hex
         round_payload = {
             "round_id": proposed_round_id,
@@ -1588,6 +1605,7 @@ class AstroTradeJournalService:
         )
         # P0-b：仅本次新开轮次（persisted.round_id == proposed_round_id）才写入 JOURNAL_OPEN 标签并关联快照，防重复打标
         feedback_store = getattr(self.app_state, "semi_feedback_store", None)
+        linked_snap_id: int | None = None
         if feedback_store is not None and str(persisted["round_id"]) == str(proposed_round_id):
             try:
                 sig_id_str = str(top_sig["signal_id"]) if top_sig else None
@@ -1646,6 +1664,7 @@ class AstroTradeJournalService:
                     ts_ms=now_ms,
                 )
                 if snap_id > 0:
+                    linked_snap_id = int(snap_id)
                     await self.repo.set_open_snapshot_id(str(persisted["round_id"]), snap_id)
             except Exception:  # noqa: BLE001 - 反馈留档异常绝不阻断实盘交易日志主链路
                 logger.warning("AstroTradeJournal link snapshot failed round_id=%s", persisted.get("round_id"), exc_info=True)
@@ -1677,6 +1696,18 @@ class AstroTradeJournalService:
             min_unrealized_usdt=_finite(persisted["min_unrealized_usdt"]),
             baseline_realized_profit=persisted_baseline_realized,
             last_db_sync_ms=now_ms,
+            open_signal_strategy=open_sig_strat,
+            open_signal_trigger_mode=open_sig_tm,
+            open_snapshot_id=linked_snap_id or (
+                int(persisted["open_snapshot_id"])
+                if persisted.get("open_snapshot_id") is not None
+                else None
+            ),
+            locked_first_settle_ms=(
+                int(persisted_open_snap["locked_first_settle_ms"])
+                if persisted_open_snap.get("locked_first_settle_ms") is not None
+                else locked_settle_ms
+            ),
         )
         self._last_positions[card_id] = (qty_a, qty_b)
         self._update_sticky_frame(card_id, card, now_ms, reset=True)
@@ -1884,6 +1915,45 @@ class AstroTradeJournalService:
             event_payload=event_payload,
         )
 
+        # Huice v2.3 m09：平仓闭环回写 semi_feedback_store (event="CLOSE")
+        feedback_store = getattr(self.app_state, "semi_feedback_store", None)
+        if feedback_store is not None and open_state.open_snapshot_id is not None:
+            try:
+                from app.services.huice_v23.m09_guardian_r6_r7_r8_and_feedback_loop import (
+                    build_feedback_close_payload,
+                )
+
+                close_fb = build_feedback_close_payload(
+                    card_id=card_id,
+                    open_snapshot_id=int(open_state.open_snapshot_id),
+                    exit_rule=close_reason or "MANUAL_OR_TARGET_CLOSE",
+                    realized_pnl_usdt=float(est_pnl if est_pnl is not None else (round_realized or 0.0)),
+                    opened_at_ms=open_state.opened_at_ms,
+                    closed_at_ms=now_ms,
+                    open_signal_strategy=open_state.open_signal_strategy,
+                    open_signal_trigger_mode=open_state.open_signal_trigger_mode,
+                )
+                sig_sym = _canonical_base(open_state.symbol_a or open_state.card_name)
+                if sig_sym and not sig_sym.endswith("USDT"):
+                    sig_sym = f"{sig_sym}USDT"
+                feedback_store.enqueue_buffered_snapshot(
+                    event="CLOSE",
+                    group_key=f"journal:{open_state.round_id}",
+                    wave_id=open_state.round_id,
+                    signal_id=None,
+                    symbol=sig_sym or open_state.card_name,
+                    tier="S",
+                    family=open_state.open_signal_strategy or "STANDARD",
+                    h_star="4h",
+                    v_star=0.0,
+                    score=0.0,
+                    primary_route_key=f"{open_state.buy_ex}->{open_state.sell_ex}",
+                    features=close_fb,
+                    ts_ms=now_ms,
+                )
+            except Exception:  # noqa: BLE001
+                logger.warning("AstroTradeJournal CLOSE_DISAPPEARED feedback writeback failed round_id=%s", open_state.round_id, exc_info=True)
+
         self._open_rounds.pop(card_id, None)
         self._last_holding_frames.pop(card_id, None)
         self._missing_streaks.pop(card_id, None)
@@ -1962,6 +2032,45 @@ class AstroTradeJournalService:
             close_snapshot_json=snapshot_json,
             event_payload=event_payload,
         )
+
+        # Huice v2.3 m09：CARD_REMOVED 平仓闭环回写 semi_feedback_store (event="CLOSE")
+        feedback_store = getattr(self.app_state, "semi_feedback_store", None)
+        if feedback_store is not None and open_state.open_snapshot_id is not None:
+            try:
+                from app.services.huice_v23.m09_guardian_r6_r7_r8_and_feedback_loop import (
+                    build_feedback_close_payload,
+                )
+
+                close_fb = build_feedback_close_payload(
+                    card_id=card_id,
+                    open_snapshot_id=int(open_state.open_snapshot_id),
+                    exit_rule="CARD_REMOVED",
+                    realized_pnl_usdt=float(est_pnl if est_pnl is not None else 0.0),
+                    opened_at_ms=open_state.opened_at_ms,
+                    closed_at_ms=now_ms,
+                    open_signal_strategy=open_state.open_signal_strategy,
+                    open_signal_trigger_mode=open_state.open_signal_trigger_mode,
+                )
+                sig_sym = _canonical_base(open_state.symbol_a or open_state.card_name)
+                if sig_sym and not sig_sym.endswith("USDT"):
+                    sig_sym = f"{sig_sym}USDT"
+                feedback_store.enqueue_buffered_snapshot(
+                    event="CLOSE",
+                    group_key=f"journal:{open_state.round_id}",
+                    wave_id=open_state.round_id,
+                    signal_id=None,
+                    symbol=sig_sym or open_state.card_name,
+                    tier="S",
+                    family=open_state.open_signal_strategy or "STANDARD",
+                    h_star="4h",
+                    v_star=0.0,
+                    score=0.0,
+                    primary_route_key=f"{open_state.buy_ex}->{open_state.sell_ex}",
+                    features=close_fb,
+                    ts_ms=now_ms,
+                )
+            except Exception:  # noqa: BLE001
+                logger.warning("AstroTradeJournal CLOSE_DISAPPEARED feedback writeback failed round_id=%s", open_state.round_id, exc_info=True)
 
         self._open_rounds.pop(card_id, None)
         self._last_holding_frames.pop(card_id, None)
@@ -2094,6 +2203,34 @@ class AstroTradeJournalService:
             min_unrealized_usdt=_finite(row["min_unrealized_usdt"]),
             baseline_realized_profit=_finite(open_snap.get("baseline_realized_profit")),
             last_db_sync_ms=now_ms,
+            open_signal_strategy=(
+                str(row["open_signal_strategy"])
+                if "open_signal_strategy" in row.keys() and row["open_signal_strategy"]
+                else (str(open_snap.get("open_signal_strategy")) if open_snap.get("open_signal_strategy") else None)
+            ),
+            open_signal_trigger_mode=(
+                str(row["open_signal_trigger_mode"])
+                if "open_signal_trigger_mode" in row.keys() and row["open_signal_trigger_mode"]
+                else (
+                    str(open_snap.get("open_signal_trigger_mode"))
+                    if open_snap.get("open_signal_trigger_mode")
+                    else None
+                )
+            ),
+            open_snapshot_id=(
+                int(row["open_snapshot_id"])
+                if "open_snapshot_id" in row.keys() and row["open_snapshot_id"] is not None
+                else (
+                    int(open_snap["open_snapshot_id"])
+                    if open_snap.get("open_snapshot_id") is not None
+                    else None
+                )
+            ),
+            locked_first_settle_ms=(
+                int(open_snap["locked_first_settle_ms"])
+                if open_snap.get("locked_first_settle_ms") is not None
+                else None
+            ),
         )
 
     def _prune_memory_containers(self, current_cards: dict[str, MobileCard]) -> None:

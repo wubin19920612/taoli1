@@ -342,6 +342,10 @@ SERVICE_PATHS = (
     "astro_card_gate_monitor._gc_risk_limit_cache",
     "astro_card_gate_monitor._gc_live_cache",
     "astro_card_gate_monitor._auth_backoff_until",
+    "huice_v23_shadow._prev_route_spreads",
+    "huice_v23_shadow._eval_by_route_key",
+    "huice_v23_shadow._tick_history",
+    "huice_v23_shadow._latest_v23_signals",
 )
 
 _QUERY_ATTRIBUTES = (

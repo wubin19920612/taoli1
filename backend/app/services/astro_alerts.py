@@ -494,6 +494,44 @@ class AstroAlertService:
 
         pair_enabled = effective_card_settings.open_enabled
         pair = _with_card_enabled(plan.pair, pair_enabled)
+        # Huice v2.3 m07 [P0]: 实际建卡写路径（人工/告警自动/预建）对可开仓新卡强制执行母池 409 并发锁与 8 所净空悬崖准入
+        gate_mon = getattr(self, "gate_monitor", None)
+        if (
+            pair_enabled
+            and gate_mon is not None
+            and callable(getattr(gate_mon, "check_card_open_admission", None))
+        ):
+            from app.services.astro_card_gate_monitor import infer_leg_quote_ccy
+
+            admitted, adm_issues = gate_mon.check_card_open_admission(
+                card_id=f"create:{opportunity.id}",
+                wants_auto_open=True,
+                card_leverage=max(1, int(float(pair.get("leverage") or 1))),
+                max_trade_usdt=float(pair.get("maxTradeUSDT") or 0.0),
+                buy_exchange=str(pair.get("buyEx") or opportunity.buy_exchange),
+                sell_exchange=str(pair.get("sellEx") or opportunity.sell_exchange),
+                pair_type=str(pair.get("type") or "FF"),
+                buy_quote_ccy=infer_leg_quote_ccy(
+                    str(pair.get("buyEx") or opportunity.buy_exchange),
+                    opportunity.buy_raw_symbol or str(pair.get("aSymbol") or ""),
+                ),
+                sell_quote_ccy=infer_leg_quote_ccy(
+                    str(pair.get("sellEx") or opportunity.sell_exchange),
+                    opportunity.sell_raw_symbol or str(pair.get("bSymbol") or ""),
+                ),
+            )
+            if not admitted:
+                hard_iss = next((i for i in adm_issues if getattr(i, "severity", "") == "blocked"), adm_issues[0])
+                return with_manual_warnings(
+                    AstroAlertActionResult(
+                        enabled=True,
+                        status="skipped",
+                        action="blocked",
+                        message=f"Huice v2.3 母池/净空准入拦截（HTTP 409）：[{hard_iss.code}] {hard_iss.detail}",
+                        pair_name=str(pair.get("name", "")),
+                        pair_type=str(pair.get("type", "")),
+                    )
+                )
         hl_gc_supported = await self.hl_gc_catalog.supports_opportunity(opportunity)
         all_pair_variants = _pair_variants(pair, hl_gc_supported=hl_gc_supported)
         if not all_pair_variants:

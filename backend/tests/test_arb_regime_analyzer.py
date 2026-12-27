@@ -151,7 +151,8 @@ async def test_orderbook_ladder_non_negative_same_book_slippage_and_empty_guard(
     risk = RiskSettings()
     res = await validator.evaluate_notional_ladder(opp, risk, notionals=(200.0, 500.0, 1000.0, 3000.0))
     assert res.ok is True
-    assert res.top_open_pct is not None and abs(res.top_open_pct - 3.0769) < 0.01
+    # Huice v2.3 m03 中点分母：2*(0.07638-0.07410)/(0.07638+0.07410)*100 = 3.0303%
+    assert res.top_open_pct is not None and abs(res.top_open_pct - 3.0303) < 0.01
     # 200U 和 500U 全吃顶档，滑点必为 0.00%（绝不能出现负滑点 -0.31%）
     assert res.tiers[0].slippage_loss_pct == 0.0
     assert res.tiers[1].slippage_loss_pct == 0.0
@@ -748,7 +749,8 @@ async def test_unified_funding_override_preserves_reverse_500_ladder_and_top_ope
     assert calls == 2  # 第二次走缓存
     for r, expected_f in ((r1, -4.5), (r2, -2.0)):
         assert r.ok is True
-        assert r.top_open_pct == pytest.approx(2.0)
+        # Huice v2.3 m03 中点分母：2*(1.020-1.000)/(1.020+1.000)*100 = 1.9802%
+        assert r.top_open_pct == pytest.approx(1.9802, abs=1e-3)
         assert r.reverse_fully_filled is True
         assert r.reverse_buy_vwap == pytest.approx(1.022)
         assert r.reverse_sell_vwap == pytest.approx(0.999)

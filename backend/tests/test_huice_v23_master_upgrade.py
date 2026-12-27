@@ -1,0 +1,528 @@
+"""Huice v2.3.0 主干全量升级集成验收单测（覆盖 m01–m09、两层合入、三态开关与本地安全模式零外推）。"""
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from app.core.config import Settings
+from app.exchanges.binance import BinanceAdapter
+from app.exchanges.bybit import BybitAdapter
+from app.models.market import MarketSnapshot, MarketType
+from app.services.arb_regime_analyzer import RollingPremiumFundingMemory
+from app.services.astro_card_gate_monitor import AstroCardGateMonitor
+from app.services.guardian_rules import GuardianEvalInput, evaluate_position_guardian
+from app.services.huice_v23 import bundle_loader, m01, m02, m03, m04, m05, m06, m07, m08, m09
+from app.services.huice_v23_shadow import (
+    HuiceV23ShadowEvaluator,
+    LEGACY_ENGINE_VERSION,
+    V23_ENGINE_VERSION,
+)
+from app.services.market_sessions import is_tradfi_symbol_session_open
+from app.services.semi_signal_engine import SemiSignalDispatcher
+from app.services.spread_engine import build_directional_opportunity
+
+
+def _mkt(
+    exchange: str,
+    symbol: str,
+    bid: float,
+    ask: float,
+    *,
+    raw_symbol: str | None = None,
+    market_type: MarketType = MarketType.FUTURE,
+    original_quote_currency: str | None = None,
+    funding_rate_pct: float | None = 0.01,
+    funding_interval_hours: int | None = 8,
+    volume_24h_usdt: float = 12_000_000.0,
+    bid_size: float = 50_000.0,
+    ask_size: float = 50_000.0,
+    mark_price: float | None = None,
+    index_price: float | None = None,
+    premium_index_pct: float | None = None,
+    funding_next_time: datetime | None = None,
+    dex: str | None = None,
+    quote_conversion_source: str | None = None,
+    quote_conversion_valid_until: datetime | None = None,
+    now: datetime | None = None,
+) -> MarketSnapshot:
+    ts = now or datetime(2026, 10, 1, 14, 20, tzinfo=UTC)  # 周四美股 RTH 内、非黑洞分钟
+    base = symbol.removesuffix("USDT")
+    return MarketSnapshot(
+        symbol=symbol,
+        base=base,
+        quote="USDT",
+        exchange=exchange,
+        market_type=market_type,
+        bid=bid,
+        ask=ask,
+        bid_size=bid_size,
+        ask_size=ask_size,
+        volume_24h_usdt=volume_24h_usdt,
+        funding_rate_pct=funding_rate_pct,
+        funding_interval_hours=funding_interval_hours,
+        funding_next_time=funding_next_time,
+        mark_price=mark_price or (0.5 * (bid + ask)),
+        index_price=index_price or (0.5 * (bid + ask)),
+        premium_index_pct=premium_index_pct,
+        timestamp=ts,
+        raw_symbol=raw_symbol or symbol,
+        original_quote_currency=original_quote_currency,
+        quote_conversion_source=quote_conversion_source,
+        quote_conversion_valid_until=quote_conversion_valid_until,
+        dex=dex,
+    )
+
+
+def test_all_nine_canonical_modules_selftest_and_bundle_hashes() -> None:
+    for mod in (m01, m02, m03, m04, m05, m06, m07, m08, m09):
+        assert mod.run_module_selftest() is True
+    assert bundle_loader.get_v23_params_hash().startswith("v23-")
+    presets = bundle_loader.get_astro_presets()
+    cards = presets.get("cards") or {}
+    assert len(cards) == 14
+    for cid, card in cards.items():
+        assert type(card["astro_sdk_leverage_int"]) is int and card["astro_sdk_leverage_int"] >= 1, cid
+        assert card["stepClose"] == [], cid
+
+
+def test_config_safe_defaults_and_mmr_v23() -> None:
+    cfg = Settings()
+    assert cfg.huice_v23_strategy_mode == "shadow"
+    assert cfg.web_astro_est_mmr_pct == 2.5
+    assert cfg.enable_s6_pre_hour_snipe is False
+    assert cfg.astro_dry_run_only is True
+    assert cfg.web_astro_card_control_enabled is False
+    assert cfg.semi_auto_push_enabled is False
+    assert cfg.feishu_live_send_enabled is False
+
+
+def test_bybit_perp_and_binance_usdc_parsing_quarantines_hperp_pnut_ip() -> None:
+    bybit = BybitAdapter()
+    rows = bybit._parse(
+        [
+            {"symbol": "RESOLVPERP", "bid1Price": "0.200", "ask1Price": "0.201", "turnover24h": "2500000", "fundingRate": "0.0005", "fundingIntervalHour": "4"},
+            {"symbol": "1000PEPEPERP", "bid1Price": "0.010", "ask1Price": "0.01001", "turnover24h": "8000000", "fundingRate": "0.0001", "fundingIntervalHour": "8"},
+            {"symbol": "HPERP", "bid1Price": "0.1", "ask1Price": "0.101"},
+            {"symbol": "PNUTPERP", "bid1Price": "0.2", "ask1Price": "0.201"},
+            {"symbol": "IPPERP", "bid1Price": "3.0", "ask1Price": "3.01"},
+        ],
+        MarketType.FUTURE,
+    )
+    by_raw = {r.raw_symbol: r for r in rows}
+    assert "RESOLVPERP" in by_raw
+    assert by_raw["RESOLVPERP"].symbol == "RESOLVUSDT"
+    assert by_raw["RESOLVPERP"].original_quote_currency == "USDC"
+    assert "1000PEPEPERP" in by_raw
+    assert by_raw["1000PEPEPERP"].symbol == "1000PEPEUSDT"
+    assert "HPERP" not in by_raw
+    assert "PNUTPERP" not in by_raw
+    assert "IPPERP" not in by_raw
+
+    bn = BinanceAdapter()
+    bn_rows = bn._parse_book_tickers(
+        [
+            {"symbol": "PEPEUSDC", "bidPrice": "0.01", "askPrice": "0.01001", "bidQty": "1000", "askQty": "1000"},
+            {"symbol": "USDTUSDC", "bidPrice": "1.0", "askPrice": "1.0001", "bidQty": "1000", "askQty": "1000"},
+            {"symbol": "PNUTUSDC", "bidPrice": "0.2", "askPrice": "0.201", "bidQty": "1000", "askQty": "1000"},
+        ],
+        MarketType.FUTURE,
+    )
+    assert [r.raw_symbol for r in bn_rows] == ["PEPEUSDC"]
+    assert bn_rows[0].symbol == "PEPEUSDT"
+    assert bn_rows[0].original_quote_currency == "USDC"
+
+
+def test_arb_regime_lighter_interval_decoupled_from_cap() -> None:
+    mem = RollingPremiumFundingMemory()
+    t0 = datetime(2026, 10, 1, 14, 0, 0, tzinfo=UTC)
+    lt1 = _mkt("lighter", "BTCUSDT", 60000.0, 60005.0, funding_interval_hours=1, now=t0)
+    lt2 = _mkt("lighter", "BTCUSDT", 60000.0, 60005.0, funding_interval_hours=1, now=t0 + timedelta(seconds=20))
+    mem.observe_markets([lt1], now=t0)
+    mem.observe_markets([lt2], now=t0 + timedelta(seconds=20))
+    ring = next(iter(mem._rings.values()))
+    assert ring.confirmed_iv == 1
+
+
+def test_tradfi_all_8_venues_calendar_2026_07_02_and_krx_tse() -> None:
+    # 2026-07-02 18:30 UTC (14:30 NY) 为全日市（修复旧半日市误判）
+    ok_jul2, reason_jul2 = is_tradfi_symbol_session_open(
+        "NVDAUSDT",
+        datetime(2026, 7, 2, 18, 30, tzinfo=UTC),
+    )
+    assert ok_jul2 is True and reason_jul2 is None
+    # 美股盘外强制拦
+    ok_off, reason_off = is_tradfi_symbol_session_open(
+        "NVDAUSDT",
+        datetime(2026, 10, 1, 5, 0, tzinfo=UTC),
+    )
+    assert ok_off is False and reason_off == "TRADFI_US_RTH_CLOSED"
+    # KRX 10:30 KST (01:30 UTC) 开市，TSE 12:00 JST (03:00 UTC) 午休
+    assert is_tradfi_symbol_session_open("SKHYNIXUSDT", datetime(2026, 10, 1, 1, 30, tzinfo=UTC))[0] is True
+    assert is_tradfi_symbol_session_open("SONYUSDT", datetime(2026, 10, 1, 3, 0, tzinfo=UTC))[0] is False
+
+
+def test_m07_crossex_409_and_8venue_cliff_in_gate_monitor() -> None:
+    # 1) 验证 m07 8 所 20%/25% E 净空悬崖与 CrossEx 409 母池锁
+    mon = AstroCardGateMonitor(SimpleNamespace())
+    allowed, issues = mon.check_card_open_admission(
+        card_id="card-cliff-1",
+        wants_auto_open=True,
+        card_leverage=2,
+        max_trade_usdt=8_500.0,  # 8500 / 30000 = 28.3% > 25% E 悬崖
+        buy_exchange="binance",
+        sell_exchange="gate",
+        pair_type="FF",
+        total_equity_u=30_000.0,
+    )
+    assert allowed is False
+    assert any("CLIFF" in str(getattr(i, "code", i)) or "NET_SHORT" in str(getattr(i, "code", i)) or "POOL" in str(getattr(i, "code", i)) for i in issues)
+
+    # 2) 同所 UTA 双稳定币零净空增量放行
+    allowed_uta, _ = mon.check_card_open_admission(
+        card_id="card-uta-1",
+        wants_auto_open=True,
+        card_leverage=3,
+        max_trade_usdt=1_500.0,
+        buy_exchange="bybit",
+        sell_exchange="bybit",
+        pair_type="FF",
+        buy_quote_ccy="USDT",
+        sell_quote_ccy="USDC",
+        total_equity_u=30_000.0,
+    )
+    assert allowed_uta is True
+
+
+def test_m09_guardian_r6_r7_r8_and_12h_delist_rules() -> None:
+    now = datetime(2026, 10, 1, 14, 20, tzinfo=UTC)
+    now_ms = int(now.timestamp() * 1000)
+    # 存量永续腿距下架 <= 12h 强制触发 R1-DELIST-12H + R7-MODE3-SLOWLEG + R8-S4-CAP
+    out = evaluate_position_guardian(
+        GuardianEvalInput(
+            card_id="card-v23-1",
+            card_name="WIF-FF",
+            pair_type="FF",
+            ratio_mode=False,
+            buy_ex="binance",
+            sell_ex="gate",
+            symbol_a="WIFUSDT",
+            symbol_b="WIFUSDT",
+            raw_symbol_a="WIFUSDT",
+            raw_symbol_b="WIF_USDT",
+            dex_a=None,
+            dex_b=None,
+            status=True,
+            disable_open=False,
+            disable_close=False,
+            holding=True,
+            qty_a=100.0,
+            qty_b=-100.0,
+            avg_open_a=1.0,
+            avg_open_b=1.02,
+            leg_a_notional=100.0,
+            leg_b_notional=102.0,
+            close_spread_now=6.0,
+            real_open_spread=2.0,
+            open_condition_pct=1.0,
+            close_condition_pct=0.1,
+            book_width_pct=0.05,
+            stale=False,
+            snapshot_age_s=1.0,
+            now=now,
+            funding_interval_h_a=4,
+            funding_interval_h_b=1,
+            funding_rate_a=0.05,
+            funding_rate_b=0.01,
+            hours_to_route_perp_delist=6.5,
+            opened_at_ms=now_ms - 50 * 3600 * 1000,
+            open_signal_strategy="FUNDING_CARRY",
+            open_signal_trigger_mode="MODE3_INTERMEDIATE_HARVEST",
+            interval_transition_a_phase="ESCALATING",
+            interval_transition_a_switch_at_ms=now_ms + 20 * 60 * 1000,
+            peak_hourly_net_fr_pct=0.20,
+        )
+    )
+    codes = {e.rule_code for e in out.evidences}
+    assert "R1-DELIST-12H" in codes
+    assert "R6-MODE2-FADE" in codes
+    assert "R7-MODE3-SLOWLEG" in codes
+    assert out.fast_pass_red is True
+
+    # 2) 价差回归轨超过 48h 硬顶触发 R8-S4-CAP
+    out_s4 = evaluate_position_guardian(
+        GuardianEvalInput(
+            card_id="card-v23-2",
+            card_name="WIF-PULSE",
+            pair_type="FF",
+            ratio_mode=False,
+            buy_ex="binance",
+            sell_ex="gate",
+            symbol_a="WIFUSDT",
+            symbol_b="WIFUSDT",
+            raw_symbol_a="WIFUSDT",
+            raw_symbol_b="WIF_USDT",
+            dex_a=None,
+            dex_b=None,
+            status=True,
+            disable_open=False,
+            disable_close=False,
+            holding=True,
+            qty_a=100.0,
+            qty_b=-100.0,
+            avg_open_a=1.0,
+            avg_open_b=1.02,
+            leg_a_notional=100.0,
+            leg_b_notional=102.0,
+            close_spread_now=6.0,
+            real_open_spread=2.0,
+            open_condition_pct=1.0,
+            close_condition_pct=0.1,
+            book_width_pct=0.05,
+            stale=False,
+            snapshot_age_s=1.0,
+            now=now,
+            opened_at_ms=now_ms - 50 * 3600 * 1000,
+            open_signal_strategy="SPREAD_REVERSION",
+            open_signal_trigger_mode="MODE1_PULSE",
+        )
+    )
+    assert "R8-S4-CAP" in {e.rule_code for e in out_s4.evidences}
+    assert out_s4.fast_pass_red is True
+
+
+@pytest.mark.asyncio
+async def test_dispatcher_blocks_all_external_pushes_when_push_disabled() -> None:
+    fake_repo = AsyncMock()
+    dispatcher = SemiSignalDispatcher(
+        fake_repo,
+        base_url="https://pingdeck.example.invalid",
+        hook_token="dummy-token",
+        push_enabled=False,
+    )
+    assert dispatcher.configured is False
+    stats = await dispatcher.flush_pending(now_ms=1_793_000_000_000)
+    assert stats == {"pushed": 0, "dismissed": 0, "failed": 0}
+    fake_repo.list_pending_deliveries.assert_not_awaited()
+    ok, retryable, msg = await dispatcher._post_hook({"hello": "world"})
+    assert ok is False and retryable is False and "禁止外推" in msg
+
+
+def test_dual_track_shadow_comparison_three_buckets_and_mode_switching() -> None:
+    # 选中周四 14:20 UTC（美股开市内、非黑洞分钟）
+    now_ok = datetime(2026, 10, 1, 14, 20, tzinfo=UTC)
+
+    # 1) 旧推·新拦（黑名单 PNUT + 休市 KRX SKHYNIX）
+    pnut_bn = _mkt("binance", "PNUTUSDT", 1.000, 1.001, now=now_ok)
+    pnut_gt = _mkt("gate", "PNUTUSDT", 1.020, 1.021, now=now_ok)
+
+    # 2) 新旧双命中（WIF 清洁大脉冲：开仓 +1.8%，双腿紧盘高流动性）
+    wif_bn = _mkt("binance", "WIFUSDT", 1.0000, 1.0004, now=now_ok)
+    wif_gt = _mkt("gate", "WIFUSDT", 1.0190, 1.0195, raw_symbol="WIF_USDT", now=now_ok)
+
+    # 3) 旧漏·v2.3 新增：
+    #   3A) Bybit 同所 UTA 双稳定币脉冲 (1000PEPEUSDT vs 1000PEPEPERP, +55bp，带有效实时 FX)
+    pepe_u = _mkt("bybit", "1000PEPEUSDT", 0.010000, 0.010003, raw_symbol="1000PEPEUSDT", now=now_ok)
+    pepe_c = _mkt(
+        "bybit", "1000PEPEUSDT", 0.010058, 0.010061,
+        raw_symbol="1000PEPEPERP", original_quote_currency="USDC",
+        quote_conversion_source="Binance public USDCUSDT bookTicker",
+        quote_conversion_valid_until=now_ok + timedelta(seconds=60),
+        now=now_ok,
+    )
+    #   3B) Lighter 0-Fee × Binance 紧盘脉冲 (TRUMP, BBO 2bp, +40bp)
+    trump_lt = _mkt(
+        "lighter", "TRUMPUSDT", 10.000, 10.002,
+        raw_symbol="TRUMP", original_quote_currency="USDC",
+        volume_24h_usdt=15_000_000.0, bid_size=5000.0, ask_size=5000.0, now=now_ok,
+    )
+    trump_bn = _mkt(
+        "binance", "TRUMPUSDT", 10.042, 10.044,
+        raw_symbol="TRUMPUSDT", volume_24h_usdt=30_000_000.0, bid_size=5000.0, ask_size=5000.0, now=now_ok,
+    )
+    #   3C) [T-13m] 1h 拍前锁息 (UNPRICED_LOCKED_TWAP)
+    lock_bn = _mkt(
+        "binance", "CELRUSDT", 0.02000, 0.02001,
+        funding_interval_hours=1, funding_rate_pct=0.05,
+        funding_next_time=now_ok + timedelta(minutes=13),
+        mark_price=0.02016, index_price=0.02000, premium_index_pct=0.80,
+        now=now_ok,
+    )
+    lock_by = _mkt(
+        "bybit", "CELRUSDT", 0.02006, 0.02007,
+        funding_interval_hours=1, funding_rate_pct=0.95,
+        funding_next_time=now_ok + timedelta(minutes=13),
+        mark_price=0.02022, index_price=0.02000, premium_index_pct=0.90,
+        now=now_ok,
+    )
+
+    markets = [pnut_bn, pnut_gt, wif_bn, wif_gt, pepe_u, pepe_c, trump_lt, trump_bn, lock_bn, lock_by]
+    opps = [
+        build_directional_opportunity(pnut_bn, pnut_gt, mode="FF", validate_identity=False),
+        build_directional_opportunity(wif_bn, wif_gt, mode="FF", validate_identity=False),
+        build_directional_opportunity(trump_lt, trump_bn, mode="FF", validate_identity=False),
+    ]
+    legacy_actionable = [
+        {
+            "signal_id": "leg-pnut",
+            "symbol": "PNUTUSDT",
+            "pair_type": "FF",
+            "strategy_type": "SPREAD_REVERSION",
+            "queue_tier": "J",
+            "v_star": 0.90,
+            "score": 80.0,
+            "route": {
+                "symbol": "PNUTUSDT", "pair_type": "FF",
+                "buy_exchange": "binance", "buy_market_type": "future", "buy_raw_symbol": "PNUTUSDT",
+                "sell_exchange": "gate", "sell_market_type": "future", "sell_raw_symbol": "PNUTUSDT",
+            },
+            "metrics": {"open_spread_pct": 1.88, "h_star": "1h"},
+        },
+        {
+            "signal_id": "leg-wif",
+            "symbol": "WIFUSDT",
+            "pair_type": "FF",
+            "strategy_type": "SPREAD_REVERSION",
+            "queue_tier": "S",
+            "v_star": 1.10,
+            "score": 90.0,
+            "route": {
+                "symbol": "WIFUSDT", "pair_type": "FF",
+                "buy_exchange": "binance", "buy_market_type": "future", "buy_raw_symbol": "WIFUSDT",
+                "sell_exchange": "gate", "sell_market_type": "future", "sell_raw_symbol": "WIF_USDT",
+            },
+            "metrics": {"open_spread_pct": 1.84, "h_star": "1h"},
+        },
+    ]
+
+    # 模式 1: "shadow" -> 产出完整三类对照
+    ev_shadow = HuiceV23ShadowEvaluator(mode="shadow")
+    res = ev_shadow.evaluate_tick(
+        opportunities=opps,
+        markets=markets,
+        legacy_actionable=legacy_actionable,
+        legacy_watch=[],
+        now=now_ok,
+    )
+    assert res["enabled"] is True and res["mode"] == "shadow"
+    assert res["summary"]["legacy_engine_version"] == LEGACY_ENGINE_VERSION
+    assert res["summary"]["v23_engine_version"] == V23_ENGINE_VERSION
+    assert res["summary"]["bybit_perp_count"] == 1
+    assert res["summary"]["lighter_count"] == 1
+
+    # ① 旧推·新拦：PNUT 被 Tier-D 黑名单硬拦
+    blocked_syms = {r["symbol"]: r["reject_codes"] for r in res["legacy_only_blocked"]}
+    assert "PNUTUSDT" in blocked_syms
+    assert "V23_BLACKLIST_DELIST" in blocked_syms["PNUTUSDT"]
+
+    # ② 新旧双命中：WIF 并排对比
+    matched_syms = {r["symbol"]: r for r in res["both_matched"]}
+    assert "WIFUSDT" in matched_syms
+    assert matched_syms["WIFUSDT"]["v23"]["step_close"] == []
+    assert type(matched_syms["WIFUSDT"]["v23"]["leverage_int"]) is int
+
+    # ③ 旧漏·v2.3 新增：命中同所 UTA、0-Fee DEX 与拍前锁息
+    added_tracks = {r["v23"]["sub_track"] for r in res["v23_only_added"]}
+    assert "SAME_EXCHANGE_USDC_PULSE" in added_tracks
+    assert "DEX_ZERO_FEE_PULSE" in added_tracks
+    assert "UNPRICED_LOCKED_TWAP" in added_tracks
+    for row in res["v23_only_added"]:
+        assert row["shadow_badge"] == "[v2.3 影子新增]"
+        assert row["v23"]["step_close"] == []
+
+    # 模式 2: "active" -> 产出可直接接管主队列的 v2.3 信号
+    ev_active = HuiceV23ShadowEvaluator(mode="active")
+    ev_active.evaluate_tick(
+        opportunities=opps,
+        markets=markets,
+        legacy_actionable=legacy_actionable,
+        legacy_watch=[],
+        now=now_ok,
+    )
+    active_sigs = ev_active.get_active_queue_signals()
+    assert len(active_sigs) >= 3
+    assert all(s["engine_version"] == V23_ENGINE_VERSION for s in active_sigs)
+
+    # 模式 3: "off" -> 秒级回滚旁路
+    ev_off = HuiceV23ShadowEvaluator(mode="off")
+    res_off = ev_off.evaluate_tick(
+        opportunities=opps,
+        markets=markets,
+        legacy_actionable=legacy_actionable,
+        legacy_watch=[],
+        now=now_ok,
+    )
+    assert res_off["enabled"] is False
+    assert ev_off.get_active_queue_signals() == []
+
+
+def test_redteam_regression_guards_fx_tradfi_offmode_velocity_and_journal_restore() -> None:
+    """红队清零回归：6 项 P0/P1/P2 修复专项锁死。"""
+    from app.services.astro_card_gate_monitor import infer_leg_quote_ccy
+    from app.services.astro_trade_journal import AstroTradeJournalService
+    from app.services.market_sessions import is_market_snapshot_tradable
+    from app.services.orderbook_validator import OrderBookDepthValidator
+    from app.services.semi_signal_engine import SemiSignalEngine
+
+    # 1) infer_leg_quote_ccy 精准识别同所 UTA (USDT vs *PERP/*USDC) 与 HL/Lighter
+    assert infer_leg_quote_ccy("bybit", "1000PEPEPERP") == "USDC"
+    assert infer_leg_quote_ccy("binance", "BTCUSDC") == "USDC"
+    assert infer_leg_quote_ccy("hyperliquid", "BTC") == "USDC"
+    assert infer_leg_quote_ccy("bybit", "1000PEPEUSDT") == "USDT"
+
+    # 2) 第一层直接生效：全 8 所 TradFi/KRX/TSE 休市门禁在美股盘外直接拦 NVDA 永续（不破坏底层行情可见性）
+    off_hours = datetime(2026, 10, 1, 5, 0, tzinfo=UTC)
+    ok_nvda, r_nvda = is_tradfi_symbol_session_open("NVDAUSDT", off_hours)
+    assert ok_nvda is False and r_nvda == "TRADFI_US_RTH_CLOSED"
+
+    # 3) mode="off" (include_usdc_perps=False) 完全屏蔽 *PERP / *USDC，且旧引擎隔离同所/非 USDT 永续
+    bybit_off = BybitAdapter(include_usdc_perps=False)
+    assert bybit_off._parse([{"symbol": "RESOLVPERP", "bid1Price": "0.2", "ask1Price": "0.21"}], MarketType.FUTURE) == []
+    bn_off = BinanceAdapter(include_usdc_perps=False)
+    assert bn_off._parse_book_tickers([{"symbol": "PEPEUSDC", "bidPrice": "0.01", "askPrice": "0.011", "bidQty": "10", "askQty": "10"}], MarketType.FUTURE) == []
+    now_ok = datetime(2026, 10, 1, 14, 20, tzinfo=UTC)
+    opp_uta = build_directional_opportunity(
+        _mkt("bybit", "PEPEUSDT", 0.01, 0.0101, raw_symbol="PEPEUSDT", now=now_ok),
+        _mkt("bybit", "PEPEUSDT", 0.0105, 0.0106, raw_symbol="PEPEPERP", original_quote_currency="USDC", now=now_ok),
+        mode="FF", validate_identity=False,
+    )
+    assert SemiSignalEngine._is_v23_usdc_or_same_ex_opp(opp_uta) is True
+
+    # 4) orderbook_validator 真 USDC 缺 FX 时 fail-closed，HL/Lighter 恒返 1.0
+    val = OrderBookDepthValidator([], market_validation=None)
+    assert val._resolve_leg_orderbook_fx("hyperliquid", "BTC", now_dt=now_ok) == ("USDC", 1.0, None)
+    _, _, fx_err = val._resolve_leg_orderbook_fx("bybit", "RESOLVPERP", now_dt=now_ok)
+    assert fx_err is not None and "fail-closed" in fx_err
+
+    # 5) huice_v23_shadow 同拍速率幂等缓存不归零，且未验 FX 的真 USDC 腿被拒
+    ev = HuiceV23ShadowEvaluator(mode="shadow")
+    cache: dict[str, float] = {}
+    t0 = int(now_ok.timestamp())
+    assert ev._track_velocity_1m_bp("rk1", 0.20, t0, tick_vel_cache=cache) == 0.0
+    cache2: dict[str, float] = {}
+    v1 = ev._track_velocity_1m_bp("rk1", 0.45, t0 + 5, tick_vel_cache=cache2)
+    v2 = ev._track_velocity_1m_bp("rk1", 0.45, t0 + 5, tick_vel_cache=cache2)
+    assert v1 >= 25.0 and v2 == v1
+    unverified_perp = _mkt("bybit", "PEPEUSDT", 0.01, 0.0101, raw_symbol="PEPEPERP", original_quote_currency="USDC", now=now_ok)
+    assert ev._is_leg_fresh_and_fx_valid(unverified_perp, now_ok)[0] is False
+
+    # 6) AstroTradeJournal._row_to_open_state 跨重启完整恢复 open_snapshot_id / strategy / locked_first_settle_ms
+    fake_row = {
+        "round_id": "r1", "card_id": "c1", "card_name": "WIF-FF", "pair_type": "FF",
+        "buy_ex": "binance", "sell_ex": "gate", "symbol_a": "WIFUSDT", "symbol_b": "WIFUSDT",
+        "opened_at_ms": 1700000000000, "open_spread_pct": 1.2, "open_avg_a": 1.0, "open_avg_b": 1.012,
+        "last_qty_a": 100.0, "last_qty_b": -100.0, "last_avg_open_a": 1.0, "last_avg_open_b": 1.012,
+        "last_notional_usdt": 100.0, "peak_notional_usdt": 100.0,
+        "last_unrealized_usdt": 1.0, "max_unrealized_usdt": 2.0, "min_unrealized_usdt": -1.0,
+        "open_snapshot_id": 42,
+        "open_signal_strategy": "FUNDING_CARRY",
+        "open_signal_trigger_mode": "LOCKED_TWAP_4H",
+        "open_snapshot_json": '{"baseline_realized_profit": 0.5, "locked_first_settle_ms": 1700003600000}',
+    }
+    st = AstroTradeJournalService._row_to_open_state(fake_row, now_ms=1700001000000)
+    assert st.open_snapshot_id == 42
+    assert st.open_signal_strategy == "FUNDING_CARRY"
+    assert st.open_signal_trigger_mode == "LOCKED_TWAP_4H"
+    assert st.locked_first_settle_ms == 1700003600000

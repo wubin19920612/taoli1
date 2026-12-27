@@ -2333,12 +2333,26 @@ class ArbSentinelService:
                         else:
                             state.extreme_1h_venues.discard(ex)
 
-        # === S6a (P1): 整点吃息卡点（:49~:57，严格 Fail-Closed） & S6b (P1): 主回归对 3m 急缩 ===
+        # === S6a (P1): 整点吃息卡点（Huice v2.3 m02 C-03 解耦：默认关闭 S6；1h 白名单 :46~:48，:55~:59 硬静默） ===
         if "S6" in eff_signals:
+            from app.services.huice_v23.m02_tradfi_calendar_and_session_reset import (
+                evaluate_sentinel_s6_window,
+            )
+
             dt_utc8 = dt_utc.astimezone(UTC) + timedelta(hours=8)
             hour_bucket = dt_utc8.strftime("%Y%m%d%H")
-            if 49 <= dt_utc8.minute <= 57 and state.last_hour_snipe_bucket != hour_bucket:
-                snipe = view.best_funding_snipe_pair()
+            s6_enabled = bool(getattr(getattr(self, "settings", None), "enable_s6_pre_hour_snipe", False))
+            snipe = view.best_funding_snipe_pair()
+            s6_action = evaluate_sentinel_s6_window(
+                dt_utc8.minute,
+                dom_interval_hours=1,
+                whitelist_passed=bool(snipe is not None and s6_enabled),
+                s6_feature_enabled=s6_enabled,
+            )
+            if (
+                s6_action in ("S6_PRE_HOUR_SNIPE_ALLOW", "MODE2_LOCKED_TWAP_4H_ALLOW")
+                and state.last_hour_snipe_bucket != hour_bucket
+            ):
                 if (
                     snipe is not None
                     and snipe[2] <= cfg.snipe_max_spread_pct

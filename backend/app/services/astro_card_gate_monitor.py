@@ -1319,6 +1319,26 @@ def format_account_gate_alert_message(
     return "\n".join(lines)[:1800]
 
 
+def infer_leg_quote_ccy(
+    exchange: str | None,
+    raw_symbol: str | None = None,
+    *,
+    original_quote_currency: str | None = None,
+    fallback: str = "USDT",
+) -> str:
+    """按交易所与原始合约名推断腿真实结算币种（消除同所 UTA USDT<->USDC 误判）。"""
+    orig = (original_quote_currency or "").strip().upper()
+    if orig in {"USDT", "USDC", "USD"}:
+        return orig
+    ex = (exchange or "").strip().lower().removeprefix("gc-")
+    if ex in {"hyperliquid", "hl", "lighter", "rh-lighter"}:
+        return "USDC"
+    raw = (raw_symbol or "").strip().upper()
+    if raw.endswith("USDC") or raw.endswith("PERP"):
+        return "USDC"
+    return fallback
+
+
 class AstroCardGateMonitor:
     """已建 Astro 卡片自动门禁与 Gate CrossEx 实盘只读体检巡检器。"""
 
@@ -2421,7 +2441,8 @@ class AstroCardGateMonitor:
                         acct_lev_src = "default"
 
                 mmode = margin_modes.get(gc_sym) if (gc_sym and leg.market_type == MarketType.FUTURE) else None
-                shared_multi = bool(gc_sym and len(active_levs_by_gc_symbol.get(gc_sym, set())) >= 2)
+                # Huice v2.3 m07 P1-7：移除 shared_multi_lev_symbol 静默吞警，多卡共享币种仍须显式告警
+                shared_multi = False
 
                 l_inputs = _LegCachedInputs(
                     leg=leg,
@@ -2945,3 +2966,206 @@ class AstroCardGateMonitor:
                         st.last_notified_mono = now_m
                         if key in severities:
                             st.last_severity = severities[key]
+
+    def check_card_open_admission(
+        self,
+        *,
+        card_id: str,
+        wants_auto_open: bool,
+        card_leverage: int,
+        max_trade_usdt: float,
+        buy_exchange: str,
+        sell_exchange: str,
+        pair_type: str,
+        buy_quote_ccy: str = "USDT",
+        sell_quote_ccy: str = "USDT",
+        buy_leg_notional_usdt: float = 0.0,
+        sell_leg_notional_usdt: float = 0.0,
+        buy_gc_symbol: str | None = None,
+        sell_gc_symbol: str | None = None,
+        is_tier_b: bool = False,
+        total_equity_u: float | None = None,
+    ) -> tuple[bool, list[Any]]:
+        """Huice v2.3 m07 控制面硬准入锁：跨卡母池 20%E 热备并发锁 + 8 所 20%/25%E 净空悬崖 + 38%E Tier-B 节流。
+
+        返回 (allowed, issues)；任一硬阻断命中返回 False，由 routes_astro / web_astro_cards 返回 HTTP 409。
+        """
+        from app.services.huice_v23.m07_pool_margin_lock_and_venue_quotas import (
+            CROSSEX_POOL_ID,
+            CardOpenGateEntry,
+            LegGateInput,
+            RiskLimitTier,
+            check_open_admission,
+            resolve_margin_pool_id,
+        )
+
+        ptype = (pair_type or "FF").strip().upper()
+        is_spot_a = ptype.startswith("S")
+        is_spot_b = len(ptype) >= 2 and ptype[1] == "S"
+        buy_low = (buy_exchange or "").strip().lower()
+        sell_low = (sell_exchange or "").strip().lower()
+        is_gc_a = buy_low.startswith("gc-")
+        is_gc_b = sell_low.startswith("gc-")
+
+        def _build_leg_input(
+            raw_ex: str,
+            is_spot: bool,
+            is_gc: bool,
+            gc_sym: str | None,
+            leg_ntl: float,
+            quote_ccy: str,
+            existing_leg_inp: _LegCachedInputs | None = None,
+        ) -> LegGateInput:
+            tiers_t: tuple[RiskLimitTier, ...] = ()
+            gc_pos_ntl = 0.0
+            gc_acct_lev: int | None = None
+            gc_susp = False
+            native_cap = 20
+            if existing_leg_inp is not None:
+                native_cap = max(1, int(existing_leg_inp.native_max_leverage or 20))
+                gc_pos_ntl = float(existing_leg_inp.gc_position_notional_usdt or 0.0)
+                gc_acct_lev = existing_leg_inp.gc_account_leverage
+                if existing_leg_inp.gc_symbol_entry is not None:
+                    gc_susp = str(existing_leg_inp.gc_symbol_entry.state or "").lower() not in ("", "live", "normal")
+                if existing_leg_inp.gc_tiers:
+                    tiers_t = tuple(
+                        RiskLimitTier(
+                            tier=int(getattr(t, "tier", i + 1)),
+                            min_notional_usdt=float(getattr(t, "min_notional_usdt", 0.0)),
+                            max_notional_usdt=float(getattr(t, "max_notional_usdt", 1e9)),
+                            leverage_max=max(1, int(getattr(t, "leverage_max", 20))),
+                            maintenance_rate=float(getattr(t, "maintenance_rate", 0.025)),
+                        )
+                        for i, t in enumerate(existing_leg_inp.gc_tiers)
+                    )
+            elif is_gc and gc_sym:
+                rl = self._gc_risk_limit_cache.get(gc_sym)
+                if rl is not None and rl.tiers:
+                    tiers_t = tuple(
+                        RiskLimitTier(
+                            tier=int(getattr(t, "tier", i + 1)),
+                            min_notional_usdt=float(getattr(t, "min_notional_usdt", 0.0)),
+                            max_notional_usdt=float(getattr(t, "max_notional_usdt", 1e9)),
+                            leverage_max=max(1, int(getattr(t, "leverage_max", 20))),
+                            maintenance_rate=float(getattr(t, "maintenance_rate", 0.025)),
+                        )
+                        for i, t in enumerate(rl.tiers)
+                    )
+            return LegGateInput(
+                exchange=raw_ex.removeprefix("gc-"),
+                is_spot=is_spot,
+                is_gc=is_gc,
+                gc_symbol=gc_sym,
+                card_leg_notional_usdt=max(0.0, float(leg_ntl or 0.0)),
+                quote_ccy=(quote_ccy or "USDT").strip().upper(),
+                gc_position_notional_usdt=gc_pos_ntl,
+                gc_account_leverage=gc_acct_lev,
+                gc_suspended=gc_susp,
+                native_max_leverage=native_cap,
+                gc_risk_tiers=tiers_t,
+            )
+
+        existing_entries: list[CardOpenGateEntry] = []
+        matched_prev_a: _LegCachedInputs | None = None
+        matched_prev_b: _LegCachedInputs | None = None
+        for snap in self._card_snapshots.values():
+            snap_cid = snap.card_id or snap.snapshot_key
+            if snap_cid == card_id:
+                matched_prev_a = snap.leg_a_inputs
+                matched_prev_b = snap.leg_b_inputs
+                continue
+            sp_type = (snap.pair_type or "FF").strip().upper()
+            la = _build_leg_input(
+                snap.buy_ex,
+                sp_type.startswith("S"),
+                snap.buy_ex.lower().startswith("gc-"),
+                snap.leg_a_inputs.gc_symbol if snap.leg_a_inputs else None,
+                snap.leg_a_inputs.card_leg_notional_usdt if snap.leg_a_inputs else 0.0,
+                "USDT",
+                snap.leg_a_inputs,
+            )
+            lb = _build_leg_input(
+                snap.sell_ex,
+                len(sp_type) >= 2 and sp_type[1] == "S",
+                snap.sell_ex.lower().startswith("gc-"),
+                snap.leg_b_inputs.gc_symbol if snap.leg_b_inputs else None,
+                snap.leg_b_inputs.card_leg_notional_usdt if snap.leg_b_inputs else 0.0,
+                "USDT",
+                snap.leg_b_inputs,
+            )
+            existing_entries.append(
+                CardOpenGateEntry(
+                    card_id=snap_cid,
+                    wants_auto_open=bool(snap.wants_auto_open),
+                    card_leverage=max(1, int(snap.card_leverage or 1)),
+                    max_trade_usdt=max(0.0, float(snap.max_trade_usdt or 0.0)),
+                    leg_a=la,
+                    leg_b=lb,
+                )
+            )
+
+        cand = CardOpenGateEntry(
+            card_id=card_id,
+            wants_auto_open=bool(wants_auto_open),
+            card_leverage=max(1, int(card_leverage or 1)),
+            max_trade_usdt=max(0.0, float(max_trade_usdt or 0.0)),
+            leg_a=_build_leg_input(
+                buy_low,
+                is_spot_a,
+                is_gc_a,
+                buy_gc_symbol or (matched_prev_a.gc_symbol if matched_prev_a else None),
+                buy_leg_notional_usdt,
+                buy_quote_ccy,
+                matched_prev_a,
+            ),
+            leg_b=_build_leg_input(
+                sell_low,
+                is_spot_b,
+                is_gc_b,
+                sell_gc_symbol or (matched_prev_b.gc_symbol if matched_prev_b else None),
+                sell_leg_notional_usdt,
+                sell_quote_ccy,
+                matched_prev_b,
+            ),
+            is_tier_b=is_tier_b,
+        )
+
+        # 汇总各保证金母池可用余额（CrossEx + 原生所 LiqMonitor 快照）
+        pool_balances: dict[str, tuple[float | None, float | None]] = {}
+        gc_status = self.get_monitor_status()
+        if gc_status.crossex_account is not None:
+            pool_balances[CROSSEX_POOL_ID] = (
+                gc_status.crossex_account.margin_balance_usdt,
+                gc_status.crossex_account.available_margin_usdt,
+            )
+        liq_mon = getattr(self.state, "position_liq_monitor", None)
+        total_margin_used = 0.0
+        if liq_mon is not None:
+            snaps = getattr(liq_mon, "_account_snapshots", None)
+            if isinstance(snaps, dict):
+                for acct in snaps.values():
+                    if getattr(acct, "status", "") != "ok":
+                        continue
+                    ex_name = str(getattr(acct, "exchange", "") or "").strip().lower()
+                    eq = getattr(acct, "equity_usd", None)
+                    avail = getattr(acct, "available_margin_usd", None)
+                    mm = getattr(acct, "maintenance_margin_usd", None)
+                    if isinstance(mm, (int, float)) and mm > 0:
+                        total_margin_used += float(mm)
+                    pid = CROSSEX_POOL_ID if ex_name == "gate_crossex" else resolve_margin_pool_id(ex_name, False)
+                    if pid not in pool_balances and (eq is not None or avail is not None):
+                        pool_balances[pid] = (eq, avail)
+
+        cfg_obj = self._explicit_settings or getattr(self.state, "settings", None)
+        eff_equity = (
+            float(total_equity_u)
+            if total_equity_u is not None and total_equity_u > 0
+            else float(getattr(cfg_obj, "huice_v23_account_equity_usdt", 30_000.0) or 30_000.0)
+        )
+        return check_open_admission(
+            cand,
+            existing_entries,
+            pool_balances,
+            total_equity_u=eff_equity,
+            total_margin_used_u=total_margin_used,
+        )

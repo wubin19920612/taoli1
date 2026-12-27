@@ -94,6 +94,7 @@ from app.services.semi_queue_valuator import (
     HARD_REJECT_STALE_OR_BAD_TICK,
     HARD_REJECT_THIN_VOL_OR_BBO,
     HARD_REJECT_V_NONPOS,
+    J_ENTER_V_STAR_PCT,
     MIN_HARD_VOL_24H_USDT,
     NEW_CAND_MAX_QUOTE_AGE_S,
     O_ENTER_V_STAR_PCT,
@@ -4107,6 +4108,7 @@ class SemiSignalDispatcher:
         web_base_url: str = "",
         channel_slug: str = SEMI_OPP_CHANNEL_SLUG,
         client: httpx.AsyncClient | None = None,
+        push_enabled: bool = True,
     ) -> None:
         self.repo = repo
         self.base_url = base_url.rstrip("/")
@@ -4115,10 +4117,11 @@ class SemiSignalDispatcher:
         self.channel_slug = channel_slug
         self._client = client
         self._owns_client = client is None
+        self.push_enabled = bool(push_enabled)
 
     @property
     def configured(self) -> bool:
-        return bool(self.base_url and self.hook_token)
+        return bool(self.push_enabled and self.base_url and self.hook_token)
 
     async def aclose(self) -> None:
         if self._client is not None and self._owns_client and not self._client.is_closed:
@@ -4130,6 +4133,8 @@ class SemiSignalDispatcher:
         return self._client
 
     async def _post_hook(self, payload: dict[str, Any]) -> tuple[bool, bool, str]:
+        if not self.push_enabled:
+            return False, False, "SEMI_AUTO_PUSH_ENABLED=false 本地安全模式禁止外推"
         if not self.configured:
             return False, False, "PingDeck semi-opp 未配置"
         url = f"{self.base_url}/api/v1/hooks/{self.channel_slug}"
@@ -4981,6 +4986,21 @@ class SemiSignalEngine:
             now=now,
         )
 
+    @staticmethod
+    def _is_v23_usdc_or_same_ex_opp(opp: Opportunity) -> bool:
+        """隔离 Huice v2.3 专属同所双稳定币与 CEX 非 USDT 永续 (*USDC/*PERP)，防污染旧引擎无 raw_symbol 的基线与路由键。"""
+        b_ex = opp.buy_exchange.strip().lower()
+        s_ex = opp.sell_exchange.strip().lower()
+        if opp.type == OpportunityType.FF and b_ex == s_ex:
+            return True
+        b_raw = (opp.buy_raw_symbol or "").strip().upper()
+        s_raw = (opp.sell_raw_symbol or "").strip().upper()
+        if b_ex in {"binance", "bybit"} and opp.buy_market_type == MarketType.FUTURE and b_raw.endswith(("USDC", "PERP")):
+            return True
+        if s_ex in {"binance", "bybit"} and opp.sell_market_type == MarketType.FUTURE and s_raw.endswith(("USDC", "PERP")):
+            return True
+        return False
+
     def observe_baseline(
         self,
         opportunities: list[Opportunity],
@@ -4994,7 +5014,7 @@ class SemiSignalEngine:
         effective_excluded = self._effective_excluded_exchanges(risk_settings)
         baseline_min_vol = min(self.thresholds.min_volume_24h_usdt, self.thresholds.baseline_min_volume_24h_usdt)
         for opp in opportunities:
-            if opp.type == OpportunityType.SS or self._is_reverse_sf(opp):
+            if opp.type == OpportunityType.SS or self._is_reverse_sf(opp) or self._is_v23_usdc_or_same_ex_opp(opp):
                 continue
             if symbol_is_excluded(opp.symbol, risk_settings):
                 continue
@@ -9335,7 +9355,7 @@ class SemiSignalEngine:
         watch_items: list[SemiAutoSignalCandidate] = []
 
         for opp in opportunities:
-            if opp.type != OpportunityType.FF:
+            if opp.type != OpportunityType.FF or self._is_v23_usdc_or_same_ex_opp(opp):
                 continue
             if opp.buy_market_type != MarketType.FUTURE or opp.sell_market_type != MarketType.FUTURE:
                 continue
@@ -12618,6 +12638,8 @@ class SemiSignalEngine:
                 for rk_i in opp_route_keys:
                     hard_rejected_by_route.setdefault(rk_i, "USER_MUTED")
                 continue
+            if self._is_v23_usdc_or_same_ex_opp(opp):
+                continue
             if not is_opportunity_tradable(opp, current):
                 continue
             if opp.identity_enforced and (
@@ -13077,7 +13099,7 @@ class SemiSignalEngine:
                     and idx_f < 2
                     and sym_depth_used < 2
                     and depth_used < depth_budget
-                    and fe.valuation.v_star >= 0.45
+                    and fe.valuation.v_star >= J_ENTER_V_STAR_PCT
                 ):
                     depth_used += 1
                     sym_depth_used += 1
@@ -13103,7 +13125,7 @@ class SemiSignalEngine:
                                 self.feedback_store.record_reject_reason("DEPTH_BELOW_500U")
                             continue
                         exec_open = float(ref_tier.executable_open_pct or opp.open_spread_pct)
-                        slip_pct = float(ref_tier.slippage_loss_pct or 0.0)
+                        # Huice v2.3 P0-A3：exec_open 已按实测 VWAP 扣除入场滑点，depth_slippage_pct 传 0.0 消除 1.85x 双扣
                         val_post = evaluate_route_multivalue(
                             buy_exchange=opp.buy_exchange,
                             buy_market_type=opp.buy_market_type,
@@ -13115,7 +13137,7 @@ class SemiSignalEngine:
                             sell_market=s_mkt,
                             regime=regime,
                             fee_settings=f_settings,
-                            depth_slippage_pct=slip_pct,
+                            depth_slippage_pct=0.0,
                             depth_verified=True,
                             prev_h_star=existing_wave.h_star if existing_wave is not None else None,
                             now=current,
@@ -13699,7 +13721,7 @@ class SemiSignalEngine:
             cand = _build_unified_candidate(b, "O")
             out["O"].append(cand)
             o_candidates_mem.append(cand)
-            if self.feedback_store is not None and O_ENTER_V_STAR_PCT <= primary.valuation.v_star < 0.45:
+            if self.feedback_store is not None and O_ENTER_V_STAR_PCT <= primary.valuation.v_star < J_ENTER_V_STAR_PCT:
                 self.feedback_store.enqueue_buffered_snapshot(
                     event="NEG_SAMPLE",
                     group_key=wave.group_key,

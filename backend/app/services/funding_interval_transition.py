@@ -40,6 +40,7 @@ from app.services.binance_tradfi_schedule import (
 )
 from app.services.market_labels import is_bitget_rtoken_spot
 from app.services.market_sessions import is_market_snapshot_tradable
+from app.services.huice_v23.m05_locked_twap_and_new_tracks import LPP_TAKEOVER_WINDOW_HOURS
 
 logger = logging.getLogger(__name__)
 

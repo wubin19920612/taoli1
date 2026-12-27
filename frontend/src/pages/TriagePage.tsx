@@ -80,6 +80,7 @@ import {
   type AstroDraftRecord,
   type AstroExistingCardBrief,
   type EventIntelHealth,
+  type HuiceV23ShadowComparison,
   type TriageAltRoute,
   type TriageDepthTier,
   type TriageDossierQuery,
@@ -97,6 +98,7 @@ import {
   type VenueAnchorEntry
 } from "../api/triage";
 import { TriageIndexImpactDrawer } from "../components/triage/TriageIndexImpactDrawer";
+import { HuiceV23ShadowComparePanel } from "../components/triage/HuiceV23ShadowComparePanel";
 import type {
   IndexComponent,
   IndexComponentAutoWatchStatus,
@@ -1107,6 +1109,7 @@ export function TriagePage() {
   const [signalsLoading, setSignalsLoading] = useState(false);
   const [signalsError, setSignalsError] = useState<string | null>(null);
   const [intelHealth, setIntelHealth] = useState<EventIntelHealth | null>(null);
+  const [huiceShadow, setHuiceShadow] = useState<HuiceV23ShadowComparison | null>(null);
   const [actionable, setActionable] = useState<TriageSignalItem[]>([]);
   const [watchQueue, setWatchQueue] = useState<TriageSignalItem[]>([]);
   const [pinnedQueue, setPinnedQueue] = useState<TriageSignalItem[]>([]);
@@ -1234,6 +1237,9 @@ export function TriagePage() {
         }
       }
       setIntelHealth(sigResp.event_intel_health);
+      if (sigResp.huice_v23_shadow !== undefined) {
+        setHuiceShadow(sigResp.huice_v23_shadow ?? null);
+      }
       setActionable(applyPinOverride(sigResp.actionable));
       setWatchQueue(applyPinOverride(sigResp.watch));
       setPinnedQueue(mergedPinned);
@@ -3409,6 +3415,19 @@ export function TriagePage() {
 
       {signalsError ? <Alert type="warning" showIcon message={`信号队列刷新异常：${signalsError}`} /> : null}
 
+      {!queueOnlyMode && huiceShadow && huiceShadow.enabled ? (
+        <HuiceV23ShadowComparePanel
+          shadow={huiceShadow}
+          onSelectRoute={(nextQuery) => {
+            if (detailHidden) {
+              setDetailHidden(false);
+              writeBoolStorage(TRIAGE_DETAIL_HIDDEN_STORAGE_KEY, false);
+            }
+            setActiveQuery(nextQuery);
+          }}
+        />
+      ) : null}
+
       <div className={`triage-layout${hideDetail ? " is-detail-hidden" : ""}`}>
         {/* 左侧：活跃机会队列 / 观察池 / 近期草案 */}
         <Card
@@ -3992,6 +4011,21 @@ export function TriagePage() {
                           <span className={`triage-2a-badge ${badgeToneClass}`}>
                             {sigBadge.label}
                           </span>
+                          {!stealthMode && sig.engine_version === "v2.3" ? (
+                            <span
+                              className="triage-2a-badge is-tier-s"
+                              title={`Huice v2.3 (${sig.params_hash || ""})`}
+                            >
+                              {sig.sub_track_badge || "[v2.3]"}
+                            </span>
+                          ) : !stealthMode && huiceShadow?.enabled && !isOfflinePin ? (
+                            <span
+                              className="triage-2a-badge"
+                              title={`旧引擎 (${sig.params_hash || "legacy"})`}
+                            >
+                              legacy
+                            </span>
+                          ) : null}
                           {!stealthMode && delistFlag ? (
                             <span className="triage-2a-badge is-danger">下架币</span>
                           ) : null}
@@ -4410,6 +4444,21 @@ export function TriagePage() {
                         style={{ marginInlineEnd: 0 }}
                       >
                         行情延迟 {fmtAgeMs(dossier.quote_age_ms)}
+                      </Tag>
+                    ) : null}
+                    {dossier.huice_v23_eval ? (
+                      <Tag
+                        color={dossier.huice_v23_eval.passed ? "purple" : "red"}
+                        style={{ marginInlineEnd: 0 }}
+                        data-testid="dossier-huice-v23-badge"
+                      >
+                        {dossier.huice_v23_eval.passed
+                          ? `${dossier.huice_v23_eval.sub_track_badge || "[v2.3]"} ${dossier.huice_v23_eval.tier} · V* ${
+                              typeof dossier.huice_v23_eval.v_star === "number"
+                                ? `${dossier.huice_v23_eval.v_star >= 0 ? "+" : ""}${dossier.huice_v23_eval.v_star.toFixed(2)}%`
+                                : "—"
+                            } · H*=${dossier.huice_v23_eval.h_star || "—"} · ${dossier.huice_v23_eval.exec_mode || "MT"}`
+                          : `v2.3 拦截: ${(dossier.huice_v23_eval.rejects || []).map((r) => r.label).join(" / ") || "未通过"}`}
                       </Tag>
                     ) : null}
                   </div>

@@ -23,7 +23,15 @@ from app.services.astro_planner import (
 )
 from app.services.astro_thresholds import compact_decimal
 from app.services.funding_edge import current_cycle_funding_edge_pct, next_cycle_funding_edge_pct
+from app.services.huice_v23.m06_astro_card_tranche_and_sdk_guard import (
+    build_sdk_safe_card_payload,
+    resolve_effective_crossex_leverage,
+)
 from app.services.market_labels import astro_exchange_id, astro_pair_route_variants
+
+MAX_RECOMMENDED_LEVERAGE: int = 2
+MAX_STEP_OPEN_LEVELS: int = 3
+DEFAULT_TRANCHE_T2_WEIGHTS: tuple[float, ...] = (0.35, 0.65)
 from app.services.orderbook_validator import NotionalLadderResult
 from app.services.pair_validation import format_manual_card_blockers
 from app.services.semi_signal_engine import BaselineStats
@@ -52,8 +60,19 @@ class RecommendedAstroParams:
     equilibrium_open_pct: float | None = None
     equilibrium_close_pct: float | None = None
     trigger_mode: str | None = None
+    step_close: tuple[dict[str, Any], ...] = ()
+    tranche_weights: tuple[float, ...] = DEFAULT_TRANCHE_T2_WEIGHTS
 
     def to_dict(self) -> dict[str, Any]:
+        lev_int = max(1, int(self.leverage))
+        sdk_safe = build_sdk_safe_card_payload(
+            leverage_int=lev_int,
+            max_trade_usdt=max(1.0, float(self.max_trade_usdt)),
+            open_position_pct=float(self.open_spread_pct),
+            close_position_pct=float(self.close_spread_pct),
+            step_open_gap_pct=0.50,
+            tranche_weights=self.tranche_weights,
+        )
         return {
             "strategy_type": self.strategy_type,
             "strategy_intent": self.strategy_intent,
@@ -68,7 +87,10 @@ class RecommendedAstroParams:
             "max_trade_usdt": self.max_trade_usdt,
             "min_notional": self.min_notional,
             "max_notional": self.max_notional,
-            "leverage": self.leverage,
+            "leverage": lev_int,
+            "stepClose": [],
+            "stepOpen": sdk_safe["stepOpen"],
+            "tranche_weights": list(self.tranche_weights),
             "regression_value": self.regression_value,
             "can_create_paused": self.can_create_paused,
             "rationale": list(self.rationale),
@@ -221,6 +243,8 @@ def recommend_astro_params(
     history_unbiased: bool = False,
     route_max_leverage: RouteMaxLeverage | None = None,
     validation_mode: str = "shadow",
+    gc_tier1_leverage: int | None = None,
+    gc_effective_leverage: int | None = None,
 ) -> RecommendedAstroParams:
     """结合策略类型、实时多档深度、24h 基线与资费方向计算安全合理的 Astro 起步推荐参数。"""
     settings = card_settings or AstroCardSettings()
@@ -511,14 +535,21 @@ def recommend_astro_params(
             strategy_intent = "REVERSE_FUNDING_CAPTURE"
             warnings.append("开仓条件为负值，已自动锁定 disableClose=True")
 
-    # 5) Astro 真实语义金额与杠杆保守自适应（maxTradeUSDT=总仓位上限，min/maxNotional=单笔拆单额）
+    # 5) Astro 真实语义金额与杠杆保守自适应（Huice v2.3 m06：双级正整数 int 杠杆钳位 + 上限 2x）
     # 严格自顶向下单调钳位，100% 保证 0 < min_notional <= max_notional <= max_trade_usdt
-    semi_conservative_lev_cap = 2 if (is_confluence or is_interval_accel or is_interval_revert) else 3
+    semi_conservative_lev_cap = MAX_RECOMMENDED_LEVERAGE
     lev_ceiling = max(1, int(max_leverage_limit))
     ex_cap = route_max_leverage.effective_max_leverage if route_max_leverage is not None else None
     raw_global_leverage = max(1, min(int(settings.leverage), lev_ceiling))
     global_leverage = max(1, min(raw_global_leverage, ex_cap)) if ex_cap is not None else raw_global_leverage
-    leverage = max(1, min(global_leverage, semi_conservative_lev_cap))
+    native_cap = min(lev_ceiling, ex_cap) if ex_cap is not None else lev_ceiling
+    leverage, _ = resolve_effective_crossex_leverage(
+        target_eff_leverage=float(min(global_leverage, semi_conservative_lev_cap)),
+        max_trade_usdt=float(settings.max_trade_usdt),
+        native_max_leverage=native_cap,
+        gc_tier1_leverage=gc_tier1_leverage,
+        gc_effective_leverage=gc_effective_leverage,
+    )
     if ex_cap is not None and route_max_leverage is not None and raw_global_leverage > global_leverage:
         ex_clamp_msg = route_max_leverage.format_clamp_warning(raw_global_leverage, global_leverage)
         rationale.append(ex_clamp_msg)

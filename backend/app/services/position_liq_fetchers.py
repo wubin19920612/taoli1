@@ -17,6 +17,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -292,21 +293,12 @@ def _parse_crossex_sub_exchange_and_dex(row: dict[str, Any], raw_symbol: str) ->
             sub_ex = _CROSSEX_SUB_EXCHANGE_MAP.get(prefix, "gate_crossex")
     dex: str | None = None
     if sub_ex == "hyperliquid":
-        # 优先兼容无前缀 HIP-3 符号上的 tag / dex 字段，再解析 symbol 内的 dex:coin
+        from app.services.huice_v23.m08_cross_liq_stress_and_hl_subdex import resolve_crossex_hl_dex
+
         raw_tag = str(row.get("dex") or row.get("tag") or "").strip().lower()
-        sym_after = raw_symbol
-        upper = raw_symbol.upper()
-        for pfx in ("HYPERLIQUID_FUTURE_", "HYPERLIQUID_SPOT_", "HL_FUTURE_", "HL_SPOT_"):
-            if upper.startswith(pfx):
-                sym_after = raw_symbol[len(pfx):]
-                break
-        if ":" in sym_after:
-            dex_part, _, _ = sym_after.partition(":")
-            dex = dex_part.strip().lower() or raw_tag or "main"
-        elif raw_tag and raw_tag not in ("future", "perp", "spot", "crossex"):
-            dex = raw_tag
-        else:
-            dex = "main"
+        if raw_tag in ("future", "perp", "spot", "crossex"):
+            raw_tag = ""
+        dex = resolve_crossex_hl_dex(raw_symbol, raw_tag or None)
     return sub_ex, dex
 
 
@@ -469,8 +461,10 @@ def parse_gate_crossex_payloads(
             if liq_px is not None:
                 liq_dist = compute_liq_dist_pct(side, mark_px, liq_px)
             elif isolated_margin is not None and mark_px is not None and notional is not None and notional > 0.0:
-                # 无量纲逐仓强平解算（彻底免疫子所 ctVal/合约乘数差异，空头计入 1+est_mmr 膨胀）
-                est_mmr = (pos_mm / notional) if (pos_mm is not None and pos_mm > 0.0) else 0.01
+                # 无量纲逐仓强平解算（Huice v2.3 m08：默认 MMR=2.5%，消除 1.0% 低估爆仓距离）
+                from app.services.huice_v23.m08_cross_liq_stress_and_hl_subdex import DEFAULT_EST_MMR_PCT
+
+                est_mmr = (pos_mm / notional) if (pos_mm is not None and pos_mm > 0.0) else (DEFAULT_EST_MMR_PCT / 100.0)
                 est_mmr = min(0.5, max(0.001, est_mmr))
                 est_mm = notional * est_mmr
                 buffer_usd = isolated_margin + (upnl or 0.0) - est_mm
@@ -1642,11 +1636,21 @@ async def fetch_bitget_risk(
             return _error_snapshot(connection_id, "bitget", account_label, status="error", error_message=f"Bitget UTA 系统错误 (code={u_code})")
 
         if st_u < 400 and u_code == "00000" and isinstance(uta_acct.get("data"), (dict, list)):
-            st_up, uta_pos = await _get_json(
-                client,
-                f"{BITGET_API_BASE}{uta_pos_path}",
-                headers=_bitget_sign_headers(creds, "GET", uta_pos_path),
-                timeout=timeout,
+            uta_pos_usdc_path = "/api/v3/position/current-position?category=USDC-FUTURES"
+            (st_up, uta_pos), usdc_res = await asyncio.gather(
+                _get_json(
+                    client,
+                    f"{BITGET_API_BASE}{uta_pos_path}",
+                    headers=_bitget_sign_headers(creds, "GET", uta_pos_path),
+                    timeout=timeout,
+                ),
+                _get_json(
+                    client,
+                    f"{BITGET_API_BASE}{uta_pos_usdc_path}",
+                    headers=_bitget_sign_headers(creds, "GET", uta_pos_usdc_path),
+                    timeout=timeout,
+                ),
+                return_exceptions=True,
             )
             if st_up in (401, 403):
                 return _error_snapshot(connection_id, "bitget", account_label, status="auth_error", account_mode="UTA", error_message="Bitget UTA 持仓无权限")
@@ -1659,6 +1663,17 @@ async def fetch_bitget_risk(
                 return _error_snapshot(connection_id, "bitget", account_label, status="rate_limited", account_mode="UTA", error_message=f"Bitget UTA 持仓限频 (code={up_code})")
             if st_up >= 400:
                 return _error_snapshot(connection_id, "bitget", account_label, status="error", account_mode="UTA", error_message=f"Bitget UTA 持仓 HTTP {st_up}")
+            # 并行合并 Bitget USDC-FUTURES 持仓（零盲区，容错失败不影响 USDT-FUTURES 主链路）
+            if (
+                isinstance(uta_pos, dict)
+                and isinstance(uta_pos.get("data"), list)
+                and isinstance(usdc_res, tuple)
+                and len(usdc_res) == 2
+                and isinstance(usdc_res[1], dict)
+                and str(usdc_res[1].get("code", "")) == "00000"
+                and isinstance(usdc_res[1].get("data"), list)
+            ):
+                uta_pos = {**uta_pos, "data": [*uta_pos["data"], *usdc_res[1]["data"]]}
             # UTA 账户已确认成功，直接由 UTA 解析器校验 code==00000 与 data 结构，绝不误切 Classic
             return parse_bitget_uta_payloads(connection_id, account_label, uta_acct, uta_pos)
 
@@ -2045,10 +2060,15 @@ def parse_hyperliquid_clearinghouse(
             entry_px = _pos_f(item.get("entryPx"))
             pos_val = _f(item.get("positionValue"))
             notional = abs(pos_val) if pos_val is not None else None
-            # 优先复用 SnapshotStore 内存标记价（0 次 metaAndAssetCtxs HTTP），缺失退回 positionValue / qty
-            mark_px = hl_mark_lookup(norm_dex, raw_coin) if hl_mark_lookup is not None else None
-            if (mark_px is None or mark_px <= 0.0) and notional is not None and qty > 0.0:
-                mark_px = notional / qty
+            # Huice v2.3 m08 P0-C3：优先同瞬时同币种 abs(positionValue)/abs(szi)，严禁混入乘过 FX 的 row.bid
+            from app.services.huice_v23.m08_cross_liq_stress_and_hl_subdex import resolve_hl_mark_price
+
+            raw_lookup_px = hl_mark_lookup(norm_dex, raw_coin) if hl_mark_lookup is not None else None
+            mark_px = resolve_hl_mark_price(
+                position_value_usd=pos_val,
+                signed_size=signed_size,
+                raw_unfx_mark_price=raw_lookup_px,
+            )
             if notional is None and mark_px is not None:
                 notional = qty * mark_px
             upnl = _f(item.get("unrealizedPnl"))

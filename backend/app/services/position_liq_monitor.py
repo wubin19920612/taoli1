@@ -420,9 +420,17 @@ class LiquidationRiskMonitorService:
                     row_dex = (getattr(row, "dex", None) or "main").strip().lower() or "main"
                     if row_dex != norm_dex:
                         continue
-                    px = getattr(row, "mark_price", None) or getattr(row, "bid", None)
+                    # Huice v2.3 m08 P0-C3：严禁回退乘过 FX 的 row.bid 与原生 liqPx 混币，仅用同源未折算 mark_price
+                    px = getattr(row, "mark_price", None)
                     if isinstance(px, (int, float)) and isfinite(px) and px > 0.0:
                         return float(px)
+                    raw_bid = getattr(row, "bid", None)
+                    if isinstance(raw_bid, (int, float)) and isfinite(raw_bid) and raw_bid > 0.0:
+                        fx_r = getattr(row, "quote_conversion_rate", None)
+                        fx_src = getattr(row, "quote_conversion_source", None)
+                        if fx_src and isinstance(fx_r, (int, float)) and isfinite(fx_r) and fx_r > 0.0:
+                            return float(raw_bid) / float(fx_r)
+                        return float(raw_bid)
         return None
 
     def _is_hl_rate_limited(self, now_mono: float) -> bool:
@@ -475,16 +483,17 @@ class LiquidationRiskMonitorService:
             self._latest_astro_pairs = []
             self._astro_pairs_authoritative = False
             return False, set(), set()
-        # 优先零 HTTP 读现有内存缓存，仅缓存不存在时通过 list_pairs_cached 读取
-        pairs = getattr(client, "_pairs_cache", None)
-        if pairs is None:
-            list_fn = getattr(client, "list_pairs_cached", None)
-            if callable(list_fn):
-                try:
-                    pairs = await asyncio.wait_for(list_fn(), timeout=3.0)
-                except Exception:  # noqa: BLE001
-                    self._astro_pairs_authoritative = False
-                    return False, set(), set()
+        # Huice v2.3 m08 P0-C4：优先调用只读刷新缓存接口，避免读取陈旧 _pairs_cache
+        pairs = None
+        readonly_fn = getattr(client, "list_pairs_cached_readonly", None)
+        list_fn = readonly_fn if callable(readonly_fn) else getattr(client, "list_pairs_cached", None)
+        if callable(list_fn):
+            try:
+                pairs = await asyncio.wait_for(list_fn(), timeout=3.0)
+            except Exception:  # noqa: BLE001
+                pairs = getattr(client, "_pairs_cache", None)
+        else:
+            pairs = getattr(client, "_pairs_cache", None)
         if not isinstance(pairs, list):
             self._latest_astro_pairs = []
             self._astro_pairs_authoritative = False
@@ -579,11 +588,12 @@ class LiquidationRiskMonitorService:
                 sev = max(sev, SEVERITY_P1)
                 reasons.append(f"整户MMR {mmr:.1f}%>={cfg.mmr_p1_pct:.0f}%")
 
-        # GC（及带全仓多空敞口的全仓账户）情景 A 与情景 B 判定
-        if snap.exchange == "gate_crossex" and stress is not None and stress.exposure_direction != "empty":
+        # Huice v2.3 m08 P0-C1：解禁全 7 路（BN/OKX/Bybit/Bitget/Gate/HL/GC）全仓情景 A 与情景 B 告警
+        if stress is not None and stress.exposure_direction != "empty":
+            venue_prefix = "GC" if snap.exchange == "gate_crossex" else snap.exchange.upper()
             if stress.exposure_direction == "breached":
                 sev = max(sev, SEVERITY_CRITICAL)
-                reasons.append("GC全仓净值<=维持保证金")
+                reasons.append(f"{venue_prefix}全仓净值<=维持保证金")
             else:
                 if stress.scenario_a_up_pct is not None:
                     up = stress.scenario_a_up_pct
@@ -2249,6 +2259,14 @@ class LiquidationRiskMonitorService:
                     for extra_dex in sorted(holding_hl_dexes):
                         if extra_dex not in dex_candidates:
                             dex_candidates.append(extra_dex)
+                    # Huice v2.3 m08 P0-C4：纳入已发现的 HL 子 DEX（如 xyz 等 HIP-3）做 180s 周期巡检，消除手工/无卡子 DEX 盲区
+                    if self.hyperliquid_adapter is not None:
+                        known_dex_map = getattr(self.hyperliquid_adapter, "_perp_dex_rows_by_dex", None)
+                        if isinstance(known_dex_map, dict):
+                            for k_dex in sorted(known_dex_map.keys()):
+                                norm_k = str(k_dex or "").strip().lower()
+                                if norm_k and norm_k not in dex_candidates:
+                                    dex_candidates.append(norm_k)
                     # 保留链上仍有实盘持仓或尚有未消警活跃告警（active_level>0）的已发现子 DEX，防止删卡/关仓后失明或漏消警
                     for existing_cid, existing_dex in list(self._account_snapshots):
                         if existing_cid != conn.id or not existing_dex or existing_dex in dex_candidates:
