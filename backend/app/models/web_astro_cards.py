@@ -44,6 +44,147 @@ OpStatus = Literal[
 OpKind = Literal["control", "params", "switch", "reconcile", "delete", "safe_close"]
 OpSource = Literal["web", "web_l0", "mobile_kill"]
 ConditionInput = float | Literal["Infinity", "-Infinity"]
+GateSeverity = Literal["ok", "warning", "blocked", "unknown"]
+GateLayer2State = Literal[
+    "ok",
+    "unconfigured",
+    "auth_error",
+    "ambiguous_account",
+    "misconfigured",
+    "error",
+]
+GateLookupStatus = Literal["matched", "unmatched", "unsupported_venue", "not_applicable", "error"]
+
+
+class WebAstroCardGateIssue(BaseModel):
+    """单条已建 Astro 卡片门禁或 CrossEx 实盘体检异常项。"""
+
+    code: str
+    severity: Literal["warning", "blocked"]
+    layer: Literal["L1_EXCHANGE", "L1_CROSSEX", "L2_CROSSEX_LIVE"]
+    scope: Literal["open", "close", "holding", "account"]
+    leg: Literal["A", "B", "ACCOUNT"]
+    title: str
+    detail: str
+    action_hint: str = ""
+
+
+class WebAstroCardLegGate(BaseModel):
+    """单腿门禁与 Gate CrossEx 实盘只读体检明细。"""
+
+    leg: Literal["A", "B"]
+    exchange: str = ""
+    route_exchange: str = ""
+    market_type: str = "future"
+    raw_symbol: str | None = None
+    is_gc: bool = False
+    open_side: Literal["buy", "sell"] = "buy"
+    open_state: GateSeverity = "unknown"
+    open_reason_code: str = ""
+    open_title: str = ""
+    open_headroom_pct: float | None = None
+    open_limit_price: float | None = None
+    close_side: Literal["buy", "sell"] = "sell"
+    close_state: GateSeverity = "unknown"
+    close_reason_code: str = ""
+    close_headroom_pct: float | None = None
+    close_limit_price: float | None = None
+    oi_ratio_pct: float | None = None
+    native_max_leverage: int | None = None
+    gc_lookup_status: GateLookupStatus = "not_applicable"
+    gc_symbol: str | None = None
+    gc_state: str | None = None
+    gc_support_cross: bool | None = None
+    gc_delist_time_ms: int | None = None
+    gc_default_leverage: int | None = None
+    gc_tier1_leverage_max: int | None = None
+    gc_effective_tier: int | None = None
+    gc_effective_leverage_max: int | None = None
+    gc_effective_mmr_pct: float | None = None
+    gc_max_risk_limit_usdt: float | None = None
+    gc_target_notional_usdt: float | None = None
+    gc_account_leverage: int | None = None
+    gc_account_leverage_source: Literal["explicit", "default", "position", "unknown"] = "unknown"
+    gc_margin_mode: str | None = None
+    gc_position_qty: float | None = None
+    gc_position_notional_usdt: float | None = None
+    gc_position_liq_price: float | None = None
+    issues: list[WebAstroCardGateIssue] = Field(default_factory=list)
+
+
+class WebAstroCardOpenGate(BaseModel):
+    """单张 Astro 卡片门禁与 CrossEx 实盘只读体检汇总。"""
+
+    overall_state: GateSeverity = "unknown"
+    open_blocked: bool = False
+    close_blocked: bool = False
+    wants_auto_open: bool = False
+    summary: str = ""
+    action_hint: str = ""
+    checked_at: datetime | None = None
+    leg_a: WebAstroCardLegGate | None = None
+    leg_b: WebAstroCardLegGate | None = None
+    issues: list[WebAstroCardGateIssue] = Field(default_factory=list)
+
+
+class WebAstroCrossExAccountHealth(BaseModel):
+    """Gate CrossEx 实盘账户体检摘要（只读 GET /crossex/accounts + /crossex/positions）。"""
+
+    account_mode: str | None = None
+    position_mode: str | None = None
+    margin_balance_usdt: float | None = None
+    maintenance_margin_usdt: float | None = None
+    maintenance_margin_rate: float | None = None
+    available_margin_usdt: float | None = None
+    active_positions_count: int = 0
+    checked_at: datetime | None = None
+
+
+class WebAstroGateMonitorStatus(BaseModel):
+    """Astro 卡片门禁巡检与第二层 Gate CrossEx 实盘只读体检运行态摘要（零密钥泄漏）。"""
+
+    enabled: bool = True
+    last_checked_at: datetime | None = None
+    poll_seconds: float = 20.0
+    layer2_configured: bool = False
+    layer2_source: Literal["env", "account_connection", "none"] = "none"
+    layer2_state: GateLayer2State = "unconfigured"
+    layer2_message: str = ""
+    layer2_account_label: str = ""
+    layer2_credential_hint: str = ""
+    total_cards: int = 0
+    blocked_cards: int = 0
+    warning_cards: int = 0
+    ok_cards: int = 0
+    gc_cards: int = 0
+    crossex_account: WebAstroCrossExAccountHealth | None = None
+    account_issues: list[WebAstroCardGateIssue] = Field(default_factory=list)
+
+
+class WebAstroGateHealthCardItem(BaseModel):
+    """实盘只读体检汇总接口中的单卡条目。"""
+
+    card_id: str | None = None
+    snapshot_key: str
+    name: str
+    type: str
+    buy_ex: str
+    sell_ex: str
+    state: CardState
+    holding: bool
+    wants_auto_open: bool
+    leverage: int | None = None
+    max_trade_usdt: float | None = None
+    open_gate: WebAstroCardOpenGate
+
+
+class WebAstroGateHealthResponse(BaseModel):
+    """实盘只读体检响应（GET /api/astro/cards/gate-health 与 POST /api/astro/cards/gate-refresh）。"""
+
+    fetched_at_ms: int
+    refreshed: bool = False
+    monitor_status: WebAstroGateMonitorStatus
+    cards: list[WebAstroGateHealthCardItem] = Field(default_factory=list)
 
 
 class WebAstroCardRiskMetrics(BaseModel):
@@ -276,6 +417,7 @@ class WebAstroCard(BaseModel):
 
     # 风险与并发状态
     risk: WebAstroCardRiskMetrics = Field(default_factory=WebAstroCardRiskMetrics)
+    open_gate: WebAstroCardOpenGate | None = None
     config_fingerprint: str = ""
     has_unresolved_op: bool = False
     unresolved_op_id: str | None = None
@@ -327,6 +469,7 @@ class WebAstroCardsListResponse(BaseModel):
     cache_age_ms: int | None = None
     switch: WebAstroSwitchStatus
     unknown_card_ids: list[str] = Field(default_factory=list)
+    gate_monitor_status: WebAstroGateMonitorStatus | None = None
 
 
 class WebAstroCardDetailResponse(BaseModel):

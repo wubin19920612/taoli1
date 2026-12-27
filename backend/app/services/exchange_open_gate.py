@@ -1831,7 +1831,8 @@ def evaluate_rule_close_gate(
     exchange: str,
     market_type: MarketType | str,
     raw_symbol: str,
-    close_side: Literal["buy", "sell"],
+    close_side: Literal["buy", "sell"] | None = None,
+    side: Literal["buy", "sell"] | None = None,
     rule: ContractOpenRule | None,
     reference_price: float | None,
     mark_price: float | None = None,
@@ -1851,6 +1852,10 @@ def evaluate_rule_close_gate(
     - 平空：`close_side="buy"`，`reference_price=ask1` 对比 `buyLmt`；
     - `soft_contract_price_limit=True` 时，合约腿仅在 `headroom <= 0.0%` 给出软预警，绝不置 blocked。
     """
+    resolved_side = close_side or side
+    if resolved_side not in ("buy", "sell"):
+        raise TypeError("evaluate_rule_close_gate() requires 'close_side' or 'side' ('buy' | 'sell')")
+    close_side = resolved_side
     ex_low = exchange.strip().lower()
     mt_str = market_type.value if isinstance(market_type, MarketType) else str(market_type).lower()
     raw_up = raw_symbol.strip().upper()
@@ -2603,7 +2608,8 @@ class ExchangeOpenGateIndex:
         exchange: str,
         market_type: MarketType | str,
         raw_symbol: str | None,
-        close_side: Literal["buy", "sell"],
+        close_side: Literal["buy", "sell"] | None = None,
+        side: Literal["buy", "sell"] | None = None,
         reference_price: float | None,
         mark_price: float | None = None,
         index_price: float | None = None,
@@ -2618,6 +2624,9 @@ class ExchangeOpenGateIndex:
         soft_contract_price_limit: bool = False,
     ) -> LegOpenGateVerdict:
         """单一事实源平仓方向可行性评估（复用 5s 缓存 probe，零额外网络请求）。"""
+        resolved_side = close_side or side
+        if resolved_side not in ("buy", "sell"):
+            raise TypeError("evaluate_close_leg() requires 'close_side' or 'side' ('buy' | 'sell')")
         rule = self.get_rule(exchange, market_type, raw_symbol, dex=dex)
         effective_probe = (
             live_probe
@@ -2628,7 +2637,7 @@ class ExchangeOpenGateIndex:
             exchange=exchange,
             market_type=market_type,
             raw_symbol=raw_symbol or "",
-            close_side=close_side,
+            close_side=resolved_side,
             rule=rule,
             reference_price=reference_price,
             mark_price=mark_price,

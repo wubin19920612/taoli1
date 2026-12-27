@@ -4,6 +4,7 @@ import {
   fetchWebAstroCards,
   type WebAstroCard,
   type WebAstroCardRiskMetrics,
+  type WebAstroGateMonitorStatus,
   type WebAstroIntervalTransition,
   type WebAstroSpreadRationality,
   type WebAstroSwitchStatus,
@@ -55,6 +56,7 @@ export interface AstroCardsStoreSnapshot {
   fetchedAtMs: number | null;
   cacheAgeMs: number | null;
   switchStatus: WebAstroSwitchStatus | null;
+  gateMonitorStatus: WebAstroGateMonitorStatus | null;
   unknownCardIds: string[];
   loading: boolean;
   refreshing: boolean;
@@ -74,6 +76,7 @@ const INITIAL_SNAPSHOT: AstroCardsStoreSnapshot = {
   fetchedAtMs: null,
   cacheAgeMs: null,
   switchStatus: null,
+  gateMonitorStatus: null,
   unknownCardIds: [],
   loading: false,
   refreshing: false,
@@ -368,7 +371,11 @@ export function isCardVisuallyEqual(
     isIntervalTransitionEqual(prev.interval_transition_a, next.interval_transition_a) &&
     isIntervalTransitionEqual(prev.interval_transition_b, next.interval_transition_b) &&
     isRationalityVisuallyEqual(prev.rationality, next.rationality) &&
-    isGuardianBadgeEqual(prev.guardian, next.guardian)
+    isGuardianBadgeEqual(prev.guardian, next.guardian) &&
+    prev.open_gate?.overall_state === next.open_gate?.overall_state &&
+    prev.open_gate?.checked_at === next.open_gate?.checked_at &&
+    prev.open_gate?.summary === next.open_gate?.summary &&
+    (prev.open_gate?.issues.length ?? 0) === (next.open_gate?.issues.length ?? 0)
   );
 }
 
@@ -495,6 +502,7 @@ class AstroCardsStore {
     fallbackTargetMsByCardId: INITIAL_SNAPSHOT.fallbackTargetMsByCardId,
     totalCount: INITIAL_SNAPSHOT.totalCount,
     switchStatus: INITIAL_SNAPSHOT.switchStatus,
+    gateMonitorStatus: INITIAL_SNAPSHOT.gateMonitorStatus,
     unknownCardIds: INITIAL_SNAPSHOT.unknownCardIds,
     loading: INITIAL_SNAPSHOT.loading,
     refreshing: INITIAL_SNAPSHOT.refreshing,
@@ -532,6 +540,7 @@ class AstroCardsStore {
       v.fallbackTargetMsByCardId === s.fallbackTargetMsByCardId &&
       v.totalCount === s.totalCount &&
       v.switchStatus === s.switchStatus &&
+      v.gateMonitorStatus === s.gateMonitorStatus &&
       v.unknownCardIds === s.unknownCardIds &&
       v.loading === s.loading &&
       v.refreshing === s.refreshing &&
@@ -546,6 +555,7 @@ class AstroCardsStore {
       fallbackTargetMsByCardId: s.fallbackTargetMsByCardId,
       totalCount: s.totalCount,
       switchStatus: s.switchStatus,
+      gateMonitorStatus: s.gateMonitorStatus,
       unknownCardIds: s.unknownCardIds,
       loading: s.loading,
       refreshing: s.refreshing,
@@ -567,7 +577,15 @@ class AstroCardsStore {
     return this.listeners.size > 0;
   }
 
-  refresh = async (options?: { silent?: boolean; force?: boolean }): Promise<void> => {
+  refresh = async (options?: { silent?: boolean; force?: boolean; afterInflight?: boolean }): Promise<void> => {
+    if (this.inflight) {
+      if (options?.afterInflight) {
+        // 强刷（如实盘复检后）：等在途旧轮询落地后再补发一次新拉取，防旧快照倒盖（P2-2）
+        await this.inflight.catch(() => undefined);
+      } else {
+        return this.inflight;
+      }
+    }
     if (this.inflight) {
       return this.inflight;
     }
@@ -608,6 +626,7 @@ class AstroCardsStore {
           fetchedAtMs: res.fetched_at_ms,
           cacheAgeMs: res.cache_age_ms,
           switchStatus,
+          gateMonitorStatus: res.gate_monitor_status ?? null,
           unknownCardIds,
           loading: false,
           refreshing: false,
@@ -736,6 +755,10 @@ class AstroCardsStore {
   setSwitchStatus = (sw: WebAstroSwitchStatus): void => {
     this.switchMutationSeq += 1;
     this.emit({ switchStatus: sw });
+  };
+
+  setGateMonitorStatus = (status: WebAstroGateMonitorStatus | null): void => {
+    this.emit({ gateMonitorStatus: status });
   };
 
   private startPollTimer(): void {

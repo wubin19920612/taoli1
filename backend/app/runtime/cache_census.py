@@ -336,6 +336,12 @@ SERVICE_PATHS = (
     "semi_feedback_store._reject_counters",
     "semi_feedback_store._latest_snapshot_by_group",
     "semi_feedback_store.outcome_tracker._items",
+    "astro_card_gate_monitor._card_snapshots",
+    "astro_card_gate_monitor._issue_states",
+    "astro_card_gate_monitor._gc_symbol_cache",
+    "astro_card_gate_monitor._gc_risk_limit_cache",
+    "astro_card_gate_monitor._gc_live_cache",
+    "astro_card_gate_monitor._auth_backoff_until",
 )
 
 _QUERY_ATTRIBUTES = (

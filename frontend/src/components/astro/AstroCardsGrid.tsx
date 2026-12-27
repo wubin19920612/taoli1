@@ -791,7 +791,13 @@ export const AstroCardItem = memo(function AstroCardItem({
       </div>
 
       {/* 仅异常或保镖激活时出现的微警徽条 */}
-      {guardianPill || card.has_unresolved_op || card.leg_imbalance || card.stale || card.risk.spot_exit_limit_severity ? (
+      {guardianPill ||
+      card.has_unresolved_op ||
+      card.leg_imbalance ||
+      card.stale ||
+      card.risk.spot_exit_limit_severity ||
+      card.open_gate?.overall_state === "blocked" ||
+      card.open_gate?.overall_state === "warning" ? (
         <div className="astro-card-alert-strip">
           {guardianPill ? (
             <>
@@ -846,6 +852,22 @@ export const AstroCardItem = memo(function AstroCardItem({
           {card.leg_imbalance ? (
             <Tag color="red" style={{ margin: 0, fontSize: 11 }}>
               单腿失衡
+            </Tag>
+          ) : null}
+          {card.open_gate &&
+          (card.open_gate.overall_state === "blocked" || card.open_gate.overall_state === "warning") ? (
+            <Tag
+              color={card.open_gate.overall_state === "blocked" ? "error" : "warning"}
+              data-testid={`astro-gate-tag-${card.id ?? card.name}`}
+              title={`${card.open_gate.summary}${card.open_gate.action_hint ? ` · 建议：${card.open_gate.action_hint}` : ""}`}
+              style={{ margin: 0, fontSize: 11, maxWidth: "100%", overflow: "hidden", textOverflow: "ellipsis" }}
+            >
+              {card.open_gate.overall_state === "blocked"
+                ? card.open_gate.close_blocked
+                  ? "平仓阻断"
+                  : "禁开/限杠"
+                : "门禁预警"}
+              {card.open_gate.issues.length > 1 ? `(${card.open_gate.issues.length})` : ""}
             </Tag>
           ) : null}
           {card.stale ? (

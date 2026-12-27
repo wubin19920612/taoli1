@@ -124,6 +124,11 @@ class Settings:
     web_astro_max_leverage: int = 0
     web_astro_large_cap_usdt: float = 5000.0
     web_astro_est_mmr_pct: float = 1.0
+    astro_card_gate_monitor_enabled: bool = True
+    astro_card_gate_poll_seconds: float = 20.0
+    gate_crossex_readonly_api_key: str = field(default="", repr=False)
+    gate_crossex_readonly_api_secret: str = field(default="", repr=False)
+    gate_crossex_account_connection_id: str = ""
     astro_alert_auto_create: bool = False
     astro_manual_card_create: bool = False
     astro_default_max_trade_usdt: float = 10.0
@@ -318,6 +323,16 @@ class Settings:
             or self.position_guardian_poll_seconds < 5.0
         ):
             raise ValueError("POSITION_GUARDIAN_POLL_SECONDS must be finite and >= 5.0")
+        if type(self.astro_card_gate_monitor_enabled) is not bool:
+            raise ValueError("ASTRO_CARD_GATE_MONITOR_ENABLED must be boolean")
+        gate_poll = self.astro_card_gate_poll_seconds
+        if (
+            isinstance(gate_poll, bool)
+            or not isinstance(gate_poll, (int, float))
+            or not math.isfinite(gate_poll)
+            or not 10.0 <= gate_poll <= 120.0
+        ):
+            raise ValueError("ASTRO_CARD_GATE_POLL_SECONDS must be finite and between 10 and 120")
 
     @property
     def effective_web_astro_max_leverage(self) -> int:
@@ -582,6 +597,11 @@ def get_settings() -> Settings:
         web_astro_max_leverage=int(os.getenv("WEB_ASTRO_MAX_LEVERAGE", "0")),
         web_astro_large_cap_usdt=float(os.getenv("WEB_ASTRO_LARGE_CAP_USDT", "5000")),
         web_astro_est_mmr_pct=float(os.getenv("WEB_ASTRO_EST_MMR_PCT", "1.0")),
+        astro_card_gate_monitor_enabled=bool_env("ASTRO_CARD_GATE_MONITOR_ENABLED", True),
+        astro_card_gate_poll_seconds=float(os.getenv("ASTRO_CARD_GATE_POLL_SECONDS", "20")),
+        gate_crossex_readonly_api_key=os.getenv("GATE_CROSSEX_READONLY_API_KEY", "").strip(),
+        gate_crossex_readonly_api_secret=os.getenv("GATE_CROSSEX_READONLY_API_SECRET", "").strip(),
+        gate_crossex_account_connection_id=os.getenv("GATE_CROSSEX_ACCOUNT_CONNECTION_ID", "").strip(),
         astro_alert_auto_create=bool_env("ASTRO_ALERT_AUTO_CREATE", False),
         astro_manual_card_create=bool_env("ASTRO_MANUAL_CARD_CREATE", False),
         astro_default_max_trade_usdt=float(os.getenv("ASTRO_DEFAULT_MAX_TRADE_USDT", "10")),

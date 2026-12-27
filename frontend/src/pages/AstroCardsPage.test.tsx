@@ -11,6 +11,7 @@ import {
   fetchWebAstroTradeJournal,
   previewWebAstroCard,
   reconcileWebAstroOp,
+  refreshWebAstroGateHealth,
   updateWebAstroPreferences,
   updateWebAstroSwitch,
   type WebAstroCard,
@@ -83,6 +84,8 @@ vi.mock("../api/astroCards", async () => {
     fetchWebAstroSwitch: vi.fn(),
     updateWebAstroSwitch: vi.fn(),
     updateWebAstroPreferences: vi.fn(),
+    fetchWebAstroGateHealth: vi.fn(),
+    refreshWebAstroGateHealth: vi.fn(),
   };
 });
 
@@ -3699,5 +3702,247 @@ describe("AstroCardsStore & AstroCardsPage", () => {
       expect(window.location.search).toContain("page=pair-monitor");
     });
     window.history.pushState({}, "", "/");
+  });
+
+  it("渲染门禁异常角标、L2 实盘体检胶囊、gate_issue 筛选、实盘复检按钮与抽屉诊断", async () => {
+    const blockedCard = makeCard({
+      id: "c-init-gate",
+      name: "INIT",
+      buy_ex: "gc-okx",
+      sell_ex: "gc-bybit",
+      venue_a: "OKX",
+      venue_b: "Bybit",
+      route_variant: "gc",
+      status: true,
+      disable_open: false,
+      state: "running",
+      leverage: 1,
+      open_gate: {
+        overall_state: "blocked",
+        open_blocked: true,
+        close_blocked: false,
+        wants_auto_open: true,
+        summary: "A腿账户杠杆 5x 超 CrossEx 上限 2x 等 2 项",
+        action_hint: "请到 Gate CrossEx 将 OKX_FUTURE_INIT_USDT 杠杆重设为 <= 2x",
+        checked_at: "2026-12-22T07:15:00Z",
+        leg_a: {
+          leg: "A",
+          exchange: "okx",
+          route_exchange: "gc-okx",
+          market_type: "future",
+          raw_symbol: "INIT-USDT-SWAP",
+          is_gc: true,
+          open_side: "buy",
+          open_state: "ok",
+          open_reason_code: "PUBLIC_AVAILABLE",
+          open_title: "正常",
+          open_headroom_pct: 12.5,
+          open_limit_price: 0.12,
+          close_side: "sell",
+          close_state: "warning",
+          close_reason_code: "PRICE_LIMIT_TIGHT",
+          close_headroom_pct: 1.82,
+          close_limit_price: 0.1055,
+          oi_ratio_pct: 9.6,
+          native_max_leverage: 10,
+          gc_lookup_status: "matched",
+          gc_symbol: "OKX_FUTURE_INIT_USDT",
+          gc_state: "live",
+          gc_support_cross: true,
+          gc_delist_time_ms: null,
+          gc_default_leverage: 2,
+          gc_tier1_leverage_max: 2,
+          gc_effective_tier: 1,
+          gc_effective_leverage_max: 2,
+          gc_effective_mmr_pct: 28.5,
+          gc_max_risk_limit_usdt: 252877,
+          gc_target_notional_usdt: 3000,
+          gc_account_leverage: 5,
+          gc_account_leverage_source: "explicit",
+          gc_margin_mode: "CROSS",
+          gc_position_qty: null,
+          gc_position_notional_usdt: null,
+          gc_position_liq_price: null,
+          issues: [],
+        },
+        leg_b: null,
+        issues: [
+          {
+            code: "GC_ACCOUNT_LEVERAGE_EXCEEDS_CAP",
+            severity: "blocked",
+            layer: "L2_CROSSEX_LIVE",
+            scope: "open",
+            leg: "A",
+            title: "A腿账户杠杆 5x 超 CrossEx 上限 2x",
+            detail: "实盘账户 OKX_FUTURE_INIT_USDT 当前杠杆 5x 高于平台首档上限 2x",
+            action_hint: "请到 Gate CrossEx 将 OKX_FUTURE_INIT_USDT 杠杆重设为 <= 2x",
+          },
+          {
+            code: "GC_MMR_SPIKE",
+            severity: "warning",
+            layer: "L1_CROSSEX",
+            scope: "open",
+            leg: "A",
+            title: "A腿 CrossEx MMR 极危(28.5%)",
+            detail: "OKX_FUTURE_INIT_USDT 第 1 档维持保证金率已达 28.50%",
+            action_hint: "留意强平缓冲与 CrossEx 动态压杠风险",
+          },
+        ],
+      },
+    });
+    const okCard = makeCard({
+      id: "c-ok",
+      name: "SOL",
+      open_gate: {
+        overall_state: "ok",
+        open_blocked: false,
+        close_blocked: false,
+        wants_auto_open: false,
+        summary: "双腿门禁与杠杆正常",
+        action_hint: "",
+        checked_at: "2026-12-22T07:15:00Z",
+        leg_a: null,
+        leg_b: null,
+        issues: [],
+      },
+    });
+    const monitorStatus = {
+      enabled: true,
+      last_checked_at: "2026-12-22T07:15:00Z",
+      poll_seconds: 20,
+      layer2_configured: true,
+      layer2_source: "env" as const,
+      layer2_state: "ok" as const,
+      layer2_message: "使用环境变量专属 CrossEx 只读 Key",
+      layer2_account_label: "环境变量专属 Key",
+      layer2_credential_hint: "****1234",
+      total_cards: 2,
+      blocked_cards: 1,
+      warning_cards: 0,
+      ok_cards: 1,
+      gc_cards: 1,
+      crossex_account: {
+        account_mode: "CROSS_EXCHANGE",
+        position_mode: "DUAL",
+        margin_balance_usdt: 2500,
+        maintenance_margin_usdt: 500,
+        maintenance_margin_rate: 5.0,
+        available_margin_usdt: 2000,
+        active_positions_count: 1,
+        checked_at: "2026-12-22T07:15:00Z",
+      },
+      account_issues: [],
+    };
+    vi.mocked(fetchWebAstroCards).mockResolvedValue({
+      cards: [blockedCard, okCard],
+      total_count: 2,
+      filtered_count: 2,
+      fetched_at_ms: Date.now(),
+      cache_age_ms: 200,
+      switch: makeSwitch(),
+      unknown_card_ids: [],
+      gate_monitor_status: monitorStatus,
+    });
+    vi.mocked(refreshWebAstroGateHealth).mockResolvedValue({
+      fetched_at_ms: Date.now(),
+      refreshed: true,
+      monitor_status: monitorStatus,
+      cards: [],
+    });
+
+    render(<AstroCardsPage />);
+    expect(await screen.findByTestId("astro-gate-monitor-capsule")).toBeTruthy();
+    expect(screen.getByTestId("astro-gate-monitor-capsule").textContent).toContain("GC 实盘体检: 已连");
+    expect(screen.getByTestId("astro-gate-tag-c-init-gate").textContent).toContain("禁开/限杠(2)");
+    expect(screen.queryByTestId("astro-gate-tag-c-ok")).toBeNull();
+
+    // 快捷筛选仅看门禁异常
+    fireEvent.click(screen.getByTestId("astro-pill-gate-issue"));
+    await waitFor(() => {
+      expect(screen.queryByTestId("astro-card-c-ok")).toBeNull();
+    });
+    expect(screen.getByTestId("astro-card-c-init-gate")).toBeTruthy();
+
+    // 点击详情抽屉验证 CrossEx 实盘杠杆与 MMR 诊断
+    fireEvent.click(screen.getByRole("button", { name: "查看详情 INIT" }));
+    const drawerGate = await screen.findByTestId("astro-drawer-open-gate");
+    expect(drawerGate.textContent).toContain("OKX_FUTURE_INIT_USDT");
+    expect(drawerGate.textContent).toContain("实盘杠杆 5x(实盘已设)");
+    expect(drawerGate.textContent).toContain("MMR 28.5%");
+    expect(drawerGate.textContent).toContain("模式 CROSS");
+
+    // 点击「实盘复检」按钮触发 POST /gate-refresh
+    fireEvent.click(screen.getByTestId("astro-gate-refresh-btn"));
+    await waitFor(() => {
+      expect(refreshWebAstroGateHealth).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("P2-2/P1-1 回归：afterInflight 强刷等待旧轮询落地后再补发拉取，巡检关闭时隐藏实盘复检按钮", async () => {
+    let resolveFirst!: (val: Awaited<ReturnType<typeof fetchWebAstroCards>>) => void;
+    vi.mocked(fetchWebAstroCards)
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveFirst = resolve;
+          })
+      )
+      .mockResolvedValueOnce({
+        cards: [makeCard({ id: "c-fresh", name: "ETH" })],
+        total_count: 1,
+        filtered_count: 1,
+        fetched_at_ms: Date.now() + 1000,
+        cache_age_ms: 0,
+        switch: makeSwitch(),
+        unknown_card_ids: [],
+        gate_monitor_status: {
+          enabled: false,
+          last_checked_at: null,
+          poll_seconds: 20,
+          layer2_configured: false,
+          layer2_source: "none",
+          layer2_state: "unconfigured",
+          layer2_message: "卡片门禁巡检已关闭",
+          layer2_account_label: "",
+          layer2_credential_hint: "",
+          total_cards: 0,
+          blocked_cards: 0,
+          warning_cards: 0,
+          ok_cards: 0,
+          gc_cards: 0,
+          crossex_account: null,
+          account_issues: [],
+        },
+      });
+
+    const pOld = astroCardsStore.refresh({ silent: true });
+    const pAfter = astroCardsStore.refresh({ silent: true, force: true, afterInflight: true });
+    resolveFirst({
+      cards: [makeCard({ id: "c-old", name: "BTC" })],
+      total_count: 1,
+      filtered_count: 1,
+      fetched_at_ms: Date.now(),
+      cache_age_ms: 500,
+      switch: makeSwitch(),
+      unknown_card_ids: [],
+    });
+    await Promise.all([pOld, pAfter]);
+    expect(fetchWebAstroCards).toHaveBeenCalledTimes(2);
+    expect(astroCardsStore.getSnapshot().cards[0].id).toBe("c-fresh");
+
+    // 巡检禁用态渲染页面，实盘复检按钮必须隐藏
+    vi.mocked(fetchWebAstroCards).mockResolvedValue({
+      cards: [makeCard({ id: "c-fresh", name: "ETH" })],
+      total_count: 1,
+      filtered_count: 1,
+      fetched_at_ms: Date.now(),
+      cache_age_ms: 0,
+      switch: makeSwitch(),
+      unknown_card_ids: [],
+      gate_monitor_status: astroCardsStore.getSnapshot().gateMonitorStatus,
+    });
+    render(<AstroCardsPage />);
+    expect(await screen.findByText("ETH")).toBeTruthy();
+    expect(screen.queryByTestId("astro-gate-refresh-btn")).toBeNull();
   });
 });

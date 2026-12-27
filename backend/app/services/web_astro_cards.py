@@ -41,6 +41,7 @@ from app.models.web_astro_cards import (
     WebAstroCardReconcileResponse,
     WebAstroCardsListResponse,
     WebAstroDiffItem,
+    WebAstroGateHealthResponse,
     WebAstroSafeClosePreviewMeta,
     WebAstroSwitchStatus,
 )
@@ -748,6 +749,29 @@ class WebAstroCardService:
         symbol_index = sym_idx_fn() if callable(sym_idx_fn) else None
         return pf_mem, trading_schedule, fee_settings, liq_risk_monitor, iv_tracker, symbol_index
 
+    def _attach_open_gate(self, pair: dict[str, Any], card: WebAstroCard) -> WebAstroCard:
+        monitor = getattr(self.state, "astro_card_gate_monitor", None)
+        if monitor is not None:
+            getter = getattr(monitor, "get_projected_open_gate", None)
+            if callable(getter):
+                card.open_gate = getter(pair, card)
+        return card
+
+    async def get_gate_health(self) -> WebAstroGateHealthResponse:
+        monitor = getattr(self.state, "astro_card_gate_monitor", None)
+        if monitor is None:
+            raise HTTPException(503, "卡片门禁巡检服务尚未就绪")
+        return monitor.build_health_response(refreshed=False)
+
+    async def refresh_gate_health(self) -> WebAstroGateHealthResponse:
+        monitor = getattr(self.state, "astro_card_gate_monitor", None)
+        if monitor is None:
+            raise HTTPException(503, "卡片门禁巡检服务尚未就绪")
+        resp, limited = await monitor.refresh_now(enforce_min_interval=True)
+        if limited:
+            raise HTTPException(429, "实盘只读复检过于频繁，请 5 秒后再试")
+        return resp
+
     async def _project_single(
         self,
         pair: dict[str, Any],
@@ -783,7 +807,7 @@ class WebAstroCardService:
         guardian = getattr(self.state, "position_guardian", None)
         if guardian is not None and card.id:
             card.guardian = guardian.get_badge(card.id)
-        return card
+        return self._attach_open_gate(pair, card)
 
     async def project_holding_cards_for_guardian(
         self,
@@ -1236,21 +1260,24 @@ class WebAstroCardService:
                     "close_condition_pct": mobile_condition(pair, "closePosition"),
                 }
             cards.append(
-                project_web_astro_card(
+                self._attach_open_gate(
                     pair,
-                    lookup,
-                    now=now,
-                    stale_after=stale_after,
-                    est_mmr_pct=est_mmr,
-                    cache_age_ms=cache_age_ms,
-                    unresolved_op_id=unresolved.get(str(raw_id or "")),
-                    upstream_order=idx,
-                    premium_funding_memory=pf_mem,
-                    trading_schedule=trading_schedule,
-                    fee_settings=fee_settings,
-                    liq_risk_monitor=liq_risk_monitor,
-                    interval_transition_tracker=iv_tracker,
-                    symbol_index=symbol_index,
+                    project_web_astro_card(
+                        pair,
+                        lookup,
+                        now=now,
+                        stale_after=stale_after,
+                        est_mmr_pct=est_mmr,
+                        cache_age_ms=cache_age_ms,
+                        unresolved_op_id=unresolved.get(str(raw_id or "")),
+                        upstream_order=idx,
+                        premium_funding_memory=pf_mem,
+                        trading_schedule=trading_schedule,
+                        fee_settings=fee_settings,
+                        liq_risk_monitor=liq_risk_monitor,
+                        interval_transition_tracker=iv_tracker,
+                        symbol_index=symbol_index,
+                    ),
                 )
             )
         # O(1) 纯内存挂保镖轻量胶囊（零 I/O）
@@ -1317,6 +1344,11 @@ class WebAstroCardService:
                     continue
                 elif state_norm == "unresolved" and not card.has_unresolved_op:
                     continue
+                elif state_norm == "gate_issue" and not (
+                    card.open_gate is not None
+                    and card.open_gate.overall_state in ("blocked", "warning")
+                ):
+                    continue
                 elif state_norm in ("running", "paused", "close_disabled") and card.state != state_norm:
                     continue
             if type_norm and type_norm != "ALL" and card.type.upper() != type_norm:
@@ -1335,6 +1367,12 @@ class WebAstroCardService:
             for card in filtered
             if card.id and card.id in exact_all
         }
+        gate_monitor = getattr(self.state, "astro_card_gate_monitor", None)
+        gate_monitor_status = (
+            gate_monitor.get_monitor_status()
+            if (gate_monitor is not None and callable(getattr(gate_monitor, "get_monitor_status", None)))
+            else None
+        )
         # 默认严格保留 Astro 上游原生顺位（最新新增在前），不再按卡名字母排序打乱新增顺序
         return (
             WebAstroCardsListResponse(
@@ -1345,6 +1383,7 @@ class WebAstroCardService:
                 cache_age_ms=cache_age_ms,
                 switch=await self.switch_status(use_cache=True),
                 unknown_card_ids=sorted(unresolved.keys()),
+                gate_monitor_status=gate_monitor_status,
             ),
             filtered_versions,
             filtered_exact,

@@ -34,6 +34,7 @@ import {
   type GuardianEvidenceItem,
   type GuardianLegConstituentView,
   type WebAstroCard,
+  type WebAstroCardLegGate,
   type WebAstroCardOpRecord,
   type WebAstroGuardianDossier,
   type WebAstroSwitchStatus,
@@ -1305,6 +1306,101 @@ export function AstroCardDetailDrawer({
               </Typography.Text>
             </Space>
           </Descriptions.Item>
+          {card.open_gate ? (
+            <Descriptions.Item label="开仓门禁与 CrossEx 实盘体检" span={2}>
+              {(() => {
+                const og = card.open_gate;
+                const stateColor =
+                  og.overall_state === "blocked"
+                    ? "error"
+                    : og.overall_state === "warning"
+                      ? "warning"
+                      : og.overall_state === "ok"
+                        ? "success"
+                        : "default";
+                const stateText =
+                  og.overall_state === "blocked"
+                    ? "存在阻断"
+                    : og.overall_state === "warning"
+                      ? "存在预警"
+                      : og.overall_state === "ok"
+                        ? "正常"
+                        : "待巡检";
+                const levSrcZh: Record<string, string> = {
+                  explicit: "实盘已设",
+                  position: "持仓生效",
+                  default: "平台默认",
+                  unknown: "未核实",
+                };
+                const renderLegLine = (lg: WebAstroCardLegGate | null) => {
+                  if (!lg) return null;
+                  return (
+                    <div key={lg.leg} style={{ fontSize: 12, lineHeight: 1.6 }}>
+                      <strong>
+                        {lg.leg}腿 ({lg.route_exchange})
+                      </strong>
+                      ：开仓 {lg.open_state}
+                      {lg.open_headroom_pct !== null ? `（限价余量 ${lg.open_headroom_pct.toFixed(2)}%）` : ""}
+                      {" · "}平仓 {lg.close_state}
+                      {lg.close_headroom_pct !== null ? `（余量 ${lg.close_headroom_pct.toFixed(2)}%）` : ""}
+                      {lg.oi_ratio_pct !== null ? ` · OI ${lg.oi_ratio_pct.toFixed(1)}%` : ""}
+                      {lg.native_max_leverage !== null ? ` · 底层上限 ${lg.native_max_leverage}x` : ""}
+                      {lg.is_gc ? (
+                        <div>
+                          <Typography.Text type="secondary" style={{ fontSize: 11.5 }}>
+                            CrossEx {lg.gc_symbol ?? lg.gc_lookup_status}
+                            {lg.gc_state ? ` [${lg.gc_state}]` : ""}
+                            {lg.gc_support_cross === false ? " · 不支持全仓" : ""}
+                            {lg.gc_effective_leverage_max !== null
+                              ? ` · 档位上限 ${lg.gc_effective_leverage_max}x(T${lg.gc_effective_tier ?? 1})`
+                              : ""}
+                            {lg.gc_effective_mmr_pct !== null ? ` · MMR ${lg.gc_effective_mmr_pct.toFixed(1)}%` : ""}
+                            {lg.gc_max_risk_limit_usdt !== null ? ` · 限额 ${lg.gc_max_risk_limit_usdt.toFixed(0)}U` : ""}
+                            {lg.gc_account_leverage !== null
+                              ? ` · 实盘杠杆 ${lg.gc_account_leverage}x(${levSrcZh[lg.gc_account_leverage_source] ?? lg.gc_account_leverage_source})`
+                              : ""}
+                            {lg.gc_margin_mode ? ` · 模式 ${lg.gc_margin_mode}` : ""}
+                            {lg.gc_position_notional_usdt !== null
+                              ? ` · 实盘持仓 ${lg.gc_position_notional_usdt.toFixed(1)}U`
+                              : ""}
+                          </Typography.Text>
+                        </div>
+                      ) : null}
+                    </div>
+                  );
+                };
+                return (
+                  <Space direction="vertical" size={6} style={{ width: "100%" }} data-testid="astro-drawer-open-gate">
+                    <Space size={6} wrap>
+                      <Tag color={stateColor} style={{ margin: 0 }}>
+                        {stateText}
+                      </Tag>
+                      <Typography.Text style={{ fontSize: 12 }}>{og.summary}</Typography.Text>
+                    </Space>
+                    {og.issues.length > 0 ? (
+                      <Space direction="vertical" size={2} style={{ width: "100%" }}>
+                        {og.issues.map((iss, idx) => (
+                          <div key={idx} style={{ fontSize: 12 }}>
+                            <Tag color={iss.severity === "blocked" ? "error" : "warning"} style={{ marginRight: 6 }}>
+                              {iss.severity === "blocked" ? "P0" : "P1"}
+                            </Tag>
+                            <span>{iss.detail}</span>
+                          </div>
+                        ))}
+                      </Space>
+                    ) : null}
+                    {og.action_hint ? (
+                      <Typography.Text type="warning" style={{ fontSize: 12 }}>
+                        行动指引：{og.action_hint}
+                      </Typography.Text>
+                    ) : null}
+                    {renderLegLine(og.leg_a)}
+                    {renderLegLine(og.leg_b)}
+                  </Space>
+                );
+              })()}
+            </Descriptions.Item>
+          ) : null}
         </Descriptions>
 
         <Divider style={{ margin: "8px 0" }}>本卡最近审计记录</Divider>
