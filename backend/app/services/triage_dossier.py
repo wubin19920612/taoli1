@@ -19,6 +19,7 @@ from typing import Any
 
 from app.models.funding_arbitrage import FundingArbitrageSettings
 from app.models.market import MarketSnapshot, MarketType
+from app.models.market_identity import utc
 from app.models.opportunity import Opportunity, OpportunityType
 from app.models.pair_spread import PairSpreadLegQuery, SUPPORTED_PAIR_SPREAD_EXCHANGES
 from app.models.settings import AstroCardSettings, FeeSettings, RiskSettings
@@ -78,6 +79,7 @@ from app.services.orderbook_validator import (
     OrderBookDepthValidator,
     _apply_funding_override,
 )
+from app.services.pair_validation import validate_pair
 from app.services.semi_param_recommender import recommend_astro_params
 from app.services.triage_equilibrium import (
     DEFAULT_TARGET_RR,
@@ -581,6 +583,7 @@ class _DossierBaseEvidence:
     premium_funding_memory: Any = None
     route_max_leverage: RouteMaxLeverage | None = None
     price_performance: dict[str, Any] | None = None
+    validation_mode: str = "shadow"
 
 
 @dataclass
@@ -1031,6 +1034,43 @@ class TriageDossierService:
             raw_symbol=(opp.sell_raw_symbol if opp else spec.sell_raw_symbol),
             dex=(opp.sell_dex if opp else spec.sell_hl_dex),
         )
+        mv = getattr(app_state, "market_validation", None) or getattr(
+            getattr(app_state, "astro_alert_service", None), "market_validation", None
+        )
+        validation_mode = getattr(getattr(mv, "settings", None), "mode", "shadow")
+        needs_validation_refresh = (
+            opp is not None
+            and (
+                opp.validation is None
+                or utc(opp.validation.expires_at) <= utc(now)
+                or opp.validation.registry_revision
+                != getattr(mv, "_mutation_epoch", opp.validation.registry_revision)
+            )
+        )
+        if (
+            needs_validation_refresh
+            and buy_leg is not None
+            and sell_leg is not None
+            and mv is not None
+        ):
+            try:
+                val = mv.validate(buy_leg, sell_leg, risk_settings)
+            except ValueError:
+                val = validate_pair(
+                    mv.annotate(buy_leg),
+                    mv.annotate(sell_leg),
+                    huge_spread_pct=risk_settings.huge_spread_pct,
+                    stale_after_seconds=risk_settings.stale_after_seconds,
+                    max_leg_time_skew_seconds=getattr(
+                        getattr(mv, "settings", None), "max_leg_time_skew_seconds", 10
+                    ),
+                )
+            opp = opp.model_copy(
+                update={
+                    "validation": val,
+                    "identity_enforced": mv.should_enforce(val),
+                }
+            )
         peer_markets = tuple(m for m in markets if m.symbol.upper() == spec.symbol.upper())
         ignored = ignored_exchange_set(risk_settings)
         fake_scorer: FakeOpportunityScorer | None = getattr(app_state, "fake_opportunity_scorer", None)
@@ -2097,6 +2137,7 @@ class TriageDossierService:
                 max_leverage_limit=max_lev,
                 trigger_mode=spec.trigger_mode,
                 route_max_leverage=route_max_lev,
+                validation_mode=validation_mode,
             )
             eq_bases = build_equivalent_bases(
                 base_rec.pair_name,
@@ -2538,6 +2579,7 @@ class TriageDossierService:
             premium_funding_memory=pf_mem,
             route_max_leverage=route_max_lev,
             price_performance=price_performance_dict,
+            validation_mode=validation_mode,
         )
 
     def _project_dossier(
@@ -2703,6 +2745,7 @@ class TriageDossierService:
                 unbiased_p25_pct=unbiased_p25,
                 history_unbiased=history_unbiased,
                 route_max_leverage=ev.route_max_leverage,
+                validation_mode=ev.validation_mode,
             )
 
         quote_age_ms = max(0, int((ev.now - opp.last_seen_at).total_seconds() * 1000)) if opp else None

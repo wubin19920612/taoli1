@@ -30,6 +30,9 @@ if not timing_logger.handlers:
 
 _manual_books = ContextVar("astro_manual_books", default=None)
 
+FX_TTL_SECONDS = 60
+FX_RETRY_BACKOFF_SECONDS = 5
+
 
 class AlertFilterChanged(ValueError):
     """The alert batch must be retried against the current mapping/snapshot."""
@@ -299,9 +302,46 @@ class MarketValidationService:
             if not 0.5 < bid <= ask < 1.5:
                 raise ValueError("invalid USDCUSDT conversion book")
             now = datetime.now(UTC)
-            self.fx = (bid, ask, now, now + timedelta(seconds=15))
-        except (httpx.HTTPError, ValueError, KeyError, TypeError):
-            self.fx_retry_at = datetime.now(UTC) + timedelta(seconds=30)
+            self.fx = (bid, ask, now, now + timedelta(seconds=FX_TTL_SECONDS))
+        except Exception:  # noqa: BLE001 - isolate FX lookup failures; CancelledError propagates.
+            self.fx_retry_at = datetime.now(UTC) + timedelta(seconds=FX_RETRY_BACKOFF_SECONDS)
+
+    def _start_fx_refresh(self):
+        task = asyncio.create_task(self._refresh_fx())
+        self.fx_task = task
+
+        def cleanup(completed):
+            if self.fx_task is completed:
+                self.fx_task = None
+            if not completed.cancelled():
+                completed.exception()
+
+        task.add_done_callback(cleanup)
+        return task
+
+    async def _ensure_fx(self, *, min_remaining_seconds: float):
+        now = datetime.now(UTC)
+        if self.fx is not None and (utc(self.fx[3]) - now).total_seconds() >= min_remaining_seconds:
+            return
+        if self.fx_task is not None and not self.fx_task.done():
+            await asyncio.shield(self.fx_task)
+            return
+        if now < self.fx_retry_at:
+            return
+        task = self._start_fx_refresh()
+        await asyncio.shield(task)
+
+    def schedule_fx_refresh_if_needed(
+        self, annotated_markets, *, min_remaining_seconds: float = 20.0
+    ):
+        now = datetime.now(UTC)
+        if (
+            any(row.original_quote_currency == "USDC" for row in annotated_markets)
+            and now >= self.fx_retry_at
+            and (not self.fx or (utc(self.fx[3]) - now).total_seconds() < min_remaining_seconds)
+            and (self.fx_task is None or self.fx_task.done())
+        ):
+            self._start_fx_refresh()
 
     def _annotate_base(self, row, now=None):
         now = utc(now or datetime.now(UTC))
@@ -670,7 +710,18 @@ class MarketValidationService:
 
         epoch = self._mutation_epoch
         initial_revisions = (a.binding_revision, b.binding_revision)
-        a, b = self.annotate(a), self.annotate(b)
+        raw_a, raw_b = a, b
+        now = datetime.now(UTC)
+        needs_usdc_fx = any(
+            self.registry.annotate(row, now).original_quote_currency == "USDC"
+            for row in (raw_a, raw_b)
+        )
+        if needs_usdc_fx:
+            min_fx_remaining = min(
+                45.0, max(12.0, self.settings.review_timeout_seconds * 2 + 2.0)
+            )
+            await self._ensure_fx(min_remaining_seconds=min_fx_remaining)
+        a, b = self.annotate(raw_a), self.annotate(raw_b)
         initial = validate_pair(
             a,
             b,
@@ -712,6 +763,40 @@ class MarketValidationService:
         for index in range(passes):
             if index:
                 await asyncio.sleep(1)
+                if needs_usdc_fx:
+                    loop_now = datetime.now(UTC)
+                    leg_expiries = [
+                        row.quote_conversion_valid_until
+                        for row in (a, b)
+                        if row.original_quote_currency == "USDC"
+                    ]
+                    fx_low = (
+                        not self.fx
+                        or (utc(self.fx[3]) - loop_now).total_seconds() < 10.0
+                        or any(
+                            exp is None or (utc(exp) - loop_now).total_seconds() < 10.0
+                            for exp in leg_expiries
+                        )
+                    )
+                    if fx_low:
+                        await self._ensure_fx(min_remaining_seconds=15.0)
+                    now_after = datetime.now(UTC)
+                    fx_changed = (
+                        self.fx is not None
+                        and utc(self.fx[3]) > now_after
+                        and any(
+                            (
+                                row.quote_conversion_bid,
+                                row.quote_conversion_ask,
+                                row.quote_conversion_valid_until,
+                            )
+                            != (self.fx[0], self.fx[1], self.fx[3])
+                            for row in (a, b)
+                            if row.original_quote_currency == "USDC"
+                        )
+                    )
+                    if fx_low or fx_changed:
+                        a, b = self.annotate(raw_a), self.annotate(raw_b)
             first, second = await asyncio.gather(self._book(a), self._book(b))
             a, b = self._book_row(a, first), self._book_row(b, second)
             result = validate_pair(

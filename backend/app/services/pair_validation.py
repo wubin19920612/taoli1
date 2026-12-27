@@ -221,3 +221,35 @@ def same_asset_eligible(a, b):
         and a.asset_id == b.asset_id
         and a.unit_status == b.unit_status == "verified"
     )
+
+
+def format_manual_card_blockers(
+    validation: PairValidationResult | None,
+    *,
+    mode: str = "shadow",
+) -> str:
+    if validation is not None and validation.blockers:
+        issues = list(validation.blockers)
+        if mode == "shadow" and validation.identity_relation not in {"different", "conflict"}:
+            filtered = [
+                issue
+                for issue in issues
+                if issue.code not in {"ASSET_IDENTITY_UNVERIFIED", "UNIT_UNVERIFIED"}
+            ]
+            if filtered:
+                issues = filtered
+        parts: list[str] = []
+        seen: set[tuple[str, str]] = set()
+        for issue in issues:
+            key = (issue.code, issue.message)
+            if key in seen:
+                continue
+            seen.add(key)
+            parts.append(f"{issue.message} ({issue.code})")
+            if len(parts) >= 3:
+                break
+        if parts:
+            return f"当前标的未通过 manual_card 门禁（{'；'.join(parts)}），已阻断半自动建卡"
+    if validation is not None and utc(validation.expires_at) <= datetime.now(UTC):
+        return "当前标的未通过 manual_card 门禁（市场核验已过期，请刷新报价），已阻断半自动建卡"
+    return "当前标的身份核验未通过 manual_card 门禁，已阻断半自动建卡"

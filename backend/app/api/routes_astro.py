@@ -38,6 +38,7 @@ from app.models.astro_preadd import (
 )
 from app.models.instrument import INSTRUMENT_LOOKUP_EXCHANGES
 from app.models.market import MarketSnapshot, MarketType
+from app.models.market_identity import utc
 from app.models.opportunity import Opportunity, OpportunityType
 from app.models.orderbook import DepthValidationResult
 from app.models.pair_spread import normalize_pair_spread_symbol
@@ -100,6 +101,7 @@ from app.services.data_filters import ignored_exchange_set, symbol_is_excluded
 from app.services.instrument_spreads import instrument_market_age_seconds
 from app.services.market_labels import astro_exchange_id, astro_pair_route_variants
 from app.services.market_validation_review import ManualReview
+from app.services.pair_validation import format_manual_card_blockers
 from app.services.spread_engine import Mode, build_directional_opportunity
 
 router = APIRouter(prefix="/astro")
@@ -325,13 +327,21 @@ async def _manual_astro_card_settings(
         ]
 
 
+def _resolve_validation_service(request: Request):
+    validation_service = getattr(request.app.state, "market_validation", None)
+    if validation_service is not None:
+        return validation_service
+    astro_alert_service = getattr(request.app.state, "astro_alert_service", None)
+    return getattr(astro_alert_service, "market_validation", None)
+
+
 async def _review_manual_opportunity(
     request: Request,
     opportunity: Opportunity,
     risk_settings: RiskSettings,
     manual_review: ManualReview,
 ) -> tuple[Opportunity, str | None]:
-    validation_service = getattr(request.app.state, "market_validation", None)
+    validation_service = _resolve_validation_service(request)
     if validation_service is None:
         return opportunity, None
     try:
@@ -1022,9 +1032,19 @@ async def _instrument_card_plan(request: Request, route: AstroInstrumentRouteReq
             raise HTTPException(status_code=422, detail=error)
         if opportunity.identity_enforced:
             validation = opportunity.validation
-            if validation is None or not validation.capabilities.manual_card or validation.expires_at <= datetime.now(UTC):
-                blockers = [issue.message for issue in validation.blockers] if validation else []
-                raise HTTPException(status_code=422, detail="；".join(blockers) or "市场身份未确认或已过期，请刷新报价")
+            if (
+                validation is None
+                or not validation.capabilities.manual_card
+                or utc(validation.expires_at) <= datetime.now(UTC)
+            ):
+                validation_service = _resolve_validation_service(request)
+                validation_mode = getattr(
+                    getattr(validation_service, "settings", None), "mode", "shadow"
+                )
+                raise HTTPException(
+                    status_code=422,
+                    detail=format_manual_card_blockers(validation, mode=validation_mode),
+                )
 
     # Existing cards are identified by their two markets, independent of entry thresholds.
     bases = _future_pair_bases(opportunity)
@@ -1320,6 +1340,10 @@ async def preview_paused_draft(
     # 0.5) 从实时快照与身份核验服务反查双腿 price_multiplier 与 _requires_fr / manual_card 门禁
     live_reg: Decimal | None = None
     snapshot_store = getattr(request.app.state, "snapshot_store", None)
+    validation_service = _resolve_validation_service(request)
+    validation_mode = getattr(
+        getattr(validation_service, "settings", None), "mode", "shadow"
+    )
     buy_ex_norm = _norm_exchange_for_lookup(body.buy_exchange)
     sell_ex_norm = _norm_exchange_for_lookup(body.sell_exchange)
     expected_buy_mt = MarketType.SPOT if body.pair_type == "SF" else MarketType.FUTURE
@@ -1327,7 +1351,13 @@ async def preview_paused_draft(
     matched_opp: Opportunity | None = None
     buy_mkt = None
     sell_mkt = None
-    if snapshot_store is not None:
+    if snapshot_store is None:
+        if validation_service is not None:
+            raise HTTPException(
+                status_code=422,
+                detail="实时行情快照服务未就绪，无法完成 manual_card 身份与盘口核验，已阻断半自动预览建卡",
+            )
+    else:
         try:
             sym_up = normalize_pair_spread_symbol(body.symbol)
         except ValueError:
@@ -1397,10 +1427,7 @@ async def preview_paused_draft(
             break
 
         if matched_opp is not None:
-            validation_service = getattr(request.app.state, "market_validation", None) or getattr(
-                astro_alert_service, "market_validation", None
-            )
-            if validation_service is not None and getattr(request.app.state, "market_validation", None) is not None:
+            if validation_service is not None:
                 risk_settings, _ = await _manual_risk_settings(request)
                 matched_opp, review_err = await _review_manual_opportunity(
                     request, matched_opp, risk_settings, ManualReview()
@@ -1408,11 +1435,15 @@ async def preview_paused_draft(
                 if review_err is not None:
                     raise HTTPException(status_code=422, detail=review_err)
             if matched_opp.identity_enforced and (
-                matched_opp.validation is None or not matched_opp.validation.capabilities.manual_card
+                matched_opp.validation is None
+                or not matched_opp.validation.capabilities.manual_card
+                or utc(matched_opp.validation.expires_at) <= datetime.now(UTC)
             ):
                 raise HTTPException(
                     status_code=422,
-                    detail="当前标的身份核验未通过 manual_card 门禁，已阻断半自动预览建卡",
+                    detail=format_manual_card_blockers(
+                        matched_opp.validation, mode=validation_mode
+                    ),
                 )
             if matched_opp.type == OpportunityType.FF:
                 if _requires_fr(matched_opp) and body.pair_type == "FF":
@@ -1458,17 +1489,59 @@ async def preview_paused_draft(
                 ),
                 None,
             )
-            if buy_mkt is not None and sell_mkt is not None and expected_buy_mt == MarketType.FUTURE:
-                b_mul = parse_positive_decimal(buy_mkt.symbol_alias_price_multiplier)
-                s_mul = parse_positive_decimal(sell_mkt.symbol_alias_price_multiplier)
-                distinct_bases = _raw_base_name(buy_mkt.raw_symbol) != _raw_base_name(sell_mkt.raw_symbol)
-                if b_mul is not None and s_mul is not None:
-                    live_reg = s_mul / b_mul
-                if body.pair_type == "FF" and (distinct_bases or live_reg is None or live_reg != Decimal("1")):
-                    raise HTTPException(
-                        status_code=422,
-                        detail="跨名或存在价格倍率的合约对必须使用 FR 比率卡，禁止选择 FF",
+            if buy_mkt is not None and sell_mkt is not None:
+                if validation_service is not None:
+                    candidate_opp = build_directional_opportunity(
+                        buy_mkt,
+                        sell_mkt,
+                        mode="SF" if expected_buy_mt == MarketType.SPOT else "FF",
+                        validate_identity=False,
                     )
+                    risk_settings, _ = await _manual_risk_settings(request)
+                    candidate_opp, review_err = await _review_manual_opportunity(
+                        request, candidate_opp, risk_settings, ManualReview()
+                    )
+                    if review_err is not None:
+                        raise HTTPException(status_code=422, detail=review_err)
+                    if candidate_opp.identity_enforced and (
+                        candidate_opp.validation is None
+                        or not candidate_opp.validation.capabilities.manual_card
+                        or utc(candidate_opp.validation.expires_at) <= datetime.now(UTC)
+                    ):
+                        raise HTTPException(
+                            status_code=422,
+                            detail=format_manual_card_blockers(
+                                candidate_opp.validation, mode=validation_mode
+                            ),
+                        )
+                    if candidate_opp.type == OpportunityType.FF:
+                        if _requires_fr(candidate_opp) and body.pair_type == "FF":
+                            raise HTTPException(
+                                status_code=422,
+                                detail="跨名或存在价格倍率的合约对必须使用 FR 比率卡，禁止选择 FF",
+                            )
+                        live_reg = _fr_regression_value(candidate_opp)
+                        if body.pair_type == "FR" and live_reg is None:
+                            raise HTTPException(
+                                status_code=422,
+                                detail="双腿合约价格倍率缺失或无效，无法锁定 FR regressionValue",
+                            )
+                elif expected_buy_mt == MarketType.FUTURE:
+                    b_mul = parse_positive_decimal(buy_mkt.symbol_alias_price_multiplier)
+                    s_mul = parse_positive_decimal(sell_mkt.symbol_alias_price_multiplier)
+                    distinct_bases = _raw_base_name(buy_mkt.raw_symbol) != _raw_base_name(sell_mkt.raw_symbol)
+                    if b_mul is not None and s_mul is not None:
+                        live_reg = s_mul / b_mul
+                    if body.pair_type == "FF" and (distinct_bases or live_reg is None or live_reg != Decimal("1")):
+                        raise HTTPException(
+                            status_code=422,
+                            detail="跨名或存在价格倍率的合约对必须使用 FR 比率卡，禁止选择 FF",
+                        )
+            elif validation_service is not None:
+                raise HTTPException(
+                    status_code=422,
+                    detail="实时行情快照缺少对应交易腿，无法完成 manual_card 身份与盘口核验，已阻断半自动预览建卡",
+                )
 
     # 离线兜底：即便快照缺失，跨原始名或带连字符异名对也不得使用 FF
     if body.pair_type == "FF":

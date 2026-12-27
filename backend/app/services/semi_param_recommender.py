@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from math import floor, isfinite
 from typing import TYPE_CHECKING, Any
 
@@ -11,6 +12,7 @@ if TYPE_CHECKING:
 
 from app.models.astro import AstroFuturesCardType
 from app.models.market import MarketType
+from app.models.market_identity import utc
 from app.models.opportunity import Opportunity, OpportunityType
 from app.models.settings import AstroCardSettings
 from app.services.astro_planner import (
@@ -23,6 +25,7 @@ from app.services.astro_thresholds import compact_decimal
 from app.services.funding_edge import current_cycle_funding_edge_pct, next_cycle_funding_edge_pct
 from app.services.market_labels import astro_exchange_id, astro_pair_route_variants
 from app.services.orderbook_validator import NotionalLadderResult
+from app.services.pair_validation import format_manual_card_blockers
 from app.services.semi_signal_engine import BaselineStats
 
 
@@ -217,6 +220,7 @@ def recommend_astro_params(
     unbiased_p25_pct: float | None = None,
     history_unbiased: bool = False,
     route_max_leverage: RouteMaxLeverage | None = None,
+    validation_mode: str = "shadow",
 ) -> RecommendedAstroParams:
     """结合策略类型、实时多档深度、24h 基线与资费方向计算安全合理的 Astro 起步推荐参数。"""
     settings = card_settings or AstroCardSettings()
@@ -252,10 +256,17 @@ def recommend_astro_params(
             pair_name = _base_name(opportunity.symbol)
 
     if opportunity.identity_enforced and (
-        opportunity.validation is None or not opportunity.validation.capabilities.manual_card
+        opportunity.validation is None
+        or not opportunity.validation.capabilities.manual_card
+        or utc(opportunity.validation.expires_at) <= datetime.now(UTC)
     ):
         can_create_paused = False
-        warnings.append("当前标的身份核验未通过 manual_card 门禁，已阻断半自动建卡")
+        warnings.append(
+            format_manual_card_blockers(
+                opportunity.validation,
+                mode=validation_mode,
+            )
+        )
 
     # 2) 单一执行路线变体（禁止 both）
     pref_variant = settings.card_variant if settings.card_variant in ("non_gc", "gc") else "non_gc"

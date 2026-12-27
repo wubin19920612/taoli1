@@ -134,6 +134,7 @@ class HyperliquidAdapter(ExchangeAdapter):
         perp_dex_names = await self._fetch_perp_dex_names()
         now_mono = monotonic()
         main_cached = self._perp_dex_rows_by_dex.get("main")
+        main_payload: object | None = None
         if main_cached is not None and (
             (now_mono - main_cached[0]) < HL_MAIN_PERP_REFRESH_SECONDS
             or (
@@ -144,7 +145,7 @@ class HyperliquidAdapter(ExchangeAdapter):
             rows = list(main_cached[1])
         else:
             try:
-                payload = await self.post_json(self.info_url, {"type": "metaAndAssetCtxs"})
+                main_payload = await self.post_json(self.info_url, {"type": "metaAndAssetCtxs"})
             except Exception as exc:
                 if is_rate_limit_error(exc):
                     done_mono = monotonic()
@@ -161,7 +162,12 @@ class HyperliquidAdapter(ExchangeAdapter):
                 else:
                     raise
             else:
-                rows = self._parse_perp_payload(payload, dex_bucket="main")
+                if (
+                    (token := self._payload_collateral_token(main_payload)) is not None
+                    and token not in self._collateral_names
+                ):
+                    await self._refresh_collateral_names()
+                rows = self._parse_perp_payload(main_payload, dex_bucket="main")
                 self._perp_dex_rows_by_dex["main"] = (monotonic(), list(rows))
                 self._dex_retry_after.pop("main", None)
         if self.bbo_stream is not None:
@@ -223,14 +229,15 @@ class HyperliquidAdapter(ExchangeAdapter):
                 to_fetch = selected_active + selected_inactive
 
             if to_fetch:
-                async def fetch_limited(dex_name: str) -> list[MarketSnapshot]:
+                async def fetch_limited(dex_name: str) -> object:
                     async with semaphore:
-                        return await self._fetch_perp_dex_rows(dex_name)
+                        return await self._fetch_perp_dex_payload(dex_name)
 
                 dex_results = await asyncio.gather(
                     *(fetch_limited(dex_name) for dex_name in to_fetch),
                     return_exceptions=True,
                 )
+                fetched_payloads: list[tuple[str, object]] = []
                 done_mono = monotonic()
                 for dex_name, result in zip(to_fetch, dex_results, strict=True):
                     key = dex_name.strip().lower()
@@ -251,15 +258,27 @@ class HyperliquidAdapter(ExchangeAdapter):
                             backoff,
                         )
                         continue
+                    fetched_payloads.append((dex_name, result))
+
+                if any(
+                    (token := self._payload_collateral_token(dex_payload)) is not None
+                    and token not in self._collateral_names
+                    for _, dex_payload in fetched_payloads
+                ):
+                    await self._refresh_collateral_names()
+
+                for dex_name, dex_payload in fetched_payloads:
+                    key = dex_name.strip().lower()
+                    parsed_rows = self._parse_perp_payload(dex_payload, dex_bucket=key)
                     self._dex_retry_after.pop(key, None)
-                    self._perp_dex_rows_by_dex[key] = (done_mono, list(result))
-                    if result:
+                    self._perp_dex_rows_by_dex[key] = (done_mono, list(parsed_rows))
+                    if parsed_rows:
                         self._inactive_dex_until.pop(key, None)
                     else:
                         # 全部合约已下架的空 DEX 切到慢探测周期（540s < 600s 规则过期上限），避免每拍白耗 20 weight
                         self._inactive_dex_until[key] = done_mono + HL_INACTIVE_DEX_REFRESH_SECONDS
                     if self.bbo_stream is not None:
-                        self._bbo_coins_by_dex[key] = {row.raw_symbol for row in result}
+                        self._bbo_coins_by_dex[key] = {row.raw_symbol for row in parsed_rows}
 
             merge_mono = monotonic()
             for dex_name in perp_dex_names:
@@ -482,9 +501,32 @@ class HyperliquidAdapter(ExchangeAdapter):
             return None
         return base if market_type == MarketType.FUTURE else f"{base}/USDC"
 
+    async def _fetch_perp_dex_payload(self, dex_name: str) -> object:
+        return await self.post_json(self.info_url, {"type": "metaAndAssetCtxs", "dex": dex_name})
+
     async def _fetch_perp_dex_rows(self, dex_name: str) -> list[MarketSnapshot]:
-        payload = await self.post_json(self.info_url, {"type": "metaAndAssetCtxs", "dex": dex_name})
+        payload = await self._fetch_perp_dex_payload(dex_name)
+        if (
+            (token := self._payload_collateral_token(payload)) is not None
+            and token not in self._collateral_names
+        ):
+            await self._refresh_collateral_names()
         return self._parse_perp_payload(payload, dex_bucket=dex_name.strip().lower())
+
+    def _payload_collateral_token(self, payload: object) -> int | None:
+        meta, _ = self._split_payload(payload)
+        collateral = meta.get("collateralToken", 0)
+        return collateral if isinstance(collateral, int) and not isinstance(collateral, bool) else None
+
+    async def _refresh_collateral_names(self) -> None:
+        try:
+            payload = await self.post_json(self.info_url, {"type": "spotMeta"})
+        except Exception:  # noqa: BLE001 - collateral lookup is best-effort enrichment.
+            return
+        if isinstance(payload, dict):
+            tokens = payload.get("tokens")
+            if isinstance(tokens, list):
+                self._spot_token_names(tokens)
 
     async def _fetch_predicted_fundings(self) -> dict[str, dict[str, dict]]:
         now_mono = monotonic()

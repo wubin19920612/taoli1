@@ -263,6 +263,11 @@ class MarketCollector:
             del markets
             if self.market_validation is not None:
                 aliased_markets = await self.market_validation.prepare(aliased_markets, risk)
+                schedule_fx = getattr(
+                    self.market_validation, "schedule_fx_refresh_if_needed", None
+                )
+                if schedule_fx is not None:
+                    schedule_fx(aliased_markets, min_remaining_seconds=20.0)
             filtered_markets = await filter_markets_async(
                 aliased_markets, risk, budget=budget,
             )
