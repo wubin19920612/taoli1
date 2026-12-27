@@ -338,7 +338,8 @@ async def test_funding_carry_reconcile_refreshes_metrics_silently_and_throttles_
         assert after1["source_version"] == before["source_version"] == 1
         assert after1["delivery_state"] == "active_pushed"
         assert after1["expires_at_ms"] == before["expires_at_ms"]
-        assert 0.20 <= after1["metrics"]["net_edge_pct"] <= 0.30
+        # Huice v2.3 m03 实盘费率表下 lighter 为 0-fee（仅 bitget 5.2bp×2=0.104%），0.51 - 0.104 - 0.05 ≈ +0.356%，仍明显低于原 +0.55%
+        assert 0.30 <= after1["metrics"]["net_edge_pct"] <= 0.40
         assert after1["metrics"]["buy_funding_rate_pct"] == pytest.approx(-0.50)
         assert after1["metrics"]["alt_routes"] == [{"symbol": "MSTRUSDT", "buy_exchange": "okx"}]
         async with db.execute("SELECT metrics_json FROM semi_signals WHERE signal_id = ?", ("fc-ref-1",)) as cur:
@@ -752,7 +753,7 @@ async def test_triage_dossier_uses_funding_settings_and_keeps_direction_when_rev
         assert imm is not None
         assert imm["ok"] is False
         assert imm["immediate_net_cashflow_pct"] == pytest.approx(-0.40)
-        # 验证自定义 slippage_buffer_pct=0.25 已生效：-0.40 - 0.20(往返费) - 0.25(滑点) - adl < -0.85
-        assert imm["conservative_expected_pnl_pct"] < -0.85
+        # 验证自定义 slippage_buffer_pct=0.25 已生效：Huice v2.3 m03 下 lighter 为 0-fee（往返费 0.104%），-0.40 - 0.104 - 0.25 - adl < -0.75
+        assert imm["conservative_expected_pnl_pct"] < -0.75
     finally:
         await db.close()
