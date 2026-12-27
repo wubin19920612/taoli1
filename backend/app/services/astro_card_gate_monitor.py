@@ -1516,7 +1516,8 @@ class AstroCardGateMonitor:
         while not stop_event.is_set():
             settings = self._settings()
             if supervisor is not None:
-                supervisor.beat(ASTRO_CARD_GATE_TASK_NAME)
+                supervisor.beat(ASTRO_CARD_GATE_TASK_NAME, True)
+            tick_ok = True
             if settings.astro_card_gate_monitor_enabled:
                 try:
                     async with self._refresh_lock:
@@ -1524,6 +1525,7 @@ class AstroCardGateMonitor:
                 except asyncio.CancelledError:
                     raise
                 except Exception:  # noqa: BLE001
+                    tick_ok = False
                     logger.warning("AstroCardGateMonitor tick failed", exc_info=True)
             else:
                 self._monitor_status = WebAstroGateMonitorStatus(
@@ -1533,7 +1535,7 @@ class AstroCardGateMonitor:
                     layer2_message="卡片门禁巡检已关闭",
                 )
             if supervisor is not None:
-                supervisor.beat(ASTRO_CARD_GATE_TASK_NAME)
+                supervisor.beat(ASTRO_CARD_GATE_TASK_NAME, tick_ok)
 
             self._wakeup_event.clear()
             timeout = max(10.0, float(settings.astro_card_gate_poll_seconds))

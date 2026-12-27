@@ -526,3 +526,93 @@ def test_redteam_regression_guards_fx_tradfi_offmode_velocity_and_journal_restor
     assert st.open_signal_strategy == "FUNDING_CARRY"
     assert st.open_signal_trigger_mode == "LOCKED_TWAP_4H"
     assert st.locked_first_settle_ms == 1700003600000
+
+
+def test_runtime_live_probe_fixes_supervisor_beat_and_dossier_eval_lookup() -> None:
+    """回归：1) AstroCardGateMonitor.run_loop 携带 ok 布尔值调用 TaskSupervisor.beat；2) Dossier 优先按已解析 raw_symbol 命中 v2.3 评估。"""
+    import asyncio
+    from types import SimpleNamespace
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from app.api.routes_triage import router as triage_router
+    from app.core.config import Settings
+    from app.models.settings import canonical_triage_route_key
+    from app.runtime.supervisor import TaskSupervisor
+    from app.services.astro_card_gate_monitor import ASTRO_CARD_GATE_TASK_NAME, AstroCardGateMonitor
+
+    # 1) TaskSupervisor.beat(name, ok) 在 run_loop 中不抛 TypeError
+    async def _run_gate_loop_once() -> int:
+        sup = TaskSupervisor()
+        cfg = Settings(
+            astro_card_gate_monitor_enabled=False,
+            astro_sdk_base_url="",
+            astro_api_key="",
+            astro_dry_run_only=True,
+        )
+        state = SimpleNamespace(settings=cfg, task_supervisor=sup)
+        mon = AstroCardGateMonitor(state, settings=cfg)
+        stop = asyncio.Event()
+        sup.start(ASTRO_CARD_GATE_TASK_NAME, lambda: mon.run_loop(stop), restart=False, critical=False)
+        await asyncio.sleep(0.05)
+        stop.set()
+        await sup.stop()
+        await mon.aclose()
+        return sup.statuses[ASTRO_CARD_GATE_TASK_NAME].iterations
+
+    iters = asyncio.run(_run_gate_loop_once())
+    assert iters >= 1
+
+    # 2) /api/triage/dossier 即使请求未传 buy_raw_symbol / sell_raw_symbol，也能用 dossier["route"] 已解析符号命中 huice_v23_eval
+    ev = HuiceV23ShadowEvaluator(mode="shadow")
+    full_rk = canonical_triage_route_key(
+        symbol="NVDUSDT",
+        buy_exchange="okx",
+        buy_market_type="future",
+        buy_raw_symbol="NVD-USDT-SWAP",
+        buy_hl_dex=None,
+        sell_exchange="bitget",
+        sell_market_type="future",
+        sell_raw_symbol="NVDUSDT",
+        sell_hl_dex=None,
+    )
+    ev._put_eval_cache(full_rk, {"passed": False, "rejects": [{"code": "V23_TRADFI_CLOSED", "label": "TradFi/亚太休市"}]})
+
+    class _StubDossierSvc:
+        async def build_dossier(self, app_state, spec, **kwargs):
+            return {
+                "route": {
+                    "symbol": "NVDUSDT",
+                    "buy_exchange": "okx",
+                    "buy_market_type": "future",
+                    "buy_raw_symbol": "NVD-USDT-SWAP",
+                    "buy_hl_dex": None,
+                    "sell_exchange": "bitget",
+                    "sell_market_type": "future",
+                    "sell_raw_symbol": "NVDUSDT",
+                    "sell_hl_dex": None,
+                },
+                "verdict": {"level": "RED_BLOCKED"},
+            }
+
+    app = FastAPI()
+    app.include_router(triage_router, prefix="/api")
+    app.state.huice_v23_shadow = ev
+    app.state.triage_dossier_service = _StubDossierSvc()
+    client = TestClient(app)
+    resp = client.get(
+        "/api/triage/dossier",
+        params={
+            "symbol": "NVDUSDT",
+            "buy_exchange": "okx",
+            "sell_exchange": "bitget",
+            "buy_market_type": "future",
+            "sell_market_type": "future",
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["huice_v23_mode"] == "shadow"
+    assert body["huice_v23_eval"] is not None
+    assert body["huice_v23_eval"]["passed"] is False
+    assert body["huice_v23_eval"]["rejects"][0]["code"] == "V23_TRADFI_CLOSED"
