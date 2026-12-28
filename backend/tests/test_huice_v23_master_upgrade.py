@@ -777,6 +777,65 @@ def test_option2_live_funding_projection_carry_p50_reset_soft_warning_and_uta_pu
     )
     assert koru_res["carry_8h_bp"] > 50.0  # 远大于静态 16bp
     assert koru_res["passed"] is True
+    # 图 2 同款双腿实时展示字段完整透出（含 HL 4% 协议默认封顶与卖-买溢价/费率差）
+    assert koru_res["buy_premium_pct"] == pytest.approx(-1.20, abs=1e-4)
+    assert koru_res["sell_premium_pct"] == pytest.approx(0.02, abs=1e-4)
+    assert koru_res["premium_diff_pct"] == pytest.approx(1.22, abs=1e-4)
+    assert koru_res["buy_funding_rate_pct"] == pytest.approx(-0.02, abs=1e-4)
+    assert koru_res["buy_funding_interval_hours"] == 1
+    assert koru_res["buy_funding_cap_pct"] == 4.0
+    assert koru_res["sell_funding_rate_pct"] == pytest.approx(0.01, abs=1e-4)
+    assert koru_res["sell_funding_interval_hours"] == 8
+    assert koru_res["funding_diff_pct"] == pytest.approx(0.03, abs=1e-4)
+
+    # 边界保护：NaN/小数周期、非对称/脏 floor、funding_next_rate_pct 回落与缺行情 blocked 缓存回填
+    from app.services.huice_v23_shadow import _leg_display_metrics, _leg_funding_bounds, _normalize_interval_hours
+
+    assert _normalize_interval_hours(float("nan")) is None
+    assert _normalize_interval_hours(True) is None
+    assert _normalize_interval_hours(0.5) == 0.5
+    assert _normalize_interval_hours(4.0) == 4
+    asym_floor_leg = _mkt("bybit", "SUIUSDT", 2.0, 2.01, funding_rate_pct=None, now=t_norm).model_copy(
+        update={"funding_next_rate_pct": -0.08, "funding_cap_pct": None, "funding_floor_pct": -1.5}
+    )
+    dirty_floor_leg = _mkt("binance", "SUIUSDT", 2.02, 2.03, funding_rate_pct=0.04, now=t_norm).model_copy(
+        update={"funding_cap_pct": 0.75, "funding_floor_pct": 0.0}
+    )
+    assert _leg_funding_bounds(asym_floor_leg) == (1.5, -1.5)
+    assert _leg_funding_bounds(dirty_floor_leg) == (0.75, -0.75)
+    dm = _leg_display_metrics(asym_floor_leg, dirty_floor_leg)
+    assert dm["buy_funding_rate_pct"] == pytest.approx(-0.08, abs=1e-4)
+    assert dm["funding_diff_pct"] == pytest.approx(0.12, abs=1e-4)
+
+    miss_cmp = ev.evaluate_tick(
+        opportunities=[],
+        markets=[],
+        legacy_actionable=[{
+            "signal_id": "leg-miss",
+            "symbol": "OPUSDT",
+            "pair_type": "FF",
+            "strategy_type": "SPREAD_REVERSION",
+            "queue_tier": "J",
+            "v_star": 0.50,
+            "route": {
+                "symbol": "OPUSDT", "pair_type": "FF",
+                "buy_exchange": "bybit", "buy_market_type": "future", "buy_raw_symbol": "OPUSDT",
+                "sell_exchange": "binance", "sell_market_type": "future", "sell_raw_symbol": "OPUSDT",
+            },
+            "metrics": {
+                "open_spread_pct": 0.65, "close_spread_pct": 0.70,
+                "buy_premium_pct": -0.30, "sell_premium_pct": 0.25, "premium_diff_pct": 0.55,
+                "buy_funding_rate_pct": -0.05, "sell_funding_rate_pct": 0.03, "funding_diff_pct": 0.08,
+                "volume_24h_usdt": 1_200_000.0,
+            },
+        }],
+        legacy_watch=[],
+        now=t_norm,
+    )
+    miss_row = next(r for r in miss_cmp["legacy_only_blocked"] if r["symbol"] == "OPUSDT")
+    assert miss_row["v23"]["close_spread_pct"] == pytest.approx(0.70, abs=1e-4)
+    assert miss_row["v23"]["premium_diff_pct"] == pytest.approx(0.55, abs=1e-4)
+    assert ev.lookup_route_eval(miss_row["route_key"]) is not None
 
     # 3) 顺风 Carry 不再被 |P50| > 0.45% 误杀，且正开仓 Carry 低于 P50 时 room>=0 不倒扣成负数
     magma_bb = _mkt("bybit", "MAGMAUSDT", 99.97, 100.00, funding_rate_pct=-0.064, funding_interval_hours=4, volume_24h_usdt=153_000_000.0, now=t_top)

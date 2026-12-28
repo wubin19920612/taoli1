@@ -173,6 +173,96 @@ def _estimate_depth_slip_bp(m: MarketSnapshot, target_notional_u: float = 1500.0
     return round(min(45.0, max(0.5, bbo_half + liq_slip)), 2)
 
 
+def _leg_premium_pct(leg: MarketSnapshot) -> float | None:
+    if leg.market_type == MarketType.SPOT:
+        return None
+    prem = _safe_float(leg.premium_index_pct)
+    if prem is not None:
+        return round(prem, 4)
+    mp = _safe_float(leg.mark_price)
+    ip = _safe_float(leg.index_price)
+    if mp is not None and ip is not None and mp > 0.0 and ip > 0.0:
+        return round((mp - ip) / ip * 100.0, 4)
+    return None
+
+
+def _leg_funding_bounds(leg: MarketSnapshot) -> tuple[float | None, float | None]:
+    if leg.market_type == MarketType.SPOT:
+        return None, None
+    raw_cap = _safe_float(leg.funding_cap_pct)
+    raw_floor = _safe_float(leg.funding_floor_pct)
+    cap = round(raw_cap, 4) if (raw_cap is not None and raw_cap > 0.0) else None
+    floor = round(raw_floor, 4) if (raw_floor is not None and raw_floor < 0.0) else None
+    if cap is not None and floor is None:
+        floor = round(-cap, 4)
+    elif floor is not None and cap is None:
+        cap = round(abs(floor), 4)
+    elif cap is None and floor is None and leg.exchange.strip().lower() == "hyperliquid":
+        return 4.0, -4.0
+    return cap, floor
+
+
+def _normalize_interval_hours(raw_iv: Any) -> int | float | None:
+    iv = _safe_float(raw_iv)
+    if iv is None or iv <= 0.0:
+        return None
+    rounded = round(iv)
+    if abs(iv - rounded) < 1e-6:
+        return int(rounded)
+    return round(iv, 2)
+
+
+def _single_leg_display_fields(leg: MarketSnapshot) -> dict[str, Any]:
+    is_spot = leg.market_type == MarketType.SPOT
+    prem = _leg_premium_pct(leg)
+    fr_rep = _safe_float(leg.funding_rate_pct)
+    fr_nxt = _safe_float(leg.funding_next_rate_pct)
+    fr = None if is_spot else (fr_rep if fr_rep is not None else fr_nxt)
+    iv = None if is_spot else _normalize_interval_hours(leg.funding_interval_hours)
+    cap, floor = _leg_funding_bounds(leg)
+    return {
+        "is_spot": is_spot,
+        "premium_pct": prem,
+        "funding_rate_pct": round(fr, 4) if fr is not None else None,
+        "funding_interval_hours": iv,
+        "funding_cap_pct": cap,
+        "funding_floor_pct": floor,
+    }
+
+
+def _leg_display_metrics(buy_leg: MarketSnapshot, sell_leg: MarketSnapshot) -> dict[str, Any]:
+    """提取与经典队列卡片（图 2）同口径的双腿实时溢价、费率、周期与上下限字段（纯内存零 IO）。"""
+    bf = _single_leg_display_fields(buy_leg)
+    sf = _single_leg_display_fields(sell_leg)
+    b_spot, s_spot = bf["is_spot"], sf["is_spot"]
+    b_prem, s_prem = bf["premium_pct"], sf["premium_pct"]
+    prem_diff = (
+        round(s_prem - b_prem, 4)
+        if (not b_spot and not s_spot and b_prem is not None and s_prem is not None)
+        else None
+    )
+    b_fr, s_fr = bf["funding_rate_pct"], sf["funding_rate_pct"]
+    if (b_spot or b_fr is not None) and (s_spot or s_fr is not None):
+        funding_diff = round((0.0 if s_spot else float(s_fr)) - (0.0 if b_spot else float(b_fr)), 4)
+    else:
+        funding_diff = None
+
+    return {
+        "buy_premium_pct": b_prem,
+        "sell_premium_pct": s_prem,
+        "premium_diff_pct": prem_diff,
+        "buy_funding_rate_pct": b_fr,
+        "buy_funding_interval_hours": bf["funding_interval_hours"],
+        "buy_funding_cap_pct": bf["funding_cap_pct"],
+        "buy_funding_floor_pct": bf["funding_floor_pct"],
+        "sell_funding_rate_pct": s_fr,
+        "sell_funding_interval_hours": sf["funding_interval_hours"],
+        "sell_funding_cap_pct": sf["funding_cap_pct"],
+        "sell_funding_floor_pct": sf["funding_floor_pct"],
+        "funding_diff_pct": funding_diff,
+    }
+
+
 def _leg_has_funding_source(leg: MarketSnapshot) -> bool:
     if leg.market_type == MarketType.SPOT:
         return True
@@ -1114,6 +1204,7 @@ class HuiceV23ShadowEvaluator:
             "reset_blackout_reason": reset_blackout_reason,
             "soft_warnings": soft_warnings,
             "rejects": rejects,
+            **_leg_display_metrics(buy_leg, sell_leg),
             **preset,
         }
 
@@ -1296,6 +1387,7 @@ class HuiceV23ShadowEvaluator:
                                     f"0bp FX + MT_USDC_MAKER（预估往返 {rt_cost_pct*100:.1f}bp）",
                                 ],
                                 "rejects": [],
+                                **_leg_display_metrics(buy_l, sell_l),
                                 **preset,
                             })
 
@@ -1381,6 +1473,7 @@ class HuiceV23ShadowEvaluator:
                                     f"MM_UTA 双边 Post-Only 零跨所强平（RT {rt_bp:.1f}bp，衰减净值 V* +{v_star:.2f}%）",
                                 ],
                                 "rejects": [],
+                                **_leg_display_metrics(cb, cs),
                                 **preset,
                             })
 
@@ -1476,6 +1569,7 @@ class HuiceV23ShadowEvaluator:
                                 f"当前开仓价差 {obp:+.1f}bp / 8h 净息 {c8_bp:+.1f}bp",
                             ],
                             "rejects": [],
+                            **_leg_display_metrics(bl, sl),
                             **preset,
                         })
 
@@ -1605,6 +1699,7 @@ class HuiceV23ShadowEvaluator:
                                     f"紧盘 BBO={max_bbo:.1f}bp ≤ 6bp，开/平 {osp*100:.1f}/{csp*100:.1f}bp 通过 G85",
                                 ],
                                 "rejects": [],
+                                **_leg_display_metrics(bl, sl),
                                 **preset,
                             })
 
@@ -1737,6 +1832,7 @@ class HuiceV23ShadowEvaluator:
                                 f"余震保护锚：{dec.aftershock_guard_anchor}",
                             ],
                             "rejects": [],
+                            **_leg_display_metrics(bl, sl),
                             **preset,
                         })
 
@@ -1796,6 +1892,18 @@ class HuiceV23ShadowEvaluator:
                 "tranche_weights": item["tranche_weights"],
                 "preset_card_id": item["preset_card_id"],
                 "volume_24h_usdt": item.get("min_vol_24h_usdt"),
+                "buy_premium_pct": item.get("buy_premium_pct"),
+                "sell_premium_pct": item.get("sell_premium_pct"),
+                "premium_diff_pct": item.get("premium_diff_pct"),
+                "buy_funding_rate_pct": item.get("buy_funding_rate_pct"),
+                "buy_funding_interval_hours": item.get("buy_funding_interval_hours"),
+                "buy_funding_cap_pct": item.get("buy_funding_cap_pct"),
+                "buy_funding_floor_pct": item.get("buy_funding_floor_pct"),
+                "sell_funding_rate_pct": item.get("sell_funding_rate_pct"),
+                "sell_funding_interval_hours": item.get("sell_funding_interval_hours"),
+                "sell_funding_cap_pct": item.get("sell_funding_cap_pct"),
+                "sell_funding_floor_pct": item.get("sell_funding_floor_pct"),
+                "funding_diff_pct": item.get("funding_diff_pct"),
                 "tradfi_offhours": bool(item.get("tradfi_offhours")),
                 "reset_blackout": bool(item.get("reset_blackout")),
                 "soft_warnings": soft_warnings,
@@ -1956,6 +2064,59 @@ class HuiceV23ShadowEvaluator:
             if buy_leg is None or sell_leg is None:
                 if legacy_queue == "actionable":
                     reject_code_counts["V23_STALE_OR_MISSING"] += 1
+                    b_spot = b_mt == "spot"
+                    s_spot = s_mt == "spot"
+                    bf = _single_leg_display_fields(buy_leg) if buy_leg is not None else None
+                    sf = _single_leg_display_fields(sell_leg) if sell_leg is not None else None
+                    same_src = (bf is None and sf is None)
+                    b_prem = bf["premium_pct"] if bf is not None else (None if b_spot else _safe_float(sig_metrics.get("buy_premium_pct")))
+                    s_prem = sf["premium_pct"] if sf is not None else (None if s_spot else _safe_float(sig_metrics.get("sell_premium_pct")))
+                    b_fr = bf["funding_rate_pct"] if bf is not None else (None if b_spot else _safe_float(sig_metrics.get("buy_funding_rate_pct")))
+                    s_fr = sf["funding_rate_pct"] if sf is not None else (None if s_spot else _safe_float(sig_metrics.get("sell_funding_rate_pct")))
+                    b_iv = bf["funding_interval_hours"] if bf is not None else (None if b_spot else _normalize_interval_hours(sig_metrics.get("buy_funding_interval_hours")))
+                    s_iv = sf["funding_interval_hours"] if sf is not None else (None if s_spot else _normalize_interval_hours(sig_metrics.get("sell_funding_interval_hours")))
+                    b_cap = bf["funding_cap_pct"] if bf is not None else (None if b_spot else _safe_float(sig_metrics.get("buy_funding_cap_pct")))
+                    b_floor = bf["funding_floor_pct"] if bf is not None else (None if b_spot else _safe_float(sig_metrics.get("buy_funding_floor_pct")))
+                    s_cap = sf["funding_cap_pct"] if sf is not None else (None if s_spot else _safe_float(sig_metrics.get("sell_funding_cap_pct")))
+                    s_floor = sf["funding_floor_pct"] if sf is not None else (None if s_spot else _safe_float(sig_metrics.get("sell_funding_floor_pct")))
+                    prem_diff = (
+                        _safe_float(sig_metrics.get("premium_diff_pct"))
+                        if same_src and not b_spot and not s_spot
+                        else None
+                    )
+                    funding_diff = (
+                        _safe_float(sig_metrics.get("funding_diff_pct"))
+                        if same_src
+                        else None
+                    )
+                    v23_blocked = {
+                        "engine_version": V23_ENGINE_VERSION,
+                        "params_hash": self.params_hash,
+                        "passed": False,
+                        "tier": "BLOCKED",
+                        "v_star": None,
+                        "open_spread_pct": _safe_float(sig_metrics.get("open_spread_pct")),
+                        "close_spread_pct": _safe_float(sig_metrics.get("close_spread_pct")),
+                        "min_vol_24h_usdt": _safe_float(sig_metrics.get("min_volume_24h_usdt") or sig_metrics.get("volume_24h_usdt")),
+                        "buy_premium_pct": round(b_prem, 4) if b_prem is not None else None,
+                        "sell_premium_pct": round(s_prem, 4) if s_prem is not None else None,
+                        "premium_diff_pct": round(prem_diff, 4) if prem_diff is not None else None,
+                        "buy_funding_rate_pct": round(b_fr, 4) if b_fr is not None else None,
+                        "buy_funding_interval_hours": b_iv,
+                        "buy_funding_cap_pct": round(b_cap, 4) if b_cap is not None else None,
+                        "buy_funding_floor_pct": round(b_floor, 4) if b_floor is not None else None,
+                        "sell_funding_rate_pct": round(s_fr, 4) if s_fr is not None else None,
+                        "sell_funding_interval_hours": s_iv,
+                        "sell_funding_cap_pct": round(s_cap, 4) if s_cap is not None else None,
+                        "sell_funding_floor_pct": round(s_floor, 4) if s_floor is not None else None,
+                        "funding_diff_pct": round(funding_diff, 4) if funding_diff is not None else None,
+                        "rejects": [{
+                            "code": "V23_STALE_OR_MISSING",
+                            "label": REJECT_LABELS["V23_STALE_OR_MISSING"],
+                            "detail": "当前实时行情池缺少该信号的一侧或双侧快照",
+                        }],
+                    }
+                    self._put_eval_cache(rk, v23_blocked)
                     legacy_only_blocked.append({
                         "comparison_type": "legacy_only_blocked",
                         "route_key": rk,
@@ -1963,17 +2124,7 @@ class HuiceV23ShadowEvaluator:
                         "pair_type": str(route.get("pair_type") or sig.get("pair_type") or "FF"),
                         "route": {**route, "symbol": sym},
                         "legacy": legacy_summary,
-                        "v23": {
-                            "engine_version": V23_ENGINE_VERSION,
-                            "params_hash": self.params_hash,
-                            "tier": "BLOCKED",
-                            "v_star": None,
-                            "rejects": [{
-                                "code": "V23_STALE_OR_MISSING",
-                                "label": REJECT_LABELS["V23_STALE_OR_MISSING"],
-                                "detail": "当前实时行情池缺少该信号的一侧或双侧快照",
-                            }],
-                        },
+                        "v23": v23_blocked,
                         "reject_codes": ["V23_STALE_OR_MISSING"],
                         "reject_badges": [REJECT_LABELS["V23_STALE_OR_MISSING"]],
                     })

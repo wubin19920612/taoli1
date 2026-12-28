@@ -346,4 +346,146 @@ describe("HuiceV23ShadowComparePanel", () => {
     expect(screen.getAllByText("整点防踩踏").length).toBeGreaterThanOrEqual(2);
     expect(screen.getByText(/整点防踩踏窗/)).toBeTruthy();
   });
+
+  it("renders Figure 2 compact leg premium/funding grid, plain-Chinese verdict and hover tooltips", async () => {
+    const richMatched = {
+      ...MOCK_SHADOW.both_matched[0],
+      route_key: "FF:SAMSUNGUSDT:hyperliquid:future:xyz:SMSN:xyz:binance:future:SAMSUNGUSDT:",
+      symbol: "SAMSUNGUSDT",
+      route: {
+        symbol: "SAMSUNGUSDT",
+        pair_type: "FF",
+        buy_exchange: "hyperliquid",
+        buy_market_type: "future",
+        buy_raw_symbol: "xyz:SMSN",
+        buy_hl_dex: "xyz",
+        sell_exchange: "binance",
+        sell_market_type: "future",
+        sell_raw_symbol: "SAMSUNGUSDT"
+      },
+      v23: {
+        ...MOCK_SHADOW.both_matched[0].v23,
+        symbol: "SAMSUNGUSDT",
+        tier: "S",
+        sub_track: "MODE3_INTERMEDIATE_HARVEST",
+        sub_track_badge: "[v2.3 切频收息]",
+        open_spread_pct: 2.34,
+        close_spread_pct: 2.37,
+        carry_8h_bp: 139.0,
+        min_vol_24h_usdt: 38_900_000,
+        max_bbo_bp: 3.0,
+        buy_premium_pct: -1.9264,
+        sell_premium_pct: 0.3171,
+        premium_diff_pct: 2.2435,
+        buy_funding_rate_pct: -0.1176,
+        buy_funding_interval_hours: 1,
+        buy_funding_cap_pct: 4.0,
+        buy_funding_floor_pct: -4.0,
+        sell_funding_rate_pct: 0.0926,
+        sell_funding_interval_hours: 4,
+        sell_funding_cap_pct: 0.5,
+        sell_funding_floor_pct: -0.5,
+        funding_diff_pct: 0.2102,
+        exec_mode: "MT_BUY",
+        maker_exchange: "hyperliquid",
+        h_star: "8h",
+        tradfi_offhours: true,
+        tradfi_session_reason: "TRADFI_KRX_CLOSED"
+      }
+    };
+    render(
+      <HuiceV23ShadowComparePanel
+        variant="sidebar"
+        shadow={{ ...MOCK_SHADOW, both_matched: [richMatched] }}
+        searchKeyword="SAMSUNG"
+        onSelectRoute={vi.fn()}
+      />
+    );
+
+    // 图 2 同款短所标 + 开/平价差 + 溢价/费率双行灰盒 + 大白话建议条
+    expect(screen.getByText("HL:xyz")).toBeTruthy();
+    expect(screen.getByText("BN")).toBeTruthy();
+    expect(screen.getByTestId("hv23-leg-grid")).toBeTruthy();
+    expect(screen.getByText("+2.24")).toBeTruthy();
+    expect(screen.getByText("+0.2102")).toBeTruthy();
+    expect(screen.getByText("1h")).toBeTruthy();
+    expect(screen.getByText("4h")).toBeTruthy();
+    expect(screen.getByText("切频收息")).toBeTruthy();
+    expect(screen.getByText(/挂买吃卖\(HL挂\) · 持8h · 2x两批/)).toBeTruthy();
+    expect(screen.getByText(/额 38\.9M/)).toBeTruthy();
+
+    // 悬停标签触发 Tooltip 解释
+    fireEvent.mouseOver(screen.getByText("切频收息"));
+    expect(await screen.findByText(/两腿结算周期错配/)).toBeTruthy();
+  });
+
+  it("preserves spot/perp chips on same-exchange SF, cross-DEX HL chips, UTA chips and tiny funding diff sign", () => {
+    const sfSameEx = {
+      ...MOCK_SHADOW.both_matched[0],
+      route_key: "SF:BTCUSDT:binance:spot:BTCUSDT::binance:future:BTCUSDT:",
+      symbol: "BTCUSDT",
+      pair_type: "SF",
+      route: {
+        symbol: "BTCUSDT",
+        pair_type: "SF",
+        buy_exchange: "binance",
+        buy_market_type: "spot",
+        buy_raw_symbol: "BTCUSDT",
+        sell_exchange: "binance",
+        sell_market_type: "future",
+        sell_raw_symbol: "BTCUSDT"
+      },
+      v23: {
+        ...MOCK_SHADOW.both_matched[0].v23,
+        symbol: "BTCUSDT",
+        buy_funding_rate_pct: null,
+        sell_funding_rate_pct: 0.0003,
+        sell_funding_interval_hours: 8,
+        funding_diff_pct: 0.0003,
+        max_bbo_bp: Number.NaN
+      }
+    };
+    const hlCrossDex = {
+      ...MOCK_SHADOW.both_matched[0],
+      route_key: "FF:OPENAIUSDT:hyperliquid:future:io:OAI:io:hyperliquid:future:xyz:OPENAI:xyz",
+      symbol: "OPENAIUSDT",
+      route: {
+        symbol: "OPENAIUSDT",
+        pair_type: "FF",
+        buy_exchange: "hyperliquid",
+        buy_market_type: "future",
+        buy_raw_symbol: "io:OAI",
+        buy_hl_dex: "io",
+        sell_exchange: "hyperliquid",
+        sell_market_type: "future",
+        sell_raw_symbol: "xyz:OPENAI",
+        sell_hl_dex: "xyz"
+      },
+      v23: {
+        ...MOCK_SHADOW.both_matched[0].v23,
+        symbol: "OPENAIUSDT"
+      }
+    };
+    render(
+      <HuiceV23ShadowComparePanel
+        variant="sidebar"
+        shadow={{ ...MOCK_SHADOW, both_matched: [sfSameEx, hlCrossDex], legacy_only_blocked: [] }}
+        onSelectRoute={vi.fn()}
+      />
+    );
+
+    // 同所现合必须保留 现 / 永 标识，且 tiny +0.0003 费率差正常绿显，NaN max_bbo 不渲染 NaNbp
+    expect(screen.getByText("BN现")).toBeTruthy();
+    expect(screen.getByText("BN永")).toBeTruthy();
+    expect(screen.getByText("+0.0003").className).toContain("hv23-2a-pos");
+    expect(screen.queryByText(/NaN/)).toBeNull();
+    // 同所跨 HL 子 DEX 保留 io / xyz 标识
+    expect(screen.getByText("HL:io")).toBeTruthy();
+    expect(screen.getByText("HL:xyz")).toBeTruthy();
+
+    // 切到新增 Tab 验证同所双永续 UTA 仍显示 BY:USDT / BY:PERP
+    fireEvent.click(screen.getByText("新增"));
+    expect(screen.getByText("BY:USDT")).toBeTruthy();
+    expect(screen.getByText("BY:PERP")).toBeTruthy();
+  });
 });

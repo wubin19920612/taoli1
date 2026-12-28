@@ -147,6 +147,18 @@ export interface HuiceV23EvalDetail {
   open_spread_pct?: number;
   close_spread_pct?: number;
   carry_8h_bp?: number;
+  buy_premium_pct?: number | null;
+  sell_premium_pct?: number | null;
+  premium_diff_pct?: number | null;
+  buy_funding_rate_pct?: number | null;
+  buy_funding_interval_hours?: number | null;
+  buy_funding_cap_pct?: number | null;
+  buy_funding_floor_pct?: number | null;
+  sell_funding_rate_pct?: number | null;
+  sell_funding_interval_hours?: number | null;
+  sell_funding_cap_pct?: number | null;
+  sell_funding_floor_pct?: number | null;
+  funding_diff_pct?: number | null;
   min_vol_24h_usdt?: number | null;
   max_bbo_bp?: number;
   eff_cost_pct?: number;
