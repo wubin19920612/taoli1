@@ -20,7 +20,11 @@ from app.models.settings import RiskSettings
 from app.services.astro_thresholds import astro_pair_bases
 from app.services.data_filters import ignored_exchange_set
 from app.services.instrument_spreads import build_instrument_spreads, instrument_market_id
-from app.services.symbol_aliases import SymbolAliasResolver, canonical_query_symbol
+from app.services.symbol_aliases import (
+    SymbolAliasResolver,
+    build_symbol_alias_groups,
+    canonical_query_symbol,
+)
 
 router = APIRouter(prefix="/instruments")
 market_cap_router = APIRouter(prefix="/instrument-market-cap")
@@ -75,7 +79,10 @@ def _candidate_symbols(
     hyperliquid_dex: str | None = None,
 ) -> list[str]:
     resolver = SymbolAliasResolver(settings.symbol_aliases)
-    candidates = [requested_symbol, canonical_query_symbol(requested_symbol)]
+    candidates = resolver.candidate_canonical_symbols(
+        requested_symbol,
+        hyperliquid_dex=hyperliquid_dex,
+    )
     for exchange in INSTRUMENT_LOOKUP_EXCHANGES:
         for market_type in MarketType:
             resolved = resolver.resolve(
@@ -284,20 +291,41 @@ async def _lookup_instrument(
 
     settings = await _risk_settings(request)
     requested_hyperliquid_dex = normalize_hyperliquid_dex(dex)
-    resolved_hyperliquid = SymbolAliasResolver(settings.symbol_aliases).resolve(
+    resolver = SymbolAliasResolver(settings.symbol_aliases)
+    resolved_hyperliquid = resolver.resolve(
         exchange="hyperliquid",
         symbol=requested_symbol,
         market_type=MarketType.FUTURE,
         dex=requested_hyperliquid_dex,
     )
-    hyperliquid_dex = requested_hyperliquid_dex or resolved_hyperliquid.dex
     store = request.app.state.snapshot_store
     allowed_exchanges = set(INSTRUMENT_LOOKUP_EXCHANGES)
-    all_markets = [
+    raw_all_markets = [
         market
         for market in store.get_all_markets()
         if market.exchange.lower() in allowed_exchanges
-        and _matches_hyperliquid_dex(market, hyperliquid_dex)
+    ]
+    hyperliquid_dex = requested_hyperliquid_dex or resolved_hyperliquid.dex
+    if requested_hyperliquid_dex is None and hyperliquid_dex is not None:
+        # 若用户未指定 DEX，但另一 HL DEX 存在原生同名合约（raw ticker == canonical base，如 xyz:OPENAI 与 io:OAI），
+        # 则保留全部匹配的 HL DEX 并列展示，不把其他 DEX 截断。
+        canon_base = resolved_hyperliquid.canonical_symbol.removesuffix("USDT")
+        has_native_other_dex = any(
+            market.exchange.lower() == "hyperliquid"
+            and market.symbol.upper() == resolved_hyperliquid.canonical_symbol
+            and _market_hyperliquid_dex(market) != hyperliquid_dex
+            and (
+                market.symbol_alias_original_symbol is not None
+                or market.raw_symbol.split(":", 1)[-1].strip().upper() == canon_base
+            )
+            for market in raw_all_markets
+        )
+        if has_native_other_dex:
+            hyperliquid_dex = None
+    all_markets = [
+        market
+        for market in raw_all_markets
+        if _matches_hyperliquid_dex(market, hyperliquid_dex)
     ]
     canonical_symbol = _best_symbol(
         _candidate_symbols(requested_symbol, settings, hyperliquid_dex),
@@ -390,6 +418,7 @@ async def _lookup_instrument(
         markets=instrument_markets,
         asset_groups=list(groups.values()),
         identity_ambiguous=identity_ambiguous,
+        symbol_alias_groups=build_symbol_alias_groups(settings.symbol_aliases),
         astro_routes=astro_routes,
         route_errors=route_errors,
         exchanges=exchanges,

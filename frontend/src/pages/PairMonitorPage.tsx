@@ -321,12 +321,14 @@ function hyperliquidAssetOptions(markets: HyperliquidDexMarket[], dex: string | 
 
 function resolveHyperliquidDex(markets: HyperliquidDexMarket[], symbol: string, selectedDex: string): string {
   const requested = symbol.trim().toUpperCase();
+  // 若用户/深链已显式锁定有效 HL DEX（如 io），即使规范名 OPENAIUSDT 未直接命中 io 的原始代码 OAI，
+  // 也绝不可静默篡改为其他 DEX（如 xyz）。
+  if (selectedDex && markets.some((market) => market.dex === selectedDex)) {
+    return selectedDex;
+  }
   const matches = markets.filter((market) => market.assets.some((asset) =>
     !asset.delisted && (asset.base.toUpperCase() === requested || asset.symbol.toUpperCase() === requested)
   ));
-  if (selectedDex && matches.some((market) => market.dex === selectedDex)) {
-    return selectedDex;
-  }
   if (matches.length === 1) {
     return matches[0].dex;
   }

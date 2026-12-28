@@ -14,6 +14,7 @@ import {
   RightOutlined,
   SaveOutlined,
   SearchOutlined,
+  StopOutlined,
   SwapOutlined
 } from "@ant-design/icons";
 import {
@@ -77,9 +78,26 @@ import type {
   TradeAvailabilityResult,
   TradeAvailabilityWatch
 } from "../api/types";
-import { navigateToTriage, type TriageDossierQuery } from "../api/triage";
+import {
+  listTriageMutes,
+  muteTriageRoute,
+  navigateToTriage,
+  removeTriageMute,
+  type TriageDossierQuery,
+  type TriageMuteItem
+} from "../api/triage";
 import { resolveHistoryIntervalSeconds } from "../constants/queryLimits";
 import { addFloatingWatchSymbol } from "../utils/floatingWatch";
+import { formatAliasOriginalBadge, matchesWithAliasGroups } from "../utils/symbolAliases";
+import {
+  exchangeSymbolMuteVenue,
+  formatVenueKey,
+  formatVenueShort,
+  isExchangeMuteItem,
+  matchMuteForSpreadRow,
+  muteItemKey,
+  relevantMutesForSymbol
+} from "../utils/triageMutes";
 
 dayjs.extend(utc);
 
@@ -952,12 +970,13 @@ function InstrumentMarketRow({
       {diagnosticWarning ?? (hasRestriction ? "有限制" : hasUnknown ? "待核实" : "公开未发现限制")}
     </Tag>
   );
+  const aliasBadge = formatAliasOriginalBadge(quote?.symbol_alias_original_symbol, quote?.symbol);
   const fullContent = (
     <>
       <div className="instrument-market-data-identity" role="cell">
         <strong>{exchangeLabels[market.exchange] ?? market.exchange}</strong>
         <span>{marketTypeLabel(market.market_type)} · {dex ? "DEX " + dex + " · " : ""}{market.raw_symbol}</span>
-        <span>规范标的 {market.symbol}</span>
+        <span>规范标的 {market.symbol}{aliasBadge ? <> <Tag className="instrument-alias-badge">{aliasBadge}</Tag></> : null}</span>
         {quote?.identity_status ? <span><Tag color={quote.identity_status === "verified" ? "green" : "orange"}>{quote.asset_name ?? "身份待核验"}</Tag>{quote.quote_kind === "reference" ? <Tag>参考报价</Tag> : null}</span> : null}
         {quote && originalCurrency !== "USDT" ? <span>原报价 {originalCurrency} · {fxValid ? "买卖价已折算 USDT" : quote.quote_conversion_source ? "换算已过期" : "未核验换算"}</span> : null}
         {quote?.data_status === "stale" ? <Tag color="red">行情已过期</Tag>
@@ -1039,6 +1058,7 @@ function InstrumentMarketRow({
         </Button>
         <MarketTypeTag value={market.market_type} />
         <span title={market.raw_symbol}>{dex ? `DEX ${dex} · ` : ""}{market.raw_symbol}</span>
+        {aliasBadge ? <Tag className="instrument-alias-badge">{aliasBadge}</Tag> : null}
         {quote?.identity_status && quote.identity_status !== "verified" ? <Tag color="orange">身份待核验</Tag> : null}
         {quote?.data_status === "stale" ? <Tag color="red">行情已过期</Tag>
           : !quote ? <Tag color="orange">仅诊断，未可靠关联行情</Tag> : null}
@@ -1276,6 +1296,10 @@ export function InstrumentLookupPage() {
   const [spreadExchangeSearch, setSpreadExchangeSearch] = useState("");
   const [spreadSort, setSpreadSort] = useState<SpreadSort>({ key: "executable_spread_pct", order: "descend" });
   const [spreadOrderLock, setSpreadOrderLock] = useState<SpreadOrderLock | null>(null);
+  const [triageMutes, setTriageMutes] = useState<TriageMuteItem[]>([]);
+  const [showMutedSpreads, setShowMutedSpreads] = useState(false);
+  const [muteBusyKey, setMuteBusyKey] = useState("");
+  const [openMuteMenuRowId, setOpenMuteMenuRowId] = useState<string | null>(null);
   const [astroSymbol, setAstroSymbol] = useState("");
   const [astroSpread, setAstroSpread] = useState<InstrumentSpreadComparison | null>(null);
   const [astroReversed, setAstroReversed] = useState(false);
@@ -1389,6 +1413,21 @@ export function InstrumentLookupPage() {
   useEffect(() => {
     void runLookup(startingSymbol);
   }, [runLookup, startingSymbol]);
+
+  const refreshTriageMutes = useCallback(async () => {
+    try {
+      const resp = await listTriageMutes();
+      if (Array.isArray(resp.items)) {
+        setTriageMutes(resp.items);
+      }
+    } catch {
+      // 云端屏蔽读取失败时不阻断标的查询主流程
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshTriageMutes();
+  }, [refreshTriageMutes]);
 
   const loadMarketCap = useCallback(async (base: string, coinId?: string, background = false) => {
     const requestId = ++marketCapRequestIdRef.current;
@@ -1620,6 +1659,25 @@ export function InstrumentLookupPage() {
     }
   }, [result, spreadOrderLock, orderedInstrumentSpreads]);
 
+  const aliasGroups = result?.symbol_alias_groups ?? [];
+  const mergedAliasBadges = useMemo(() => {
+    if (!result) return [];
+    const seen = new Set<string>();
+    const items: Array<{ key: string; label: string }> = [];
+    for (const market of exactMarkets(result)) {
+      const orig = market.symbol_alias_original_symbol;
+      const badge = formatAliasOriginalBadge(orig, result.symbol);
+      if (!badge) continue;
+      const venue = formatVenueShort(formatVenueKey(market.exchange, marketDex(market), market.raw_symbol));
+      const mult = market.symbol_alias_price_multiplier ?? 1;
+      const label = `${venue} ${badge.replace(/^别名\s+/, "")} (${mult === 1 ? "1:1" : `${mult}×`})`;
+      const key = `${venue}:${label}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      items.push({ key, label });
+    }
+    return items;
+  }, [result]);
   const hiddenSpreadTypeSet = new Set(hiddenSpreadTypes);
   const spreadExchanges = [...new Set(orderedInstrumentSpreads.flatMap(
     (spread) => [spread.buy_exchange, spread.sell_exchange]
@@ -1636,13 +1694,140 @@ export function InstrumentLookupPage() {
       : exchange.toLowerCase().includes(exchangeSearchTerm)
         || (exchangeLabels[exchange] ?? exchange).toLowerCase().includes(exchangeSearchTerm))
   );
+  const spreadMatchesSearch = (spread: InstrumentSpreadRow) => {
+    if (!exchangeSearchTerm) return true;
+    if (exchangeMatchesSearch(spread.buy_exchange) || exchangeMatchesSearch(spread.sell_exchange)) {
+      return true;
+    }
+    const buyMkt = result ? exactSpreadMarket(result, spread.buy_exchange, spread.buy_market_type, spread.buy_raw_symbol, spread.buy_dex) : null;
+    const sellMkt = result ? exactSpreadMarket(result, spread.sell_exchange, spread.sell_market_type, spread.sell_raw_symbol, spread.sell_dex) : null;
+    const buyAliasOrig = formatAliasOriginalBadge(buyMkt?.symbol_alias_original_symbol, result?.symbol)
+      ? buyMkt?.symbol_alias_original_symbol
+      : null;
+    const sellAliasOrig = formatAliasOriginalBadge(sellMkt?.symbol_alias_original_symbol, result?.symbol)
+      ? sellMkt?.symbol_alias_original_symbol
+      : null;
+    return matchesWithAliasGroups(
+      [
+        formatVenueKey(spread.buy_exchange, spread.buy_dex, spread.buy_raw_symbol),
+        formatVenueShort(formatVenueKey(spread.buy_exchange, spread.buy_dex, spread.buy_raw_symbol)),
+        buyAliasOrig,
+        formatVenueKey(spread.sell_exchange, spread.sell_dex, spread.sell_raw_symbol),
+        formatVenueShort(formatVenueKey(spread.sell_exchange, spread.sell_dex, spread.sell_raw_symbol)),
+        sellAliasOrig
+      ],
+      spreadExchangeSearch,
+      aliasGroups
+    );
+  };
   const spreadExchangeOptions = spreadExchanges
     .filter(exchangeMatchesSearch)
     .map((exchange) => ({ value: exchangeLabels[exchange] ?? exchange }));
-  const visibleInstrumentSpreads = orderedInstrumentSpreads.filter(
+  const typeAndSearchSpreads = orderedInstrumentSpreads.filter(
     (spread) => !hiddenSpreadTypeSet.has(spreadTypeFilter(spread.opportunity_type))
-      && (exchangeMatchesSearch(spread.buy_exchange) || exchangeMatchesSearch(spread.sell_exchange))
+      && spreadMatchesSearch(spread)
   );
+  const spreadMuteMatchById = new Map(
+    typeAndSearchSpreads.map((spread) => {
+      const buyMkt = result ? exactSpreadMarket(result, spread.buy_exchange, spread.buy_market_type, spread.buy_raw_symbol, spread.buy_dex) : null;
+      const sellMkt = result ? exactSpreadMarket(result, spread.sell_exchange, spread.sell_market_type, spread.sell_raw_symbol, spread.sell_dex) : null;
+      return [
+        spread.id,
+        matchMuteForSpreadRow({
+          symbol: result?.symbol ?? "",
+          buyExchange: spread.buy_exchange,
+          buyDex: spread.buy_dex,
+          buyRawSymbol: spread.buy_raw_symbol,
+          buyAliasOriginalSymbol: buyMkt?.symbol_alias_original_symbol,
+          sellExchange: spread.sell_exchange,
+          sellDex: spread.sell_dex,
+          sellRawSymbol: spread.sell_raw_symbol,
+          sellAliasOriginalSymbol: sellMkt?.symbol_alias_original_symbol,
+          mutes: triageMutes,
+          aliasGroups
+        })
+      ];
+    })
+  );
+  const mutedSpreadCount = typeAndSearchSpreads.filter((spread) => spreadMuteMatchById.get(spread.id) != null).length;
+  const visibleInstrumentSpreads = showMutedSpreads
+    ? typeAndSearchSpreads
+    : typeAndSearchSpreads.filter((spread) => spreadMuteMatchById.get(spread.id) == null);
+  const aliasedVenueOriginals = result
+    ? exactMarkets(result)
+        .filter((market) => Boolean(formatAliasOriginalBadge(market.symbol_alias_original_symbol, result.symbol)))
+        .map((market) => ({
+          venueKey: formatVenueKey(market.exchange, marketDex(market), market.raw_symbol),
+          originalSymbol: market.symbol_alias_original_symbol ?? ""
+        }))
+    : [];
+  const activeMuteChips = relevantMutesForSymbol(result?.symbol ?? "", triageMutes, aliasGroups, aliasedVenueOriginals);
+
+  const handleQuickMute = async (scope: "symbol" | "global", venueKey: string) => {
+    if (!result || muteBusyKey) return;
+    const key = `${scope}|${venueKey}`;
+    setMuteBusyKey(key);
+    try {
+      const resp = await muteTriageRoute(
+        scope === "global"
+          ? {
+              exchange: venueKey,
+              permanent: true,
+              duration_hours: null,
+              reason: "标的查询页全局屏蔽（不中断采集）"
+            }
+          : {
+              symbol: result.symbol,
+              exchange: venueKey,
+              permanent: true,
+              duration_hours: null,
+              reason: "标的查询页单所单币屏蔽"
+            }
+      );
+      if (Array.isArray(resp.items)) {
+        setTriageMutes(resp.items);
+      } else {
+        await refreshTriageMutes();
+      }
+      setOpenMuteMenuRowId(null);
+      message.success(
+        scope === "global"
+          ? `已全局屏蔽 ${formatVenueShort(venueKey)}（不中断采集）`
+          : `已仅对 ${result.base} 屏蔽 ${formatVenueShort(venueKey)}`
+      );
+    } catch (exc) {
+      message.error(exc instanceof Error ? exc.message : String(exc));
+    } finally {
+      setMuteBusyKey("");
+    }
+  };
+
+  const handleQuickUnmute = async (item: TriageMuteItem) => {
+    if (muteBusyKey) return;
+    const key = muteItemKey(item);
+    const isGlobal = isExchangeMuteItem(item);
+    const exName = (item.exchange || item.buy_exchange || "").trim().toLowerCase();
+    setMuteBusyKey(key);
+    try {
+      const resp = await removeTriageMute(
+        isGlobal
+          ? { symbol: "*", exchange: exName, buy_exchange: exName, sell_exchange: "*" }
+          : {
+              symbol: item.symbol,
+              buy_exchange: item.buy_exchange,
+              sell_exchange: item.sell_exchange
+            }
+      );
+      setTriageMutes(resp.items);
+      message.success(
+        `已恢复 ${isGlobal ? `全局 ${formatVenueShort(exName)}` : `本币 ${formatVenueShort(exchangeSymbolMuteVenue(item))}`}`
+      );
+    } catch (exc) {
+      message.error(exc instanceof Error ? exc.message : String(exc));
+    } finally {
+      setMuteBusyKey("");
+    }
+  };
   const currentTradeStatus = tradeStatus?.query === result?.symbol ? tradeStatus : null;
   const currentTradeStatusError = tradeStatusError && tradeStatusError.symbol === result?.symbol ? tradeStatusError.message : "";
   const marketRows = associateMarkets(instrumentMarkets, currentTradeStatus?.markets ?? []);
@@ -1977,27 +2162,42 @@ export function InstrumentLookupPage() {
       dataIndex: "opportunity_type",
       width: "10.5%",
       sorter: true,
-      render: (_, spread) => (
-        <SpreadTypeTag spread={spread} />
-      )
+      render: (_, spread) => {
+        const muteMatch = spreadMuteMatchById.get(spread.id);
+        return (
+          <div className="instrument-spread-type-cell">
+            <SpreadTypeTag spread={spread} />
+            {muteMatch ? (
+              <Tag className={`instrument-muted-inline-tag is-${muteMatch.scope}`} data-testid="instrument-muted-row-tag">
+                {muteMatch.label}
+              </Tag>
+            ) : null}
+          </div>
+        );
+      }
     },
     {
       title: "买入市场",
       key: "buy_market",
       width: "10.5%",
       sorter: true,
-      render: (_, spread) => (
-        <Tooltip title={`价格倍率 ${spread.buy_price_multiplier ?? 1}x · 数量乘数 ${spread.buy_contract_size_multiplier ?? "-"} · ${spread.buy_is_estimated ? "预估行情" : "非预估行情"} · 来源 ${spread.buy_data_source ?? "未提供"}`}>
-          <div className="instrument-market-cell">
-            <Space size={4}>
-              <Typography.Text strong>{exchangeLabels[spread.buy_exchange] ?? spread.buy_exchange}</Typography.Text>
-              <MarketTypeTag value={spread.buy_market_type} />
-            </Space>
-            {spread.buy_raw_symbol ? <span>{spread.buy_dex ? `DEX ${spread.buy_dex} · ` : ""}{spread.buy_raw_symbol}</span> : null}
-            <span className="instrument-spread-market-note">价格倍率 {spread.buy_price_multiplier ?? 1}×{spread.buy_is_estimated ? " · 预估行情" : ""}</span>
-          </div>
-        </Tooltip>
-      )
+      render: (_, spread) => {
+        const exactLeg = result ? exactSpreadMarket(result, spread.buy_exchange, spread.buy_market_type, spread.buy_raw_symbol, spread.buy_dex) : null;
+        const aliasBadge = formatAliasOriginalBadge(exactLeg?.symbol_alias_original_symbol, result?.symbol);
+        return (
+          <Tooltip title={`价格倍率 ${spread.buy_price_multiplier ?? 1}x · 数量乘数 ${spread.buy_contract_size_multiplier ?? "-"} · ${spread.buy_is_estimated ? "预估行情" : "非预估行情"} · 来源 ${spread.buy_data_source ?? "未提供"}`}>
+            <div className="instrument-market-cell">
+              <Space size={4} wrap>
+                <Typography.Text strong>{exchangeLabels[spread.buy_exchange] ?? spread.buy_exchange}</Typography.Text>
+                <MarketTypeTag value={spread.buy_market_type} />
+                {aliasBadge ? <Tag className="instrument-alias-badge" data-testid="instrument-alias-badge">{aliasBadge}</Tag> : null}
+              </Space>
+              {spread.buy_raw_symbol ? <span>{spread.buy_dex ? `DEX ${spread.buy_dex} · ` : ""}{spread.buy_raw_symbol}</span> : null}
+              <span className="instrument-spread-market-note">价格倍率 {spread.buy_price_multiplier ?? 1}×{spread.buy_is_estimated ? " · 预估行情" : ""}</span>
+            </div>
+          </Tooltip>
+        );
+      }
     },
     {
       title: <span className="instrument-spread-column-title">买入 Ask<small>盘口卖一 · 归一价格</small></span>,
@@ -2017,18 +2217,23 @@ export function InstrumentLookupPage() {
       key: "sell_market",
       width: "10.5%",
       sorter: true,
-      render: (_, spread) => (
-        <Tooltip title={`价格倍率 ${spread.sell_price_multiplier ?? 1}x · 数量乘数 ${spread.sell_contract_size_multiplier ?? "-"} · ${spread.sell_is_estimated ? "预估行情" : "非预估行情"} · 来源 ${spread.sell_data_source ?? "未提供"}`}>
-          <div className="instrument-market-cell">
-            <Space size={4}>
-              <Typography.Text strong>{exchangeLabels[spread.sell_exchange] ?? spread.sell_exchange}</Typography.Text>
-              <MarketTypeTag value={spread.sell_market_type} />
-            </Space>
-            {spread.sell_raw_symbol ? <span>{spread.sell_dex ? `DEX ${spread.sell_dex} · ` : ""}{spread.sell_raw_symbol}</span> : null}
-            <span className="instrument-spread-market-note">价格倍率 {spread.sell_price_multiplier ?? 1}×{spread.sell_is_estimated ? " · 预估行情" : ""}</span>
-          </div>
-        </Tooltip>
-      )
+      render: (_, spread) => {
+        const exactLeg = result ? exactSpreadMarket(result, spread.sell_exchange, spread.sell_market_type, spread.sell_raw_symbol, spread.sell_dex) : null;
+        const aliasBadge = formatAliasOriginalBadge(exactLeg?.symbol_alias_original_symbol, result?.symbol);
+        return (
+          <Tooltip title={`价格倍率 ${spread.sell_price_multiplier ?? 1}x · 数量乘数 ${spread.sell_contract_size_multiplier ?? "-"} · ${spread.sell_is_estimated ? "预估行情" : "非预估行情"} · 来源 ${spread.sell_data_source ?? "未提供"}`}>
+            <div className="instrument-market-cell">
+              <Space size={4} wrap>
+                <Typography.Text strong>{exchangeLabels[spread.sell_exchange] ?? spread.sell_exchange}</Typography.Text>
+                <MarketTypeTag value={spread.sell_market_type} />
+                {aliasBadge ? <Tag className="instrument-alias-badge" data-testid="instrument-alias-badge">{aliasBadge}</Tag> : null}
+              </Space>
+              {spread.sell_raw_symbol ? <span>{spread.sell_dex ? `DEX ${spread.sell_dex} · ` : ""}{spread.sell_raw_symbol}</span> : null}
+              <span className="instrument-spread-market-note">价格倍率 {spread.sell_price_multiplier ?? 1}×{spread.sell_is_estimated ? " · 预估行情" : ""}</span>
+            </div>
+          </Tooltip>
+        );
+      }
     },
     {
       title: <span className="instrument-spread-column-title">卖出 Bid<small>盘口买一 · 归一价格</small></span>,
@@ -2123,6 +2328,66 @@ export function InstrumentLookupPage() {
       width: "9.5%",
       render: (_, spread) => {
         const blocker = pairSpreadBlocker(spread);
+        const buyVenueKey = formatVenueKey(spread.buy_exchange, spread.buy_dex, spread.buy_raw_symbol);
+        const sellVenueKey = formatVenueKey(spread.sell_exchange, spread.sell_dex, spread.sell_raw_symbol);
+        const venueOptions = Array.from(new Set([buyVenueKey, sellVenueKey]));
+        const hasHlSubDex = venueOptions.some((key) => key.startsWith("hyperliquid:"));
+        const mutePopoverContent = (
+          <div className="instrument-quick-mute-menu">
+            <div className="instrument-quick-mute-group">
+              <span className="instrument-quick-mute-title">仅对 {result?.base ?? "当前标的"} 屏蔽</span>
+              <div className="instrument-quick-mute-btns">
+                {venueOptions.map((venueKey) => (
+                  <button
+                    key={`sym-${venueKey}`}
+                    type="button"
+                    className="instrument-mute-pill is-symbol"
+                    disabled={Boolean(muteBusyKey)}
+                    onClick={() => void handleQuickMute("symbol", venueKey)}
+                  >
+                    仅本币屏蔽 {formatVenueShort(venueKey)}
+                  </button>
+                ))}
+                {hasHlSubDex ? (
+                  <button
+                    type="button"
+                    className="instrument-mute-pill is-symbol"
+                    disabled={Boolean(muteBusyKey)}
+                    onClick={() => void handleQuickMute("symbol", "hyperliquid")}
+                  >
+                    仅本币屏蔽 hl 整所
+                  </button>
+                ) : null}
+              </div>
+            </div>
+            <div className="instrument-quick-mute-group">
+              <span className="instrument-quick-mute-title">全局屏蔽（不中断采集）</span>
+              <div className="instrument-quick-mute-btns">
+                {venueOptions.map((venueKey) => (
+                  <button
+                    key={`global-${venueKey}`}
+                    type="button"
+                    className="instrument-mute-pill is-global"
+                    disabled={Boolean(muteBusyKey)}
+                    onClick={() => void handleQuickMute("global", venueKey)}
+                  >
+                    全局屏蔽 {formatVenueShort(venueKey)}
+                  </button>
+                ))}
+                {hasHlSubDex ? (
+                  <button
+                    type="button"
+                    className="instrument-mute-pill is-global"
+                    disabled={Boolean(muteBusyKey)}
+                    onClick={() => void handleQuickMute("global", "hyperliquid")}
+                  >
+                    全局屏蔽 hl 整所
+                  </button>
+                ) : null}
+              </div>
+            </div>
+          </div>
+        );
         return (
           <div className="instrument-spread-actions">
             <Tooltip title={spread.quoteUnavailable ? "行情暂不可用，等待刷新" : spread.astro_blocker ? `${spread.astro_blocker}；人工建卡仅提示，不会拦截` : "按当前方向创建卡片"}>
@@ -2173,6 +2438,24 @@ export function InstrumentLookupPage() {
                 </Button>
               </Tooltip>
             </div>
+            <Popover
+              trigger="click"
+              placement="bottomRight"
+              open={openMuteMenuRowId === spread.id}
+              onOpenChange={(open) => setOpenMuteMenuRowId(open ? spread.id : null)}
+              content={mutePopoverContent}
+            >
+              <Button
+                className="instrument-spread-action-mute"
+                size="small"
+                icon={<StopOutlined />}
+                aria-label={`快速屏蔽 ${result?.symbol ?? ""} ${spread.id}`}
+                data-testid={`instrument-spread-mute-${spread.id}`}
+                disabled={!result || spread.quoteUnavailable || switchingInstrument}
+              >
+                屏蔽
+              </Button>
+            </Popover>
           </div>
         );
       }
@@ -2384,16 +2667,78 @@ export function InstrumentLookupPage() {
                   {option.label}
                 </Checkbox>
               ))}
+              <Checkbox
+                checked={showMutedSpreads}
+                data-testid="instrument-show-muted-toggle"
+                onChange={(event) => setShowMutedSpreads(event.target.checked)}
+              >
+                临时看已屏蔽 ({mutedSpreadCount})
+              </Checkbox>
               <Tag>{visibleInstrumentSpreads.length} / {orderedInstrumentSpreads.length} 组</Tag>
               {visibleInstrumentSpreads.some((spread) => spread.quoteUnavailable) ? (
                 <Tag color="warning">{visibleInstrumentSpreads.filter((spread) => spread.quoteUnavailable).length} 组行情暂缺</Tag>
               ) : null}
             </Space>
           </div>
+          {mergedAliasBadges.length > 0 ? (
+            <div className="instrument-alias-strip" data-testid="instrument-alias-strip">
+              {mergedAliasBadges.map((item) => (
+                <Tag key={item.key} className="instrument-alias-badge">已自动并入同标的别名：{item.label}</Tag>
+              ))}
+            </div>
+          ) : null}
+          <div className="instrument-mute-bar" data-testid="instrument-mute-bar">
+            <span className="instrument-mute-bar-label">已屏蔽：</span>
+            {activeMuteChips.symbolMutes.map((item) => {
+              const key = muteItemKey(item);
+              const venueLabel = item.scope === "symbol"
+                ? `整币 ${item.symbol}`
+                : item.scope === "route"
+                  ? `${formatVenueShort(item.buy_exchange)}↔${formatVenueShort(item.sell_exchange)}`
+                  : `本币 ${formatVenueShort(exchangeSymbolMuteVenue(item))}`;
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  className="instrument-mute-pill is-symbol"
+                  data-testid={`instrument-mute-chip-${key}`}
+                  disabled={muteBusyKey === key}
+                  onClick={() => void handleQuickUnmute(item)}
+                  title="点击一键解除此屏蔽（云端同步）"
+                >
+                  <span>{venueLabel}</span>
+                  <b>×</b>
+                </button>
+              );
+            })}
+            {activeMuteChips.globalMutes.map((item) => {
+              const key = muteItemKey(item);
+              const exName = (item.exchange || item.buy_exchange || "").trim().toLowerCase();
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  className="instrument-mute-pill is-global"
+                  data-testid={`instrument-mute-chip-${key}`}
+                  disabled={muteBusyKey === key}
+                  onClick={() => void handleQuickUnmute(item)}
+                  title="点击一键解除全局屏蔽（云端同步，不影响行情采集）"
+                >
+                  <span>全局 {formatVenueShort(exName)}</span>
+                  <b>×</b>
+                </button>
+              );
+            })}
+            {activeMuteChips.symbolMutes.length === 0 && activeMuteChips.globalMutes.length === 0 ? (
+              <span className="instrument-mute-bar-empty">无屏蔽项</span>
+            ) : null}
+            <span className="instrument-mute-bar-hint">点右侧 ⊘ 快速屏蔽所/子DEX · 点 × 秒解禁</span>
+          </div>
           <Table<InstrumentSpreadRow>
             className="instrument-spread-table"
             tableLayout="fixed"
             rowKey={spreadGroupKey}
+            rowClassName={(spread) => spreadMuteMatchById.get(spread.id) ? "instrument-spread-row-muted" : ""}
             columns={spreadColumns.map((column) => {
               const key = (column.key ?? ("dataIndex" in column ? column.dataIndex : undefined)) as SpreadSortKey;
               return column.sorter ? {

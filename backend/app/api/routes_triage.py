@@ -29,6 +29,9 @@ from app.models.settings import (
     MAX_TRIAGE_PINNED_ROUTES,
     TriagePinnedRoute,
     canonical_triage_route_key,
+    effective_leg_hl_dex,
+    exchange_rule_matches,
+    is_valid_triage_venue_key,
     normalize_mute_symbol,
 )
 from app.services.arb_sentinel import ArbSentinelService
@@ -45,7 +48,13 @@ from app.services.huice_v23_shadow import (
     HuiceV23ShadowEvaluator,
 )
 from app.services.mobile_summary import difference, executable_price, spread_pct
-from app.services.semi_signal_engine import RollingSpreadBaseline, SemiSignalEngine, SemiSignalRepository
+from app.services.semi_signal_engine import (
+    RollingSpreadBaseline,
+    SemiSignalEngine,
+    SemiSignalRepository,
+    _sig_has_surviving_alt_route,
+)
+from app.services.symbol_aliases import build_symbol_alias_groups, canonicalize_triage_mute_symbol
 from app.services.triage_dossier import DossierRouteSpec, TriageDossierService
 
 router = APIRouter(prefix="/triage")
@@ -381,9 +390,9 @@ _EXCHANGE_NAME_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
 
 class TriageMuteRequest(BaseModel):
     symbol: str = Field(default="", max_length=40)
-    exchange: str | None = Field(default=None, max_length=32)
-    buy_exchange: str = Field(default="*", max_length=32)
-    sell_exchange: str = Field(default="*", max_length=32)
+    exchange: str | None = Field(default=None, max_length=64)
+    buy_exchange: str = Field(default="*", max_length=64)
+    sell_exchange: str = Field(default="*", max_length=64)
     duration_hours: Literal[2, 24] | None = 2
     permanent: bool = False
     both_directions: bool = True
@@ -392,9 +401,9 @@ class TriageMuteRequest(BaseModel):
 
 class TriageUnmuteRequest(BaseModel):
     symbol: str = Field(default="", max_length=40)
-    exchange: str | None = Field(default=None, max_length=32)
-    buy_exchange: str = Field(default="*", max_length=32)
-    sell_exchange: str = Field(default="*", max_length=32)
+    exchange: str | None = Field(default=None, max_length=64)
+    buy_exchange: str = Field(default="*", max_length=64)
+    sell_exchange: str = Field(default="*", max_length=64)
 
 
 _VALID_FEEDBACK_REJECT_REASONS = frozenset(
@@ -467,8 +476,11 @@ class TriagePinnedRouteRequest(BaseModel):
 
 def _normalize_valid_exchange(raw: str | None) -> str:
     ex = (raw or "").strip().lower()
-    if not ex or not _EXCHANGE_NAME_RE.fullmatch(ex):
-        raise HTTPException(status_code=422, detail="交易所名称无效（仅支持字母、数字、下划线或短横线）")
+    if not is_valid_triage_venue_key(ex):
+        raise HTTPException(
+            status_code=422,
+            detail="交易所名称无效（支持交易所名如 gate 或 Hyperliquid 子 DEX 如 hyperliquid:xyz）",
+        )
     return ex
 
 
@@ -1185,6 +1197,7 @@ async def list_triage_signals(
         "pinned": pinned_items,
         "watched_symbols": sorted(watched_symbols),
         "disfavored_exchanges": disfavored_exchanges,
+        "alias_groups": build_symbol_alias_groups(list(getattr(cached_risk, "symbol_aliases", ()) or ())),
         "huice_v23_mode": huice_mode,
         "huice_v23_shadow": shadow_svc.get_comparison_payload() if shadow_svc is not None else None,
     }
@@ -1404,6 +1417,52 @@ async def mute_triage_route(payload: TriageMuteRequest, request: Request) -> dic
                 now_ms=now_ms,
             )
         pruned_watch = engine.prune_watch_matching_exchange(ex) if engine is not None else 0
+        if engine is not None and repo is not None:
+            fb_ref = getattr(request.app.state, "semi_feedback_store", None)
+            for sym_u, active_w in list(engine.thesis_fsm._groups.items()):
+                try:
+                    w_sig = await repo.get(active_w.signal_id)
+                except Exception:  # noqa: BLE001
+                    continue
+                if not isinstance(w_sig, dict):
+                    continue
+                w_route = w_sig.get("route") if isinstance(w_sig.get("route"), dict) else {}
+                wb = str(w_route.get("buy_exchange") or "").lower()
+                ws = str(w_route.get("sell_exchange") or "").lower()
+                wb_dex = effective_leg_hl_dex(wb, w_route.get("buy_hl_dex"), w_route.get("buy_raw_symbol"))
+                ws_dex = effective_leg_hl_dex(ws, w_route.get("sell_hl_dex"), w_route.get("sell_raw_symbol"))
+                if not (exchange_rule_matches(ex, wb, wb_dex) or exchange_rule_matches(ex, ws, ws_dex)):
+                    continue
+                if _sig_has_surviving_alt_route(w_sig, buy_pat=ex, sell_pat="*", both_directions=True):
+                    continue
+                close_reason = f"{reason_text}（{ex}）"
+                engine.thesis_fsm._close_wave(active_w, now_ms=now_ms, reason=close_reason)
+                await repo.close_unified_wave_signal(
+                    active_w.group_key,
+                    status="DISMISSED",
+                    reason=close_reason,
+                    push_action="SILENT_DISMISS",
+                    now_ms=now_ms,
+                )
+                if fb_ref is not None:
+                    try:
+                        await fb_ref.write_snapshot_sync(
+                            event="CLOSE",
+                            group_key=active_w.group_key,
+                            wave_id=active_w.wave_id,
+                            signal_id=active_w.signal_id,
+                            symbol=sym_u,
+                            tier="DROPPED",
+                            family=active_w.family,
+                            h_star=active_w.h_star,
+                            v_star=active_w.v_star,
+                            score=0.0,
+                            primary_route_key=active_w.primary_route_key,
+                            features={"close_reason": close_reason},
+                            ts_ms=now_ms,
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
         items = _serialize_active_triage_mutes(
             saved_risk.big_spread_alert_mutes,
             now,
@@ -1428,24 +1487,35 @@ async def mute_triage_route(payload: TriageMuteRequest, request: Request) -> dic
 
     is_permanent = bool(payload.permanent or payload.duration_hours is None)
     expires_at = None if is_permanent else (now + timedelta(hours=int(payload.duration_hours)))
-    sym = normalize_mute_symbol(raw_symbol)
+    current_risk = await settings_repo.get_risk_settings()
     if raw_exchange:
-        # 指定 symbol + exchange 时规范落盘为单交易所+单标的双向屏蔽 (sym, ex, "*", both_directions=True)
+        # 指定 symbol + exchange 时规范落盘为单交易所/子DEX+单标的双向屏蔽 (sym, ex, "*", both_directions=True)
         buy_ex = _normalize_valid_exchange(raw_exchange)
         sell_ex = "*"
         both_dirs = True
+        venue_hint: str | None = buy_ex
     else:
         buy_ex = payload.buy_exchange.strip().lower() or "*"
         sell_ex = payload.sell_exchange.strip().lower() or "*"
         both_dirs = bool(payload.both_directions)
+        if buy_ex != "*":
+            buy_ex = _normalize_valid_exchange(buy_ex)
+        if sell_ex != "*":
+            sell_ex = _normalize_valid_exchange(sell_ex)
         if (buy_ex == "*") != (sell_ex == "*"):
-            single_ex = _normalize_valid_exchange(sell_ex if buy_ex == "*" else buy_ex)
+            single_ex = sell_ex if buy_ex == "*" else buy_ex
             if both_dirs:
                 buy_ex, sell_ex = single_ex, "*"
             elif buy_ex == "*":
                 sell_ex = single_ex
             else:
                 buy_ex = single_ex
+        venue_hint = buy_ex if (buy_ex != "*" and sell_ex == "*") else (sell_ex if (sell_ex != "*" and buy_ex == "*") else None)
+    sym = canonicalize_triage_mute_symbol(
+        raw_symbol,
+        list(current_risk.symbol_aliases),
+        venue_key=venue_hint,
+    )
 
     is_ex_sym = (buy_ex == "*") != (sell_ex == "*")
     default_reason = (
@@ -1512,12 +1582,30 @@ async def mute_triage_route(payload: TriageMuteRequest, request: Request) -> dic
                     w_route = (w_sig.get("route") if isinstance(w_sig, dict) else None) or {}
                     wb = str(w_route.get("buy_exchange") or "").lower()
                     ws = str(w_route.get("sell_exchange") or "").lower()
+                    wb_dex = effective_leg_hl_dex(wb, w_route.get("buy_hl_dex"), w_route.get("buy_raw_symbol"))
+                    ws_dex = effective_leg_hl_dex(ws, w_route.get("sell_hl_dex"), w_route.get("sell_raw_symbol"))
                     b_pat = new_mute.buy_exchange
                     s_pat = new_mute.sell_exchange
-                    direct = (b_pat in {"*", wb}) and (s_pat in {"*", ws})
-                    reverse = new_mute.both_directions and (b_pat in {"*", ws}) and (s_pat in {"*", wb})
+                    direct = exchange_rule_matches(b_pat, wb, wb_dex) and exchange_rule_matches(s_pat, ws, ws_dex)
+                    reverse = (
+                        new_mute.both_directions
+                        and exchange_rule_matches(b_pat, ws, ws_dex)
+                        and exchange_rule_matches(s_pat, wb, wb_dex)
+                    )
                     mute_hits_primary = bool(wb and ws and (direct or reverse))
                 except Exception:  # noqa: BLE001
+                    mute_hits_primary = False
+            if mute_hits_primary and repo is not None:
+                try:
+                    w_sig_check = await repo.get(active_w.signal_id)
+                except Exception:  # noqa: BLE001
+                    w_sig_check = None
+                if isinstance(w_sig_check, dict) and _sig_has_surviving_alt_route(
+                    w_sig_check,
+                    buy_pat=new_mute.buy_exchange,
+                    sell_pat=new_mute.sell_exchange,
+                    both_directions=new_mute.both_directions,
+                ):
                     mute_hits_primary = False
             if mute_hits_primary:
                 engine.thesis_fsm._close_wave(active_w, now_ms=now_ms, reason=dismiss_label)
@@ -1643,13 +1731,25 @@ async def remove_triage_mute(payload: TriageUnmuteRequest, request: Request) -> 
             "items": items,
         }
 
-    sym = normalize_mute_symbol(raw_symbol)
+    raw_norm_sym = normalize_mute_symbol(raw_symbol)
     if raw_exchange:
         buy_ex = _normalize_valid_exchange(raw_exchange)
         sell_ex = "*"
+        venue_hint = buy_ex
     else:
         buy_ex = payload.buy_exchange.strip().lower() or "*"
         sell_ex = payload.sell_exchange.strip().lower() or "*"
+        if buy_ex != "*":
+            buy_ex = _normalize_valid_exchange(buy_ex)
+        if sell_ex != "*":
+            sell_ex = _normalize_valid_exchange(sell_ex)
+        venue_hint = buy_ex if (buy_ex != "*" and sell_ex == "*") else (sell_ex if (sell_ex != "*" and buy_ex == "*") else None)
+    current_risk = await settings_repo.get_risk_settings()
+    sym = canonicalize_triage_mute_symbol(
+        raw_symbol,
+        list(current_risk.symbol_aliases),
+        venue_key=venue_hint,
+    )
     try:
         route = BigSpreadMuteRoute(symbol=sym, buy_exchange=buy_ex, sell_exchange=sell_ex)
     except ValidationError as exc:
@@ -1661,6 +1761,20 @@ async def remove_triage_mute(payload: TriageUnmuteRequest, request: Request) -> 
         dedupe_reverse_bidirectional=True,
         dedupe_reverse_unidirectional=bool(raw_exchange),
     )
+    # 兼容移除 #T048 上线前已落盘的未规范化原始别名记录
+    if not existed and raw_norm_sym and raw_norm_sym != sym:
+        try:
+            fallback_route = BigSpreadMuteRoute(symbol=raw_norm_sym, buy_exchange=buy_ex, sell_exchange=sell_ex)
+            saved_mutes, existed = await settings_repo.mutate_big_spread_mutes_atomic(
+                fallback_route,
+                mute=None,
+                dedupe_reverse_bidirectional=True,
+                dedupe_reverse_unidirectional=bool(raw_exchange),
+            )
+            if existed:
+                route = fallback_route
+        except ValidationError:
+            pass
     if engine is not None:
         engine.sync_runtime_mutes(saved_mutes)
     sentinel_svc: ArbSentinelService | None = getattr(request.app.state, "arb_sentinel_service", None)

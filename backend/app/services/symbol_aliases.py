@@ -31,6 +31,22 @@ KNOWN_SYMBOL_ALIASES: tuple[SymbolAlias, ...] = (
     ),
     SymbolAlias(
         exchange="hyperliquid",
+        dex="io",
+        symbol="SKHX",
+        canonical_symbol="SKHYNIX",
+        market_type=MarketType.FUTURE,
+        price_multiplier=1,
+    ),
+    SymbolAlias(
+        exchange="hyperliquid",
+        dex="io",
+        symbol="OAI",
+        canonical_symbol="OPENAI",
+        market_type=MarketType.FUTURE,
+        price_multiplier=1,
+    ),
+    SymbolAlias(
+        exchange="hyperliquid",
         dex="xyz",
         symbol="SMSN",
         canonical_symbol="SAMSUNG",
@@ -55,7 +71,16 @@ KNOWN_SYMBOL_ALIASES: tuple[SymbolAlias, ...] = (
 
 KNOWN_QUERY_SYMBOL_ALIASES: dict[str, str] = {
     "ANTHUSDT": "ANTHROPICUSDT",
+    "OAIUSDT": "OPENAIUSDT",
 }
+
+# 该集合中的规范标的在 Hyperliquid 其他 DEX 上存在原生同名合约（如 xyz:OPENAI 与 io:OAI 并存），
+# 未显式指定 dex 时严禁将规范名逆解析重路由到单个异名 DEX 覆盖原生合约。
+_HYPERLIQUID_AMBIGUOUS_CANONICALS: frozenset[str] = frozenset(
+    {
+        "OPENAIUSDT",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -166,6 +191,37 @@ class SymbolAliasResolver:
         alias = self.alias_for(market)
         return alias.canonical_symbol if alias is not None else market.symbol.upper()
 
+    def candidate_canonical_symbols(
+        self,
+        symbol: str,
+        *,
+        hyperliquid_dex: str | None = None,
+    ) -> list[str]:
+        """返回原始/规范代码在当前生效别名表下关联的全部规范标的（含多 DEX 共用异名场景）。"""
+        normalized_dex = (
+            hyperliquid_dex.strip().lower()
+            if isinstance(hyperliquid_dex, str) and hyperliquid_dex.strip()
+            else None
+        )
+        extracted_dex, normalized_symbol = split_hyperliquid_symbol(symbol, normalized_dex)
+        out: list[str] = [normalized_symbol]
+        mapped_query = canonical_query_symbol(normalized_symbol)
+        if mapped_query not in out:
+            out.append(mapped_query)
+        for alias in self._by_key.values():
+            if alias.symbol != normalized_symbol:
+                continue
+            if (
+                alias.exchange == "hyperliquid"
+                and extracted_dex is not None
+                and alias.dex is not None
+                and alias.dex != extracted_dex
+            ):
+                continue
+            if alias.canonical_symbol not in out:
+                out.append(alias.canonical_symbol)
+        return out
+
     def resolve(
         self,
         *,
@@ -213,7 +269,13 @@ class SymbolAliasResolver:
                 or alias.dex == normalized_dex
             )
         ]
-        if normalized_dex is None and len({alias.dex for alias in reverse_candidates}) > 1:
+        if normalized_dex is None and (
+            len({alias.dex for alias in reverse_candidates}) > 1
+            or (
+                normalized_exchange == "hyperliquid"
+                and requested_symbol in _HYPERLIQUID_AMBIGUOUS_CANONICALS
+            )
+        ):
             reverse_candidates = []
         for alias in reversed(reverse_candidates):
             return ResolvedSymbolAlias(
@@ -235,6 +297,107 @@ class SymbolAliasResolver:
             canonical_symbol=requested_symbol,
             price_multiplier=1.0,
         )
+
+
+def canonicalize_triage_mute_symbol(
+    raw_symbol: str,
+    aliases: list[SymbolAlias],
+    *,
+    venue_key: str | None = None,
+) -> str:
+    """将研判屏蔽标的经当前生效别名表规范化（如 OAI/io:OAI -> OPENAIUSDT），未命中则保持原样。"""
+    raw = (raw_symbol or "").strip().upper().replace("-", "").replace("_", "").replace("/", "")
+    if not raw or raw == "*":
+        return raw
+    dex_hint: str | None = None
+    ex_hint: str | None = None
+    if isinstance(venue_key, str) and venue_key.strip() and venue_key.strip() != "*":
+        vk = venue_key.strip().lower()
+        if ":" in vk:
+            ex_hint, dex_hint = vk.split(":", 1)
+        else:
+            ex_hint = vk
+    tail = raw
+    if ":" in raw:
+        prefix, rest = raw.split(":", 1)
+        prefix_low = prefix.strip().lower()
+        # 仅当 prefix 是显式已知别名 DEX 且 rest 命中该 DEX 别名，或调用方明确指定 HL 时剥离 prefix；
+        # 否则保留原字符串（如未配 1:1 的 xyz:ANT 不得强行并入 ANTUSDT）。
+        candidate_raw = rest if rest.endswith("USDT") else f"{rest}USDT"
+        hit_prefixed = any(
+            alias.exchange == "hyperliquid"
+            and alias.dex == prefix_low
+            and alias.symbol == candidate_raw
+            for alias in (*KNOWN_SYMBOL_ALIASES, *aliases)
+        )
+        if not hit_prefixed:
+            return raw
+        dex_hint = prefix_low
+        ex_hint = "hyperliquid"
+        tail = rest
+    compact = tail if tail.endswith("USDT") else f"{tail}USDT"
+    mapped = canonical_query_symbol(compact)
+    if mapped != compact:
+        return mapped
+    resolver = SymbolAliasResolver(aliases)
+    if ex_hint:
+        for market_type in (MarketType.FUTURE, MarketType.SPOT):
+            direct = resolver._direct_alias(
+                exchange=ex_hint,
+                symbol=compact,
+                market_type=market_type.value,
+                dex=dex_hint if ex_hint == "hyperliquid" else None,
+            )
+            if direct is not None:
+                return direct.canonical_symbol
+        # 显式指定了交易所/DEX 但该所无直配别名时，严禁回退套用其他交易所的专属 SymbolAlias
+        # （例如禁止把 binance 的 SKHX 或 bybit 的 EDGEX 篡改为 SKHYNIX / EDGE）。
+        return compact
+    # 未指定特定交易所时，仅在别名表对该原始名唯一指向同一 canonical 时规范化
+    canon_hits = {
+        alias.canonical_symbol
+        for alias in resolver._by_key.values()
+        if alias.symbol == compact
+    }
+    if len(canon_hits) == 1:
+        return next(iter(canon_hits))
+    return raw
+
+
+def build_symbol_alias_groups(aliases: list[SymbolAlias]) -> list[list[str]]:
+    """构造当前生效（内置 + 用户自定义）的等价别名词组列表，供前端双向互搜。"""
+    parent: dict[str, str] = {}
+
+    def find(token: str) -> str:
+        parent.setdefault(token, token)
+        while parent[token] != token:
+            parent[token] = parent[parent[token]]
+            token = parent[token]
+        return token
+
+    def union(left: str, right: str) -> None:
+        a = left.strip().upper()
+        b = right.strip().upper()
+        if not a or not b or a == b:
+            return
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            if ra < rb:
+                parent[rb] = ra
+            else:
+                parent[ra] = rb
+
+    for alias in (*KNOWN_SYMBOL_ALIASES, *aliases):
+        union(alias.symbol, alias.canonical_symbol)
+    for raw_sym, canon_sym in KNOWN_QUERY_SYMBOL_ALIASES.items():
+        union(raw_sym, canon_sym)
+
+    buckets: dict[str, set[str]] = {}
+    for token in parent:
+        buckets.setdefault(find(token), set()).add(token)
+    groups = [sorted(tokens) for tokens in buckets.values() if len(tokens) > 1]
+    groups.sort(key=lambda items: items[0])
+    return groups
 
 
 def resolve_symbol_alias(

@@ -296,12 +296,13 @@
   position: relative;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
+  flex: 0 0 auto;
   min-width: 0;
   max-width: 100%;
   background: var(--triage-surface);
   border: 1.5px solid var(--triage-border);
   border-radius: 9px;
-  overflow: hidden;
+  overflow: clip;
   box-shadow: 0 1px 3px rgba(15, 23, 42, 0.06);
   transition: border-color 0.15s ease, box-shadow 0.15s ease, background 0.15s ease;
 }
@@ -347,6 +348,33 @@
 .triage-queue-peek-btn:hover {
   border-color: var(--triage-accent);
   color: var(--triage-text);
+}
+
+.triage-2a-mute-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid var(--triage-border);
+  border-radius: 5px;
+  background: var(--triage-surface);
+  color: var(--triage-muted);
+  font-size: 11px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.triage-2a-mute-btn:hover:not(:disabled) {
+  border-color: rgba(220, 38, 38, 0.55);
+  color: #dc2626;
+}
+
+.triage-2a-mute-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .triage-page.is-stealth {
@@ -889,8 +917,8 @@
 }
 
 .triage-queue-list {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
+  display: flex;
+  flex-direction: column;
   gap: 9px;
   min-width: 0;
   max-height: calc(100vh - 260px);

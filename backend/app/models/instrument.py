@@ -109,6 +109,7 @@ class InstrumentLookupResult(BaseModel):
     spreads: list[InstrumentSpreadComparison] = Field(default_factory=list)
     asset_groups: list[dict[str, object]] = Field(default_factory=list)
     identity_ambiguous: bool = False
+    symbol_alias_groups: list[list[str]] = Field(default_factory=list)
 
 
 class InstrumentPriceChangeStats(BaseModel):

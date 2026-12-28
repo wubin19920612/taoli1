@@ -277,6 +277,7 @@ export interface TriageSignalsResponse {
   pinned?: TriageSignalItem[];
   watched_symbols?: string[];
   disfavored_exchanges?: string[];
+  alias_groups?: string[][];
   huice_v23_mode?: "off" | "shadow" | "active" | string;
   huice_v23_shadow?: HuiceV23ShadowComparison | null;
 }

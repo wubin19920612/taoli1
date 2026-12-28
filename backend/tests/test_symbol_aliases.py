@@ -275,9 +275,18 @@ def test_xyz_korean_stock_aliases(ticker, canonical):
     assert (aliased.bid, aliased.ask, aliased.symbol_alias_price_multiplier) == (market.bid, market.ask, 1)
 
     for query in (raw, ticker, canonical):
-        resolved = resolve_symbol_alias([], exchange="hyperliquid", symbol=query, market_type=MarketType.FUTURE)
+        resolved = resolve_symbol_alias(
+            [], exchange="hyperliquid", symbol=query, market_type=MarketType.FUTURE, dex="xyz"
+        )
         assert (resolved.raw_symbol, resolved.canonical_symbol) == (market.symbol, aliased.symbol)
         assert (resolved.dex, resolved.price_multiplier) == ("xyz", 1)
+
+    # SMSN 仍唯一位于 xyz；SKHX 现已同时存在于 xyz 与 io，未指明 dex 时严禁猜测单一 DEX。
+    inferred = resolve_symbol_alias([], exchange="hyperliquid", symbol=canonical, market_type=MarketType.FUTURE)
+    if ticker == "SMSN":
+        assert (inferred.raw_symbol, inferred.dex) == (market.symbol, "xyz")
+    else:
+        assert inferred.dex is None
 
 
 @pytest.mark.parametrize(("exchange", "raw", "dex", "market_type"), [

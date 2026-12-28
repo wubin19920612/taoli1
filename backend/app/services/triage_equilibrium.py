@@ -21,7 +21,7 @@ if TYPE_CHECKING:
 from app.exchanges.base import next_aligned_funding_time
 from app.models.market import MarketSnapshot, MarketType
 from app.models.opportunity import Opportunity, OpportunityType
-from app.models.settings import AstroCardSettings, FeeSettings, RiskSettings
+from app.models.settings import AstroCardSettings, FeeSettings, RiskSettings, venues_match_any
 from app.services.big_spread_alert import matching_exchange_symbol_mutes, route_is_muted
 from app.services.binance_tradfi_schedule import (
     BinanceTradingScheduleSnapshot,
@@ -2712,7 +2712,7 @@ def _is_eligible_peer_leg(
 ) -> bool:
     """同币横向 PK 严格单腿准入门禁（P0-5：过滤估算参考价、休市、死盘口、黑名单所）。"""
     ex = m.exchange.strip().lower()
-    if ex in blocked_exchanges:
+    if venues_match_any(blocked_exchanges, ex, m.dex, m.raw_symbol):
         return False
     if m.market_type != MarketType.FUTURE:
         return False
@@ -2780,9 +2780,29 @@ def _build_peer_comparison(
         if not val.capabilities.same_asset_opportunity:
             continue
         if risk_settings is not None:
-            if route_is_muted(opp.symbol, buy_leg.exchange, other.exchange, risk_settings, now):
+            if route_is_muted(
+                opp.symbol,
+                buy_leg.exchange,
+                other.exchange,
+                risk_settings,
+                now,
+                buy_hl_dex=buy_leg.dex,
+                sell_hl_dex=other.dex,
+                buy_raw_symbol=buy_leg.raw_symbol,
+                sell_raw_symbol=other.raw_symbol,
+            ):
                 continue
-            if matching_exchange_symbol_mutes(opp.symbol, buy_leg.exchange, other.exchange, risk_settings, now):
+            if matching_exchange_symbol_mutes(
+                opp.symbol,
+                buy_leg.exchange,
+                other.exchange,
+                risk_settings,
+                now,
+                buy_hl_dex=buy_leg.dex,
+                sell_hl_dex=other.dex,
+                buy_raw_symbol=buy_leg.raw_symbol,
+                sell_raw_symbol=other.raw_symbol,
+            ):
                 continue
         seen_routes.add(rid)
         candidate_pairs.append((buy_leg, other))
@@ -2802,9 +2822,29 @@ def _build_peer_comparison(
             if not val.capabilities.same_asset_opportunity:
                 continue
             if risk_settings is not None:
-                if route_is_muted(opp.symbol, a.exchange, b.exchange, risk_settings, now):
+                if route_is_muted(
+                    opp.symbol,
+                    a.exchange,
+                    b.exchange,
+                    risk_settings,
+                    now,
+                    buy_hl_dex=a.dex,
+                    sell_hl_dex=b.dex,
+                    buy_raw_symbol=a.raw_symbol,
+                    sell_raw_symbol=b.raw_symbol,
+                ):
                     continue
-                if matching_exchange_symbol_mutes(opp.symbol, a.exchange, b.exchange, risk_settings, now):
+                if matching_exchange_symbol_mutes(
+                    opp.symbol,
+                    a.exchange,
+                    b.exchange,
+                    risk_settings,
+                    now,
+                    buy_hl_dex=a.dex,
+                    sell_hl_dex=b.dex,
+                    buy_raw_symbol=a.raw_symbol,
+                    sell_raw_symbol=b.raw_symbol,
+                ):
                     continue
             sp = _midpoint_spread_from_prices(a.ask, b.bid)
             if sp is not None and sp > 0:

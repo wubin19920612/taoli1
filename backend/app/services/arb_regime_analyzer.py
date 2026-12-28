@@ -25,6 +25,7 @@ from typing import Any
 from app.exchanges.base import next_aligned_funding_time
 from app.models.announcement import AnnouncementKind, ExchangeAnnouncement
 from app.models.market import MarketSnapshot, MarketType
+from app.models.settings import venues_match_any
 from app.models.opportunity import Opportunity
 from app.services.delisting_context import _expand_base_keys, _extract_delisting_base
 
@@ -157,7 +158,7 @@ def build_spot_median_map(
     for m in markets:
         if m.market_type != MarketType.SPOT:
             continue
-        if m.exchange.lower() in excluded_exchanges:
+        if venues_match_any(excluded_exchanges, m.exchange, m.dex, m.raw_symbol):
             continue
         if m.bid <= 0 or m.ask <= 0 or m.bid > m.ask:
             continue
@@ -559,7 +560,7 @@ class RollingPremiumFundingMemory:
         for m in markets:
             if m.market_type != MarketType.FUTURE:
                 continue
-            if m.exchange.lower() in excluded_exchanges:
+            if venues_match_any(excluded_exchanges, m.exchange, m.dex, m.raw_symbol):
                 continue
             prem, src = resolve_leg_premium_pct(m, spot_median_price=spot_medians.get(m.symbol.upper()))
             if prem is None and m.funding_rate_pct is None and m.funding_interval_hours is None:

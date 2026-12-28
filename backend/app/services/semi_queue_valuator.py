@@ -18,6 +18,7 @@ from math import exp, isfinite, log10
 from typing import TYPE_CHECKING, Any, Sequence
 
 from app.models.market import MarketSnapshot, MarketType
+from app.models.settings import venues_match_any
 from app.models.opportunity import Opportunity
 from app.models.settings import FeeSettings
 from app.services.arb_regime_analyzer import ArbitrageRegimeReport, TRAP_FLAG_CODE
@@ -528,7 +529,17 @@ def check_hard_garbage(
     # ⑧ 用户 blacklist 交易所或币
     if symbol.strip().upper() in blacklisted_symbols:
         return HARD_REJECT_BLACKLIST
-    if buy_exchange.strip().lower() in blacklisted_exchanges or sell_exchange.strip().lower() in blacklisted_exchanges:
+    if venues_match_any(
+        blacklisted_exchanges,
+        buy_exchange,
+        buy_market.dex if buy_market is not None else None,
+        buy_market.raw_symbol if buy_market is not None else None,
+    ) or venues_match_any(
+        blacklisted_exchanges,
+        sell_exchange,
+        sell_market.dex if sell_market is not None else None,
+        sell_market.raw_symbol if sell_market is not None else None,
+    ):
         return HARD_REJECT_BLACKLIST
 
     # ⑤ 新候选单腿报价年龄 >15s / 坏 tick（单拍跳变 >30% 且对侧未同向）/ NaN 或 0
@@ -627,7 +638,14 @@ def collect_soft_defects(
     if below_p90 and not new_listing_no_baseline:
         _add("BELOW_P90", "当前价差低于 24h P90 分位")
     hit_disfavored = [
-        ex for ex in (buy_exchange.strip().lower(), sell_exchange.strip().lower()) if ex in disfavored_exchanges
+        ex
+        for ex, mkt in ((buy_exchange.strip().lower(), buy_market), (sell_exchange.strip().lower(), sell_market))
+        if venues_match_any(
+            disfavored_exchanges,
+            ex,
+            mkt.dex if mkt is not None else None,
+            mkt.raw_symbol if mkt is not None else None,
+        )
     ]
     if hit_disfavored:
         _add("EXCH_DISFAVORED", f"涉及不常用所: {','.join(sorted(set(hit_disfavored)))}")

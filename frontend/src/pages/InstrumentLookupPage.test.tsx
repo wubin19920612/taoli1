@@ -2,6 +2,7 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import * as clientApi from "../api/client";
+import * as triageApi from "../api/triage";
 import type {
   InstrumentLookupResult,
   InstrumentSpreadComparison
@@ -145,13 +146,22 @@ describe("buildInstrumentSpreadTriageQuery", () => {
 });
 
 describe("InstrumentLookupPage triage jump", () => {
+  const spies: Array<{ mockRestore: () => void }> = [];
+  const spy = <T extends object, K extends keyof T>(target: T, key: K) => {
+    const s = vi.spyOn(target, key as never);
+    spies.push(s);
+    return s;
+  };
+
   beforeEach(() => {
     window.localStorage.clear();
     window.history.replaceState({}, "", "/?page=instrument-lookup&symbol=INIT");
   });
 
   afterEach(() => {
-    vi.restoreAllMocks();
+    while (spies.length > 0) {
+      spies.pop()!.mockRestore();
+    }
   });
 
   it("jumps from a spread row to TriagePage with exact URL params and taoli1:navigate event", async () => {
@@ -170,10 +180,10 @@ describe("InstrumentLookupPage triage jump", () => {
       buy_dex: "xyz"
     });
 
-    vi.spyOn(clientApi, "lookupInstrument").mockResolvedValue(
+    spy(clientApi, "lookupInstrument").mockResolvedValue(
       makeLookupResult([ffSpread, blockedSpread, hlSpread])
     );
-    vi.spyOn(clientApi, "getTradeAvailability").mockResolvedValue({
+    spy(clientApi, "getTradeAvailability").mockResolvedValue({
       query: "INITUSDT",
       observed_at: "2026-12-23T00:24:00Z",
       source: "mock",
@@ -183,14 +193,14 @@ describe("InstrumentLookupPage triage jump", () => {
       errors: {},
       limitations: []
     });
-    vi.spyOn(clientApi, "listTradeAvailabilityWatches").mockResolvedValue([]);
-    vi.spyOn(clientApi, "getInstrumentStatistics").mockResolvedValue({
+    spy(clientApi, "listTradeAvailabilityWatches").mockResolvedValue([]);
+    spy(clientApi, "getInstrumentStatistics").mockResolvedValue({
       symbol: "INITUSDT",
       observed_at: "2026-12-23T00:24:00Z",
       markets: {},
       spreads: {}
     });
-    vi.spyOn(clientApi, "getInstrumentMarketCap").mockResolvedValue({
+    spy(clientApi, "getInstrumentMarketCap").mockResolvedValue({
       base: "INIT",
       status: "unavailable",
       candidates: [],
@@ -249,5 +259,178 @@ describe("InstrumentLookupPage triage jump", () => {
     } finally {
       window.removeEventListener("taoli1:navigate", navigateSpy);
     }
+  });
+
+  it("merges alias badge (#T048) and supports sub-DEX cloud mute bar, show-muted toggle & quick unmute (#T049)", async () => {
+    window.history.replaceState({}, "", "/?page=instrument-lookup&symbol=OPENAI");
+    const gateIo = makeSpread({
+      id: "ff:gate:future:OPENAI_USDT->hyperliquid:future:io:OAI",
+      buy_exchange: "gate",
+      buy_raw_symbol: "OPENAI_USDT",
+      sell_exchange: "hyperliquid",
+      sell_raw_symbol: "io:OAI",
+      sell_dex: "io"
+    });
+    const gateXyz = makeSpread({
+      id: "ff:gate:future:OPENAI_USDT->hyperliquid:future:xyz:OPENAI",
+      buy_exchange: "gate",
+      buy_raw_symbol: "OPENAI_USDT",
+      sell_exchange: "hyperliquid",
+      sell_raw_symbol: "xyz:OPENAI",
+      sell_dex: "xyz"
+    });
+    const gateLighter = makeSpread({
+      id: "ff:gate:future:OPENAI_USDT->lighter:future:OPENAI",
+      buy_exchange: "gate",
+      buy_raw_symbol: "OPENAI_USDT",
+      sell_exchange: "lighter",
+      sell_raw_symbol: "OPENAI",
+      sell_dex: null
+    });
+    spy(clientApi, "lookupInstrument").mockResolvedValue({
+      ...makeLookupResult([gateIo, gateXyz, gateLighter]),
+      query: "OPENAI",
+      symbol: "OPENAIUSDT",
+      base: "OPENAI",
+      symbol_alias_groups: [["OAIUSDT", "OPENAIUSDT"]],
+      markets: [
+        {
+          symbol: "OPENAIUSDT",
+          base: "OPENAI",
+          quote: "USDT",
+          exchange: "hyperliquid",
+          market_type: "future",
+          bid: 1590,
+          ask: 1591,
+          timestamp: "2026-12-28T00:00:00Z",
+          raw_symbol: "io:OAI",
+          dex: "io",
+          symbol_alias_original_symbol: "OAIUSDT",
+          symbol_alias_price_multiplier: 1,
+          data_status: "live",
+          age_seconds: 1,
+          stale_after_seconds: 30,
+          error: null
+        }
+      ]
+    });
+    spy(clientApi, "getTradeAvailability").mockResolvedValue({
+      query: "OPENAIUSDT",
+      observed_at: "2026-12-28T00:00:00Z",
+      source: "mock",
+      markets: [],
+      index_compositions: [],
+      coverage: [],
+      errors: {},
+      limitations: []
+    });
+    spy(clientApi, "listTradeAvailabilityWatches").mockResolvedValue([]);
+    spy(clientApi, "getInstrumentStatistics").mockResolvedValue({
+      symbol: "OPENAIUSDT",
+      observed_at: "2026-12-28T00:00:00Z",
+      markets: {},
+      spreads: {}
+    });
+    spy(clientApi, "getInstrumentMarketCap").mockResolvedValue({
+      base: "OPENAI",
+      status: "unavailable",
+      candidates: [],
+      selected_id: null,
+      market_cap_usd: null,
+      updated_at: null,
+      source: "mock"
+    });
+    const symXyzMute: triageApi.TriageMuteItem = {
+      symbol: "OPENAIUSDT",
+      exchange: null,
+      buy_exchange: "hyperliquid:xyz",
+      sell_exchange: "*",
+      both_directions: true,
+      permanent: true,
+      scope: "exchange_symbol",
+      until: null,
+      note: "",
+      created_at: "2026-12-28T00:00:00Z"
+    };
+    const globalLighter: triageApi.TriageMuteItem = {
+      symbol: "*",
+      exchange: "lighter",
+      buy_exchange: "lighter",
+      sell_exchange: "*",
+      both_directions: true,
+      permanent: true,
+      scope: "exchange",
+      until: null,
+      note: "",
+      created_at: ""
+    };
+    spy(triageApi, "listTriageMutes").mockResolvedValue({
+      items: [symXyzMute, globalLighter],
+      muted_exchanges: ["lighter"],
+      total: 2,
+      permanent_count: 2
+    });
+    const removeSpy = spy(triageApi, "removeTriageMute").mockResolvedValue({
+      ok: true,
+      removed: true,
+      symbol: "OPENAIUSDT",
+      exchange: null,
+      buy_exchange: "hyperliquid:xyz",
+      sell_exchange: "*",
+      items: [globalLighter]
+    });
+    const muteSpy = spy(triageApi, "muteTriageRoute").mockResolvedValue({
+      ok: true,
+      symbol: "OPENAIUSDT",
+      exchange: null,
+      buy_exchange: "hyperliquid:io",
+      sell_exchange: "*",
+      permanent: true,
+      scope: "exchange_symbol",
+      expires_at: null,
+      dismissed_signals: 1,
+      items: [globalLighter, { ...symXyzMute, buy_exchange: "hyperliquid:io" }]
+    });
+
+    render(<InstrumentLookupPage />);
+
+    expect((await screen.findByTestId("instrument-alias-strip")).textContent).toContain("hl:io OAI (1:1)");
+    expect((await screen.findAllByTestId("instrument-alias-badge")).some((el) => el.textContent?.includes("别名 OAI"))).toBe(true);
+
+    // 默认隐藏已屏蔽的两行（hl:xyz 与 lighter），仅保留 hl:io
+    expect(await screen.findByTestId(`instrument-spread-triage-${gateIo.id}`)).toBeTruthy();
+    expect(screen.queryByTestId(`instrument-spread-triage-${gateXyz.id}`)).toBeNull();
+    expect(screen.queryByTestId(`instrument-spread-triage-${gateLighter.id}`)).toBeNull();
+    expect(screen.getByTestId("instrument-show-muted-toggle").closest("label")?.textContent).toContain("临时看已屏蔽 (2)");
+
+    // 勾选「临时看已屏蔽 (2)」→ 灰显虚线展示两行与内联标签
+    fireEvent.click(screen.getByTestId("instrument-show-muted-toggle"));
+    expect(await screen.findByTestId(`instrument-spread-triage-${gateXyz.id}`)).toBeTruthy();
+    expect(screen.getByTestId(`instrument-spread-triage-${gateLighter.id}`)).toBeTruthy();
+    expect(document.querySelectorAll(".instrument-spread-row-muted").length).toBe(2);
+
+    // 点胶囊 × 一键解除本币 hl:xyz
+    fireEvent.click(screen.getByTestId("instrument-mute-chip-OPENAIUSDT|hyperliquid:xyz|*"));
+    await waitFor(() => {
+      expect(removeSpy).toHaveBeenCalledWith({
+        symbol: "OPENAIUSDT",
+        buy_exchange: "hyperliquid:xyz",
+        sell_exchange: "*"
+      });
+    });
+
+    // 点行右侧「屏蔽」→ 选择「仅本币屏蔽 hl:io」
+    fireEvent.click(screen.getByTestId(`instrument-spread-mute-${gateIo.id}`));
+    fireEvent.click(await screen.findByRole("button", { name: "仅本币屏蔽 hl:io" }));
+    await waitFor(() => {
+      expect(muteSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          symbol: "OPENAIUSDT",
+          exchange: "hyperliquid:io",
+          permanent: true,
+          duration_hours: null
+        })
+      );
+    });
   });
 });

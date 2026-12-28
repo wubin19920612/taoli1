@@ -1753,6 +1753,165 @@ body {
   justify-content: flex-end;
 }
 
+.instrument-alias-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.instrument-alias-badge {
+  margin-inline-end: 0;
+  padding: 0 6px;
+  font-size: 11px;
+  line-height: 18px;
+  color: #1d4ed8;
+  background: rgba(37, 99, 235, 0.1);
+  border-color: rgba(37, 99, 235, 0.3);
+}
+
+.taoli-theme-dark .instrument-alias-badge {
+  color: #93c5fd;
+  background: rgba(59, 130, 246, 0.18);
+  border-color: rgba(96, 165, 250, 0.38);
+}
+
+.instrument-mute-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 8px;
+  padding: 6px 10px;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  background: #f8fafc;
+  font-size: 12px;
+}
+
+.taoli-theme-dark .instrument-mute-bar {
+  border-color: rgba(148, 163, 184, 0.24);
+  background: rgba(15, 23, 42, 0.55);
+}
+
+.instrument-mute-bar-label,
+.instrument-mute-bar-empty,
+.instrument-mute-bar-hint {
+  color: #64748b;
+}
+
+.taoli-theme-dark .instrument-mute-bar-label,
+.taoli-theme-dark .instrument-mute-bar-empty,
+.taoli-theme-dark .instrument-mute-bar-hint {
+  color: #94a3b8;
+}
+
+.instrument-mute-bar-hint {
+  margin-left: auto;
+  font-size: 11px;
+}
+
+.instrument-mute-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  font-size: 11px;
+  line-height: 1.4;
+  cursor: pointer;
+  transition: opacity 0.14s ease, border-color 0.14s ease;
+}
+
+.instrument-mute-pill:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.instrument-mute-pill.is-symbol {
+  border: 1px solid rgba(217, 119, 6, 0.45);
+  background: rgba(245, 158, 11, 0.13);
+  color: #92400e;
+}
+
+.taoli-theme-dark .instrument-mute-pill.is-symbol {
+  border-color: rgba(251, 191, 36, 0.45);
+  background: rgba(245, 158, 11, 0.2);
+  color: #fde68a;
+}
+
+.instrument-mute-pill.is-global {
+  border: 1px solid rgba(220, 38, 38, 0.45);
+  background: rgba(239, 68, 68, 0.1);
+  color: #991b1b;
+}
+
+.taoli-theme-dark .instrument-mute-pill.is-global {
+  border-color: rgba(248, 113, 113, 0.45);
+  background: rgba(239, 68, 68, 0.2);
+  color: #fecaca;
+}
+
+.instrument-quick-mute-menu {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: 280px;
+}
+
+.instrument-quick-mute-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.instrument-quick-mute-title {
+  font-size: 11px;
+  color: #64748b;
+}
+
+.taoli-theme-dark .instrument-quick-mute-title {
+  color: #94a3b8;
+}
+
+.instrument-quick-mute-btns {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.instrument-spread-type-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+}
+
+.instrument-muted-inline-tag {
+  margin-inline-end: 0;
+  font-size: 11px;
+  line-height: 16px;
+}
+
+.instrument-muted-inline-tag.is-symbol {
+  border-color: rgba(217, 119, 6, 0.45);
+  background: rgba(245, 158, 11, 0.12);
+  color: #92400e;
+}
+
+.instrument-muted-inline-tag.is-global {
+  border-color: rgba(220, 38, 38, 0.45);
+  background: rgba(239, 68, 68, 0.1);
+  color: #991b1b;
+}
+
+.instrument-spread-row-muted > td {
+  opacity: 0.52;
+  border-top: 1px dashed rgba(148, 163, 184, 0.55) !important;
+  border-bottom: 1px dashed rgba(148, 163, 184, 0.55) !important;
+}
+
 .instrument-spread-exchange-search {
   width: 200px;
 }
@@ -2564,6 +2723,10 @@ body {
 }
 
 .instrument-spread-action-triage {
+  width: 100%;
+}
+
+.instrument-spread-action-mute {
   width: 100%;
 }
 

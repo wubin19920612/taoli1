@@ -6,7 +6,13 @@ from math import isfinite
 
 from app.models.alert import AlertRule
 from app.models.opportunity import Opportunity
-from app.models.settings import RiskSettings, normalize_mute_symbol
+from app.models.settings import (
+    RiskSettings,
+    effective_leg_hl_dex,
+    exchange_rule_matches,
+    normalize_mute_symbol,
+    venues_match_any,
+)
 from app.services.alert_delivery_store import AlertDeliveryState
 from app.services.alert_engine import EPSILON, AlertEngine, AlertMatch
 from app.services.alert_metrics import observe_alert_metrics
@@ -47,21 +53,32 @@ def route_is_muted(
     sell_exchange: str,
     settings: RiskSettings,
     now: datetime,
+    *,
+    buy_hl_dex: str | None = None,
+    sell_hl_dex: str | None = None,
+    buy_raw_symbol: str | None = None,
+    sell_raw_symbol: str | None = None,
 ) -> bool:
     buy, sell = buy_exchange.strip().lower(), sell_exchange.strip().lower()
+    buy_dex = effective_leg_hl_dex(buy, buy_hl_dex, buy_raw_symbol)
+    sell_dex = effective_leg_hl_dex(sell, sell_hl_dex, sell_raw_symbol)
     if settings.triage_muted_exchanges:
         muted_ex = {ex.strip().lower() for ex in settings.triage_muted_exchanges if ex and ex.strip()}
-        if buy in muted_ex or sell in muted_ex:
+        if venues_match_any(muted_ex, buy, buy_dex) or venues_match_any(muted_ex, sell, sell_dex):
             return True
     norm_symbol = normalize_mute_symbol(symbol)
     for mute in settings.big_spread_alert_mutes:
         if normalize_mute_symbol(mute.symbol) != norm_symbol or not mute.is_active(now):
             continue
 
-        def matches(first: str, second: str) -> bool:
-            return mute.buy_exchange in {"*", first} and mute.sell_exchange in {"*", second}
+        def matches(first_ex: str, first_dex: str | None, second_ex: str, second_dex: str | None) -> bool:
+            return exchange_rule_matches(mute.buy_exchange, first_ex, first_dex) and exchange_rule_matches(
+                mute.sell_exchange, second_ex, second_dex
+            )
 
-        if matches(buy, sell) or (mute.both_directions and matches(sell, buy)):
+        if matches(buy, buy_dex, sell, sell_dex) or (
+            mute.both_directions and matches(sell, sell_dex, buy, buy_dex)
+        ):
             return True
     return False
 
@@ -72,9 +89,16 @@ def matching_exchange_symbol_mutes(
     sell_exchange: str,
     settings: RiskSettings,
     now: datetime,
+    *,
+    buy_hl_dex: str | None = None,
+    sell_hl_dex: str | None = None,
+    buy_raw_symbol: str | None = None,
+    sell_raw_symbol: str | None = None,
 ) -> list[str]:
-    """返回命中当前路线的「单交易所 + 单标的」屏蔽交易所列表（升序去重）。"""
+    """返回命中当前路线的「单交易所/子DEX + 单标的」屏蔽键列表（升序去重）。"""
     buy, sell = buy_exchange.strip().lower(), sell_exchange.strip().lower()
+    buy_dex = effective_leg_hl_dex(buy, buy_hl_dex, buy_raw_symbol)
+    sell_dex = effective_leg_hl_dex(sell, sell_hl_dex, sell_raw_symbol)
     norm_symbol = normalize_mute_symbol(symbol)
     hit: set[str] = set()
     for mute in settings.big_spread_alert_mutes:
@@ -82,8 +106,14 @@ def matching_exchange_symbol_mutes(
             continue
         if (mute.buy_exchange == "*") == (mute.sell_exchange == "*"):
             continue
-        direct = mute.buy_exchange in {"*", buy} and mute.sell_exchange in {"*", sell}
-        reverse = mute.both_directions and mute.buy_exchange in {"*", sell} and mute.sell_exchange in {"*", buy}
+        direct = exchange_rule_matches(mute.buy_exchange, buy, buy_dex) and exchange_rule_matches(
+            mute.sell_exchange, sell, sell_dex
+        )
+        reverse = (
+            mute.both_directions
+            and exchange_rule_matches(mute.buy_exchange, sell, sell_dex)
+            and exchange_rule_matches(mute.sell_exchange, buy, buy_dex)
+        )
         if direct or reverse:
             ex = mute.sell_exchange if mute.buy_exchange == "*" else mute.buy_exchange
             if ex and ex != "*":
@@ -98,6 +128,10 @@ def big_spread_is_muted(opportunity: Opportunity, settings: RiskSettings, now: d
         opportunity.sell_exchange,
         settings,
         now,
+        buy_hl_dex=opportunity.buy_dex,
+        sell_hl_dex=opportunity.sell_dex,
+        buy_raw_symbol=opportunity.buy_raw_symbol,
+        sell_raw_symbol=opportunity.sell_raw_symbol,
     )
 
 

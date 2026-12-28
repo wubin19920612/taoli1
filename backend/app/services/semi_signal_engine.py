@@ -31,7 +31,15 @@ import httpx
 from app.models.funding_arbitrage import FundingArbitrageCandidate, FundingArbitrageSettings
 from app.models.market import MarketSnapshot, MarketType
 from app.models.opportunity import Opportunity, OpportunityType
-from app.models.settings import BigSpreadMute, FeeSettings, RiskSettings, normalize_mute_symbol
+from app.models.settings import (
+    BigSpreadMute,
+    FeeSettings,
+    RiskSettings,
+    effective_leg_hl_dex,
+    exchange_rule_matches,
+    normalize_mute_symbol,
+    venues_match_any,
+)
 from app.services.arb_regime_analyzer import (
     ArbitrageRegimeReport,
     CAP_MISMATCH_FLAG_CODE,
@@ -45,7 +53,7 @@ from app.services.arb_regime_analyzer import (
     _market_pf_key,
     analyze_arb_regime,
 )
-from app.services.big_spread_alert import big_spread_is_muted
+from app.services.big_spread_alert import big_spread_is_muted, route_is_muted
 from app.services.binance_tradfi_schedule import resolve_binance_tradfi_regime
 from app.services.data_filters import ignored_exchange_set, symbol_is_excluded
 from app.services.delisting_context import DELISTING_FLAG_CODE, DelistingContextIndex
@@ -1176,6 +1184,41 @@ class SemiAutoSignalCandidate:
             "expires_at_ms": self.expires_at_ms,
             "created_at_ms": self.created_at_ms,
         }
+
+
+def _sig_has_surviving_alt_route(
+    sig: dict[str, Any],
+    *,
+    buy_pat: str,
+    sell_pat: str,
+    both_directions: bool,
+) -> bool:
+    """统一波次行若在备选路线中仍存在未被本次规则命中的存活路线，禁止提前置 pending_dismiss。"""
+    if not sig.get("group_key"):
+        return False
+    metrics = sig.get("metrics") if isinstance(sig.get("metrics"), dict) else {}
+    candidates = [
+        *(metrics.get("alt_routes") if isinstance(metrics.get("alt_routes"), list) else ()),
+        *(sig.get("frontier") if isinstance(sig.get("frontier"), list) else ()),
+    ]
+    for alt in candidates:
+        if not isinstance(alt, dict):
+            continue
+        ab = str(alt.get("buy_exchange") or "").lower()
+        as_ = str(alt.get("sell_exchange") or "").lower()
+        if not ab or not as_:
+            continue
+        ab_dex = effective_leg_hl_dex(ab, alt.get("buy_hl_dex"), alt.get("buy_raw_symbol"))
+        as_dex = effective_leg_hl_dex(as_, alt.get("sell_hl_dex"), alt.get("sell_raw_symbol"))
+        direct = exchange_rule_matches(buy_pat, ab, ab_dex) and exchange_rule_matches(sell_pat, as_, as_dex)
+        reverse = (
+            both_directions
+            and exchange_rule_matches(buy_pat, as_, as_dex)
+            and exchange_rule_matches(sell_pat, ab, ab_dex)
+        )
+        if not (direct or reverse):
+            return True
+    return False
 
 
 class SemiSignalRepository:
@@ -2437,9 +2480,19 @@ class SemiSignalRepository:
             route = sig["route"]
             b = str(route.get("buy_exchange", "")).lower()
             s = str(route.get("sell_exchange", "")).lower()
-            direct = (buy_pat in {"*", b}) and (sell_pat in {"*", s})
-            reverse = both_directions and (buy_pat in {"*", s}) and (sell_pat in {"*", b})
+            b_dex = effective_leg_hl_dex(b, route.get("buy_hl_dex"), route.get("buy_raw_symbol"))
+            s_dex = effective_leg_hl_dex(s, route.get("sell_hl_dex"), route.get("sell_raw_symbol"))
+            direct = exchange_rule_matches(buy_pat, b, b_dex) and exchange_rule_matches(sell_pat, s, s_dex)
+            reverse = (
+                both_directions
+                and exchange_rule_matches(buy_pat, s, s_dex)
+                and exchange_rule_matches(sell_pat, b, b_dex)
+            )
             if direct or reverse:
+                if _sig_has_surviving_alt_route(
+                    sig, buy_pat=buy_pat, sell_pat=sell_pat, both_directions=both_directions
+                ):
+                    continue
                 if await self.mark_pending_dismiss(
                     sig["signal_id"], status="DISMISSED", reason=reason, now_ms=ts
                 ):
@@ -2463,7 +2516,13 @@ class SemiSignalRepository:
             route = sig["route"]
             b = str(route.get("buy_exchange", "")).lower()
             s = str(route.get("sell_exchange", "")).lower()
-            if b == ex or s == ex:
+            b_dex = effective_leg_hl_dex(b, route.get("buy_hl_dex"), route.get("buy_raw_symbol"))
+            s_dex = effective_leg_hl_dex(s, route.get("sell_hl_dex"), route.get("sell_raw_symbol"))
+            if exchange_rule_matches(ex, b, b_dex) or exchange_rule_matches(ex, s, s_dex):
+                if _sig_has_surviving_alt_route(
+                    sig, buy_pat=ex, sell_pat="*", both_directions=True
+                ):
+                    continue
                 if await self.mark_pending_dismiss(
                     sig["signal_id"], status="DISMISSED", reason=reason, now_ms=ts
                 ):
@@ -4795,7 +4854,12 @@ class SemiSignalEngine:
     def _matches_runtime_mutes(self, cand: SemiAutoSignalCandidate, now: datetime) -> bool:
         b = str(cand.route.get("buy_exchange", "")).lower()
         s = str(cand.route.get("sell_exchange", "")).lower()
-        if self._runtime_muted_exchanges and (b in self._runtime_muted_exchanges or s in self._runtime_muted_exchanges):
+        b_dex = effective_leg_hl_dex(b, cand.route.get("buy_hl_dex"), cand.route.get("buy_raw_symbol"))
+        s_dex = effective_leg_hl_dex(s, cand.route.get("sell_hl_dex"), cand.route.get("sell_raw_symbol"))
+        if self._runtime_muted_exchanges and (
+            venues_match_any(self._runtime_muted_exchanges, b, b_dex)
+            or venues_match_any(self._runtime_muted_exchanges, s, s_dex)
+        ):
             return True
         if not self._runtime_mutes:
             return False
@@ -4803,8 +4867,14 @@ class SemiSignalEngine:
         for m in self._runtime_mutes.values():
             if not m.is_active(now) or normalize_mute_symbol(m.symbol) != sym_norm:
                 continue
-            direct = (m.buy_exchange in {"*", b}) and (m.sell_exchange in {"*", s})
-            reverse = m.both_directions and (m.buy_exchange in {"*", s}) and (m.sell_exchange in {"*", b})
+            direct = exchange_rule_matches(m.buy_exchange, b, b_dex) and exchange_rule_matches(
+                m.sell_exchange, s, s_dex
+            )
+            reverse = (
+                m.both_directions
+                and exchange_rule_matches(m.buy_exchange, s, s_dex)
+                and exchange_rule_matches(m.sell_exchange, b, b_dex)
+            )
             if direct or reverse:
                 return True
         return False
@@ -4892,8 +4962,14 @@ class SemiSignalEngine:
                 if normalize_mute_symbol(item.symbol) == sym_norm:
                     b = str(item.route.get("buy_exchange", "")).lower()
                     s = str(item.route.get("sell_exchange", "")).lower()
-                    direct = (buy_pat in {"*", b}) and (sell_pat in {"*", s})
-                    reverse = both_directions and (buy_pat in {"*", s}) and (sell_pat in {"*", b})
+                    b_dex = effective_leg_hl_dex(b, item.route.get("buy_hl_dex"), item.route.get("buy_raw_symbol"))
+                    s_dex = effective_leg_hl_dex(s, item.route.get("sell_hl_dex"), item.route.get("sell_raw_symbol"))
+                    direct = exchange_rule_matches(buy_pat, b, b_dex) and exchange_rule_matches(sell_pat, s, s_dex)
+                    reverse = (
+                        both_directions
+                        and exchange_rule_matches(buy_pat, s, s_dex)
+                        and exchange_rule_matches(sell_pat, b, b_dex)
+                    )
                     if direct or reverse:
                         removed_cnt += 1
                         continue
@@ -4926,7 +5002,9 @@ class SemiSignalEngine:
             for item in queue:
                 b = str(item.route.get("buy_exchange", "")).lower()
                 s = str(item.route.get("sell_exchange", "")).lower()
-                if b == ex or s == ex:
+                b_dex = effective_leg_hl_dex(b, item.route.get("buy_hl_dex"), item.route.get("buy_raw_symbol"))
+                s_dex = effective_leg_hl_dex(s, item.route.get("sell_hl_dex"), item.route.get("sell_raw_symbol"))
+                if exchange_rule_matches(ex, b, b_dex) or exchange_rule_matches(ex, s, s_dex):
                     removed_cnt += 1
                     continue
                 kept.append(item)
@@ -5018,7 +5096,9 @@ class SemiSignalEngine:
                 continue
             if symbol_is_excluded(opp.symbol, risk_settings):
                 continue
-            if {opp.buy_exchange.lower(), opp.sell_exchange.lower()} & effective_excluded:
+            if venues_match_any(effective_excluded, opp.buy_exchange, opp.buy_dex, opp.buy_raw_symbol) or venues_match_any(
+                effective_excluded, opp.sell_exchange, opp.sell_dex, opp.sell_raw_symbol
+            ):
                 continue
             if not is_opportunity_tradable(opp, current):
                 continue
@@ -5680,7 +5760,9 @@ class SemiSignalEngine:
                 continue
             if big_spread_is_muted(opp, risk_settings, current):
                 continue
-            if {opp.buy_exchange.lower(), opp.sell_exchange.lower()} & effective_excluded:
+            if venues_match_any(effective_excluded, opp.buy_exchange, opp.buy_dex, opp.buy_raw_symbol) or venues_match_any(
+                effective_excluded, opp.sell_exchange, opp.sell_dex, opp.sell_raw_symbol
+            ):
                 continue
             if not is_opportunity_tradable(opp, current):
                 continue
@@ -7289,7 +7371,7 @@ class SemiSignalEngine:
         # 主线程无损预筛（禁所/黑名单/成交额不足/无合约或单所标的），大幅削减 O(N^2) 配对输入
         by_sym: dict[str, list[MarketSnapshot]] = {}
         for m in markets:
-            if m.exchange.lower() in effective_excluded:
+            if venues_match_any(effective_excluded, m.exchange, m.dex, m.raw_symbol):
                 continue
             if symbol_is_excluded(m.symbol, risk_settings):
                 continue
@@ -7332,20 +7414,23 @@ class SemiSignalEngine:
                 continue
             if symbol_is_excluded(cand.symbol, risk_settings):
                 continue
-            if {cand.long_exchange.lower(), cand.short_exchange.lower()} & effective_excluded:
-                continue
-            # 无条件检查静音/永久黑名单，避免缺失 MarketSnapshot 时绕过屏蔽
-            cand_norm_sym = normalize_mute_symbol(cand.symbol)
             cand_buy_ex = cand.long_exchange.lower()
             cand_sell_ex = cand.short_exchange.lower()
-            if any(
-                m.is_active(current)
-                and normalize_mute_symbol(m.symbol) == cand_norm_sym
-                and (
-                    (m.buy_exchange in {"*", cand_buy_ex} and m.sell_exchange in {"*", cand_sell_ex})
-                    or (m.both_directions and m.buy_exchange in {"*", cand_sell_ex} and m.sell_exchange in {"*", cand_buy_ex})
-                )
-                for m in risk_settings.big_spread_alert_mutes
+            cand_buy_dex = effective_leg_hl_dex(cand_buy_ex, getattr(cand, "long_dex", None), getattr(cand, "long_raw_symbol", None))
+            cand_sell_dex = effective_leg_hl_dex(cand_sell_ex, getattr(cand, "short_dex", None), getattr(cand, "short_raw_symbol", None))
+            if venues_match_any(effective_excluded, cand_buy_ex, cand_buy_dex) or venues_match_any(
+                effective_excluded, cand_sell_ex, cand_sell_dex
+            ):
+                continue
+            # 无条件检查静音/永久黑名单，避免缺失 MarketSnapshot 时绕过屏蔽
+            if route_is_muted(
+                cand.symbol,
+                cand_buy_ex,
+                cand_sell_ex,
+                risk_settings,
+                current,
+                buy_hl_dex=cand_buy_dex,
+                sell_hl_dex=cand_sell_dex,
             ):
                 continue
             # 默认拦截反向 SF（FS 卖现货）
@@ -7862,7 +7947,9 @@ class SemiSignalEngine:
                 continue
             if big_spread_is_muted(opp, risk_settings, current):
                 continue
-            if {opp.buy_exchange.lower(), opp.sell_exchange.lower()} & effective_excluded:
+            if venues_match_any(effective_excluded, opp.buy_exchange, opp.buy_dex, opp.buy_raw_symbol) or venues_match_any(
+                effective_excluded, opp.sell_exchange, opp.sell_dex, opp.sell_raw_symbol
+            ):
                 continue
             if not is_opportunity_tradable(opp, current):
                 continue
@@ -9366,7 +9453,9 @@ class SemiSignalEngine:
                 continue
             if big_spread_is_muted(opp, risk_settings, current):
                 continue
-            if {opp.buy_exchange.lower(), opp.sell_exchange.lower()} & effective_excluded:
+            if venues_match_any(effective_excluded, opp.buy_exchange, opp.buy_dex, opp.buy_raw_symbol) or venues_match_any(
+                effective_excluded, opp.sell_exchange, opp.sell_dex, opp.sell_raw_symbol
+            ):
                 continue
             if not is_opportunity_tradable(opp, current):
                 continue
@@ -10516,7 +10605,11 @@ class SemiSignalEngine:
                 r = sig.get("route") or {}
                 b_ex_p = str(r.get("buy_exchange", "")).lower()
                 s_ex_p = str(r.get("sell_exchange", "")).lower()
-                if {b_ex_p, s_ex_p} & effective_excluded:
+                if venues_match_any(
+                    effective_excluded, b_ex_p, r.get("buy_hl_dex"), r.get("buy_raw_symbol")
+                ) or venues_match_any(
+                    effective_excluded, s_ex_p, r.get("sell_hl_dex"), r.get("sell_raw_symbol")
+                ):
                     continue
                 route_key_p = (
                     b_ex_p,
@@ -10580,7 +10673,11 @@ class SemiSignalEngine:
             route = sig["route"]
             buy_ex = str(route.get("buy_exchange", "")).lower()
             sell_ex = str(route.get("sell_exchange", "")).lower()
-            if {buy_ex, sell_ex} & effective_excluded:
+            if venues_match_any(
+                effective_excluded, buy_ex, route.get("buy_hl_dex"), route.get("buy_raw_symbol")
+            ) or venues_match_any(
+                effective_excluded, sell_ex, route.get("sell_hl_dex"), route.get("sell_raw_symbol")
+            ):
                 self._spread_drop_streaks.pop(sig_id, None)
                 self._funding_drop_streaks.pop(sig_id, None)
                 self._interval_drop_streaks.pop(sig_id, None)
@@ -10598,15 +10695,16 @@ class SemiSignalEngine:
                     )
                     dismissed += 1
                     continue
-                sig_norm_sym = normalize_mute_symbol(str(sig["symbol"]))
-                if any(
-                    m.is_active(current)
-                    and normalize_mute_symbol(m.symbol) == sig_norm_sym
-                    and (
-                        (m.buy_exchange in {"*", buy_ex} and m.sell_exchange in {"*", sell_ex})
-                        or (m.both_directions and m.buy_exchange in {"*", sell_ex} and m.sell_exchange in {"*", buy_ex})
-                    )
-                    for m in risk_settings.big_spread_alert_mutes
+                if route_is_muted(
+                    str(sig["symbol"]),
+                    buy_ex,
+                    sell_ex,
+                    risk_settings,
+                    current,
+                    buy_hl_dex=route.get("buy_hl_dex"),
+                    sell_hl_dex=route.get("sell_hl_dex"),
+                    buy_raw_symbol=route.get("buy_raw_symbol"),
+                    sell_raw_symbol=route.get("sell_raw_symbol"),
                 ):
                     self._spread_drop_streaks.pop(sig_id, None)
                     self._funding_drop_streaks.pop(sig_id, None)
@@ -12628,7 +12726,9 @@ class SemiSignalEngine:
                 if self.feedback_store is not None:
                     self.feedback_store.record_reject_reason("USER_BLACKLIST")
                 continue
-            if {b_ex, s_ex} & effective_excluded:
+            if venues_match_any(effective_excluded, b_ex, opp.buy_dex, opp.buy_raw_symbol) or venues_match_any(
+                effective_excluded, s_ex, opp.sell_dex, opp.sell_raw_symbol
+            ):
                 for rk_i in opp_route_keys:
                     hard_rejected_by_route.setdefault(rk_i, "USER_BLACKLIST")
                 if self.feedback_store is not None:
@@ -13047,7 +13147,10 @@ class SemiSignalEngine:
                 depth_age_s=None,
                 depth_usdt=None,
                 prem_soft_penalty=prem_soft_pen,
-                disfavored=bool({b_ex, s_ex} & disfavored_exchanges),
+                disfavored=bool(
+                    venues_match_any(disfavored_exchanges, b_ex, opp.buy_dex, opp.buy_raw_symbol)
+                    or venues_match_any(disfavored_exchanges, s_ex, opp.sell_dex, opp.sell_raw_symbol)
+                ),
                 trigger_mode=(CONFLUENCE_TRIGGER_MODE if valuation.family == "CARRY" else None),
             )
             pre_entries.append((entry, opp, stats_before, anchor, flags, regime, b_mkt, s_mkt))

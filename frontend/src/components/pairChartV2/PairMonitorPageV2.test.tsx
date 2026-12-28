@@ -293,4 +293,46 @@ describe("PairMonitorPage v2 integration", () => {
     await waitFor(() => expect(screen.getByTestId("pair-chart-v2")).toBeTruthy());
     expect(screen.queryByTestId("pair-history-shortfall-tag")).toBeNull();
   });
+
+  it("preserves explicit Hyperliquid dex=io when canonical OPENAIUSDT only matches raw xyz:OPENAI (#T048)", async () => {
+    window.history.replaceState(
+      {},
+      "",
+      "/?page=pair-monitor&leg1_exchange=gate&leg1_market_type=future&leg1_symbol=OPENAIUSDT&leg2_exchange=hyperliquid&leg2_market_type=future&leg2_dex=io&leg2_symbol=OPENAIUSDT&hours=4&interval_seconds=60"
+    );
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input), "http://localhost");
+      requests.push(url);
+      if (url.pathname.endsWith("/pair-spread/presets")) return Response.json([]);
+      if (url.pathname.endsWith("/pair-spread/funding-records/status")) return Response.json({ watched: false, item: null, samples: [], warnings: [] });
+      if (url.pathname.endsWith("/pair-spread/hyperliquid-markets")) {
+        return Response.json([
+          { dex: "io", full_name: "IO DEX", assets: [{ raw_symbol: "io:OAI", symbol: "OAIUSDT", base: "OAI", delisted: false }] },
+          { dex: "xyz", full_name: "XYZ DEX", assets: [{ raw_symbol: "xyz:OPENAI", symbol: "OPENAIUSDT", base: "OPENAI", delisted: false }] }
+        ]);
+      }
+      if (url.pathname.endsWith("/pair-spread/query")) {
+        const result = chartFixture();
+        result.leg1 = { exchange: "gate", market_type: "future", symbol: "OPENAIUSDT" };
+        result.leg2 = { exchange: "hyperliquid", market_type: "future", dex: url.searchParams.get("leg2_dex") ?? "io", symbol: "OPENAIUSDT" };
+        result.hours = Number(url.searchParams.get("hours"));
+        result.interval_seconds = Number(url.searchParams.get("interval_seconds"));
+        result.interval_minutes = result.interval_seconds / 60;
+        return Response.json(result);
+      }
+      if (url.pathname.endsWith("/premium-index/query")) {
+        return Response.json(premiumSideFixture(url.searchParams.get("exchange") ?? "gate", "OPENAIUSDT", []));
+      }
+      return Response.json({});
+    }));
+
+    render(<PairMonitorPage />);
+    await waitFor(() => expect(latestQuery().searchParams.get("leg2_dex")).toBe("io"));
+    fireEvent.click(screen.getByTestId("chart-range-72h"));
+    await waitFor(() => expect(latestQuery().searchParams.get("hours")).toBe("72"));
+    expect(latestQuery().searchParams.get("leg2_dex")).toBe("io");
+    fireEvent.click(screen.getByTestId("chart-range-30d"));
+    await waitFor(() => expect(latestQuery().searchParams.get("hours")).toBe("720"));
+    expect(latestQuery().searchParams.get("leg2_dex")).toBe("io");
+  });
 });

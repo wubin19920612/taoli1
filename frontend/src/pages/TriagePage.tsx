@@ -101,6 +101,17 @@ import {
   type VenueAnchorEntry
 } from "../api/triage";
 import { TriageIndexImpactDrawer } from "../components/triage/TriageIndexImpactDrawer";
+import { matchesWithAliasGroups } from "../utils/symbolAliases";
+import {
+  exchangeRuleMatches,
+  exchangeSymbolMuteVenue,
+  formatVenueKey,
+  formatVenueShort,
+  isExchangeMuteItem,
+  isExchangeSymbolMuteItem,
+  muteItemKey,
+  normalizeMuteSymbolClient
+} from "../utils/triageMutes";
 import {
   HuiceV23DossierCompareStrip,
   HuiceV23ShadowComparePanel
@@ -623,10 +634,6 @@ function isFiniteNum(v: number | null | undefined): v is number {
   return typeof v === "number" && Number.isFinite(v);
 }
 
-function normalizeMuteSymbolClient(raw: string): string {
-  return raw.trim().toUpperCase().replace(/[-_/]/g, "");
-}
-
 const SENTINEL_EXPLICIT_K_ALIAS_MAP: Record<string, string> = {
   KPEPE: "PEPE",
   KBONK: "BONK",
@@ -684,19 +691,6 @@ function normalizeIndexWatchSymbol(raw: string): string {
     return "";
   }
   return `${normalized}USDT`;
-}
-
-function isExchangeMuteItem(item: TriageMuteItem): boolean {
-  return item.scope === "exchange" || (item.symbol === "*" && Boolean(item.exchange));
-}
-
-function isExchangeSymbolMuteItem(item: TriageMuteItem): boolean {
-  if (isExchangeMuteItem(item)) return false;
-  return item.scope === "exchange_symbol" || (item.buy_exchange === "*") !== (item.sell_exchange === "*");
-}
-
-function exchangeSymbolMuteVenue(item: TriageMuteItem): string {
-  return (item.buy_exchange === "*" ? item.sell_exchange : item.buy_exchange).trim().toLowerCase();
 }
 
 function fmtSignedPct(v: number | null | undefined, digits = 2): string {
@@ -1142,6 +1136,7 @@ export function TriagePage() {
   const quickDraftSeqRef = useRef(0);
   const quickDraftAbortRef = useRef<AbortController | null>(null);
   const [mutes, setMutes] = useState<TriageMuteItem[]>([]);
+  const [aliasGroups, setAliasGroups] = useState<string[][]>([]);
   const [defaultExcludedExchanges, setDefaultExcludedExchanges] = useState<string[]>([]);
   const [mutesDrawerOpen, setMutesDrawerOpen] = useState(false);
   const [removingMuteKey, setRemovingMuteKey] = useState<string | null>(null);
@@ -1221,7 +1216,7 @@ export function TriagePage() {
       const [sigResp, draftsResp, mutesResp] = await Promise.all([
         listTriageSignals({ active_only: true, include_watch: true, limit: 60 }, controller.signal),
         listAstroDrafts(50, controller.signal, { redirectOnUnauthorized: false }).catch(() => null),
-        opts.skipMutes || queueOnlyMode ? Promise.resolve(null) : listTriageMutes(controller.signal).catch(() => null)
+        opts.skipMutes || (queueOnlyMode && opts.silent) ? Promise.resolve(null) : listTriageMutes(controller.signal).catch(() => null)
       ]);
       if (seq !== signalsSeqRef.current) return;
       const overrides = pendingPinOverridesRef.current;
@@ -1251,6 +1246,9 @@ export function TriagePage() {
       setPinnedQueue(mergedPinned);
       if (Array.isArray(sigResp.watched_symbols)) {
         setWatchedSymbols(sigResp.watched_symbols);
+      }
+      if (Array.isArray(sigResp.alias_groups)) {
+        setAliasGroups(sigResp.alias_groups);
       }
       if (draftsResp !== null) {
         setRecentDrafts(draftsResp);
@@ -2473,11 +2471,17 @@ export function TriagePage() {
     const isPerm = mode === "perm_route" || mode === "perm_symbol";
     const wholeSymbol = mode === "perm_symbol";
     const durationHours: 2 | 24 | null = mode === "2h" ? 2 : mode === "24h" ? 24 : null;
+    const buyVenue = wholeSymbol
+      ? "*"
+      : formatVenueKey(snapshotRoute.buy_exchange, snapshotRoute.buy_hl_dex, snapshotRoute.buy_raw_symbol);
+    const sellVenue = wholeSymbol
+      ? "*"
+      : formatVenueKey(snapshotRoute.sell_exchange, snapshotRoute.sell_hl_dex, snapshotRoute.sell_raw_symbol);
     try {
       const res = await muteTriageRoute({
         symbol: snapshotRoute.symbol,
-        buy_exchange: wholeSymbol ? "*" : snapshotRoute.buy_exchange,
-        sell_exchange: wholeSymbol ? "*" : snapshotRoute.sell_exchange,
+        buy_exchange: buyVenue,
+        sell_exchange: sellVenue,
         duration_hours: durationHours,
         permanent: isPerm,
         both_directions: true,
@@ -2493,7 +2497,7 @@ export function TriagePage() {
       const label = wholeSymbol
         ? `已永久拉黑整币 ${res.symbol}`
         : isPerm
-          ? `已永久拉黑 ${res.symbol}（${res.buy_exchange}↔${res.sell_exchange}）`
+          ? `已永久拉黑 ${res.symbol}（${formatVenueShort(res.buy_exchange)}↔${formatVenueShort(res.sell_exchange)}）`
           : `已静音 ${res.symbol}（${durationHours}h）`;
       message.success(`${label}，同步撤旧 ${res.dismissed_signals} 条活跃信号`);
       void loadSignals({ silent: true, skipMutes: Array.isArray(res.items) });
@@ -2549,7 +2553,7 @@ export function TriagePage() {
       if (Array.isArray(res.default_excluded_exchanges)) {
         setDefaultExcludedExchanges(res.default_excluded_exchanges);
       }
-      message.success(`已永久拉黑交易所 ${ex}，同步撤旧 ${res.dismissed_signals} 条活跃信号`);
+      message.success(`已永久拉黑交易所 ${formatVenueShort(ex)}，同步撤旧 ${res.dismissed_signals} 条活跃信号`);
       void loadSignals({ silent: true, skipMutes: Array.isArray(res.items) });
       if (snapshotRoute && JSON.stringify(activeQueryRef.current ?? null) === startQueryJson) {
         const routeQuery: TriageDossierQuery = startQuery?.signal_id
@@ -2611,12 +2615,15 @@ export function TriagePage() {
       if (Array.isArray(res.default_excluded_exchanges)) {
         setDefaultExcludedExchanges(res.default_excluded_exchanges);
       }
-      message.success(`已永久拉黑 ${ex} 的 ${res.symbol}，同步撤旧 ${res.dismissed_signals} 条活跃信号`);
+      message.success(`已永久拉黑 ${formatVenueShort(ex)} 的 ${res.symbol}，同步撤旧 ${res.dismissed_signals} 条活跃信号`);
       void loadSignals({ silent: true, skipMutes: Array.isArray(res.items) });
       const hitsCurrent =
         snapshotRoute !== null &&
         normalizeMuteSymbolClient(snapshotRoute.symbol) === normalizeMuteSymbolClient(res.symbol) &&
-        (snapshotRoute.buy_exchange.toLowerCase() === ex || snapshotRoute.sell_exchange.toLowerCase() === ex);
+        (
+          exchangeRuleMatches(ex, snapshotRoute.buy_exchange, snapshotRoute.buy_hl_dex, snapshotRoute.buy_raw_symbol)
+          || exchangeRuleMatches(ex, snapshotRoute.sell_exchange, snapshotRoute.sell_hl_dex, snapshotRoute.sell_raw_symbol)
+        );
       if (hitsCurrent && snapshotRoute && JSON.stringify(activeQueryRef.current ?? null) === startQueryJson) {
         const routeQuery: TriageDossierQuery = startQuery?.signal_id
           ? {
@@ -2671,7 +2678,7 @@ export function TriagePage() {
       setMutes(res.items);
       message.success(
         `已移出屏蔽/黑名单：${
-          isEx ? `交易所 ${exName}` : isExSym ? `${exSymVenue} · ${item.symbol}` : item.symbol
+          isEx ? `交易所 ${formatVenueShort(exName)}` : isExSym ? `${formatVenueShort(exSymVenue)} · ${item.symbol}` : item.symbol
         }`
       );
       void loadSignals({ silent: true, skipMutes: true });
@@ -2895,17 +2902,30 @@ export function TriagePage() {
         : queueTab === "pinned"
           ? pinnedQueue
           : watchQueue;
-    const kw = searchKeyword.trim().toUpperCase();
+    const kw = searchKeyword.trim();
     return list.filter((item) => {
       if (queueTab !== "pinned" && strategyFilter !== "ALL" && item.strategy_type !== strategyFilter) return false;
       if (!kw) return true;
-      return (
-        item.symbol.toUpperCase().includes(kw)
-        || item.route.buy_exchange.toUpperCase().includes(kw)
-        || item.route.sell_exchange.toUpperCase().includes(kw)
+      const buyVenueKey = formatVenueKey(item.route.buy_exchange, item.route.buy_hl_dex, item.route.buy_raw_symbol);
+      const sellVenueKey = formatVenueKey(item.route.sell_exchange, item.route.sell_hl_dex, item.route.sell_raw_symbol);
+      return matchesWithAliasGroups(
+        [
+          item.symbol,
+          item.route.symbol,
+          item.route.buy_exchange,
+          item.route.sell_exchange,
+          buyVenueKey,
+          formatVenueShort(buyVenueKey),
+          sellVenueKey,
+          formatVenueShort(sellVenueKey),
+          item.route.buy_raw_symbol,
+          item.route.sell_raw_symbol
+        ],
+        kw,
+        aliasGroups
       );
     });
-  }, [queueTab, actionable, watchQueue, pinnedQueue, strategyFilter, searchKeyword]);
+  }, [queueTab, actionable, watchQueue, pinnedQueue, strategyFilter, searchKeyword, aliasGroups]);
 
   // 4 列全大白话盘口深度表（已删除 VWAP、费用/资费、扣费净差）
   const depthColumns: ColumnsType<TriageDepthTier> = [
@@ -3226,32 +3246,42 @@ export function TriagePage() {
     return { text: "参考所不足", color: "default" };
   }, [dossier]);
 
-  // 顶栏「静音 / 拉黑 ▾」分组菜单（方案 1：9 按钮收为 3 按钮）
+  // 顶栏「静音 / 拉黑 ▾」分组菜单（支持 Hyperliquid 子 DEX 精确屏蔽与整所屏蔽）
   const muteMenuItems = useMemo<MenuProps["items"]>(() => {
     if (!dossier) return [];
     const normSym = normalizeMuteSymbolClient(dossier.route.symbol);
-    const mutedExSet = new Set(
-      mutes
-        .filter((m) => isExchangeMuteItem(m))
-        .map((m) => (m.exchange || m.buy_exchange || "").toLowerCase())
-    );
-    const mutedExSymSet = new Set(
-      mutes
-        .filter(
-          (m) =>
-            isExchangeSymbolMuteItem(m)
-            && m.permanent
-            && m.both_directions
-            && normalizeMuteSymbolClient(m.symbol) === normSym
-        )
-        .map((m) => exchangeSymbolMuteVenue(m))
-    );
+    const mutedExRules = mutes
+      .filter((m) => isExchangeMuteItem(m))
+      .map((m) => (m.exchange || m.buy_exchange || "").toLowerCase())
+      .filter(Boolean);
+    const mutedExSymRules = mutes
+      .filter(
+        (m) =>
+          isExchangeSymbolMuteItem(m)
+          && m.permanent
+          && m.both_directions
+          && normalizeMuteSymbolClient(m.symbol) === normSym
+      )
+      .map((m) => exchangeSymbolMuteVenue(m))
+      .filter(Boolean);
     const buyEx = dossier.route.buy_exchange.toLowerCase();
     const sellEx = dossier.route.sell_exchange.toLowerCase();
-    const buyExBlocked = mutedExSet.has(buyEx) || defaultExcludedExchanges.includes(buyEx);
-    const sellExBlocked = mutedExSet.has(sellEx) || defaultExcludedExchanges.includes(sellEx);
-    const buyExSymBlocked = buyExBlocked || mutedExSymSet.has(buyEx);
-    const sellExSymBlocked = sellExBlocked || mutedExSymSet.has(sellEx);
+    const buyVenueKey = formatVenueKey(buyEx, dossier.route.buy_hl_dex, dossier.route.buy_raw_symbol);
+    const sellVenueKey = formatVenueKey(sellEx, dossier.route.sell_hl_dex, dossier.route.sell_raw_symbol);
+    const isVenueGlobalBlocked = (venueKey: string) =>
+      defaultExcludedExchanges.includes(venueKey.split(":")[0])
+      || mutedExRules.some((rule) =>
+        rule === venueKey || (rule === "hyperliquid" && venueKey.startsWith("hyperliquid:"))
+      );
+    const isVenueSymBlocked = (venueKey: string) =>
+      isVenueGlobalBlocked(venueKey)
+      || mutedExSymRules.some((rule) =>
+        rule === venueKey || (rule === "hyperliquid" && venueKey.startsWith("hyperliquid:"))
+      );
+    const legVenueKeys = Array.from(new Set([buyVenueKey, sellVenueKey]));
+    const hasHlSubDex = legVenueKeys.some((vk) => vk.startsWith("hyperliquid:"));
+    const buyExLabel = formatVenueShort(buyVenueKey);
+    const sellExLabel = formatVenueShort(sellVenueKey);
 
     return [
       {
@@ -3288,7 +3318,7 @@ export function TriagePage() {
           {
             key: "perm_route",
             danger: true,
-            label: `永久拉黑路线 (${dossier.route.buy_exchange}↔${dossier.route.sell_exchange})`,
+            label: `永久拉黑路线 (${buyExLabel}↔${sellExLabel})`,
             onClick: () => void handleMute("perm_route")
           },
           {
@@ -3297,25 +3327,25 @@ export function TriagePage() {
             label: `拉黑整币 (${dossier.route.symbol})`,
             onClick: () => void handleMute("perm_symbol")
           },
-          {
-            key: `perm_ex_sym:${buyEx}`,
-            danger: !buyExSymBlocked,
-            disabled: buyExSymBlocked,
-            label: buyExSymBlocked
-              ? `${dossier.route.buy_exchange}·本币已屏蔽`
-              : `仅拉黑 ${dossier.route.buy_exchange} 本币`,
-            onClick: () => void handleMuteExchangeSymbol(dossier.route.buy_exchange, dossier.route.symbol)
-          },
-          ...(sellEx !== buyEx
+          ...legVenueKeys.map((vk) => {
+            const blocked = isVenueSymBlocked(vk);
+            const labelShort = formatVenueShort(vk);
+            return {
+              key: `perm_ex_sym:${vk}`,
+              danger: !blocked,
+              disabled: blocked,
+              label: blocked ? `${labelShort}·本币已屏蔽` : `仅拉黑 ${labelShort} 本币`,
+              onClick: () => void handleMuteExchangeSymbol(vk, dossier.route.symbol)
+            };
+          }),
+          ...(hasHlSubDex
             ? [
                 {
-                  key: `perm_ex_sym:${sellEx}`,
-                  danger: !sellExSymBlocked,
-                  disabled: sellExSymBlocked,
-                  label: sellExSymBlocked
-                    ? `${dossier.route.sell_exchange}·本币已屏蔽`
-                    : `仅拉黑 ${dossier.route.sell_exchange} 本币`,
-                  onClick: () => void handleMuteExchangeSymbol(dossier.route.sell_exchange, dossier.route.symbol)
+                  key: "perm_ex_sym:hyperliquid",
+                  danger: !isVenueSymBlocked("hyperliquid"),
+                  disabled: isVenueSymBlocked("hyperliquid"),
+                  label: isVenueSymBlocked("hyperliquid") ? "hl 整所·本币已屏蔽" : "仅拉黑 hl 整所本币",
+                  onClick: () => void handleMuteExchangeSymbol("hyperliquid", dossier.route.symbol)
                 }
               ]
             : [])
@@ -3324,27 +3354,27 @@ export function TriagePage() {
       { type: "divider" },
       {
         type: "group",
-        label: "整所永久拉黑",
+        label: "整所 / 子 DEX 全局拉黑（不中断采集）",
         children: [
-          {
-            key: `perm_ex:${buyEx}`,
-            danger: !buyExBlocked,
-            disabled: buyExBlocked,
-            label: buyExBlocked
-              ? `${dossier.route.buy_exchange} 整所已屏蔽`
-              : `拉黑整个 ${dossier.route.buy_exchange}（全部标的）`,
-            onClick: () => void handleMuteExchange(dossier.route.buy_exchange)
-          },
-          ...(sellEx !== buyEx
+          ...legVenueKeys.map((vk) => {
+            const blocked = isVenueGlobalBlocked(vk);
+            const labelShort = formatVenueShort(vk);
+            return {
+              key: `perm_ex:${vk}`,
+              danger: !blocked,
+              disabled: blocked,
+              label: blocked ? `${labelShort} 已屏蔽` : `拉黑 ${labelShort}（全部标的）`,
+              onClick: () => void handleMuteExchange(vk)
+            };
+          }),
+          ...(hasHlSubDex
             ? [
                 {
-                  key: `perm_ex:${sellEx}`,
-                  danger: !sellExBlocked,
-                  disabled: sellExBlocked,
-                  label: sellExBlocked
-                    ? `${dossier.route.sell_exchange} 整所已屏蔽`
-                    : `拉黑整个 ${dossier.route.sell_exchange}（全部标的）`,
-                  onClick: () => void handleMuteExchange(dossier.route.sell_exchange)
+                  key: "perm_ex:hyperliquid",
+                  danger: !isVenueGlobalBlocked("hyperliquid"),
+                  disabled: isVenueGlobalBlocked("hyperliquid"),
+                  label: isVenueGlobalBlocked("hyperliquid") ? "hl 整所已屏蔽" : "拉黑整个 hl（全部子 DEX）",
+                  onClick: () => void handleMuteExchange("hyperliquid")
                 }
               ]
             : [])
@@ -4523,6 +4553,68 @@ export function TriagePage() {
                       >
                         {mainCreateBusy ? "…" : stealthMode ? "建卡" : "＋ 建卡"}
                       </button>
+                      {!stealthMode ? (() => {
+                        const cardBuyKey = formatVenueKey(sig.route.buy_exchange, sig.route.buy_hl_dex, sig.route.buy_raw_symbol);
+                        const cardSellKey = formatVenueKey(sig.route.sell_exchange, sig.route.sell_hl_dex, sig.route.sell_raw_symbol);
+                        const cardVenues = Array.from(new Set([cardBuyKey, cardSellKey]));
+                        const cardHasHlSubDex = cardVenues.some((vk) => vk.startsWith("hyperliquid:"));
+                        const cardMuteItems: MenuProps["items"] = [
+                          {
+                            type: "group",
+                            label: `仅对 ${shortSym} 屏蔽`,
+                            children: [
+                              ...cardVenues.map((vk) => ({
+                                key: `card-sym:${vk}`,
+                                label: `本币屏蔽 ${formatVenueShort(vk)}`,
+                                onClick: () => void handleMuteExchangeSymbol(vk, sig.symbol)
+                              })),
+                              ...(cardHasHlSubDex
+                                ? [{
+                                    key: "card-sym:hyperliquid",
+                                    label: "本币屏蔽 hl 整所",
+                                    onClick: () => void handleMuteExchangeSymbol("hyperliquid", sig.symbol)
+                                  }]
+                                : [])
+                            ]
+                          },
+                          { type: "divider" },
+                          {
+                            type: "group",
+                            label: "全局屏蔽（不中断采集）",
+                            children: [
+                              ...cardVenues.map((vk) => ({
+                                key: `card-global:${vk}`,
+                                danger: true,
+                                label: `全局屏蔽 ${formatVenueShort(vk)}`,
+                                onClick: () => void handleMuteExchange(vk)
+                              })),
+                              ...(cardHasHlSubDex
+                                ? [{
+                                    key: "card-global:hyperliquid",
+                                    danger: true,
+                                    label: "全局屏蔽 hl 整所",
+                                    onClick: () => void handleMuteExchange("hyperliquid")
+                                  }]
+                                : [])
+                            ]
+                          }
+                        ];
+                        return (
+                          <Dropdown trigger={["click"]} menu={{ items: cardMuteItems }}>
+                            <button
+                              type="button"
+                              className="triage-2a-mute-btn"
+                              data-testid="triage-card-mute-btn"
+                              title="快速屏蔽交易所或 HL 子 DEX（仅本币 / 全局）"
+                              aria-label={`快速屏蔽 ${shortSym}`}
+                              disabled={muteLoading !== null}
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <StopOutlined />
+                            </button>
+                          </Dropdown>
+                        );
+                      })() : null}
                       {detailHidden && !queueOnlyMode ? (
                         <button
                           type="button"
@@ -5945,11 +6037,22 @@ export function TriagePage() {
         <Space direction="vertical" size={12} style={{ width: "100%" }}>
           <Card size="small" title="按交易所快速永久拉黑（不影响行情采集与标的查询）">
             <Space size={[6, 6]} wrap>
-              {QUICK_MUTE_EXCHANGES.map((ex) => {
+              {Array.from(
+                new Set([
+                  ...QUICK_MUTE_EXCHANGES,
+                  ...(dossier
+                    ? [
+                        formatVenueKey(dossier.route.buy_exchange, dossier.route.buy_hl_dex, dossier.route.buy_raw_symbol),
+                        formatVenueKey(dossier.route.sell_exchange, dossier.route.sell_hl_dex, dossier.route.sell_raw_symbol)
+                      ].filter((vk) => vk.includes(":"))
+                    : [])
+                ])
+              ).map((ex) => {
                 const already = mutes.some(
                   (m) => isExchangeMuteItem(m) && (m.exchange || m.buy_exchange).toLowerCase() === ex
                 );
                 const isDefault = defaultExcludedExchanges.includes(ex);
+                const exLabel = formatVenueShort(ex);
                 return (
                   <Button
                     key={ex}
@@ -5958,7 +6061,7 @@ export function TriagePage() {
                     disabled={already || isDefault || muteLoading !== null || removingMuteKey !== null}
                     onClick={() => void handleMuteExchange(ex)}
                   >
-                    {already ? `${ex} (已拉黑)` : isDefault ? `${ex} (默认排除)` : `+ 拉黑 ${ex}`}
+                    {already ? `${exLabel} (已拉黑)` : isDefault ? `${exLabel} (默认排除)` : `+ 拉黑 ${exLabel}`}
                   </Button>
                 );
               })}
@@ -5982,9 +6085,19 @@ export function TriagePage() {
                 options={Array.from(
                   new Set([
                     ...QUICK_MUTE_EXCHANGES,
-                    ...(dossier ? [dossier.route.buy_exchange.toLowerCase(), dossier.route.sell_exchange.toLowerCase()] : [])
+                    ...(dossier
+                      ? [
+                          formatVenueKey(dossier.route.buy_exchange, dossier.route.buy_hl_dex, dossier.route.buy_raw_symbol),
+                          formatVenueKey(dossier.route.sell_exchange, dossier.route.sell_hl_dex, dossier.route.sell_raw_symbol),
+                          dossier.route.buy_exchange.toLowerCase(),
+                          dossier.route.sell_exchange.toLowerCase()
+                        ]
+                      : []),
+                    ...mutes
+                      .map((m) => (isExchangeMuteItem(m) ? (m.exchange || m.buy_exchange || "").toLowerCase() : exchangeSymbolMuteVenue(m)))
+                      .filter((v) => v.includes(":"))
                   ])
-                ).map((ex) => ({ value: ex, label: ex }))}
+                ).map((ex) => ({ value: ex, label: formatVenueShort(ex) }))}
               />
               <Input
                 size="small"
@@ -6036,11 +6149,11 @@ export function TriagePage() {
                 const isExSym = isExchangeSymbolMuteItem(item);
                 const exName = (item.exchange || item.buy_exchange || "").trim().toLowerCase();
                 const exSymVenue = exchangeSymbolMuteVenue(item);
-                const key = isEx ? `ex|${exName}` : `${item.symbol}|${item.buy_exchange}|${item.sell_exchange}`;
+                const key = muteItemKey(item);
                 const scopeLabel = isEx
-                  ? "屏蔽该所全部信号"
+                  ? `屏蔽 ${formatVenueShort(exName)} 全部信号`
                   : isExSym
-                    ? `仅屏蔽 ${exSymVenue}${
+                    ? `仅屏蔽 ${formatVenueShort(exSymVenue)}${
                         item.both_directions
                           ? "（双方向）"
                           : item.buy_exchange === "*"
@@ -6049,7 +6162,7 @@ export function TriagePage() {
                       }`
                     : item.scope === "symbol"
                       ? "整币全部路线"
-                      : `${item.buy_exchange} ${item.both_directions ? "↔" : "→"} ${item.sell_exchange}`;
+                      : `${formatVenueShort(item.buy_exchange)} ${item.both_directions ? "↔" : "→"} ${formatVenueShort(item.sell_exchange)}`;
                 const badgeText = isEx
                   ? "交易所黑名单"
                   : isExSym
@@ -6064,7 +6177,7 @@ export function TriagePage() {
                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
                       <Space direction="vertical" size={2}>
                         <Space size={6} wrap>
-                          <strong>{isEx ? exName : item.symbol}</strong>
+                          <strong>{isEx ? formatVenueShort(exName) : item.symbol}</strong>
                           <Tag color={item.permanent ? "red" : "orange"}>
                             {badgeText}
                           </Tag>

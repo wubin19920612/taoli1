@@ -1,3 +1,4 @@
+from collections.abc import Collection
 from datetime import UTC, datetime, timedelta
 import re
 from typing import Any, Literal
@@ -24,6 +25,72 @@ MAX_FLOATING_WATCH_HIDDEN_POSITIONS = 200
 MAX_TRIAGE_PINNED_ROUTES = 50
 TRIAGE_PINNED_ROUTES_SETTINGS_KEY = "triage_pinned_routes"
 _TRIAGE_EXCHANGE_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
+_TRIAGE_VENUE_KEY_RE = re.compile(r"^(?:[a-z0-9_-]{1,32}|hyperliquid:[a-z0-9_-]{1,32})$")
+
+
+def is_valid_triage_venue_key(value: str) -> bool:
+    """校验研判/屏蔽交易所键：允许整所名（如 gate、hyperliquid）或 HL 子 DEX（如 hyperliquid:xyz）。"""
+    return bool(value and _TRIAGE_VENUE_KEY_RE.fullmatch(value))
+
+
+def effective_leg_hl_dex(
+    exchange: str,
+    dex: str | None = None,
+    raw_symbol: str | None = None,
+) -> str | None:
+    """提取 Hyperliquid 腿的有效子 DEX（缺省按 main 处理；非 HL 返回 None）。"""
+    if (exchange or "").strip().lower() != "hyperliquid":
+        return None
+    normalized = dex.strip().lower() if isinstance(dex, str) and dex.strip() else ""
+    if normalized:
+        return normalized
+    if isinstance(raw_symbol, str) and ":" in raw_symbol:
+        prefix = raw_symbol.split(":", 1)[0].strip().lower()
+        if prefix:
+            return prefix
+    return "main"
+
+
+def exchange_rule_matches(
+    rule_venue: str,
+    leg_exchange: str,
+    leg_dex: str | None = None,
+    leg_raw_symbol: str | None = None,
+) -> bool:
+    """统一判断屏蔽规则键是否命中目标腿（hyperliquid 挡整所；hyperliquid:xyz 仅挡 xyz DEX）。"""
+    rule = (rule_venue or "").strip().lower()
+    ex = (leg_exchange or "").strip().lower()
+    if not rule or not ex:
+        return False
+    if rule == "*":
+        return True
+    if ":" not in rule:
+        return rule == ex
+    rule_ex, rule_dex = rule.split(":", 1)
+    if rule_ex != ex:
+        return False
+    eff_dex = effective_leg_hl_dex(ex, leg_dex, leg_raw_symbol)
+    return eff_dex == rule_dex
+
+
+def venues_match_any(
+    rules: Collection[str],
+    leg_exchange: str,
+    leg_dex: str | None = None,
+    leg_raw_symbol: str | None = None,
+) -> bool:
+    """快速判断规则集合是否命中指定交易所腿（支持精确子 DEX 键）。"""
+    if not rules:
+        return False
+    ex = (leg_exchange or "").strip().lower()
+    if not ex:
+        return False
+    if ex in rules:
+        return True
+    eff_dex = effective_leg_hl_dex(ex, leg_dex, leg_raw_symbol)
+    if eff_dex is not None and f"{ex}:{eff_dex}" in rules:
+        return True
+    return False
 
 
 def _normalize_alias_symbol(value: str) -> str:
@@ -300,7 +367,7 @@ class RiskSettings(BaseModel):
             if not isinstance(raw, str):
                 raise ValueError("exchange must be a string")
             ex = raw.strip().lower()
-            if not ex or not re.fullmatch(r"[a-z0-9_-]{1,32}", ex):
+            if not is_valid_triage_venue_key(ex):
                 raise ValueError("invalid muted exchange name")
             if ex not in seen:
                 seen.add(ex)

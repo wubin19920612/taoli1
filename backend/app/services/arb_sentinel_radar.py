@@ -29,6 +29,7 @@ from app.models.arb_sentinel import (
 )
 from app.models.index_component import IndexComponent
 from app.models.market import MarketSnapshot, MarketType
+from app.models.settings import effective_leg_hl_dex, venues_match_any
 from app.services.pair_validation import same_asset_eligible
 
 logger = logging.getLogger(__name__)
@@ -678,11 +679,12 @@ def extract_radar_market_snapshots(
 
     for m in all_markets:
         ex = (m.exchange or "").strip().lower()
-        if ex not in _RADAR_EXCHANGE_SET or ex in ignored_exchanges:
+        eff_dex = effective_leg_hl_dex(ex, m.dex, m.raw_symbol)
+        if ex not in _RADAR_EXCHANGE_SET or venues_match_any(ignored_exchanges, ex, eff_dex):
             continue
         if not is_radar_eligible_crypto_market(m):
             continue
-        if ex == "hyperliquid" and (m.dex or "main").strip().lower() != "main":
+        if ex == "hyperliquid" and eff_dex != "main":
             continue
         if not (isfinite(m.bid) and isfinite(m.ask) and m.bid > 0 and m.ask > 0):
             continue
@@ -702,7 +704,12 @@ def extract_radar_market_snapshots(
                 continue
 
         canon_base, prefix_factor = _canonical_base_for_market(m)
-        if not canon_base or canon_base in muted_symbols or (canon_base, ex) in muted_symbol_exchanges:
+        if (
+            not canon_base
+            or canon_base in muted_symbols
+            or (canon_base, ex) in muted_symbol_exchanges
+            or (eff_dex is not None and (canon_base, f"{ex}:{eff_dex}") in muted_symbol_exchanges)
+        ):
             continue
 
         quote_up = (m.quote or "").strip().upper()

@@ -22,7 +22,13 @@ from app.models.market import MarketSnapshot, MarketType
 from app.models.market_identity import utc
 from app.models.opportunity import Opportunity, OpportunityType
 from app.models.pair_spread import PairSpreadLegQuery, SUPPORTED_PAIR_SPREAD_EXCHANGES
-from app.models.settings import AstroCardSettings, FeeSettings, RiskSettings
+from app.models.settings import (
+    AstroCardSettings,
+    FeeSettings,
+    RiskSettings,
+    effective_leg_hl_dex,
+    exchange_rule_matches,
+)
 from app.services.arb_regime_analyzer import (
     BELOW_P50_FLAG_CODE,
     BOTH_OUTLIER_FLAG_CODE,
@@ -2398,7 +2404,16 @@ class TriageDossierService:
                 "detail": "该交易所已被半自动主动信号流默认排除，请额外核实滑点、深度与脱锚风险",
             })
         user_muted_ex = {ex.strip().lower() for ex in risk_settings.triage_muted_exchanges if ex and ex.strip()}
-        hit_user_muted_ex = sorted({spec.buy_exchange.lower(), spec.sell_exchange.lower()} & user_muted_ex)
+        buy_dex = effective_leg_hl_dex(spec.buy_exchange, spec.buy_hl_dex, spec.buy_raw_symbol)
+        sell_dex = effective_leg_hl_dex(spec.sell_exchange, spec.sell_hl_dex, spec.sell_raw_symbol)
+        hit_user_muted_ex = sorted(
+            {
+                rule
+                for rule in user_muted_ex
+                if exchange_rule_matches(rule, spec.buy_exchange, buy_dex)
+                or exchange_rule_matches(rule, spec.sell_exchange, sell_dex)
+            }
+        )
         if hit_user_muted_ex:
             soft_warnings.append({
                 "code": "USER_MUTED_EXCHANGE",
@@ -2414,6 +2429,10 @@ class TriageDossierService:
                 spec.sell_exchange,
                 risk_settings,
                 now,
+                buy_hl_dex=buy_dex,
+                sell_hl_dex=sell_dex,
+                buy_raw_symbol=spec.buy_raw_symbol,
+                sell_raw_symbol=spec.sell_raw_symbol,
             )
             if ex not in user_muted_ex
         ]
@@ -2506,7 +2525,17 @@ class TriageDossierService:
 
         is_muted = (
             bool(hit_user_muted_ex)
-            or route_is_muted(spec.symbol, spec.buy_exchange, spec.sell_exchange, risk_settings, now)
+            or route_is_muted(
+                spec.symbol,
+                spec.buy_exchange,
+                spec.sell_exchange,
+                risk_settings,
+                now,
+                buy_hl_dex=buy_dex,
+                sell_hl_dex=sell_dex,
+                buy_raw_symbol=spec.buy_raw_symbol,
+                sell_raw_symbol=spec.sell_raw_symbol,
+            )
             or (opp is not None and big_spread_is_muted(opp, risk_settings, now))
         )
         if hard_flags:

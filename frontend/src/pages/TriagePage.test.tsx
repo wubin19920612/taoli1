@@ -5478,4 +5478,83 @@ describe("TriagePage & AstroDraftDrawer (Phase 2)", () => {
     localStorage.removeItem("taoli1:triage-stealth-mode.v1");
     window.history.pushState({}, "", "/");
   });
+
+  it("#T048 + #T049: supports bidirectional alias_groups search and queue card sub-DEX quick mute", async () => {
+    localStorage.setItem("taoli1:triage-stealth-mode.v1", "0");
+    window.history.pushState({}, "", "/?page=triage&mode=queue");
+    const baseResp = makeSignalsResp();
+    const baseSig = baseResp.actionable[0];
+    const openaiXyz = {
+      ...baseSig,
+      signal_id: "sig-openai-xyz",
+      symbol: "OPENAIUSDT",
+      route: {
+        ...baseSig.route,
+        symbol: "OPENAIUSDT",
+        buy_exchange: "gate",
+        sell_exchange: "hyperliquid",
+        sell_raw_symbol: "xyz:OPENAI",
+        sell_hl_dex: "xyz"
+      }
+    };
+    const otherSig = {
+      ...baseSig,
+      signal_id: "sig-xau",
+      symbol: "XAUUSDT",
+      route: {
+        ...baseSig.route,
+        symbol: "XAUUSDT",
+        buy_exchange: "gate",
+        sell_exchange: "bybit",
+        sell_raw_symbol: "XAUUSDT",
+        sell_hl_dex: null
+      }
+    };
+    vi.mocked(listTriageSignals).mockResolvedValue({
+      ...baseResp,
+      alias_groups: [["OAIUSDT", "OPENAIUSDT"]],
+      actionable: [openaiXyz, otherSig],
+      watch: [],
+      pinned: []
+    });
+    vi.mocked(muteTriageRoute).mockResolvedValueOnce({
+      ok: true,
+      symbol: "OPENAIUSDT",
+      exchange: null,
+      buy_exchange: "hyperliquid:xyz",
+      sell_exchange: "*",
+      both_directions: true,
+      permanent: true,
+      scope: "exchange_symbol",
+      expires_at: null,
+      dismissed_signals: 1,
+      items: []
+    });
+    render(<TriagePage />);
+    expect(await screen.findByText("OPENAI")).toBeTruthy();
+
+    // 搜 oai 双向命中 OPENAIUSDT，且不误并 XAUUSDT
+    const searchInput = screen.getByPlaceholderText("搜币种 / 交易所");
+    fireEvent.change(searchInput, { target: { value: "oai" } });
+    await waitFor(() => {
+      expect(screen.getByText("OPENAI")).toBeTruthy();
+      expect(screen.queryByText("XAU")).toBeNull();
+    });
+
+    // 点卡片快速屏蔽 ⊘ → 选「本币屏蔽 hl:xyz」精确传递 hyperliquid:xyz
+    fireEvent.click(screen.getByTestId("triage-card-mute-btn"));
+    fireEvent.click(await screen.findByText("本币屏蔽 hl:xyz"));
+    await waitFor(() => {
+      expect(muteTriageRoute).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          symbol: "OPENAIUSDT",
+          buy_exchange: "hyperliquid:xyz",
+          sell_exchange: "*",
+          permanent: true
+        })
+      );
+    });
+    localStorage.removeItem("taoli1:triage-stealth-mode.v1");
+    window.history.pushState({}, "", "/");
+  });
 });

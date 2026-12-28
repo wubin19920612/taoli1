@@ -216,6 +216,7 @@ export interface InstrumentSpreadComparison {
 export interface InstrumentLookupResult {
   asset_groups?: Array<{ asset_id: string | null; display_name: string; market_ids: string[] }>;
   identity_ambiguous?: boolean;
+  symbol_alias_groups?: string[][];
   query: string;
   symbol: string;
   base: string;
