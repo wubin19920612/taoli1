@@ -1052,9 +1052,9 @@ def test_pair_spread_query_endpoint_accepts_hyperliquid_dex_selection() -> None:
         symbol="OAIUSDT",
         dex="io",
     )
-    assert captured["leg2"] == PairSpreadLegQuery(exchange="binance", symbol="OAIUSDT")
+    assert captured["leg2"] == PairSpreadLegQuery(exchange="binance", symbol="OPENAIUSDT")
     assert response.json()["leg1"]["dex"] == "io"
-    assert response.json()["leg1"]["symbol"] == "OAIUSDT"
+    assert response.json()["leg1"]["symbol"] == "OPENAIUSDT"
 
 
 def test_pair_spread_query_endpoint_resolves_global_symbol_alias_and_price_multiplier() -> None:
