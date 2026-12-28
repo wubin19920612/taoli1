@@ -1124,7 +1124,7 @@ export interface TriageMuteRequest {
   exchange?: string;
   buy_exchange?: string;
   sell_exchange?: string;
-  duration_hours?: 2 | 24 | null;
+  duration_hours?: number | null;
   permanent?: boolean;
   both_directions?: boolean;
   reason?: string;

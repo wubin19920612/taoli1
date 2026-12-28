@@ -4,6 +4,41 @@
 import type { TriageMuteItem } from "../api/triage";
 import { symbolEquivalentBases } from "./symbolAliases";
 
+export const CUSTOM_MUTE_DURATION_PRESETS = [2, 12, 24, 72, 168] as const;
+export const MIN_CUSTOM_MUTE_HOURS = 1;
+export const MAX_CUSTOM_MUTE_HOURS = 8760;
+
+/** 严格解析自定义静音小时数（仅接受 1–8760 的纯正整数字符串）。 */
+export function parseCustomMuteHours(raw: string): number | null {
+  const cleaned = raw.trim();
+  if (!/^\d+$/.test(cleaned)) return null;
+  const num = Number(cleaned);
+  if (!Number.isSafeInteger(num) || num < MIN_CUSTOM_MUTE_HOURS || num > MAX_CUSTOM_MUTE_HOURS) {
+    return null;
+  }
+  return num;
+}
+
+/** 格式化定时静音剩余时长（如「剩 3d 2h」「剩 23h 15m」「剩 45m」「即将到期」）。 */
+export function formatMuteRemaining(untilIso: string | null | undefined, nowMs: number = Date.now()): string {
+  if (!untilIso) return "";
+  const targetMs = Date.parse(untilIso);
+  if (!Number.isFinite(targetMs)) return "";
+  const diffMs = targetMs - nowMs;
+  if (diffMs <= 0) return "已到期";
+  const totalMin = Math.ceil(diffMs / 60_000);
+  if (totalMin < 1) return "剩 <1m";
+  if (totalMin < 60) return `剩 ${totalMin}m`;
+  const totalHours = Math.floor(totalMin / 60);
+  const remMin = totalMin % 60;
+  if (totalHours < 24) {
+    return remMin > 0 ? `剩 ${totalHours}h ${remMin}m` : `剩 ${totalHours}h`;
+  }
+  const days = Math.floor(totalHours / 24);
+  const remHours = totalHours % 24;
+  return remHours > 0 ? `剩 ${days}d ${remHours}h` : `剩 ${days}d`;
+}
+
 const NON_USDT_QUOTES = new Set(["USDC", "USD", "USDE", "USDS", "FDUSD", "DAI", "BTC", "ETH", "SOL", "BNB", "EUR"]);
 
 export function normalizeMuteSymbolClient(raw: string): string {

@@ -10,7 +10,7 @@ import time
 from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request
-from pydantic import BaseModel, Field, ValidationError, field_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 
 from app.api import mobile_index_components
 from app.api.routes_instruments import _market_age_seconds
@@ -393,10 +393,26 @@ class TriageMuteRequest(BaseModel):
     exchange: str | None = Field(default=None, max_length=64)
     buy_exchange: str = Field(default="*", max_length=64)
     sell_exchange: str = Field(default="*", max_length=64)
-    duration_hours: Literal[2, 24] | None = 2
+    duration_hours: int | None = Field(default=2, ge=1, le=8760)
     permanent: bool = False
     both_directions: bool = True
     reason: str = Field(default="研判台一键屏蔽", max_length=120)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _ignore_duration_when_permanent(cls, data: Any) -> Any:
+        if isinstance(data, dict) and data.get("permanent") is True:
+            return {**data, "duration_hours": None}
+        return data
+
+    @field_validator("duration_hours", mode="before")
+    @classmethod
+    def _strict_int_hours(cls, value: Any) -> int | None:
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError("duration_hours 必须是 1 到 8760 之间的正整数小时")
+        return value
 
 
 class TriageUnmuteRequest(BaseModel):
@@ -1380,7 +1396,7 @@ async def list_triage_mutes(request: Request) -> dict:
 
 @router.post("/mute")
 async def mute_triage_route(payload: TriageMuteRequest, request: Request) -> dict:
-    """执行交易所永久黑名单、整币/路线 2h/24h 静音或永久黑名单（until=None），并同步撤旧活跃与 WATCH 信号。"""
+    """执行交易所永久黑名单、整币/路线 1-8760h 定时静音或永久黑名单（until=None），并同步撤旧活跃与 WATCH 信号。"""
     settings_repo = getattr(request.app.state, "settings_repo", None)
     if settings_repo is None:
         raise HTTPException(status_code=503, detail="Settings repository is not ready")

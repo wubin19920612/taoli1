@@ -32,6 +32,7 @@ import {
   Dropdown,
   Empty,
   Input,
+  Modal,
   Popover,
   Segmented,
   Select,
@@ -100,17 +101,23 @@ import {
   type TriageSpotTransferVenue,
   type VenueAnchorEntry
 } from "../api/triage";
+import { QueueHoldingDock } from "../components/triage/QueueHoldingDock";
 import { TriageIndexImpactDrawer } from "../components/triage/TriageIndexImpactDrawer";
 import { matchesWithAliasGroups } from "../utils/symbolAliases";
 import {
+  CUSTOM_MUTE_DURATION_PRESETS,
+  MAX_CUSTOM_MUTE_HOURS,
+  MIN_CUSTOM_MUTE_HOURS,
   exchangeRuleMatches,
   exchangeSymbolMuteVenue,
+  formatMuteRemaining,
   formatVenueKey,
   formatVenueShort,
   isExchangeMuteItem,
   isExchangeSymbolMuteItem,
   muteItemKey,
-  normalizeMuteSymbolClient
+  normalizeMuteSymbolClient,
+  parseCustomMuteHours
 } from "../utils/triageMutes";
 import {
   HuiceV23DossierCompareStrip,
@@ -1143,6 +1150,11 @@ export function TriagePage() {
   const [muteLoading, setMuteLoading] = useState<string | null>(null);
   const [quickExSymExchange, setQuickExSymExchange] = useState<string>("gate");
   const [quickExSymSymbol, setQuickExSymSymbol] = useState<string>("");
+  const [customMuteModalSymbol, setCustomMuteModalSymbol] = useState<string | null>(null);
+  const [customMuteHoursInput, setCustomMuteHoursInput] = useState<string>("24");
+  const [quickSymMuteSymbol, setQuickSymMuteSymbol] = useState<string>("");
+  const [quickSymMuteMode, setQuickSymMuteMode] = useState<"24h" | "72h" | "custom" | "permanent">("24h");
+  const [quickSymMuteCustomHours, setQuickSymMuteCustomHours] = useState<string>("48");
   const [lastConfirmedCardId, setLastConfirmedCardId] = useState<string | null>(null);
   const [queueNowMs, setQueueNowMs] = useState(() => Date.now());
   const [queueLastUpdatedMs, setQueueLastUpdatedMs] = useState<number | null>(null);
@@ -2656,6 +2668,86 @@ export function TriagePage() {
     }
   };
 
+  const handleMuteWholeSymbol = async (
+    targetSymbol: string,
+    durationHours: number | null,
+    permanent: boolean,
+    opts: { loadingKey?: string } = {}
+  ): Promise<boolean> => {
+    const sym = normalizeMuteSymbolClient(targetSymbol);
+    if (!sym || sym === "*" || muteOpBusyRef.current) return false;
+    if (!permanent && (durationHours === null || !Number.isInteger(durationHours) || durationHours < MIN_CUSTOM_MUTE_HOURS || durationHours > MAX_CUSTOM_MUTE_HOURS)) {
+      message.error(`请输入 ${MIN_CUSTOM_MUTE_HOURS}–${MAX_CUSTOM_MUTE_HOURS} 之间的正整数小时`);
+      return false;
+    }
+    muteOpBusyRef.current = true;
+    setMuteLoading(opts.loadingKey ?? (permanent ? "perm_sym_quick" : `sym_${durationHours}h`));
+    const snapshotRoute = dossier?.route ?? null;
+    const snapshotStrategy = dossier?.verdict.strategy_type;
+    const startQuery = activeQueryRef.current;
+    const startQueryJson = JSON.stringify(startQuery ?? null);
+    try {
+      const res = await muteTriageRoute({
+        symbol: sym,
+        buy_exchange: "*",
+        sell_exchange: "*",
+        duration_hours: permanent ? null : durationHours,
+        permanent,
+        both_directions: true,
+        reason: permanent ? "研判台整币永久黑名单" : "研判台整币定时静音"
+      });
+      if (Array.isArray(res.items)) {
+        setMutes(res.items);
+      }
+      if (Array.isArray(res.default_excluded_exchanges)) {
+        setDefaultExcludedExchanges(res.default_excluded_exchanges);
+      }
+      const label = permanent
+        ? `已永久拉黑整币 ${res.symbol}`
+        : `已静音整币 ${res.symbol}（${durationHours}h）`;
+      message.success(`${label}，同步撤旧 ${res.dismissed_signals} 条活跃信号`);
+      void loadSignals({ silent: true, skipMutes: Array.isArray(res.items) });
+      const hitsCurrent =
+        !queueOnlyMode &&
+        snapshotRoute !== null &&
+        normalizeMuteSymbolClient(snapshotRoute.symbol) === normalizeMuteSymbolClient(res.symbol);
+      if (hitsCurrent && snapshotRoute && JSON.stringify(activeQueryRef.current ?? null) === startQueryJson) {
+        const routeQuery: TriageDossierQuery = startQuery?.signal_id
+          ? {
+              symbol: snapshotRoute.symbol,
+              pair_type: snapshotRoute.pair_type,
+              buy_exchange: snapshotRoute.buy_exchange,
+              buy_market_type: snapshotRoute.buy_market_type,
+              sell_exchange: snapshotRoute.sell_exchange,
+              sell_market_type: snapshotRoute.sell_market_type,
+              buy_raw_symbol: snapshotRoute.buy_raw_symbol ?? undefined,
+              sell_raw_symbol: snapshotRoute.sell_raw_symbol ?? undefined,
+              buy_hl_dex: snapshotRoute.buy_hl_dex ?? undefined,
+              sell_hl_dex: snapshotRoute.sell_hl_dex ?? undefined,
+              strategy_type: snapshotStrategy
+            }
+          : (activeQueryRef.current ?? {});
+        if (startQuery?.signal_id) {
+          setActiveQuery(routeQuery);
+        } else {
+          void loadDossier(routeQuery, { forceRefresh: true });
+        }
+      }
+      return true;
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : String(err));
+      return false;
+    } finally {
+      muteOpBusyRef.current = false;
+      setMuteLoading(null);
+    }
+  };
+
+  const openCustomMuteModal = (symbol: string, defaultHours = 24) => {
+    setCustomMuteModalSymbol(symbol);
+    setCustomMuteHoursInput(String(defaultHours));
+  };
+
   const handleRemoveMute = async (item: TriageMuteItem) => {
     if (muteOpBusyRef.current) return;
     muteOpBusyRef.current = true;
@@ -3286,7 +3378,7 @@ export function TriagePage() {
     return [
       {
         type: "group",
-        label: "临时静音",
+        label: "临时静音（单条路线）",
         children: [
           {
             key: "mute_2h",
@@ -3307,6 +3399,43 @@ export function TriagePage() {
               </span>
             ),
             onClick: () => void handleMute("24h")
+          }
+        ]
+      },
+      { type: "divider" },
+      {
+        type: "group",
+        label: "整币定时静音（不拦持仓告警）",
+        children: [
+          {
+            key: "mute_sym_24h",
+            label: (
+              <span className="triage-mute-menu-row">
+                <span>整币静音 24h</span>
+                <Typography.Text type="secondary" style={{ fontSize: 11 }}>全部路线</Typography.Text>
+              </span>
+            ),
+            onClick: () => void handleMuteWholeSymbol(dossier.route.symbol, 24, false)
+          },
+          {
+            key: "mute_sym_72h",
+            label: (
+              <span className="triage-mute-menu-row">
+                <span>整币静音 72h</span>
+                <Typography.Text type="secondary" style={{ fontSize: 11 }}>全部路线</Typography.Text>
+              </span>
+            ),
+            onClick: () => void handleMuteWholeSymbol(dossier.route.symbol, 72, false)
+          },
+          {
+            key: "mute_sym_custom",
+            label: (
+              <span className="triage-mute-menu-row">
+                <span>整币自定义时长...</span>
+                <Typography.Text type="secondary" style={{ fontSize: 11 }}>1–8760h</Typography.Text>
+              </span>
+            ),
+            onClick: () => openCustomMuteModal(dossier.route.symbol, 24)
           }
         ]
       },
@@ -4559,6 +4688,23 @@ export function TriagePage() {
                         const cardVenues = Array.from(new Set([cardBuyKey, cardSellKey]));
                         const cardHasHlSubDex = cardVenues.some((vk) => vk.startsWith("hyperliquid:"));
                         const cardMuteItems: MenuProps["items"] = [
+                          {
+                            type: "group",
+                            label: `整币定时静音（${shortSym}）`,
+                            children: [
+                              {
+                                key: "card-whole-24h",
+                                label: "整币静音 24h",
+                                onClick: () => void handleMuteWholeSymbol(sig.symbol, 24, false)
+                              },
+                              {
+                                key: "card-whole-custom",
+                                label: "整币定时静音...",
+                                onClick: () => openCustomMuteModal(sig.symbol, 24)
+                              }
+                            ]
+                          },
+                          { type: "divider" },
                           {
                             type: "group",
                             label: `仅对 ${shortSym} 屏蔽`,
@@ -6026,6 +6172,13 @@ export function TriagePage() {
         ) : null}
       </div>
 
+      {queueOnlyMode ? (
+        <QueueHoldingDock
+          stealthMode={stealthMode}
+          onOpenDestination={openFullTriageFromQueue}
+        />
+      ) : null}
+
       {!queueOnlyMode ? (
         <>
       <Drawer
@@ -6071,6 +6224,102 @@ export function TriagePage() {
                 服务端默认排除：{defaultExcludedExchanges.join("、")}（通过环境变量控制）
               </Typography.Text>
             ) : null}
+          </Card>
+
+          <Card size="small" title="按标的定时静音 / 拉黑（整币全部路线）">
+            <Space direction="vertical" size={8} style={{ width: "100%" }}>
+              <Input
+                size="small"
+                aria-label="输入要整币静音或拉黑的标的"
+                placeholder={dossier ? `标的，如 ${dossier.route.symbol}` : "标的，如 KORUUSDT"}
+                value={quickSymMuteSymbol}
+                disabled={muteLoading !== null || removingMuteKey !== null}
+                onChange={(e) => setQuickSymMuteSymbol(e.target.value)}
+              />
+              <div className="triage-mute-chip-row">
+                {(
+                  [
+                    { key: "24h", label: "24h" },
+                    { key: "72h", label: "72h" },
+                    { key: "custom", label: "自定义" },
+                    { key: "permanent", label: "永久拉黑" }
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.key}
+                    type="button"
+                    className={`triage-mute-chip${quickSymMuteMode === opt.key ? " is-active" : ""}${opt.key === "permanent" ? " is-danger" : ""}`}
+                    disabled={muteLoading !== null || removingMuteKey !== null}
+                    onClick={() => setQuickSymMuteMode(opt.key)}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+              {quickSymMuteMode === "custom" ? (
+                <Space direction="vertical" size={6} style={{ width: "100%" }}>
+                  <div className="triage-mute-chip-row">
+                    {CUSTOM_MUTE_DURATION_PRESETS.map((h) => (
+                      <button
+                        key={h}
+                        type="button"
+                        className={`triage-mute-chip${parseCustomMuteHours(quickSymMuteCustomHours) === h ? " is-active" : ""}`}
+                        onClick={() => setQuickSymMuteCustomHours(String(h))}
+                      >
+                        {h === 168 ? "7天(168h)" : `${h}h`}
+                      </button>
+                    ))}
+                  </div>
+                  <Input
+                    size="small"
+                    inputMode="numeric"
+                    aria-label="自定义整币静音小时数"
+                    placeholder="手填小时数（1–8760）"
+                    value={quickSymMuteCustomHours}
+                    suffix="小时"
+                    status={quickSymMuteCustomHours.trim() && parseCustomMuteHours(quickSymMuteCustomHours) === null ? "error" : undefined}
+                    disabled={muteLoading !== null || removingMuteKey !== null}
+                    onChange={(e) => setQuickSymMuteCustomHours(e.target.value)}
+                  />
+                </Space>
+              ) : null}
+              {(() => {
+                const normSym = normalizeMuteSymbolClient(quickSymMuteSymbol);
+                const isPerm = quickSymMuteMode === "permanent";
+                const hoursVal =
+                  quickSymMuteMode === "24h"
+                    ? 24
+                    : quickSymMuteMode === "72h"
+                      ? 72
+                      : quickSymMuteMode === "custom"
+                        ? parseCustomMuteHours(quickSymMuteCustomHours)
+                        : null;
+                const canSubmit = Boolean(normSym && normSym !== "*") && (isPerm || hoursVal !== null);
+                return (
+                  <Button
+                    size="small"
+                    type={isPerm ? "default" : "primary"}
+                    danger={isPerm}
+                    block
+                    loading={muteLoading === "whole_sym_quick"}
+                    disabled={!canSubmit || muteLoading !== null || removingMuteKey !== null}
+                    onClick={() => {
+                      void handleMuteWholeSymbol(quickSymMuteSymbol, hoursVal, isPerm, {
+                        loadingKey: "whole_sym_quick"
+                      }).then((ok) => {
+                        if (ok) setQuickSymMuteSymbol("");
+                      });
+                    }}
+                  >
+                    {isPerm
+                      ? "+ 永久拉黑整币"
+                      : hoursVal !== null
+                        ? `+ 静音整币 ${hoursVal}h（不拦持仓告警）`
+                        : "请输入 1–8760 小时"}
+                  </Button>
+                );
+              })()}
+            </Space>
           </Card>
 
           <Card size="small" title="按「交易所 + 标的」永久拉黑（仅屏蔽该所该币）">
@@ -6186,7 +6435,11 @@ export function TriagePage() {
                         <Typography.Text type="secondary" style={{ fontSize: 12 }}>
                           {item.permanent
                             ? "长期屏蔽（不自动过期）"
-                            : `到期：${item.until ? new Date(item.until).toLocaleString() : "-"}`}
+                            : (() => {
+                                const remain = formatMuteRemaining(item.until, queueNowMs);
+                                const untilText = item.until ? new Date(item.until).toLocaleString() : "-";
+                                return `到期：${untilText}${remain ? `（${remain}）` : ""}`;
+                              })()}
                           {item.note ? ` · ${item.note}` : ""}
                         </Typography.Text>
                       </Space>
@@ -6285,6 +6538,83 @@ export function TriagePage() {
       />
         </>
       ) : null}
+
+      <Modal
+        open={customMuteModalSymbol !== null}
+        title={`整币定时静音 · ${customMuteModalSymbol ? normalizeMuteSymbolClient(customMuteModalSymbol) || customMuteModalSymbol : ""}`}
+        width={340}
+        centered
+        destroyOnClose
+        okText={(() => {
+          const h = parseCustomMuteHours(customMuteHoursInput);
+          return h !== null ? `静音整币 ${h}h` : "确认静音";
+        })()}
+        cancelText="取消"
+        okButtonProps={{
+          disabled: parseCustomMuteHours(customMuteHoursInput) === null || muteLoading !== null,
+          loading: muteLoading === "custom_sym_modal"
+        }}
+        onCancel={() => {
+          if (muteLoading === "custom_sym_modal") return;
+          setCustomMuteModalSymbol(null);
+        }}
+        onOk={() => {
+          if (!customMuteModalSymbol) return;
+          const h = parseCustomMuteHours(customMuteHoursInput);
+          if (h === null) {
+            message.error(`请输入 ${MIN_CUSTOM_MUTE_HOURS}–${MAX_CUSTOM_MUTE_HOURS} 之间的正整数小时`);
+            return;
+          }
+          void handleMuteWholeSymbol(customMuteModalSymbol, h, false, {
+            loadingKey: "custom_sym_modal"
+          }).then((ok) => {
+            if (ok) setCustomMuteModalSymbol(null);
+          });
+        }}
+      >
+        <Space direction="vertical" size={10} style={{ width: "100%" }}>
+          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+            覆盖该标的全部交易所路线，到期自动恢复推送；不影响已有持仓的爆仓与持仓保镖安全告警。
+          </Typography.Text>
+          <div className="triage-mute-chip-row">
+            {CUSTOM_MUTE_DURATION_PRESETS.map((h) => (
+              <button
+                key={h}
+                type="button"
+                data-testid={`custom-mute-preset-${h}`}
+                className={`triage-mute-chip${parseCustomMuteHours(customMuteHoursInput) === h ? " is-active" : ""}`}
+                onClick={() => setCustomMuteHoursInput(String(h))}
+              >
+                {h === 168 ? "7天(168h)" : `${h}h`}
+              </button>
+            ))}
+          </div>
+          <Input
+            data-testid="custom-mute-hours-input"
+            inputMode="numeric"
+            placeholder="手填正整数小时（1–8760）"
+            suffix="小时"
+            value={customMuteHoursInput}
+            status={customMuteHoursInput.trim() && parseCustomMuteHours(customMuteHoursInput) === null ? "error" : undefined}
+            onChange={(e) => setCustomMuteHoursInput(e.target.value)}
+            onPressEnter={() => {
+              if (!customMuteModalSymbol) return;
+              const h = parseCustomMuteHours(customMuteHoursInput);
+              if (h === null) return;
+              void handleMuteWholeSymbol(customMuteModalSymbol, h, false, {
+                loadingKey: "custom_sym_modal"
+              }).then((ok) => {
+                if (ok) setCustomMuteModalSymbol(null);
+              });
+            }}
+          />
+          {customMuteHoursInput.trim() && parseCustomMuteHours(customMuteHoursInput) === null ? (
+            <Typography.Text type="danger" style={{ fontSize: 12 }}>
+              请输入 {MIN_CUSTOM_MUTE_HOURS}–{MAX_CUSTOM_MUTE_HOURS} 之间的正整数小时
+            </Typography.Text>
+          ) : null}
+        </Space>
+      </Modal>
 
       <AstroDraftDrawer
         open={drawerOpen}

@@ -361,7 +361,7 @@ def canonicalize_triage_mute_symbol(
     }
     if len(canon_hits) == 1:
         return next(iter(canon_hits))
-    return raw
+    return compact
 
 
 def build_symbol_alias_groups(aliases: list[SymbolAlias]) -> list[list[str]]:

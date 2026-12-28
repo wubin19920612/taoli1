@@ -734,7 +734,7 @@ async def mobile_triage_mutes(request: Request):
 
 @router.post("/triage/mute", dependencies=[Depends(require_session)])
 async def mobile_triage_mute(payload: TriageMuteRequest, request: Request):
-    """手机端一键静音（2h/24h）或永久拉黑，并同步撤旧活跃信号与 PingDeck 通知（无资金/改卡写权限）。"""
+    """手机端一键静音（1-8760h 自定义或 2h/24h）或永久拉黑，并同步撤旧活跃信号与 PingDeck 通知（无资金/改卡写权限）。"""
     return await mute_triage_route(payload, request)
 
 

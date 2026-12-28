@@ -38,12 +38,43 @@ import {
   listIndexComponentWatchlist
 } from "../api/client";
 import { AppShell } from "../components/AppShell";
+import { formatMuteRemaining, parseCustomMuteHours } from "../utils/triageMutes";
 import {
   AstroDraftDrawer,
   buildDossierRouteIdentityKey,
   type AstroDraftPresetOverride
 } from "../components/triage/AstroDraftDrawer";
 import { TriagePage } from "./TriagePage";
+
+vi.mock("../api/astroCards", async () => {
+  const actual = await vi.importActual<typeof import("../api/astroCards")>("../api/astroCards");
+  return {
+    ...actual,
+    fetchWebAstroCards: vi.fn().mockResolvedValue({
+      cards: [],
+      total_count: 0,
+      filtered_count: 0,
+      fetched_at_ms: Date.now(),
+      cache_age_ms: 0,
+      unknown_card_ids: [],
+      switch: {
+        effective: false,
+        env_enabled: false,
+        runtime_enabled: false,
+        dry_run_only: false,
+        single_worker_ok: true,
+        allow_enable_live: false,
+        max_leverage: 10,
+        large_cap_usdt: 5000,
+        est_mmr_pct: 5,
+        changed_at: null,
+        changed_by: "",
+        write_generation: 1,
+        reason: ""
+      }
+    })
+  };
+});
 
 vi.mock("../api/triage", async () => {
   const actual = await vi.importActual<typeof import("../api/triage")>("../api/triage");
@@ -5551,6 +5582,153 @@ describe("TriagePage & AstroDraftDrawer (Phase 2)", () => {
           buy_exchange: "hyperliquid:xyz",
           sell_exchange: "*",
           permanent: true
+        })
+      );
+    });
+    localStorage.removeItem("taoli1:triage-stealth-mode.v1");
+    window.history.pushState({}, "", "/");
+  });
+
+  it("supports whole-symbol timed mute (24h/72h/custom 1-8760h) in queue card menu, modal, and mutes drawer (#T050)", async () => {
+    // 1) 纯函数严格边界校验
+    expect(parseCustomMuteHours("1")).toBe(1);
+    expect(parseCustomMuteHours("24")).toBe(24);
+    expect(parseCustomMuteHours("36")).toBe(36);
+    expect(parseCustomMuteHours("8760")).toBe(8760);
+    expect(parseCustomMuteHours("0")).toBeNull();
+    expect(parseCustomMuteHours("-5")).toBeNull();
+    expect(parseCustomMuteHours("1.5")).toBeNull();
+    expect(parseCustomMuteHours("8761")).toBeNull();
+    expect(parseCustomMuteHours("1e2")).toBeNull();
+    expect(parseCustomMuteHours("")).toBeNull();
+    expect(formatMuteRemaining(new Date(Date.now() + 90 * 60_000).toISOString())).toBe("剩 1h 30m");
+    expect(formatMuteRemaining(new Date(Date.now() + 27 * 3600_000).toISOString())).toBe("剩 1d 3h");
+    expect(formatMuteRemaining(new Date(Date.now() - 10_000).toISOString())).toBe("已到期");
+
+    // 2) 360px 独立小窗 mode=queue：卡片右下角 ⊘ → 整币定时静音... 打开自定义弹窗并拦截非法输入，合法 36h 正常提交 + 挂载持仓坞
+    window.history.pushState({}, "", "/?page=triage&mode=queue");
+    localStorage.setItem("taoli1:triage-stealth-mode.v1", "0");
+    const sigResp: TriageSignalsResponse = {
+      generated_at_ms: Date.now(),
+      event_intel_health: { configured: true, available: true, stale: false, age_seconds: 1 },
+      actionable: [
+        {
+          signal_id: "sig-koru-1",
+          signal_key: "SPREAD_REVERSION:FF:KORUUSDT:gate:future->bybit:future",
+          strategy_type: "SPREAD_REVERSION",
+          tier: "ACTIONABLE",
+          queue_tier: "S",
+          symbol: "KORUUSDT",
+          pair_type: "FF",
+          route: {
+            symbol: "KORUUSDT",
+            pair_type: "FF",
+            buy_exchange: "gate",
+            buy_market_type: "future",
+            sell_exchange: "bybit",
+            sell_market_type: "future"
+          },
+          metrics: { open_spread_pct: 2.1, close_spread_pct: 2.2 },
+          red_flags: [],
+          score: 82,
+          expires_at_ms: Date.now() + 120_000,
+          created_at_ms: Date.now() - 10_000
+        }
+      ],
+      watch: [],
+      pinned: []
+    };
+    vi.mocked(listTriageSignals).mockResolvedValue(sigResp);
+    vi.mocked(listTriageMutes).mockResolvedValue({
+      items: [
+        {
+          symbol: "INITUSDT",
+          buy_exchange: "*",
+          sell_exchange: "*",
+          both_directions: true,
+          permanent: false,
+          scope: "symbol",
+          until: new Date(Date.now() + 2 * 3600_000 + 30 * 60_000).toISOString(),
+          note: "研判台整币定时静音（2h）",
+          created_at: new Date().toISOString()
+        }
+      ],
+      total: 1,
+      permanent_count: 0
+    });
+    vi.mocked(listAstroDrafts).mockResolvedValue([]);
+    vi.mocked(muteTriageRoute).mockResolvedValue({
+      ok: true,
+      symbol: "KORUUSDT",
+      buy_exchange: "*",
+      sell_exchange: "*",
+      both_directions: true,
+      permanent: false,
+      scope: "symbol",
+      expires_at: new Date(Date.now() + 36 * 3600_000).toISOString(),
+      dismissed_signals: 1,
+      items: []
+    });
+
+    const { unmount } = render(<TriagePage />);
+    expect(await screen.findByText("KORU")).toBeTruthy();
+    expect(await screen.findByTestId("queue-holding-dock")).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("triage-card-mute-btn"));
+    fireEvent.click(await screen.findByText("整币定时静音..."));
+
+    const hoursInput = await screen.findByTestId("custom-mute-hours-input");
+    fireEvent.change(hoursInput, { target: { value: "0" } });
+    expect(await screen.findByText(/请输入 1–8760 之间的正整数小时/)).toBeTruthy();
+    expect(muteTriageRoute).not.toHaveBeenCalled();
+
+    fireEvent.change(hoursInput, { target: { value: "99999" } });
+    const confirmBtn = screen.getByRole("button", { name: "确认静音" });
+    expect((confirmBtn as HTMLButtonElement).disabled).toBe(true);
+
+    fireEvent.click(screen.getByTestId("custom-mute-preset-72"));
+    expect((hoursInput as HTMLInputElement).value).toBe("72");
+    fireEvent.change(hoursInput, { target: { value: "36" } });
+    fireEvent.click(screen.getByRole("button", { name: "静音整币 36h" }));
+
+    await waitFor(() => {
+      expect(muteTriageRoute).toHaveBeenCalledWith(
+        expect.objectContaining({
+          symbol: "KORUUSDT",
+          buy_exchange: "*",
+          sell_exchange: "*",
+          duration_hours: 36,
+          permanent: false,
+          both_directions: true
+        })
+      );
+    });
+    unmount();
+
+    // 3) 完整页黑名单/屏蔽抽屉：显示剩余时长 + 按标的定时静音快捷卡片
+    window.history.pushState({}, "", "/?page=triage");
+    vi.mocked(muteTriageRoute).mockClear();
+    render(<TriagePage />);
+    expect(await screen.findByText("KORU")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /黑名单\/屏蔽/ }));
+    expect(await screen.findByText("按标的定时静音 / 拉黑（整币全部路线）")).toBeTruthy();
+    expect(await screen.findByText(/剩 2h/)).toBeTruthy();
+
+    const symInput = screen.getByLabelText("输入要整币静音或拉黑的标的");
+    fireEvent.change(symInput, { target: { value: "KORU" } });
+    fireEvent.click(screen.getByRole("button", { name: "自定义" }));
+    const drawerHours = screen.getByLabelText("自定义整币静音小时数");
+    fireEvent.change(drawerHours, { target: { value: "168" } });
+    fireEvent.click(screen.getByRole("button", { name: /\+ 静音整币 168h/ }));
+
+    await waitFor(() => {
+      expect(muteTriageRoute).toHaveBeenCalledWith(
+        expect.objectContaining({
+          symbol: "KORUUSDT",
+          buy_exchange: "*",
+          sell_exchange: "*",
+          duration_hours: 168,
+          permanent: false
         })
       );
     });
