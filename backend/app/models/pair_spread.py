@@ -152,6 +152,7 @@ class HyperliquidMarketAsset(BaseModel):
     symbol: str
     base: str
     delisted: bool = False
+    canonical_symbol: str | None = None
 
 
 class HyperliquidDexMarket(BaseModel):

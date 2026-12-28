@@ -307,13 +307,13 @@ async def _lookup_instrument(
     ]
     hyperliquid_dex = requested_hyperliquid_dex or resolved_hyperliquid.dex
     if requested_hyperliquid_dex is None and hyperliquid_dex is not None:
-        # 若用户未指定 DEX，但另一 HL DEX 存在原生同名合约（raw ticker == canonical base，如 xyz:OPENAI 与 io:OAI），
-        # 则保留全部匹配的 HL DEX 并列展示，不把其他 DEX 截断。
+        # 若用户未指定 DEX，但另一非 main 的 HIP-3 子 DEX 存在原生同名合约或别名合约（如 xyz:OPENAI 与 io:OAI），
+        # 则保留全部匹配的 HL DEX 并列展示，不把其他子 DEX 截断；同时不破坏 ANTHROPIC 等 main/io 契约。
         canon_base = resolved_hyperliquid.canonical_symbol.removesuffix("USDT")
         has_native_other_dex = any(
             market.exchange.lower() == "hyperliquid"
             and market.symbol.upper() == resolved_hyperliquid.canonical_symbol
-            and _market_hyperliquid_dex(market) != hyperliquid_dex
+            and _market_hyperliquid_dex(market) not in (hyperliquid_dex, "main")
             and (
                 market.symbol_alias_original_symbol is not None
                 or market.raw_symbol.split(":", 1)[-1].strip().upper() == canon_base

@@ -238,7 +238,30 @@ async def list_hyperliquid_markets(request: Request) -> list[HyperliquidDexMarke
     factory = getattr(request.app.state, "pair_spread_query_service_factory", None) or PairSpreadQueryService
     service = factory()
     try:
-        return await service.list_hyperliquid_markets()
+        markets = await service.list_hyperliquid_markets()
+        resolver = await _symbol_alias_resolver(request)
+        enriched: list[HyperliquidDexMarket] = []
+        for market in markets:
+            assets = []
+            for asset in market.assets:
+                resolved = resolver.resolve(
+                    exchange="hyperliquid",
+                    symbol=asset.symbol,
+                    market_type=MarketType.FUTURE,
+                    dex=market.dex,
+                )
+                canonical = (
+                    resolved.canonical_symbol
+                    if resolved.canonical_symbol != asset.symbol.upper()
+                    else None
+                )
+                assets.append(
+                    asset.model_copy(update={"canonical_symbol": canonical})
+                    if canonical is not None
+                    else asset
+                )
+            enriched.append(market.model_copy(update={"assets": assets}))
+        return enriched
     except Exception as exc:  # noqa: BLE001 - keep metadata failures visible to the UI.
         raise HTTPException(status_code=502, detail=f"Hyperliquid DEX 市场元数据失败: {exc}") from exc
     finally:

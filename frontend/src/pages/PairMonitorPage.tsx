@@ -40,6 +40,7 @@ import type { TabsProps } from "antd";
 import type { ColumnsType } from "antd/es/table";
 import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
 import { formatPriceRatio, pairUsesRatio, priceRatio, ratioChartPoints } from "../utils/pairRatio";
+import { BUILTIN_HYPERLIQUID_ALIAS_GROUPS, normalizeAliasLookupToken, symbolEquivalentBases } from "../utils/symbolAliases";
 import dayjs from "dayjs";
 import utc from "dayjs/plugin/utc";
 
@@ -321,14 +322,44 @@ function hyperliquidAssetOptions(markets: HyperliquidDexMarket[], dex: string | 
 
 function resolveHyperliquidDex(markets: HyperliquidDexMarket[], symbol: string, selectedDex: string): string {
   const requested = symbol.trim().toUpperCase();
-  // 若用户/深链已显式锁定有效 HL DEX（如 io），即使规范名 OPENAIUSDT 未直接命中 io 的原始代码 OAI，
-  // 也绝不可静默篡改为其他 DEX（如 xyz）。
-  if (selectedDex && markets.some((market) => market.dex === selectedDex)) {
+  const requestedBase = normalizeAliasLookupToken(requested);
+  const matches = markets.filter((market) =>
+    market.assets.some((asset) => {
+      if (asset.delisted) return false;
+      if (asset.base.toUpperCase() === requested || asset.symbol.toUpperCase() === requested) {
+        return true;
+      }
+      if (asset.canonical_symbol) {
+        const canonicalUpper = asset.canonical_symbol.trim().toUpperCase();
+        if (
+          canonicalUpper === requested ||
+          (requestedBase && normalizeAliasLookupToken(canonicalUpper) === requestedBase)
+        ) {
+          return true;
+        }
+      }
+      return false;
+    })
+  );
+  if (selectedDex && matches.some((market) => market.dex === selectedDex)) {
     return selectedDex;
   }
-  const matches = markets.filter((market) => market.assets.some((asset) =>
-    !asset.delisted && (asset.base.toUpperCase() === requested || asset.symbol.toUpperCase() === requested)
-  ));
+  // 若用户/深链显式锁定有效 HL DEX（如 io），且该 DEX 存在内置/服务端等价异名（如 io:OAI <-> OPENAIUSDT），
+  // 绝不可静默篡改为其他 DEX（如 xyz）；而若旧 DEX 上不存在该标的或别名（如 main/io 切到 CL），继续自动纠偏。
+  if (selectedDex) {
+    const selectedMarket = markets.find((market) => market.dex === selectedDex);
+    if (selectedMarket) {
+      const aliasBases = symbolEquivalentBases(requested, BUILTIN_HYPERLIQUID_ALIAS_GROUPS);
+      const selectedMatchesAlias = selectedMarket.assets.some((asset) => {
+        if (asset.delisted) return false;
+        const assetBase = normalizeAliasLookupToken(asset.base || asset.symbol);
+        return Boolean(assetBase && aliasBases.has(assetBase));
+      });
+      if (selectedMatchesAlias) {
+        return selectedDex;
+      }
+    }
+  }
   if (matches.length === 1) {
     return matches[0].dex;
   }

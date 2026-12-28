@@ -3,6 +3,14 @@
  * 词组由后端下发（涵盖内置 1:1 别名 + 设置页用户自定义别名），前端免改代码实时生效。
  */
 
+/** 内置 1:1 HL 跨所别名兜底组（与 backend/app/services/symbol_aliases.py KNOWN_SYMBOL_ALIASES 保持一致）。 */
+export const BUILTIN_HYPERLIQUID_ALIAS_GROUPS: ReadonlyArray<ReadonlyArray<string>> = [
+  ["OAIUSDT", "OPENAIUSDT"],
+  ["SKHXUSDT", "SKHYNIXUSDT"],
+  ["SMSNUSDT", "SAMSUNGUSDT"],
+  ["ANTHUSDT", "ANTHROPICUSDT"],
+];
+
 function stripUsdtSuffix(token: string): string {
   const upper = token.trim().toUpperCase().replace(/[-_/\s]/g, "");
   return upper.endsWith("USDT") && upper.length > 4 ? upper.slice(0, -4) : upper;

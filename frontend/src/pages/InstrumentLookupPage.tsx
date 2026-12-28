@@ -1699,6 +1699,9 @@ export function InstrumentLookupPage() {
     if (exchangeMatchesSearch(spread.buy_exchange) || exchangeMatchesSearch(spread.sell_exchange)) {
       return true;
     }
+    if (exactExchange) {
+      return false;
+    }
     const buyMkt = result ? exactSpreadMarket(result, spread.buy_exchange, spread.buy_market_type, spread.buy_raw_symbol, spread.buy_dex) : null;
     const sellMkt = result ? exactSpreadMarket(result, spread.sell_exchange, spread.sell_market_type, spread.sell_raw_symbol, spread.sell_dex) : null;
     const buyAliasOrig = formatAliasOriginalBadge(buyMkt?.symbol_alias_original_symbol, result?.symbol)

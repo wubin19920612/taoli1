@@ -1068,6 +1068,7 @@ export interface HyperliquidMarketAsset {
   symbol: string;
   base: string;
   delisted: boolean;
+  canonical_symbol?: string | null;
 }
 
 export interface HyperliquidDexMarket {
