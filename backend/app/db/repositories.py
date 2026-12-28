@@ -1537,6 +1537,54 @@ class AnnouncementRepository:
         rows = await cursor.fetchall()
         return [self._announcement_from_db(row) for row in rows]
 
+    async def list_recent_dividends(
+        self,
+        *,
+        published_since: datetime,
+        event_since: datetime | None = None,
+        limit: int = 300,
+    ) -> list[ExchangeAnnouncement]:
+        """查询近一段窗口内的股票/ETF 派息、分红调整、除息、合股拆股公告（不限 kind，零 DB 迁移）。"""
+        pub_dt = published_since.replace(tzinfo=UTC) if published_since.tzinfo is None else published_since.astimezone(UTC)
+        evt_dt = (
+            (event_since.replace(tzinfo=UTC) if event_since.tzinfo is None else event_since.astimezone(UTC))
+            if event_since is not None
+            else pub_dt
+        )
+        cursor = await self.db.execute(
+            """
+            SELECT * FROM exchange_announcements
+            WHERE (
+                julianday(published_at) >= julianday(?)
+                OR (event_time IS NOT NULL AND julianday(event_time) >= julianday(?))
+              )
+              AND (
+                LOWER(title) LIKE '%dividend%'
+                OR LOWER(title) LIKE '%ex-dividend%'
+                OR LOWER(title) LIKE '%stock split%'
+                OR LOWER(title) LIKE '%reverse split%'
+                OR LOWER(title) LIKE '%share consolidation%'
+                OR LOWER(title) LIKE '%stock consolidation%'
+                OR LOWER(COALESCE(title_zh, '')) LIKE '%派息%'
+                OR LOWER(COALESCE(title_zh, '')) LIKE '%分红%'
+                OR LOWER(COALESCE(title_zh, '')) LIKE '%除息%'
+                OR LOWER(COALESCE(title_zh, '')) LIKE '%股息%'
+                OR LOWER(COALESCE(title_zh, '')) LIKE '%拆股%'
+                OR LOWER(COALESCE(title_zh, '')) LIKE '%合股%'
+                OR LOWER(COALESCE(title_zh, '')) LIKE '%股票分割%'
+              )
+            ORDER BY julianday(published_at) DESC, julianday(fetched_at) DESC
+            LIMIT ?
+            """,
+            (
+                pub_dt.isoformat(),
+                evt_dt.isoformat(),
+                max(1, min(int(limit), 500)),
+            ),
+        )
+        rows = await cursor.fetchall()
+        return [self._announcement_from_db(row) for row in rows]
+
     async def list_due_event_reminders(
         self,
         *,

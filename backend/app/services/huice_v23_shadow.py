@@ -18,6 +18,10 @@ from typing import Any, Literal, Sequence
 from app.models.market import MarketSnapshot, MarketType
 from app.models.opportunity import Opportunity
 from app.models.settings import canonical_triage_route_key
+from app.services.dividend_context import (
+    DIVIDEND_FLAG_CODE,
+    DIVIDEND_PREPRICE_FLAG_CODE,
+)
 from app.services.huice_v23.bundle_loader import (
     get_astro_presets,
     get_operational_pools,
@@ -101,6 +105,8 @@ REJECT_LABELS: dict[str, str] = {
     "V23_ANCHOR_DRIFT": "基线 P50 漂移 > 0.45%",
     "V23_VSTAR_LOW": "V* 不足 (< 0.55%)",
     "V23_STALE_OR_MISSING": "双腿行情缺失/过旧",
+    "V23_DIVIDEND_WINDOW": "派息窗口",
+    "V23_DIVIDEND_PREPRICE_SUSPECT": "疑似派息抢跑",
 }
 
 HORIZON_POLICY_LABELS: dict[str, str] = {
@@ -786,6 +792,7 @@ class HuiceV23ShadowEvaluator:
         now_s: int,
         baseline: Any,
         delisting_context: Any,
+        dividend_context: Any = None,
         excluded_exchanges: frozenset[str],
         interval_transition_tracker: Any = None,
         allow_core45_recall: bool = True,
@@ -867,6 +874,52 @@ class HuiceV23ShadowEvaluator:
                 )
                 if isinstance(dflag, dict) and str(dflag.get("severity") or "").lower() == "hard":
                     _reject("V23_BLACKLIST_DELIST", str(dflag.get("detail") or dflag.get("title") or "公告下架硬拦截"))
+            except Exception:  # noqa: BLE001
+                pass
+
+        # 1b) #T052: TradFi 股票/ETF 跨所派息窗口 / 无公告疑似派息抢跑硬拦
+        dividend_eval_dict: dict[str, Any] | None = None
+        if dividend_context is not None:
+            try:
+                b_prem_div = _safe_float(buy_leg.premium_index_pct)
+                if b_prem_div is None and buy_leg.mark_price and buy_leg.index_price and buy_leg.index_price > 0:
+                    b_prem_div = (buy_leg.mark_price - buy_leg.index_price) / buy_leg.index_price * 100.0
+                s_prem_div = _safe_float(sell_leg.premium_index_pct)
+                if s_prem_div is None and sell_leg.mark_price and sell_leg.index_price and sell_leg.index_price > 0:
+                    s_prem_div = (sell_leg.mark_price - sell_leg.index_price) / sell_leg.index_price * 100.0
+                ref_px = (
+                    _safe_float(sell_leg.index_price)
+                    or _safe_float(buy_leg.index_price)
+                    or _safe_float(sell_leg.mark_price)
+                    or _safe_float(buy_leg.mark_price)
+                    or ((buy_leg.bid + buy_leg.ask) * 0.5 if buy_leg.bid > 0 and buy_leg.ask > 0 else None)
+                )
+                div_res = dividend_context.evaluate_route(
+                    symbol,
+                    buy_exchange=buy_ex,
+                    buy_market_type=buy_leg.market_type.value,
+                    buy_raw_symbol=buy_leg.raw_symbol,
+                    buy_hl_dex=buy_leg.dex,
+                    sell_exchange=sell_ex,
+                    sell_market_type=sell_leg.market_type.value,
+                    sell_raw_symbol=sell_leg.raw_symbol,
+                    sell_hl_dex=sell_leg.dex,
+                    buy_premium_pct=b_prem_div,
+                    sell_premium_pct=s_prem_div,
+                    buy_funding_rate_pct=_safe_float(buy_leg.funding_rate_pct),
+                    sell_funding_rate_pct=_safe_float(sell_leg.funding_rate_pct),
+                    buy_funding_interval_hours=buy_iv,
+                    sell_funding_interval_hours=sell_iv,
+                    open_spread_pct=open_sp,
+                    ref_price=ref_px,
+                    now=now_utc,
+                )
+                if div_res.triggered:
+                    dividend_eval_dict = div_res.to_payload()
+                    if div_res.code == DIVIDEND_FLAG_CODE:
+                        _reject("V23_DIVIDEND_WINDOW", div_res.summary)
+                    elif div_res.code == DIVIDEND_PREPRICE_FLAG_CODE:
+                        _reject("V23_DIVIDEND_PREPRICE_SUSPECT", div_res.summary)
             except Exception:  # noqa: BLE001
                 pass
 
@@ -1204,6 +1257,7 @@ class HuiceV23ShadowEvaluator:
             "reset_blackout_reason": reset_blackout_reason,
             "soft_warnings": soft_warnings,
             "rejects": rejects,
+            "dividend_guard": dividend_eval_dict,
             **_leg_display_metrics(buy_leg, sell_leg),
             **preset,
         }
@@ -1922,6 +1976,7 @@ class HuiceV23ShadowEvaluator:
         legacy_watch: Sequence[dict[str, Any]],
         baseline: Any = None,
         delisting_context: Any = None,
+        dividend_context: Any = None,
         interval_transition_tracker: Any = None,
         excluded_exchanges: Sequence[str] = (),
         now: datetime | None = None,
@@ -1976,9 +2031,9 @@ class HuiceV23ShadowEvaluator:
             any_leg_settling_this_hour=True,
         )
 
-        # 1) 优先扫描四大新武器（直接扫 markets），同拍共享速率幂等缓存防覆写
+        # 1) 优先扫描四大新武器（直接扫 markets），同拍共享速率幂等缓存防覆写；统一按 dividend_context 拦截
         tick_vel_cache: dict[str, float] = {}
-        weapon_hits = self._scan_four_new_weapons(
+        raw_weapon_hits = self._scan_four_new_weapons(
             markets,
             now_utc=now_utc,
             now_s=now_s,
@@ -1987,6 +2042,56 @@ class HuiceV23ShadowEvaluator:
             excluded_exchanges=excl,
             tick_vel_cache=tick_vel_cache,
         )
+        weapon_hits: list[dict[str, Any]] = []
+        for hit in raw_weapon_hits:
+            if dividend_context is not None:
+                rt = hit.get("route") or {}
+                b_leg_w = self._lookup_leg_from_index(
+                    exact_index, raw_index, sym_index,
+                    symbol=str(hit.get("symbol") or ""),
+                    exchange=str(rt.get("buy_exchange") or ""),
+                    market_type=str(rt.get("buy_market_type") or "future"),
+                    raw_symbol=rt.get("buy_raw_symbol"),
+                    hl_dex=rt.get("buy_hl_dex"),
+                )
+                s_leg_w = self._lookup_leg_from_index(
+                    exact_index, raw_index, sym_index,
+                    symbol=str(hit.get("symbol") or ""),
+                    exchange=str(rt.get("sell_exchange") or ""),
+                    market_type=str(rt.get("sell_market_type") or "future"),
+                    raw_symbol=rt.get("sell_raw_symbol"),
+                    hl_dex=rt.get("sell_hl_dex"),
+                )
+                try:
+                    w_div = dividend_context.evaluate_route(
+                        str(hit.get("symbol") or ""),
+                        buy_exchange=str(rt.get("buy_exchange") or ""),
+                        buy_market_type=str(rt.get("buy_market_type") or "future"),
+                        buy_raw_symbol=rt.get("buy_raw_symbol"),
+                        buy_hl_dex=rt.get("buy_hl_dex"),
+                        sell_exchange=str(rt.get("sell_exchange") or ""),
+                        sell_market_type=str(rt.get("sell_market_type") or "future"),
+                        sell_raw_symbol=rt.get("sell_raw_symbol"),
+                        sell_hl_dex=rt.get("sell_hl_dex"),
+                        buy_premium_pct=_safe_float(hit.get("buy_premium_pct")),
+                        sell_premium_pct=_safe_float(hit.get("sell_premium_pct")),
+                        buy_funding_rate_pct=_safe_float(hit.get("buy_funding_rate_pct")),
+                        sell_funding_rate_pct=_safe_float(hit.get("sell_funding_rate_pct")),
+                        buy_funding_interval_hours=hit.get("buy_funding_interval_hours"),
+                        sell_funding_interval_hours=hit.get("sell_funding_interval_hours"),
+                        open_spread_pct=_safe_float(hit.get("open_spread_pct")),
+                        ref_price=(
+                            _safe_float(s_leg_w.index_price) if s_leg_w is not None else None
+                        ) or (
+                            _safe_float(b_leg_w.index_price) if b_leg_w is not None else None
+                        ),
+                        now=now_utc,
+                    )
+                    if w_div.triggered:
+                        continue
+                except Exception:  # noqa: BLE001
+                    pass
+            weapon_hits.append(hit)
         weapon_by_rk: dict[str, dict[str, Any]] = {}
         evaluated_this_tick: dict[str, dict[str, Any]] = {}
         for hit in weapon_hits:
@@ -2139,6 +2244,7 @@ class HuiceV23ShadowEvaluator:
                     now_s=now_s,
                     baseline=baseline,
                     delisting_context=delisting_context,
+                    dividend_context=dividend_context,
                     excluded_exchanges=excl,
                     interval_transition_tracker=interval_transition_tracker,
                     tick_vel_cache=tick_vel_cache,
@@ -2224,6 +2330,7 @@ class HuiceV23ShadowEvaluator:
                     now_s=now_s,
                     baseline=baseline,
                     delisting_context=delisting_context,
+                    dividend_context=dividend_context,
                     excluded_exchanges=excl,
                     interval_transition_tracker=interval_transition_tracker,
                     tick_vel_cache=tick_vel_cache,

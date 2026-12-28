@@ -84,7 +84,9 @@ const REJECT_CODE_TOOLTIP: Record<string, string> = {
   V23_COLLAR_OR_INDEX: "毒指数/HIP-3 撞板：跨所指数严重撕裂或 HIP-3 原生溢价触发 -4.85% 涨跌停封锁。",
   V23_ANCHOR_DRIFT: "基线 P50 漂移：非顺风吃息标的 24h 中位价差 |P50| > 0.45%，说明高价差是常态基差而非短时回归脉冲。",
   V23_VSTAR_LOW: "预期净收益 V* 不足：扣除往返手续费、滑点与基线 P50 后，v2.3 核算的净收益低于进场观察线（+0.55%）。",
-  V23_STALE_OR_MISSING: "行情缺失或过期：该路线至少一侧缺少实时报价，或真 USDC 合约缺少有效实时汇率折算。"
+  V23_STALE_OR_MISSING: "行情缺失或过期：该路线至少一侧缺少实时报价，或真 USDC 合约缺少有效实时汇率折算。",
+  V23_DIVIDEND_WINDOW: "派息窗口硬拦：全网任一所在有效窗口（公告起至除息日+24h，无明确除息日默认公告后7天）发布了该标的派息/分红/合股拆股公告。因 Bybit/HL:xyz 不补息而 BN/BG/OKX 补息，表面正价差与负资费实为除息定价。",
+  V23_DIVIDEND_PREPRICE_SUSPECT: "疑似派息抢跑拦截：虽无明确派息公告，但该 TradFi 股票/ETF 满足「不补息腿深贴水 ≤ -1.5% + 跨所溢价劈叉 ≥ 1.8% + 资费打顶或近 48h 调参异动」，高度疑似除息前抢跑定价。"
 };
 
 const EXCHANGE_SHORT: Record<string, string> = {

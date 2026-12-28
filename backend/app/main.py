@@ -138,6 +138,7 @@ from app.services.astro_client import AstroClientError, AstroSdkClient, AstroSdk
 from app.services.astro_drafts import AstroDraftStore
 from app.services.arb_regime_analyzer import FundingRuleChangeIndex, RollingPremiumFundingMemory
 from app.services.delisting_context import DelistingContextIndex
+from app.services.dividend_context import DividendContextIndex
 from app.services.event_intel_context import EventIntelContextReader
 from app.services.exchange_open_gate import ExchangeOpenGateIndex
 from app.services.fake_opportunity import FakeOpportunityScorer
@@ -1473,6 +1474,7 @@ def create_app(
             account_equity_usdt=app_settings.huice_v23_account_equity_usdt,
         )
         app.state.delisting_context = DelistingContextIndex()
+        app.state.dividend_context = DividendContextIndex(event_intel=app.state.event_intel_context)
         app.state.premium_funding_memory = RollingPremiumFundingMemory()
         app.state.funding_rule_index = FundingRuleChangeIndex()
         app.state.exchange_open_gate = ExchangeOpenGateIndex()
@@ -1491,6 +1493,7 @@ def create_app(
             event_intel=app.state.event_intel_context,
             excluded_signal_exchanges=excluded_semi,
             delisting_index=app.state.delisting_context,
+            dividend_index=app.state.dividend_context,
             premium_funding_memory=app.state.premium_funding_memory,
             funding_rule_index=app.state.funding_rule_index,
             open_gate_index=app.state.exchange_open_gate,
@@ -1503,6 +1506,7 @@ def create_app(
             repo=app.state.semi_signal_repo,
             excluded_signal_exchanges=excluded_semi,
             delisting_index=app.state.delisting_context,
+            dividend_index=app.state.dividend_context,
             premium_funding_memory=app.state.premium_funding_memory,
             funding_rule_index=app.state.funding_rule_index,
             open_gate_index=app.state.exchange_open_gate,
@@ -2004,6 +2008,8 @@ def create_app(
                             try:
                                 ann_repo = getattr(app.state, "announcement_repo", None)
                                 await app.state.delisting_context.refresh_if_stale(ann_repo, now=now)
+                                app.state.dividend_context.update_aliases(list(getattr(risk, "symbol_aliases", ()) or ()))
+                                await app.state.dividend_context.refresh_if_stale(ann_repo, now=now)
                                 await app.state.funding_rule_index.refresh_if_stale(ann_repo, now=now)
                             except asyncio.CancelledError:
                                 raise
@@ -2124,6 +2130,7 @@ def create_app(
                                             legacy_watch=legacy_wat,
                                             baseline=app.state.semi_spread_baseline,
                                             delisting_context=app.state.delisting_context,
+                                            dividend_context=app.state.dividend_context,
                                             interval_transition_tracker=app.state.interval_transition_tracker,
                                             excluded_exchanges=sorted(
                                                 getattr(app.state.semi_signal_engine, "excluded_signal_exchanges", ()) or ()

@@ -57,6 +57,11 @@ from app.services.big_spread_alert import big_spread_is_muted, route_is_muted
 from app.services.binance_tradfi_schedule import resolve_binance_tradfi_regime
 from app.services.data_filters import ignored_exchange_set, symbol_is_excluded
 from app.services.delisting_context import DELISTING_FLAG_CODE, DelistingContextIndex
+from app.services.dividend_context import (
+    DIVIDEND_FLAG_CODE,
+    DIVIDEND_PREPRICE_FLAG_CODE,
+    DividendContextIndex,
+)
 from app.services.event_intel_context import EventIntelContextReader, EventIntelRedFlag
 from app.services.exchange_open_gate import (
     CODE_DELISTING_OPEN_CUTOFF,
@@ -124,6 +129,7 @@ from app.services.semi_thesis_fsm import (
     PushDecision,
     SemiPushPolicyDecider,
     SemiThesisStateMachine,
+    ThesisTransition,
     WaveThesisState,
 )
 from app.services.spread_engine import _has_executable_book, _market_observed_at, build_directional_opportunity
@@ -4772,6 +4778,7 @@ class SemiSignalEngine:
         excluded_ref_exchanges: frozenset[str] = DEFAULT_EXCLUDED_REF_EXCHANGES,
         excluded_signal_exchanges: frozenset[str] = DEFAULT_EXCLUDED_SIGNAL_EXCHANGES,
         delisting_index: DelistingContextIndex | None = None,
+        dividend_index: DividendContextIndex | None = None,
         premium_funding_memory: RollingPremiumFundingMemory | None = None,
         funding_rule_index: FundingRuleChangeIndex | None = None,
         open_gate_index: ExchangeOpenGateIndex | None = None,
@@ -4787,6 +4794,7 @@ class SemiSignalEngine:
         self.repo = repo
         self.thresholds = thresholds or SemiSignalThresholds()
         self.delisting_index = delisting_index
+        self.dividend_index = dividend_index
         self.premium_funding_memory = premium_funding_memory or RollingPremiumFundingMemory()
         self.funding_rule_index = funding_rule_index
         self.open_gate_index = open_gate_index
@@ -8267,6 +8275,43 @@ class SemiSignalEngine:
                     flags.insert(0, delist_flag)
                     downgrade_to_watch = True
 
+            if self.dividend_index is not None:
+                def _leg_prem_iv(mkt: MarketSnapshot) -> float | None:
+                    if mkt.premium_index_pct is not None and isfinite(float(mkt.premium_index_pct)):
+                        return float(mkt.premium_index_pct)
+                    if mkt.mark_price and mkt.index_price and mkt.index_price > 0:
+                        return (float(mkt.mark_price) - float(mkt.index_price)) / float(mkt.index_price) * 100.0
+                    return None
+
+                iv_div = self.dividend_index.evaluate_route(
+                    opp.symbol,
+                    buy_exchange=opp.buy_exchange,
+                    buy_market_type="future",
+                    buy_raw_symbol=opp.buy_raw_symbol or buy_mkt.raw_symbol,
+                    buy_hl_dex=opp.buy_dex or buy_mkt.dex,
+                    sell_exchange=opp.sell_exchange,
+                    sell_market_type="future",
+                    sell_raw_symbol=opp.sell_raw_symbol or sell_mkt.raw_symbol,
+                    sell_hl_dex=opp.sell_dex or sell_mkt.dex,
+                    buy_premium_pct=_leg_prem_iv(buy_mkt),
+                    sell_premium_pct=_leg_prem_iv(sell_mkt),
+                    buy_funding_rate_pct=(float(buy_mkt.funding_rate_pct) if (buy_mkt.funding_rate_pct is not None and isfinite(float(buy_mkt.funding_rate_pct))) else None),
+                    sell_funding_rate_pct=(float(sell_mkt.funding_rate_pct) if (sell_mkt.funding_rate_pct is not None and isfinite(float(sell_mkt.funding_rate_pct))) else None),
+                    buy_funding_interval_hours=buy_mkt.funding_interval_hours or opp.buy_funding_interval_hours,
+                    sell_funding_interval_hours=sell_mkt.funding_interval_hours or opp.sell_funding_interval_hours,
+                    open_spread_pct=float(opp.open_spread_pct),
+                    ref_price=sell_mkt.index_price or buy_mkt.index_price or sell_mkt.mark_price or buy_mkt.mark_price,
+                    now=current,
+                )
+                if iv_div.triggered:
+                    iv_div_flag = iv_div.to_red_flag()
+                    if iv_div_flag is not None:
+                        flags = [
+                            iv_div_flag,
+                            *[f for f in flags if not (isinstance(f, dict) and f.get("code") == "CORP_ACTION_DIVIDEND")],
+                        ]
+                        downgrade_to_watch = True
+
             # TradFi 休市半价溢价腿拦截（OFFHOURS_HALF_PREMIUM_TAG）
             is_tradfi_offhours = bool(
                 buy_proj.offhours_half_premium
@@ -9789,6 +9834,43 @@ class SemiSignalEngine:
                     flags.insert(0, delist_flag)
                     downgrade_to_watch = True
 
+            if self.dividend_index is not None:
+                def _leg_prem_iv(mkt: MarketSnapshot) -> float | None:
+                    if mkt.premium_index_pct is not None and isfinite(float(mkt.premium_index_pct)):
+                        return float(mkt.premium_index_pct)
+                    if mkt.mark_price and mkt.index_price and mkt.index_price > 0:
+                        return (float(mkt.mark_price) - float(mkt.index_price)) / float(mkt.index_price) * 100.0
+                    return None
+
+                iv_div = self.dividend_index.evaluate_route(
+                    opp.symbol,
+                    buy_exchange=opp.buy_exchange,
+                    buy_market_type="future",
+                    buy_raw_symbol=opp.buy_raw_symbol or buy_mkt.raw_symbol,
+                    buy_hl_dex=opp.buy_dex or buy_mkt.dex,
+                    sell_exchange=opp.sell_exchange,
+                    sell_market_type="future",
+                    sell_raw_symbol=opp.sell_raw_symbol or sell_mkt.raw_symbol,
+                    sell_hl_dex=opp.sell_dex or sell_mkt.dex,
+                    buy_premium_pct=_leg_prem_iv(buy_mkt),
+                    sell_premium_pct=_leg_prem_iv(sell_mkt),
+                    buy_funding_rate_pct=(float(buy_mkt.funding_rate_pct) if (buy_mkt.funding_rate_pct is not None and isfinite(float(buy_mkt.funding_rate_pct))) else None),
+                    sell_funding_rate_pct=(float(sell_mkt.funding_rate_pct) if (sell_mkt.funding_rate_pct is not None and isfinite(float(sell_mkt.funding_rate_pct))) else None),
+                    buy_funding_interval_hours=buy_mkt.funding_interval_hours or opp.buy_funding_interval_hours,
+                    sell_funding_interval_hours=sell_mkt.funding_interval_hours or opp.sell_funding_interval_hours,
+                    open_spread_pct=float(opp.open_spread_pct),
+                    ref_price=sell_mkt.index_price or buy_mkt.index_price or sell_mkt.mark_price or buy_mkt.mark_price,
+                    now=current,
+                )
+                if iv_div.triggered:
+                    iv_div_flag = iv_div.to_red_flag()
+                    if iv_div_flag is not None:
+                        flags = [
+                            iv_div_flag,
+                            *[f for f in flags if not (isinstance(f, dict) and f.get("code") == "CORP_ACTION_DIVIDEND")],
+                        ]
+                        downgrade_to_watch = True
+
             gate_pre = self._evaluate_route_open_gate(
                 sym_markets=sym_markets,
                 buy_exchange=opp.buy_exchange,
@@ -10735,6 +10817,42 @@ class SemiSignalEngine:
                     self.thesis_fsm._groups.pop(str(sig["symbol"]).upper(), None)
                 dismissed += 1
                 continue
+
+            if self.dividend_index is not None:
+                rec_metrics = sig.get("metrics") if isinstance(sig.get("metrics"), dict) else {}
+                rec_div = self.dividend_index.evaluate_route(
+                    sig["symbol"],
+                    buy_exchange=buy_ex,
+                    buy_market_type=str(route.get("buy_market_type") or "future"),
+                    buy_raw_symbol=route.get("buy_raw_symbol"),
+                    buy_hl_dex=route.get("buy_hl_dex"),
+                    sell_exchange=sell_ex,
+                    sell_market_type=str(route.get("sell_market_type") or "future"),
+                    sell_raw_symbol=route.get("sell_raw_symbol"),
+                    sell_hl_dex=route.get("sell_hl_dex"),
+                    buy_premium_pct=rec_metrics.get("buy_premium_pct"),
+                    sell_premium_pct=rec_metrics.get("sell_premium_pct"),
+                    buy_funding_rate_pct=rec_metrics.get("buy_funding_rate_pct"),
+                    sell_funding_rate_pct=rec_metrics.get("sell_funding_rate_pct"),
+                    buy_funding_interval_hours=rec_metrics.get("buy_funding_interval_hours"),
+                    sell_funding_interval_hours=rec_metrics.get("sell_funding_interval_hours"),
+                    open_spread_pct=rec_metrics.get("open_spread_pct"),
+                    now=current,
+                )
+                if rec_div.triggered:
+                    self._spread_drop_streaks.pop(sig_id, None)
+                    self._funding_drop_streaks.pop(sig_id, None)
+                    self._price_limit_block_streaks.pop(sig_id, None)
+                    await self.repo.mark_pending_dismiss(
+                        sig_id,
+                        status="INVALIDATED",
+                        reason=f"{rec_div.label}：{rec_div.summary[:120]}",
+                        now_ms=now_ms,
+                    )
+                    if sig.get("group_key"):
+                        self.thesis_fsm._groups.pop(str(sig["symbol"]).upper(), None)
+                    dismissed += 1
+                    continue
 
             if self.open_gate_index is not None and markets is not None:
                 rec_buy_mt = str(route.get("buy_market_type") or "future").lower()
@@ -12915,6 +13033,57 @@ class SemiSignalEngine:
                 if dl is not None:
                     flags.insert(0, dl)
 
+            # #T052: 跨所派息窗口与无公告疑似派息抢跑复合检测（压入观察层，不丢进垃圾桶也不发强推）
+            if self.dividend_index is not None:
+                def _leg_prem_for_div(mkt: MarketSnapshot | None) -> float | None:
+                    if mkt is None or mkt.market_type == MarketType.SPOT:
+                        return None
+                    if mkt.premium_index_pct is not None and isfinite(float(mkt.premium_index_pct)):
+                        return float(mkt.premium_index_pct)
+                    if mkt.mark_price and mkt.index_price and mkt.index_price > 0:
+                        return (float(mkt.mark_price) - float(mkt.index_price)) / float(mkt.index_price) * 100.0
+                    return None
+
+                ref_px_div = None
+                for _cand_px in (
+                    s_mkt.index_price if s_mkt is not None else None,
+                    b_mkt.index_price if b_mkt is not None else None,
+                    s_mkt.mark_price if s_mkt is not None else None,
+                    b_mkt.mark_price if b_mkt is not None else None,
+                ):
+                    if _cand_px is not None and isfinite(float(_cand_px)) and float(_cand_px) > 0:
+                        ref_px_div = float(_cand_px)
+                        break
+
+                div_res = self.dividend_index.evaluate_route(
+                    opp.symbol,
+                    buy_exchange=opp.buy_exchange,
+                    buy_market_type=opp.buy_market_type.value,
+                    buy_raw_symbol=opp.buy_raw_symbol,
+                    buy_hl_dex=opp.buy_dex,
+                    sell_exchange=opp.sell_exchange,
+                    sell_market_type=opp.sell_market_type.value,
+                    sell_raw_symbol=opp.sell_raw_symbol,
+                    sell_hl_dex=opp.sell_dex,
+                    buy_premium_pct=_leg_prem_for_div(b_mkt),
+                    sell_premium_pct=_leg_prem_for_div(s_mkt),
+                    buy_funding_rate_pct=(float(b_mkt.funding_rate_pct) if (b_mkt is not None and b_mkt.funding_rate_pct is not None and isfinite(float(b_mkt.funding_rate_pct))) else None),
+                    sell_funding_rate_pct=(float(s_mkt.funding_rate_pct) if (s_mkt is not None and s_mkt.funding_rate_pct is not None and isfinite(float(s_mkt.funding_rate_pct))) else None),
+                    buy_funding_interval_hours=(b_mkt.funding_interval_hours if b_mkt is not None else opp.buy_funding_interval_hours),
+                    sell_funding_interval_hours=(s_mkt.funding_interval_hours if s_mkt is not None else opp.sell_funding_interval_hours),
+                    open_spread_pct=float(opp.open_spread_pct),
+                    ref_price=ref_px_div,
+                    now=current,
+                )
+                if div_res.triggered:
+                    div_flag = div_res.to_red_flag()
+                    if div_flag is not None:
+                        # 替换同源 CORP_ACTION_DIVIDEND 硬拒，避免直接被 check_hard_garbage 吞进 DROPPED 而不出现在观察层
+                        flags = [
+                            div_flag,
+                            *[f for f in flags if not (isinstance(f, dict) and f.get("code") == "CORP_ACTION_DIVIDEND")],
+                        ]
+
             regime = analyze_arb_regime(
                 symbol=opp.symbol,
                 buy_exchange=opp.buy_exchange,
@@ -13349,35 +13518,53 @@ class SemiSignalEngine:
                 # 暂由 advance_wave 决定是否切换，先按原主推算当前 tier
                 pass
 
+            def _entry_is_dividend_guarded(entry_obj: FrontierRouteEntry | None) -> bool:
+                if entry_obj is None:
+                    return False
+                row_t = entry_map.get(entry_obj.route_key)
+                row_flags = row_t[4] if row_t is not None else ()
+                return any(
+                    isinstance(f, dict) and f.get("code") in {DIVIDEND_FLAG_CODE, DIVIDEND_PREPRICE_FLAG_CODE}
+                    for f in row_flags
+                )
+
             proposed_tier = classify_queue_tier(
                 challenger_primary,
                 prev_tier=(existing_wave.tier if existing_wave is not None else None),
                 is_cool=(existing_wave is not None and existing_wave.state == "COOL"),
             )
+            challenger_div_guarded = _entry_is_dividend_guarded(challenger_primary)
+            incumbent_div_guarded = _entry_is_dividend_guarded(incumbent_entry)
+            is_dividend_guarded = challenger_div_guarded or incumbent_div_guarded
+            if is_dividend_guarded:
+                # 派息窗口 / 疑似派息抢跑：立即压入「观察」层（O），移出待判、零强推通知
+                proposed_tier = "O"
+                if incumbent_div_guarded and not challenger_div_guarded and incumbent_entry is not None:
+                    active_primary = incumbent_entry
             if existing_wave is None:
                 if proposed_tier == "DROPPED":
                     continue
                 next_settle_ms = (
-                    now_ms + int(challenger_primary.valuation.next_settle_hours * 3_600_000)
-                    if challenger_primary.valuation.next_settle_hours is not None
+                    now_ms + int(active_primary.valuation.next_settle_hours * 3_600_000)
+                    if active_primary.valuation.next_settle_hours is not None
                     else None
                 )
                 wave, tr = self.thesis_fsm.open_or_revive_wave(
                     symbol=sym_u,
                     tier=proposed_tier,
-                    family=challenger_primary.valuation.family,
-                    h_star=challenger_primary.valuation.h_star,
-                    v_star=challenger_primary.valuation.v_star,
-                    primary_route_key=challenger_primary.route_key,
-                    initial_anchor_pct=challenger_primary.valuation.anchor_pct,
-                    open_spread_pct=challenger_primary.valuation.open_exec_pct,
+                    family=active_primary.valuation.family,
+                    h_star=active_primary.valuation.h_star,
+                    v_star=active_primary.valuation.v_star,
+                    primary_route_key=active_primary.route_key,
+                    initial_anchor_pct=active_primary.valuation.anchor_pct,
+                    open_spread_pct=active_primary.valuation.open_exec_pct,
                     frontier_keys=frontier_keys_set,
                     next_settle_ms=next_settle_ms,
-                    expected_settle_cf_pct=max(0.0, challenger_primary.valuation.carry_by_horizon.get("8h", 0.0)),
+                    expected_settle_cf_pct=max(0.0, active_primary.valuation.carry_by_horizon.get("8h", 0.0)),
                     now_ms=now_ms,
                 )
             else:
-                b_row = entry_map.get(challenger_primary.route_key)
+                b_row = entry_map.get(active_primary.route_key)
                 b_m_cur = b_row[6] if b_row else None
                 s_m_cur = b_row[7] if b_row else None
                 b_age = (current - _market_observed_at(b_m_cur)).total_seconds() if b_m_cur is not None else None
@@ -13387,7 +13574,7 @@ class SemiSignalEngine:
                     buy_age_s=b_age,
                     sell_age_s=s_age,
                     slot_seconds=slot_seconds,
-                    live_open_spread_pct=challenger_primary.valuation.open_exec_pct,
+                    live_open_spread_pct=active_primary.valuation.open_exec_pct,
                     bad_tick=False,
                 )
                 both_fresh = (
@@ -13395,35 +13582,61 @@ class SemiSignalEngine:
                     and (s_age is None or s_age <= max(15.0, 2.0 * slot_seconds))
                 )
                 next_settle_ms = (
-                    now_ms + int(challenger_primary.valuation.next_settle_hours * 3_600_000)
-                    if challenger_primary.valuation.next_settle_hours is not None
+                    now_ms + int(active_primary.valuation.next_settle_hours * 3_600_000)
+                    if active_primary.valuation.next_settle_hours is not None
                     else None
                 )
-                tr = self.thesis_fsm.advance_wave(
-                    existing_wave,
-                    proposed_tier=proposed_tier,
-                    v_star=challenger_primary.valuation.v_star,
-                    v_by_horizon=challenger_primary.valuation.v_by_horizon,
-                    candidate_h_star=challenger_primary.valuation.h_star,
-                    family=challenger_primary.valuation.family,
-                    open_spread_pct=challenger_primary.valuation.open_exec_pct,
-                    new_primary_route_key=challenger_primary.route_key,
-                    challenger_depth_verified=challenger_primary.depth_verified,
-                    incumbent_still_valid=(incumbent_entry is not None),
-                    incumbent_v_star=(incumbent_entry.valuation.v_star if incumbent_entry is not None else None),
-                    frontier_keys=frontier_keys_set,
-                    hard_rejected_reason=None,
-                    gap_detected=gap_hit,
-                    both_legs_fresh=both_fresh,
-                    slot_seconds=slot_seconds,
-                    next_settle_ms=next_settle_ms,
-                    expected_settle_cf_pct=max(0.0, challenger_primary.valuation.carry_by_horizon.get("8h", 0.0)),
-                    now_ms=now_ms,
-                )
-                wave = existing_wave
-                # 若粘性保留了旧主推，则展示主推仍用 incumbent_entry
-                if (not tr.primary_switched) and incumbent_entry is not None:
-                    active_primary = incumbent_entry
+                if is_dividend_guarded and existing_wave.tier in {"S", "J"}:
+                    # 绕过普通 WEAK 驻留滞回：一旦主推或备选主推命中派息防雷，当拍立刻降到 O 并同步 primary_route_key 与 frontier_keys
+                    prev_w_tier = existing_wave.tier
+                    prev_w_state = existing_wave.state
+                    existing_wave.tier = "O"
+                    existing_wave.state = "COOL"
+                    existing_wave.cool_since_ms = now_ms
+                    existing_wave.weak_since_ms = None
+                    existing_wave.exit_streak = 0
+                    existing_wave.last_seen_ms = now_ms
+                    existing_wave.primary_route_key = active_primary.route_key
+                    existing_wave.frontier_keys = set(frontier_keys_set)
+                    existing_wave.v_star = active_primary.valuation.v_star
+                    tr = ThesisTransition(
+                        group_key=existing_wave.group_key,
+                        wave_id=existing_wave.wave_id,
+                        prev_state=prev_w_state,
+                        new_state="COOL",
+                        prev_tier=prev_w_tier,
+                        new_tier="O",
+                        events=("TIER_CHANGE",),
+                        should_increment_ver=False,
+                        reason="命中派息窗口/疑似派息抢跑，立即压入观察层",
+                    )
+                    wave = existing_wave
+                else:
+                    tr = self.thesis_fsm.advance_wave(
+                        existing_wave,
+                        proposed_tier=proposed_tier,
+                        v_star=challenger_primary.valuation.v_star,
+                        v_by_horizon=challenger_primary.valuation.v_by_horizon,
+                        candidate_h_star=challenger_primary.valuation.h_star,
+                        family=challenger_primary.valuation.family,
+                        open_spread_pct=challenger_primary.valuation.open_exec_pct,
+                        new_primary_route_key=challenger_primary.route_key,
+                        challenger_depth_verified=challenger_primary.depth_verified,
+                        incumbent_still_valid=(incumbent_entry is not None),
+                        incumbent_v_star=(incumbent_entry.valuation.v_star if incumbent_entry is not None else None),
+                        frontier_keys=frontier_keys_set,
+                        hard_rejected_reason=None,
+                        gap_detected=gap_hit,
+                        both_legs_fresh=both_fresh,
+                        slot_seconds=slot_seconds,
+                        next_settle_ms=next_settle_ms,
+                        expected_settle_cf_pct=max(0.0, challenger_primary.valuation.carry_by_horizon.get("8h", 0.0)),
+                        now_ms=now_ms,
+                    )
+                    wave = existing_wave
+                    # 若粘性保留了旧主推，则展示主推仍用 incumbent_entry
+                    if (not tr.primary_switched) and incumbent_entry is not None:
+                        active_primary = incumbent_entry
 
             if tr.new_state == "CLOSED":
                 push_dec = self.push_policy.decide(

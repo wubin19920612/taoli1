@@ -1012,17 +1012,24 @@ function renderEventIntelHealthTag(health: EventIntelHealth | null) {
   if (!health || !health.configured) {
     return <Tag color="default">防雷源：未配置</Tag>;
   }
-  if (health.stale || !health.available || health.writer_healthy === false) {
-    const age = typeof health.age_seconds === "number" ? `${Math.round(health.age_seconds)}s` : "未知";
+  const rawAge =
+    typeof health.age_seconds === "number"
+      ? health.age_seconds
+      : typeof health.stale_age_seconds === "number"
+        ? health.stale_age_seconds
+        : null;
+  const isUnavailable = health.available === false;
+  if (health.stale || isUnavailable || health.writer_healthy === false) {
+    const age = rawAge !== null ? `${Math.round(rawAge)}s` : "未知";
     return (
-      <Tooltip title={health.error || "Event-Intel 防雷快照超时陈旧，派息敏感标的已自动降级 WATCH"}>
+      <Tooltip title={health.error || health.stale_reason || "Event-Intel 防雷快照超时陈旧，派息敏感标的已自动降级 WATCH"}>
         <Tag color="orange" icon={<WarningOutlined />}>
           防雷源失联 {age}
         </Tag>
       </Tooltip>
     );
   }
-  const age = typeof health.age_seconds === "number" ? `${Math.round(health.age_seconds)}s` : "实时";
+  const age = rawAge !== null ? `${Math.round(rawAge)}s` : "实时";
   return (
     <Tag color="green" icon={<CheckCircleOutlined />}>
       Event-Intel 正常 ({age})
@@ -3571,10 +3578,19 @@ export function TriagePage() {
       return true;
     });
 
-    const hardFlags = dossier.verdict.hard_flags.filter((f) => f.code !== "DELISTING_ANNOUNCED");
+    const hardFlags = dossier.verdict.hard_flags.filter(
+      (f) => f.code !== "DELISTING_ANNOUNCED" && f.code !== "DIVIDEND_WINDOW" && f.code !== "DIVIDEND_PREPRICE_SUSPECT"
+    );
     const hardCodeSet = new Set(hardFlags.map((f) => f.code));
     const hardIdentitySet = new Set(hardFlags.map((f) => `${f.code}|${f.title}`));
-    const softWarnings = dossier.verdict.soft_warnings.filter((f) => f.code !== "DELISTING_ANNOUNCED");
+    const softWarnings = dossier.verdict.soft_warnings.filter(
+      (f) => f.code !== "DELISTING_ANNOUNCED" && f.code !== "DIVIDEND_WINDOW" && f.code !== "DIVIDEND_PREPRICE_SUSPECT"
+    );
+    const dividendGuard = dossier.funding_and_events?.dividend_guard ?? null;
+    const dividendFlag =
+      dossier.verdict.soft_warnings.find(
+        (f) => f.code === "DIVIDEND_WINDOW" || f.code === "DIVIDEND_PREPRICE_SUSPECT"
+      ) ?? null;
 
     const regime = dossier.regime_analysis ?? null;
     const regimeTag = regime
@@ -3651,10 +3667,13 @@ export function TriagePage() {
     });
 
     const reviewWarningCount = reviewItems.filter((item) => item.countsTowardTotal).length;
-    const totalAlertCount = hardFlags.length + delistAlerts.length + reviewWarningCount;
+    const hasDividendAlert = Boolean((dividendGuard && dividendGuard.triggered) || dividendFlag);
+    const totalAlertCount = hardFlags.length + delistAlerts.length + (hasDividendAlert ? 1 : 0) + reviewWarningCount;
 
     return {
       delistAlerts,
+      dividendGuard,
+      dividendFlag,
       hardFlags,
       regimeTag,
       reviewItems,
@@ -4339,6 +4358,8 @@ export function TriagePage() {
                 const markedLabel = labeledSignals[sig.signal_id];
                 const remainSec = !isOfflinePin && sig.expires_at_ms > 0 ? Math.max(0, Math.ceil((sig.expires_at_ms - queueNowMs) / 1000)) : null;
                 const delistFlag = sig.red_flags.find((f) => f.code === "DELISTING_ANNOUNCED");
+                const dividendFlag = sig.red_flags.find((f) => f.code === "DIVIDEND_WINDOW");
+                const dividendSuspectFlag = sig.red_flags.find((f) => f.code === "DIVIDEND_PREPRICE_SUSPECT");
                 const hasHard = sig.red_flags.some((f) => f.severity === "hard");
                 const sigTriggerMode = readStrMetric(sig.metrics, "trigger_mode");
                 const sigBadge = resolveSignalBadge(sig.strategy_type, sigTriggerMode);
@@ -4439,6 +4460,19 @@ export function TriagePage() {
                           {!stealthMode && delistFlag ? (
                             <span className="triage-2a-badge is-danger">下架币</span>
                           ) : null}
+                          {!stealthMode && dividendFlag ? (
+                            <Tooltip mouseEnterDelay={0.15} title={dividendFlag.detail || dividendFlag.title}>
+                              <span className="triage-2a-badge is-danger" data-testid="triage-card-dividend-badge">
+                                派息窗口
+                              </span>
+                            </Tooltip>
+                          ) : !stealthMode && dividendSuspectFlag ? (
+                            <Tooltip mouseEnterDelay={0.15} title={dividendSuspectFlag.detail || dividendSuspectFlag.title}>
+                              <span className="triage-2a-badge is-amber" data-testid="triage-card-dividend-suspect-badge">
+                                疑似派息抢跑
+                              </span>
+                            </Tooltip>
+                          ) : null}
                           {!stealthMode && hasHard ? (
                             <span className="triage-2a-badge is-danger">红灯</span>
                           ) : null}
@@ -4456,7 +4490,7 @@ export function TriagePage() {
                                 </span>
                               ) : null}
                               <span className="triage-2a-score triage-mono">
-                                {stealthMode && (hasHard || delistFlag) ? "! " : ""}
+                                {stealthMode && (hasHard || delistFlag || dividendFlag || dividendSuspectFlag) ? "! " : ""}
                                 {stealthMode ? sig.score.toFixed(0) : `${sig.score.toFixed(0)}分`}
                               </span>
                             </>
@@ -5266,6 +5300,69 @@ export function TriagePage() {
                   />
                 ))}
 
+                {reviewBundle.dividendGuard?.triggered ? (
+                  <Alert
+                    data-testid="triage-dossier-dividend-alert"
+                    type={reviewBundle.dividendGuard.code === "DIVIDEND_WINDOW" ? "error" : "warning"}
+                    showIcon
+                    message={
+                      reviewBundle.dividendGuard.code === "DIVIDEND_WINDOW"
+                        ? `派息窗口：${reviewBundle.dividendGuard.summary}`
+                        : `疑似派息抢跑：${reviewBundle.dividendGuard.summary}`
+                    }
+                    description={
+                      <div style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12 }}>
+                        <div>
+                          <strong>双腿补息对照：</strong>
+                          {reviewBundle.dividendGuard.leg_comparison.buy_venue_label}（
+                          {reviewBundle.dividendGuard.leg_comparison.buy_rule}）vs{" "}
+                          {reviewBundle.dividendGuard.leg_comparison.sell_venue_label}（
+                          {reviewBundle.dividendGuard.leg_comparison.sell_rule}）
+                        </div>
+                        {isFiniteNum(reviewBundle.dividendGuard.estimated_yield_pct) ? (
+                          <div>
+                            <strong>派息测算：</strong>估算派息率{" "}
+                            <span className="triage-mono">
+                              {reviewBundle.dividendGuard.estimated_yield_pct!.toFixed(2)}%
+                            </span>
+                            {isFiniteNum(reviewBundle.dividendGuard.net_spread_after_dividend_pct) ? (
+                              <>
+                                {" "}· 扣息后净价差{" "}
+                                <span className="triage-mono">
+                                  {fmtSignedPct(reviewBundle.dividendGuard.net_spread_after_dividend_pct)}
+                                </span>
+                              </>
+                            ) : null}
+                          </div>
+                        ) : null}
+                        {reviewBundle.dividendGuard.notices.length > 0 ? (
+                          <div>
+                            <strong>命中原始公告：</strong>
+                            <ul style={{ margin: "2px 0 0 18px", padding: 0 }}>
+                              {reviewBundle.dividendGuard.notices.slice(0, 4).map((n, i) => (
+                                <li key={`div-n-${i}`}>
+                                  [{n.exchange_label || n.exchange}
+                                  {n.ex_date ? ` · 除息 ${n.ex_date}` : ""}
+                                  {isFiniteNum(n.amount_per_share) ? ` · $${n.amount_per_share}` : ""}]{" "}
+                                  {n.title}
+                                </li>
+                              ))}
+                            </ul>
+                          </div>
+                        ) : null}
+                      </div>
+                    }
+                  />
+                ) : reviewBundle.dividendFlag ? (
+                  <Alert
+                    data-testid="triage-dossier-dividend-alert"
+                    type={reviewBundle.dividendFlag.code === "DIVIDEND_WINDOW" ? "error" : "warning"}
+                    showIcon
+                    message={`${reviewBundle.dividendFlag.code === "DIVIDEND_WINDOW" ? "🚨" : "⚠️"} ${reviewBundle.dividendFlag.title}`}
+                    description={reviewBundle.dividendFlag.detail}
+                  />
+                ) : null}
+
                 {reviewBundle.hardFlags.length > 0 ? (
                   <div className="triage-hard-flags-box" data-testid="triage-hard-flags-box">
                     {reviewBundle.hardFlags.map((flag, i) => (
@@ -5343,7 +5440,7 @@ export function TriagePage() {
                 <Alert
                   type="warning"
                   showIcon
-                  message={`Event-Intel 事件防雷源失联（${Math.round(dossier.funding_and_events.event_intel.age_seconds ?? 0)}s），请人工复核近期派息、充提与护栏状态`}
+                  message={`Event-Intel 事件防雷源失联（${Math.round(dossier.funding_and_events.event_intel.age_seconds ?? dossier.funding_and_events.event_intel.stale_age_seconds ?? 0)}s），请人工复核近期派息、充提与护栏状态`}
                 />
               ) : null}
 
@@ -6003,11 +6100,11 @@ export function TriagePage() {
                   extra={
                     dossier.funding_and_events.event_intel.stale ? (
                       <Tag color="orange">
-                        防雷源陈旧 ({Math.round(dossier.funding_and_events.event_intel.age_seconds ?? 0)}s)
+                        防雷源陈旧 ({Math.round(dossier.funding_and_events.event_intel.age_seconds ?? dossier.funding_and_events.event_intel.stale_age_seconds ?? 0)}s)
                       </Tag>
-                    ) : dossier.funding_and_events.event_intel.available ? (
+                    ) : dossier.funding_and_events.event_intel.available !== false && dossier.funding_and_events.event_intel.configured !== false ? (
                       <Tag color="green">
-                        Event-Intel 正常 ({Math.round(dossier.funding_and_events.event_intel.age_seconds ?? 0)}s)
+                        Event-Intel 正常 ({Math.round(dossier.funding_and_events.event_intel.age_seconds ?? dossier.funding_and_events.event_intel.stale_age_seconds ?? 0)}s)
                       </Tag>
                     ) : (
                       <Tag>Event-Intel 未连接</Tag>

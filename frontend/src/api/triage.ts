@@ -26,6 +26,8 @@ export interface EventIntelHealth {
   available?: boolean;
   stale: boolean;
   age_seconds?: number | null;
+  stale_age_seconds?: number | null;
+  stale_reason?: string;
   writer_healthy?: boolean;
   error?: string;
 }
@@ -544,12 +546,60 @@ export interface TriageAnnouncementItem {
   published_at: string | null;
 }
 
+export interface TriageDividendNotice {
+  source: string;
+  exchange: string;
+  exchange_label?: string;
+  base_symbol: string;
+  title: string;
+  published_at: string;
+  ex_date: string | null;
+  ex_date_iso?: string | null;
+  amount_per_share: number | null;
+  url?: string;
+  detail?: string;
+}
+
+export interface TriageDividendLegComparison {
+  buy_venue_label: string;
+  buy_rule: string;
+  buy_note: string;
+  sell_venue_label: string;
+  sell_rule: string;
+  sell_note: string;
+  asymmetric: boolean;
+  impact: string;
+}
+
+export interface TriageDividendGuard {
+  triggered: boolean;
+  code: string;
+  label: string;
+  severity: string;
+  summary: string;
+  notices: TriageDividendNotice[];
+  leg_comparison: TriageDividendLegComparison;
+  estimated_yield_pct: number | null;
+  net_spread_after_dividend_pct: number | null;
+  suspect_evidence?: {
+    non_comp_venue: string;
+    non_comp_premium_pct: number;
+    premium_gap_pct: number;
+    funding_capped_hits: string[];
+    param_event_count: number;
+  } | null;
+  param_events?: Array<Record<string, unknown>>;
+}
+
 export interface TriageEventIntelContext {
-  symbol: string;
-  available: boolean;
+  symbol?: string;
+  configured?: boolean;
+  available?: boolean;
   stale: boolean;
-  age_seconds: number | null;
-  writer_healthy: boolean;
+  age_seconds?: number | null;
+  stale_age_seconds?: number | null;
+  stale_reason?: string;
+  writer_healthy?: boolean;
   downgrade_to_watch: boolean;
   red_flags: TriageRedFlag[];
   active_events: Array<Record<string, unknown>>;
@@ -568,6 +618,7 @@ export interface TriageFundingAndEventsBlock {
   next_cycle_edge_pct: number | null;
   immediate_settlement: TriageImmediateSettlement | null;
   event_intel: TriageEventIntelContext;
+  dividend_guard?: TriageDividendGuard | null;
   recent_announcements: TriageAnnouncementItem[];
   news_status: TriageSectionStatus;
   news_error: string;

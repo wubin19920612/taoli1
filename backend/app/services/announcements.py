@@ -29,6 +29,10 @@ from app.services.announcement_polling import run_announcement_sources
 from app.services.announcement_public_pages import TelegramChannelParser
 from app.services.announcement_relevance import is_arbitrage_relevant_announcement
 from app.services.delisting_context import extract_hyperliquid_delisting_info
+from app.services.dividend_context import (
+    extract_corp_action_symbols,
+    is_dividend_or_corp_action_text,
+)
 
 AlertSender = Callable[[str], None | Awaitable[None]]
 SettingsLoader = Callable[[], Awaitable[AnnouncementSettings]]
@@ -530,6 +534,10 @@ def _symbols_from_okx_contract_title(title: str) -> list[str]:
 
 
 def infer_symbols(title: str) -> list[str]:
+    if is_dividend_or_corp_action_text(title):
+        corp_syms = extract_corp_action_symbols(title)
+        if corp_syms:
+            return corp_syms
     parenthetical_symbols = _symbols_from_parentheses(title)
     normalized: list[str] = []
     for symbol in [

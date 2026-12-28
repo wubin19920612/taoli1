@@ -57,6 +57,7 @@ from app.services.big_spread_alert import (
 )
 from app.services.data_filters import ignored_exchange_set
 from app.services.delisting_context import DelistingContextIndex
+from app.services.dividend_context import DividendContextIndex
 from app.services.event_intel_context import EventIntelContextReader
 from app.services.exchange_open_gate import (
     CODE_SPOT_EXIT_LIQUIDITY_BLOCKED,
@@ -611,6 +612,7 @@ class TriageDossierService:
         total_budget_seconds: float = _DOSSIER_TOTAL_BUDGET_SECONDS,
         excluded_signal_exchanges: frozenset[str] = DEFAULT_EXCLUDED_SIGNAL_EXCHANGES,
         delisting_index: DelistingContextIndex | None = None,
+        dividend_index: DividendContextIndex | None = None,
         premium_funding_memory: RollingPremiumFundingMemory | None = None,
         funding_rule_index: FundingRuleChangeIndex | None = None,
         open_gate_index: ExchangeOpenGateIndex | None = None,
@@ -619,6 +621,7 @@ class TriageDossierService:
         self.baseline = baseline
         self.event_intel = event_intel
         self.delisting_index = delisting_index
+        self.dividend_index = dividend_index
         self.premium_funding_memory = premium_funding_memory
         self.funding_rule_index = funding_rule_index
         self.open_gate_index = open_gate_index
@@ -1444,6 +1447,9 @@ class TriageDossierService:
         delisting_idx: DelistingContextIndex | None = (
             self.delisting_index or getattr(app_state, "delisting_context", None)
         )
+        dividend_idx: DividendContextIndex | None = (
+            self.dividend_index or getattr(app_state, "dividend_context", None)
+        )
 
         async def _load_news() -> tuple[str, list[dict[str, Any]], dict[str, Any] | None, str]:
             items: list[dict[str, Any]] = []
@@ -1493,6 +1499,24 @@ class TriageDossierService:
                     await asyncio.wait_for(fr_idx.refresh_if_stale(ann_repo, now=now), timeout=0.4)
                 except Exception:  # noqa: BLE001
                     pass
+            if dividend_idx is not None:
+                if ann_repo is not None:
+                    try:
+                        await asyncio.wait_for(dividend_idx.refresh_if_stale(ann_repo, now=now), timeout=0.5)
+                    except Exception:  # noqa: BLE001
+                        pass
+                div_notices = dividend_idx.match_symbol(
+                    spec.symbol,
+                    buy_raw_symbol=opp.buy_raw_symbol if opp else spec.buy_raw_symbol,
+                    sell_raw_symbol=opp.sell_raw_symbol if opp else spec.sell_raw_symbol,
+                    now=now,
+                )
+                for dn in div_notices:
+                    dd = dn.to_announcement_dict()
+                    dk = (str(dd["exchange"]).lower(), str(dd["title"]).strip().lower())
+                    if dk not in seen_keys:
+                        seen_keys.add(dk)
+                        items.append(dd)
             if ann_repo is not None and len(items) < 8:
                 try:
                     anns = await asyncio.wait_for(ann_repo.list(limit=40), timeout=0.9)
@@ -1909,6 +1933,62 @@ class TriageDossierService:
                         float(base_funding) if (base_funding is not None and isfinite(base_funding)) else 0.0,
                     )
 
+        # #T052: 跨所派息窗口与疑似派息抢跑评估（透传详情页原公告、双腿补息规则对照与扣息净价差）
+        dividend_res = None
+        if dividend_idx is not None:
+            def _leg_prem_dossier(mkt: MarketSnapshot | None) -> float | None:
+                if mkt is None or mkt.market_type == MarketType.SPOT:
+                    return None
+                if mkt.premium_index_pct is not None and isfinite(float(mkt.premium_index_pct)):
+                    return float(mkt.premium_index_pct)
+                if mkt.mark_price and mkt.index_price and mkt.index_price > 0:
+                    return (float(mkt.mark_price) - float(mkt.index_price)) / float(mkt.index_price) * 100.0
+                return None
+
+            ref_px_d = None
+            for _cand_px in (
+                sell_leg.index_price if sell_leg is not None else None,
+                buy_leg.index_price if buy_leg is not None else None,
+                sell_leg.mark_price if sell_leg is not None else None,
+                buy_leg.mark_price if buy_leg is not None else None,
+            ):
+                if _cand_px is not None and isfinite(float(_cand_px)) and float(_cand_px) > 0:
+                    ref_px_d = float(_cand_px)
+                    break
+
+            dividend_res = dividend_idx.evaluate_route(
+                spec.symbol,
+                buy_exchange=spec.buy_exchange,
+                buy_market_type=spec.buy_market_type.value,
+                buy_raw_symbol=(opp.buy_raw_symbol if opp else spec.buy_raw_symbol),
+                buy_hl_dex=(opp.buy_dex if opp else spec.buy_hl_dex),
+                sell_exchange=spec.sell_exchange,
+                sell_market_type=spec.sell_market_type.value,
+                sell_raw_symbol=(opp.sell_raw_symbol if opp else spec.sell_raw_symbol),
+                sell_hl_dex=(opp.sell_dex if opp else spec.sell_hl_dex),
+                buy_premium_pct=_leg_prem_dossier(buy_leg),
+                sell_premium_pct=_leg_prem_dossier(sell_leg),
+                buy_funding_rate_pct=(
+                    float(buy_leg.funding_rate_pct)
+                    if (buy_leg is not None and buy_leg.funding_rate_pct is not None and isfinite(float(buy_leg.funding_rate_pct)))
+                    else (opp.funding_rate_buy_pct if opp else None)
+                ),
+                sell_funding_rate_pct=(
+                    float(sell_leg.funding_rate_pct)
+                    if (sell_leg is not None and sell_leg.funding_rate_pct is not None and isfinite(float(sell_leg.funding_rate_pct)))
+                    else (opp.funding_rate_sell_pct if opp else None)
+                ),
+                buy_funding_interval_hours=(
+                    buy_leg.funding_interval_hours if buy_leg is not None else (opp.buy_funding_interval_hours if opp else None)
+                ),
+                sell_funding_interval_hours=(
+                    sell_leg.funding_interval_hours if sell_leg is not None else (opp.sell_funding_interval_hours if opp else None)
+                ),
+                open_spread_pct=(opp.open_spread_pct if opp else None),
+                ref_price=ref_px_d,
+                now=now,
+            )
+
         # 区块 5：资金费率 + 近端结算净入账 + Event-Intel 上下文
         funding_block: dict[str, Any] = {
             "status": "ok" if opp is not None else "unavailable",
@@ -1923,6 +2003,7 @@ class TriageDossierService:
             "next_cycle_edge_pct": next_cycle_funding_edge_pct(opp) if opp else None,
             "immediate_settlement": None,
             "event_intel": intel_ctx.to_dict(),
+            "dividend_guard": (dividend_res.to_payload() if (dividend_res is not None and dividend_res.triggered) else None),
             "recent_announcements": news_items,
             "news_status": news_status,
             "news_error": news_err,
@@ -2236,6 +2317,12 @@ class TriageDossierService:
         # 区块 1：结论与红绿灯（汇总所有硬红灯、开仓门禁、套利结构判别与软提醒）
         hard_flags: list[dict[str, Any]] = [f.to_dict() for f in intel_ctx.red_flags if f.severity == "hard"]
         soft_warnings: list[dict[str, Any]] = [f.to_dict() for f in intel_ctx.red_flags if f.severity != "hard"]
+        if dividend_res is not None and dividend_res.triggered:
+            div_flag_d = dividend_res.to_red_flag()
+            if div_flag_d is not None:
+                hard_flags = [f for f in hard_flags if f.get("code") != "CORP_ACTION_DIVIDEND"]
+                soft_warnings = [f for f in soft_warnings if f.get("code") != "CORP_ACTION_DIVIDEND"]
+                soft_warnings.insert(0, div_flag_d)
         if delist_flag is not None:
             soft_warnings.insert(0, delist_flag)
         if open_gate_report is not None:

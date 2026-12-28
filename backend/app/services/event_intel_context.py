@@ -11,6 +11,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import time
 from typing import Any
 
@@ -29,14 +30,24 @@ DIVIDEND_SENSITIVE_BASES = frozenset({
 
 def _normalize_asset_base(symbol: str) -> str:
     s = str(symbol or "").strip().upper()
-    if ":" in s:
-        s = s.split(":", 1)[1]
-    for suffix in ("-USDT-SWAP", "-USD-SWAP", "_UMCBL", "STOCKUSDT", "USDT", "USDC", "USD", "-PERP", "_PERP"):
+    if "/" in s:
+        s = s.split("/", 1)[0].strip()
+    elif ":" in s:
+        s = s.split(":", 1)[1].strip()
+    s = re.sub(r"-USD_UM_XPERP-\d+$", "", s)
+    for suffix in ("-USDT-SWAP", "-USD-SWAP", "_UMCBL", "-SWAP", "_SWAP", "-PERP", "_PERP"):
         if s.endswith(suffix) and len(s) > len(suffix):
             s = s[: -len(suffix)]
             break
-    s = s.replace("-", "").replace("_", "").replace("/", "")
-    return s
+    changed = True
+    while changed:
+        changed = False
+        for suffix in ("STOCKUSDT", "-USDT", "_USDT", "USDT", "-USDC", "_USDC", "USDC", "-USD", "_USD", "USD"):
+            if s.endswith(suffix) and len(s) > len(suffix):
+                s = s[: -len(suffix)]
+                changed = True
+                break
+    return s.replace("-", "").replace("_", "").replace("/", "")
 
 
 def is_dividend_sensitive_symbol(
@@ -97,9 +108,12 @@ class EventIntelSymbolContext:
     def to_dict(self) -> dict[str, Any]:
         return {
             "configured": self.configured,
+            "available": (not self.stale) if self.configured else False,
             "stale": self.stale,
+            "age_seconds": self.stale_age_seconds,
             "stale_age_seconds": self.stale_age_seconds,
             "stale_reason": self.stale_reason,
+            "writer_healthy": (not self.stale) if self.configured else False,
             "dividend_sensitive": self.dividend_sensitive,
             "downgrade_to_watch": self.downgrade_to_watch,
             "generated_at_ms": self.generated_at_ms,
@@ -183,10 +197,30 @@ class EventIntelContextReader:
     def health(self, *, now_ms: int | None = None) -> dict[str, Any]:
         ts = now_ms if now_ms is not None else int(time.time() * 1000)
         if not self.configured:
-            return {"configured": False, "stale": False, "stale_reason": "", "generated_at_ms": None}
+            return {
+                "configured": False,
+                "available": False,
+                "stale": False,
+                "age_seconds": None,
+                "stale_age_seconds": None,
+                "writer_healthy": False,
+                "stale_reason": "",
+                "error": "",
+                "generated_at_ms": None,
+            }
         payload, err = self._load_payload()
         if payload is None:
-            return {"configured": True, "stale": True, "stale_reason": err, "generated_at_ms": None}
+            return {
+                "configured": True,
+                "available": False,
+                "stale": True,
+                "age_seconds": None,
+                "stale_age_seconds": None,
+                "writer_healthy": False,
+                "stale_reason": err,
+                "error": err,
+                "generated_at_ms": None,
+            }
         gen_ms = int(payload.get("generated_at_ms") or 0)
         writer_healthy = payload.get("writer_healthy") is True
         age_s = max(0.0, (ts - gen_ms) / 1000.0) if gen_ms > 0 else float("inf")
@@ -198,13 +232,63 @@ class EventIntelContextReader:
             reason = "防雷快照缺少 generated_at_ms"
         elif age_s > self.stale_seconds:
             reason = f"事件防雷源失联 {int(age_s)}s（超过 {int(self.stale_seconds)}s 阈值）"
+        rounded_age = round(age_s, 1) if gen_ms > 0 else None
         return {
             "configured": True,
+            "available": not stale,
             "stale": stale,
-            "stale_age_seconds": round(age_s, 1) if gen_ms > 0 else None,
+            "age_seconds": rounded_age,
+            "stale_age_seconds": rounded_age,
+            "writer_healthy": writer_healthy,
             "stale_reason": reason,
+            "error": reason,
             "generated_at_ms": gen_ms or None,
         }
+
+    def get_active_corp_actions(self, *, now_ms: int | None = None) -> list[dict[str, Any]]:
+        """返回快照中尚未过期的全所派息/公司行动条目（只读）。"""
+        if not self.configured:
+            return []
+        payload, _err = self._load_payload()
+        if payload is None:
+            return []
+        ts = now_ms if now_ms is not None else int(time.time() * 1000)
+        out: list[dict[str, Any]] = []
+        for item in payload.get("corp_actions") or ():
+            if not isinstance(item, dict) or not item.get("asset"):
+                continue
+            exp = item.get("expires_at_ms")
+            if isinstance(exp, (int, float)) and exp > 0 and exp <= ts:
+                continue
+            out.append(item)
+        return out
+
+    def get_recent_funding_param_events(
+        self,
+        *,
+        now_ms: int | None = None,
+        max_age_hours: float = 48.0,
+    ) -> list[dict[str, Any]]:
+        """返回近 max_age_hours 内 Event-Intel 捕获的交易所参数调整事件（只读）。"""
+        if not self.configured:
+            return []
+        payload, _err = self._load_payload()
+        if payload is None:
+            return []
+        ts = now_ms if now_ms is not None else int(time.time() * 1000)
+        cutoff_ms = ts - int(max(1.0, float(max_age_hours)) * 3_600_000)
+        out: list[dict[str, Any]] = []
+        for item in payload.get("funding_param_events") or ():
+            if not isinstance(item, dict) or not item.get("asset"):
+                continue
+            exp = item.get("expires_at_ms")
+            if isinstance(exp, (int, float)) and exp > 0 and exp <= ts:
+                continue
+            obs = item.get("observed_ms") or item.get("event_ts_ms")
+            if isinstance(obs, (int, float)) and obs > 0 and obs < cutoff_ms:
+                continue
+            out.append(item)
+        return out
 
     def get_symbol_context(
         self,

@@ -41,6 +41,11 @@ from app.services.astro_card_projection import (
     apply_live_bbo_overlay,
 )
 from app.services.delisting_context import DELISTING_FLAG_CODE, DelistingContextIndex
+from app.services.dividend_context import (
+    DIVIDEND_FLAG_CODE,
+    DIVIDEND_PREPRICE_FLAG_CODE,
+    DividendContextIndex,
+)
 from app.services.event_intel_context import EventIntelContextReader
 from app.services.huice_v23_shadow import (
     LEGACY_ENGINE_VERSION,
@@ -67,6 +72,7 @@ def _triage_service(request: Request) -> TriageDossierService:
         baseline = getattr(request.app.state, "semi_spread_baseline", None) or RollingSpreadBaseline()
         intel = getattr(request.app.state, "event_intel_context", None) or EventIntelContextReader()
         delisting = getattr(request.app.state, "delisting_context", None)
+        dividend = getattr(request.app.state, "dividend_context", None)
         pf_mem = getattr(request.app.state, "premium_funding_memory", None)
         fr_idx = getattr(request.app.state, "funding_rule_index", None)
         open_gate = getattr(request.app.state, "exchange_open_gate", None)
@@ -75,6 +81,7 @@ def _triage_service(request: Request) -> TriageDossierService:
             baseline=baseline,
             event_intel=intel,
             delisting_index=delisting,
+            dividend_index=dividend,
             premium_funding_memory=pf_mem,
             funding_rule_index=fr_idx,
             open_gate_index=open_gate,
@@ -592,6 +599,82 @@ def _enrich_signal_delisting_flag(
     return {**sig, "red_flags": merged_flags}
 
 
+def _enrich_signal_dividend_flag(
+    sig: dict,
+    dividend: DividendContextIndex | None,
+    now: datetime,
+    *,
+    store: Any = None,
+) -> dict:
+    if dividend is None:
+        return sig
+    existing_flags = sig.get("red_flags") if isinstance(sig.get("red_flags"), list) else []
+    if any(
+        isinstance(f, dict) and f.get("code") in {DIVIDEND_FLAG_CODE, DIVIDEND_PREPRICE_FLAG_CODE}
+        for f in existing_flags
+    ):
+        return sig
+    route = sig.get("route") or {}
+    metrics = sig.get("metrics") if isinstance(sig.get("metrics"), dict) else {}
+    sym = str(route.get("symbol") or sig.get("symbol") or "")
+    ref_px: float | None = None
+    if store is not None:
+        try:
+            sell_raw = _lookup_live_leg_market(
+                store,
+                symbol=sym,
+                exchange=str(route.get("sell_exchange") or ""),
+                market_type=str(route.get("sell_market_type") or "future"),
+                raw_symbol=route.get("sell_raw_symbol"),
+                hl_dex=route.get("sell_hl_dex"),
+            )
+            buy_raw = _lookup_live_leg_market(
+                store,
+                symbol=sym,
+                exchange=str(route.get("buy_exchange") or ""),
+                market_type=str(route.get("buy_market_type") or "future"),
+                raw_symbol=route.get("buy_raw_symbol"),
+                hl_dex=route.get("buy_hl_dex"),
+            )
+            for _cand_px in (
+                sell_raw.index_price if sell_raw is not None else None,
+                buy_raw.index_price if buy_raw is not None else None,
+                sell_raw.mark_price if sell_raw is not None else None,
+                buy_raw.mark_price if buy_raw is not None else None,
+            ):
+                num = _finite_metric_float(_cand_px)
+                if num is not None and num > 0:
+                    ref_px = num
+                    break
+        except Exception:  # noqa: BLE001
+            ref_px = None
+    div_res = dividend.evaluate_route(
+        sym,
+        buy_exchange=str(route.get("buy_exchange") or ""),
+        buy_market_type=str(route.get("buy_market_type") or "future"),
+        buy_raw_symbol=route.get("buy_raw_symbol"),
+        buy_hl_dex=route.get("buy_hl_dex"),
+        sell_exchange=str(route.get("sell_exchange") or ""),
+        sell_market_type=str(route.get("sell_market_type") or "future"),
+        sell_raw_symbol=route.get("sell_raw_symbol"),
+        sell_hl_dex=route.get("sell_hl_dex"),
+        buy_premium_pct=_finite_metric_float(metrics.get("buy_premium_pct")),
+        sell_premium_pct=_finite_metric_float(metrics.get("sell_premium_pct")),
+        buy_funding_rate_pct=_finite_metric_float(metrics.get("buy_funding_rate_pct")),
+        sell_funding_rate_pct=_finite_metric_float(metrics.get("sell_funding_rate_pct")),
+        buy_funding_interval_hours=_finite_metric_float(metrics.get("buy_funding_interval_hours")),
+        sell_funding_interval_hours=_finite_metric_float(metrics.get("sell_funding_interval_hours")),
+        open_spread_pct=_finite_metric_float(metrics.get("open_spread_pct")),
+        ref_price=ref_px,
+        now=now,
+    )
+    flag = div_res.to_red_flag()
+    if flag is None:
+        return sig
+    cleaned = [f for f in existing_flags if not (isinstance(f, dict) and f.get("code") == "CORP_ACTION_DIVIDEND")]
+    return {**sig, "red_flags": [flag, *cleaned]}
+
+
 def _finite_metric_float(value: Any) -> float | None:
     if isinstance(value, bool) or value is None:
         return None
@@ -1008,7 +1091,7 @@ def _build_offline_pinned_signal(
     }
     if delisting is not None:
         item = _enrich_signal_delisting_flag(item, delisting, now_dt)
-    return _enrich_signal_live_metrics(
+    enriched = _enrich_signal_live_metrics(
         item,
         app_state=app_state,
         store=store,
@@ -1017,6 +1100,10 @@ def _build_offline_pinned_signal(
         stale_after=stale_after,
         allow_stale_grace=True,
     )
+    dividend_ctx: DividendContextIndex | None = getattr(app_state, "dividend_context", None)
+    if dividend_ctx is not None:
+        enriched = _enrich_signal_dividend_flag(enriched, dividend_ctx, now_dt, store=store)
+    return enriched
 
 
 @router.get("/signals")
@@ -1032,6 +1119,7 @@ async def list_triage_signals(
     engine: SemiSignalEngine | None = getattr(request.app.state, "semi_signal_engine", None)
     intel: EventIntelContextReader | None = getattr(request.app.state, "event_intel_context", None)
     delisting: DelistingContextIndex | None = getattr(request.app.state, "delisting_context", None)
+    dividend: DividendContextIndex | None = getattr(request.app.state, "dividend_context", None)
     ann_repo = getattr(request.app.state, "announcement_repo", None)
     store = getattr(request.app.state, "snapshot_store", None)
     pf_mem = getattr(request.app.state, "premium_funding_memory", None)
@@ -1068,6 +1156,13 @@ async def list_triage_signals(
             await asyncio.wait_for(delisting.refresh_if_stale(ann_repo, now=now_dt), timeout=0.5)
         except Exception:  # noqa: BLE001
             pass
+    if dividend is not None:
+        dividend.update_aliases(list(getattr(cached_risk, "symbol_aliases", ()) or ()))
+        if ann_repo is not None:
+            try:
+                await asyncio.wait_for(dividend.refresh_if_stale(ann_repo, now=now_dt), timeout=0.5)
+            except Exception:  # noqa: BLE001
+                pass
 
     actionable = await repo.list_recent(active_only=active_only, limit=limit, now_ms=now_ms) if repo is not None else []
     watch = engine.watch_queue[:limit] if (include_watch and engine is not None) else []
@@ -1096,6 +1191,10 @@ async def list_triage_signals(
         )
         for item in watch
     ]
+    # 派息/疑似抢跑补标严格放在实时指标刷新之后，使用最新溢价、费率与参考价
+    if dividend is not None:
+        actionable = [_enrich_signal_dividend_flag(item, dividend, now_dt, store=store) for item in actionable]
+        watch = [_enrich_signal_dividend_flag(item, dividend, now_dt, store=store) for item in watch]
 
     def _inject_queue_meta(item: dict) -> dict:
         sym_u = str(item.get("symbol") or "").strip().upper()
@@ -1142,6 +1241,8 @@ async def list_triage_signals(
             )
             for item in v23_active_raw
         ]
+        if dividend is not None:
+            v23_active_raw = [_enrich_signal_dividend_flag(item, dividend, now_dt, store=store) for item in v23_active_raw]
         actionable = [_inject_queue_meta(item) for item in v23_active_raw]
     else:
         actionable = [_inject_queue_meta(item) for item in actionable]
