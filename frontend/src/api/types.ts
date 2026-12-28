@@ -1233,6 +1233,7 @@ export interface PairSpreadQueryResult {
   open_interest_leg1_source?: string;
   open_interest_leg2_source?: string;
   funding_history: PairSpreadFundingPoint[];
+  funding_anchors?: PairSpreadFundingPoint[];
   realtime_funding?: PairSpreadRealtimeFundingPoint[];
   warnings: string[];
 }

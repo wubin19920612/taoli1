@@ -648,6 +648,7 @@ async def query_pair_spread(
                     "open_interest": [],
                     "realtime_funding": [],
                     "funding_history": [],
+                    "funding_anchors": [],
                     "hourly_volume": [],
                 }
             )

@@ -2501,3 +2501,298 @@ async def test_binance_alpha_spot_current_uses_alpha_ticker() -> None:
     assert leg.price == pytest.approx(0.00270610)
     assert leg.price_field == PairSpreadPriceField.LAST_PRICE
     assert leg.funding_rate_pct is None
+
+
+@pytest.mark.asyncio
+async def test_pair_spread_query_shortfall_warning_identifies_bottleneck_hl_dex_leg() -> None:
+    now = datetime(2026, 12, 25, 11, 15, tzinfo=UTC)
+    gate_start = now - timedelta(hours=72)
+    hl_xyz_first = datetime(2026, 12, 24, 14, 30, tzinfo=UTC)
+
+    class FakeShortfallService(PairSpreadQueryService):
+        async def _fetch_klines(self, exchange: str, symbol: str, start, end, interval_minutes: int):
+            if exchange == "gate":
+                return [kline_at(gate_start + timedelta(minutes=15), 100), kline_at(hl_xyz_first, 100), kline_at(now, 101)]
+            return []
+
+        async def _fetch_hyperliquid_klines(
+            self, symbol: str, start, end, interval_minutes: int, *, dex: str | None = None
+        ):
+            assert dex == "xyz"
+            return [kline_at(hl_xyz_first, 102), kline_at(now, 103)]
+
+        async def _fetch_current_leg(self, exchange: str, symbol: str, market_type=MarketType.FUTURE):
+            return current_leg(exchange, symbol, 101)
+
+        async def _fetch_hyperliquid_current(self, symbol: str, *, dex: str | None = None):
+            return current_leg("hyperliquid", symbol, 103).model_copy(update={"dex": dex})
+
+        async def _fetch_funding_history(self, exchange: str, symbol: str, start, end):
+            return []
+
+        async def _fetch_hyperliquid_funding(self, symbol: str, start, end, *, dex: str | None = None):
+            return []
+
+        async def _fetch_open_interest_history(self, *args, **kwargs):
+            return {}
+
+    service = FakeShortfallService()
+    try:
+        result = await service.query(
+            PairSpreadLegQuery(exchange="gate", symbol="OPENAI"),
+            PairSpreadLegQuery(exchange="hyperliquid", symbol="OPENAI", dex="xyz"),
+            hours=72,
+            interval_minutes=15,
+            now=now,
+        )
+    finally:
+        await service.aclose()
+
+    assert result.first_seen_at == hl_xyz_first
+    assert result.warnings
+    assert "最早可对齐K线" in result.warnings[0]
+    assert "右腿 hyperliquid(xyz) 最早 2026-12-24 22:30" in result.warnings[0]
+
+
+@pytest.mark.asyncio
+async def test_pair_spread_query_populates_funding_anchors_without_polluting_history() -> None:
+    _REALTIME_PAIR_FUNDING_CACHE.clear()
+    # 复现 2026-12-25 19:30 ~ 2026-12-26 07:25 CST（11:30 ~ 23:25 UTC）12h 窗口：
+    # Gate 8h（锚点 08:00 UTC + 窗内 16:00 UTC），HL io:OAI 1h（锚点 11:00 UTC + 窗内 12:00..23:00 UTC）。
+    now = datetime(2026, 12, 25, 23, 25, tzinfo=UTC)
+    window_start = datetime(2026, 12, 25, 11, 30, tzinfo=UTC)
+    seen_funding_starts: list[tuple[str, datetime]] = []
+
+    class FakeAnchorService(PairSpreadQueryService):
+        async def _fetch_klines(self, exchange: str, symbol: str, start, end, interval_minutes: int):
+            return [kline_at(window_start, 100), kline_at(now, 101)]
+
+        async def _fetch_hyperliquid_klines(
+            self, symbol: str, start, end, interval_minutes: int, *, dex: str | None = None
+        ):
+            return [kline_at(window_start, 102), kline_at(now, 103)]
+
+        async def _fetch_current_leg(self, exchange: str, symbol: str, market_type=MarketType.FUTURE):
+            return current_leg(exchange, symbol, 101)
+
+        async def _fetch_hyperliquid_current(self, symbol: str, *, dex: str | None = None):
+            return current_leg("hyperliquid", symbol, 103).model_copy(update={"dex": dex})
+
+        async def _fetch_funding_history(self, exchange: str, symbol: str, start, end):
+            seen_funding_starts.append((exchange, start))
+            return [
+                # 超出 12h lookback，必须被丢弃
+                PairSpreadFundingPoint(
+                    exchange=exchange,
+                    symbol=symbol,
+                    funding_time=window_start - timedelta(hours=13),
+                    funding_rate_pct=-0.01,
+                ),
+                # 距 window_start 11.5h，应被更新的 08:00 覆盖（每腿仅留最近 1 条）
+                PairSpreadFundingPoint(
+                    exchange=exchange,
+                    symbol=symbol,
+                    funding_time=datetime(2026, 12, 25, 0, 0, tzinfo=UTC),
+                    funding_rate_pct=-0.02,
+                ),
+                PairSpreadFundingPoint(
+                    exchange=exchange,
+                    symbol=symbol,
+                    funding_time=datetime(2026, 12, 25, 8, 0, tzinfo=UTC),
+                    funding_rate_pct=-0.03,
+                ),
+                PairSpreadFundingPoint(
+                    exchange=exchange,
+                    symbol=symbol,
+                    funding_time=datetime(2026, 12, 25, 16, 0, tzinfo=UTC),
+                    funding_rate_pct=-0.04,
+                ),
+            ]
+
+        async def _fetch_hyperliquid_funding(self, symbol: str, start, end, *, dex: str | None = None):
+            seen_funding_starts.append((f"hyperliquid:{dex}", start))
+            pts = [
+                PairSpreadFundingPoint(
+                    exchange="hyperliquid",
+                    dex=dex,
+                    symbol=symbol,
+                    funding_time=datetime(2026, 12, 25, 10, 0, tzinfo=UTC),
+                    funding_rate_pct=0.01,
+                ),
+                PairSpreadFundingPoint(
+                    exchange="hyperliquid",
+                    dex=dex,
+                    symbol=symbol,
+                    funding_time=datetime(2026, 12, 25, 11, 0, tzinfo=UTC),
+                    funding_rate_pct=0.02,
+                ),
+            ]
+            for hour in range(12, 24):
+                pts.append(
+                    PairSpreadFundingPoint(
+                        exchange="hyperliquid",
+                        dex=dex,
+                        symbol=symbol,
+                        funding_time=datetime(2026, 12, 25, hour, 0, tzinfo=UTC),
+                        funding_rate_pct=0.03,
+                    )
+                )
+            return pts
+
+        async def _fetch_open_interest_history(self, *args, **kwargs):
+            return {}
+
+    service = FakeAnchorService()
+    try:
+        result = await service.query(
+            PairSpreadLegQuery(exchange="gate", symbol="OPENAI"),
+            PairSpreadLegQuery(exchange="hyperliquid", symbol="OAI", dex="io"),
+            hours=12,
+            interval_minutes=5,
+            now=now,
+        )
+    finally:
+        await service.aclose()
+        _REALTIME_PAIR_FUNDING_CACHE.clear()
+
+    first_window_start = now - timedelta(hours=12)
+    assert len(seen_funding_starts) == 2
+    assert all(start == first_window_start - timedelta(hours=12) for _, start in seen_funding_starts)
+    # funding_history 严格仅含 13 条窗内真实结算（Gate 1 + HL 12），绝不掺入前置锚点
+    assert len(result.funding_history) == 13
+    assert all(window_start <= item.funding_time <= now for item in result.funding_history)
+    # funding_anchors 每腿恰好保留距 window_start 最近且 <= 12h 的 1 条
+    assert [(a.exchange, a.dex, a.funding_time, a.funding_rate_pct) for a in result.funding_anchors] == [
+        ("gate", None, datetime(2026, 12, 25, 8, 0, tzinfo=UTC), -0.03),
+        ("hyperliquid", "io", datetime(2026, 12, 25, 11, 0, tzinfo=UTC), 0.02),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_pair_spread_query_short_window_and_new_listing_funding_anchors() -> None:
+    _REALTIME_PAIR_FUNDING_CACHE.clear()
+    # 09:00 ~ 13:00 CST（01:00 ~ 05:00 UTC）未跨 8h 整点，左腿窗内 0 条、锚点 00:00 UTC；右腿新上线无锚点
+    window_start = datetime(2026, 12, 26, 1, 0, tzinfo=UTC)
+    now = datetime(2026, 12, 26, 5, 0, tzinfo=UTC)
+
+    class FakeNonParallelService(PairSpreadQueryService):
+        async def _fetch_klines(self, exchange: str, symbol: str, start, end, interval_minutes: int):
+            return [kline_at(window_start, 100), kline_at(now, 101)]
+
+        async def _fetch_funding_history(self, exchange: str, symbol: str, start, end):
+            if exchange == "gate":
+                assert start == window_start - timedelta(hours=12)
+                return [
+                    PairSpreadFundingPoint(
+                        exchange="gate",
+                        symbol=symbol,
+                        funding_time=datetime(2026, 12, 26, 0, 0, tzinfo=UTC),
+                        funding_rate_pct=0.05,
+                    )
+                ]
+            return []
+
+        async def _fetch_open_interest_history(self, *args, **kwargs):
+            return {}
+
+    service = FakeNonParallelService()
+    try:
+        # 显式强制走 non-parallel 分支，确保两条拉取路径均前移 12h 并正确隔离锚点
+        service._can_parallelize_current_with_klines = lambda: False  # type: ignore[method-assign]
+        service._fetch_current_with_warning = AsyncMock(return_value=None)  # type: ignore[method-assign]
+        result = await service.query(
+            PairSpreadLegQuery(exchange="gate", symbol="OPENAI"),
+            PairSpreadLegQuery(exchange="bybit", symbol="OPENAI"),
+            hours=4,
+            interval_minutes=5,
+            now=now,
+        )
+    finally:
+        await service.aclose()
+        _REALTIME_PAIR_FUNDING_CACHE.clear()
+
+    assert result.funding_history == []
+    assert len(result.funding_anchors) == 1
+    assert result.funding_anchors[0].exchange == "gate"
+    assert result.funding_anchors[0].funding_time == datetime(2026, 12, 26, 0, 0, tzinfo=UTC)
+
+
+@pytest.mark.asyncio
+async def test_pair_spread_query_new_listing_has_empty_funding_anchors() -> None:
+    now = datetime(2026, 12, 25, 11, 0, tzinfo=UTC)
+    window_start = datetime(2026, 12, 25, 7, 0, tzinfo=UTC)
+
+    class FakeNewListingService(PairSpreadQueryService):
+        async def _fetch_klines(self, exchange: str, symbol: str, start, end, interval_minutes: int):
+            return [kline_at(window_start, 100), kline_at(now, 101)]
+
+        async def _fetch_current_leg(self, exchange: str, symbol: str):
+            return current_leg(exchange, symbol, 101)
+
+        async def _fetch_funding_history(self, exchange: str, symbol: str, start, end):
+            return [
+                PairSpreadFundingPoint(
+                    exchange=exchange,
+                    symbol=symbol,
+                    funding_time=datetime(2026, 12, 25, 9, 0, tzinfo=UTC),
+                    funding_rate_pct=0.01,
+                )
+            ]
+
+        async def _fetch_open_interest_history(self, *args, **kwargs):
+            return {}
+
+    service = FakeNewListingService()
+    try:
+        result = await service.query(
+            PairSpreadLegQuery(exchange="gate", symbol="NEWCOIN"),
+            PairSpreadLegQuery(exchange="okx", symbol="NEWCOIN"),
+            hours=4,
+            interval_minutes=5,
+            now=now,
+        )
+    finally:
+        await service.aclose()
+
+    assert result.funding_anchors == []
+    assert len(result.funding_history) == 2
+
+
+@pytest.mark.asyncio
+async def test_pair_spread_query_shortfall_warning_uses_resolved_hl_dex_when_input_dex_is_none() -> None:
+    now = datetime(2026, 12, 25, 11, 15, tzinfo=UTC)
+    gate_start = now - timedelta(hours=72)
+    hl_xyz_first = datetime(2026, 12, 24, 14, 30, tzinfo=UTC)
+
+    class FakeAutoDexService(PairSpreadQueryService):
+        async def _resolve_hyperliquid_coin(self, symbol: str, dex: str | None = None):
+            return ("xyz:OPENAI", "xyz")
+
+        async def _fetch_klines(self, exchange: str, symbol: str, start, end, interval_minutes: int):
+            if exchange == "gate":
+                return [kline_at(gate_start + timedelta(minutes=15), 100), kline_at(hl_xyz_first, 100), kline_at(now, 101)]
+            return [kline_at(hl_xyz_first, 102), kline_at(now, 103)]
+
+        async def _fetch_current_leg(self, exchange: str, symbol: str, market_type=MarketType.FUTURE):
+            return current_leg(exchange, symbol, 101 if exchange == "gate" else 103)
+
+        async def _fetch_funding_history(self, exchange: str, symbol: str, start, end):
+            return []
+
+        async def _fetch_open_interest_history(self, *args, **kwargs):
+            return {}
+
+    service = FakeAutoDexService()
+    try:
+        result = await service.query(
+            PairSpreadLegQuery(exchange="gate", symbol="OPENAI"),
+            PairSpreadLegQuery(exchange="hyperliquid", symbol="OPENAI"),
+            hours=72,
+            interval_minutes=15,
+            now=now,
+        )
+    finally:
+        await service.aclose()
+
+    assert result.leg2.dex == "xyz"
+    assert "右腿 hyperliquid(xyz) 最早 2026-12-24 22:30" in result.warnings[0]

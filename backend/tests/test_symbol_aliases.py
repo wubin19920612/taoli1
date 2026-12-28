@@ -434,3 +434,60 @@ def test_hyperliquid_alias_rejects_conflicting_raw_symbol_and_dex() -> None:
     [result] = apply_symbol_aliases([conflicting], [])
     assert result.symbol == "SKHXUSDT"
     assert result.symbol_alias_original_symbol is None
+
+
+def test_apply_pair_spread_symbol_aliases_maps_funding_anchors() -> None:
+    from app.models.pair_spread import PairSpreadFundingPoint
+
+    observed_at = datetime(2026, 12, 25, 12, 0, tzinfo=UTC)
+    anchor_time = datetime(2026, 12, 25, 8, 0, tzinfo=UTC)
+    leg1_query = PairSpreadLegQuery(exchange="gate", symbol="SKHYNIXUSDT", market_type=MarketType.FUTURE)
+    leg2_query = PairSpreadLegQuery(
+        exchange="hyperliquid", symbol="SKHXUSDT", dex="xyz", market_type=MarketType.FUTURE
+    )
+    result = PairSpreadQueryResult(
+        leg1=leg1_query,
+        leg2=leg2_query,
+        hours=4,
+        observed_at=observed_at,
+        point_count=0,
+        spread_abs=PairSpreadValueStats(),
+        spread_pct=PairSpreadValueStats(),
+        points=[],
+        funding_history=[
+            PairSpreadFundingPoint(
+                exchange="hyperliquid",
+                dex="xyz",
+                symbol="SKHXUSDT",
+                funding_time=observed_at,
+                funding_rate_pct=0.01,
+            )
+        ],
+        funding_anchors=[
+            PairSpreadFundingPoint(
+                exchange="hyperliquid",
+                dex="xyz",
+                symbol="SKHXUSDT",
+                funding_time=anchor_time,
+                funding_rate_pct=0.02,
+            ),
+            PairSpreadFundingPoint(
+                exchange="hyperliquid",
+                dex="io",
+                symbol="SKHXUSDT",
+                funding_time=anchor_time,
+                funding_rate_pct=0.03,
+            ),
+        ],
+    )
+    aliased = apply_pair_spread_symbol_aliases(
+        result,
+        leg1_alias=resolve_symbol_alias([], exchange="gate", symbol="SKHYNIXUSDT", market_type=MarketType.FUTURE),
+        leg2_alias=resolve_symbol_alias(
+            [], exchange="hyperliquid", symbol="SKHXUSDT", market_type=MarketType.FUTURE, dex="xyz"
+        ),
+    )
+    assert aliased.funding_history[0].symbol == "SKHYNIXUSDT"
+    assert aliased.funding_anchors[0].symbol == "SKHYNIXUSDT"
+    # dex 不匹配的锚点不得被误改写
+    assert aliased.funding_anchors[1].symbol == "SKHXUSDT"

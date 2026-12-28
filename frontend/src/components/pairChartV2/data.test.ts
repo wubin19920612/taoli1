@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
 import type { UTCTimestamp } from "lightweight-charts";
 import {
-  chartData, exactAt, formatAxisPct, historyRates, indexPrices, inferFundingIntervalHours, latestAt, latestWithin,
-  legPremiumPlainText, netSettlements, priceFormatFor, readoutVerdict, sameUnderlyingSymbol, sortedTimed,
+  chartData, compactLegLabel, exactAt, formatAxisPct, historyRates, indexPrices, inferFundingIntervalHours, latestAt, latestWithin,
+  legPremiumPlainText, MAX_CHART_HOURS, netSettlements, priceFormatFor, readoutVerdict, sameUnderlyingSymbol, sortedTimed,
   spreadTurningPoints, thresholdMetric, utcSeconds
 } from "./data";
 import { binanceBybitFixture, chartFixture, premiumCompareFixture, premiumSideFixture } from "./chartTestUtils";
@@ -571,5 +571,134 @@ describe("v2 chart data", () => {
     const at08 = switchedData.netFunding.find((p) => p.time === Date.parse("2026-12-22T08:00:00Z") / 1000);
     // 08:00 仍是 8h 结算：(-0.2/1) - (-0.8/8) = -0.1%/h（而非被按 1h 错算成 +0.6%/h！）
     expect(at08?.value).toBeCloseTo(-0.1, 6);
+  });
+
+  it("formats compactLegLabel cleanly for regular pairs, HL sub-DEX legs, and aliased symbols (#T044)", () => {
+    expect(MAX_CHART_HOURS).toBe(720);
+    const gateOpenAi = { exchange: "gate", market_type: "future" as const, symbol: "OPENAIUSDT" };
+    const hlXyzOpenAi = { exchange: "hyperliquid", market_type: "future" as const, dex: "xyz", symbol: "OPENAIUSDT" };
+    const hlIoOai = { exchange: "hyperliquid", market_type: "future" as const, dex: "io", symbol: "OAIUSDT" };
+    const hlMainOpenAi = { exchange: "hyperliquid", market_type: "future" as const, dex: "main", symbol: "OPENAIUSDT" };
+    const bnBtc = { exchange: "binance", market_type: "future" as const, symbol: "BTCUSDT" };
+    const okxBtc = { exchange: "okx", market_type: "future" as const, symbol: "BTCUSDT" };
+    const hlMainBtc = { exchange: "hyperliquid", market_type: "future" as const, dex: "main", symbol: "BTCUSDT" };
+
+    expect(compactLegLabel(bnBtc, okxBtc)).toBe("binance");
+    expect(compactLegLabel(okxBtc, bnBtc)).toBe("okx");
+    expect(compactLegLabel(hlMainBtc, gateOpenAi)).toBe("hl:main BTC");
+    expect(compactLegLabel(hlMainBtc, bnBtc)).toBe("hyperliquid");
+    expect(compactLegLabel(gateOpenAi, hlXyzOpenAi)).toBe("gate OPENAI");
+    expect(compactLegLabel(hlXyzOpenAi, gateOpenAi)).toBe("hl:xyz OPENAI");
+    expect(compactLegLabel(gateOpenAi, hlIoOai)).toBe("gate OPENAI");
+    expect(compactLegLabel(hlIoOai, gateOpenAi)).toBe("hl:io OAI");
+    expect(compactLegLabel(hlXyzOpenAi, hlIoOai)).toBe("hl:xyz OPENAI");
+    expect(compactLegLabel(hlIoOai, hlXyzOpenAi)).toBe("hl:io OAI");
+    expect(compactLegLabel(hlXyzOpenAi, hlMainOpenAi)).toBe("hl:xyz OPENAI");
+    expect(compactLegLabel(hlMainOpenAi, hlXyzOpenAi)).toBe("hl:main OPENAI");
+  });
+
+  it("fills left-edge funding steps from funding_anchors without polluting settlements or stretching window start (#T045)", () => {
+    // 复现 12h 窗口 2026-12-25 19:30 ~ 2026-12-26 07:25 CST（11:30 ~ 23:25 UTC）
+    const r = chartFixture();
+    r.leg1 = { exchange: "gate", market_type: "future", symbol: "OPENAIUSDT" };
+    r.leg2 = { exchange: "hyperliquid", market_type: "future", dex: "io", symbol: "OAIUSDT" };
+    r.hours = 12;
+    r.interval_minutes = 5;
+    r.interval_seconds = 300;
+    r.current = null;
+    r.realtime_funding = [];
+    r.points = [
+      { bucket_at: "2026-12-25T11:30:00Z", leg1_close: 100, leg2_close: 101, spread_abs: 1, spread_pct: 1 },
+      { bucket_at: "2026-12-25T16:00:00Z", leg1_close: 100, leg2_close: 101, spread_abs: 1, spread_pct: 1 },
+      { bucket_at: "2026-12-25T23:25:00Z", leg1_close: 100, leg2_close: 101, spread_abs: 1, spread_pct: 1 }
+    ];
+    r.funding_history = [
+      { exchange: "gate", symbol: "OPENAIUSDT", funding_time: "2026-12-25T16:00:00Z", funding_rate_pct: -0.08 },
+      ...Array.from({ length: 12 }, (_, idx) => ({
+        exchange: "hyperliquid",
+        dex: "io",
+        symbol: "OAIUSDT",
+        funding_time: new Date(Date.parse("2026-12-25T12:00:00Z") + idx * 3600_000).toISOString(),
+        funding_rate_pct: 0.02
+      }))
+    ];
+    r.funding_anchors = [
+      { exchange: "gate", symbol: "OPENAIUSDT", funding_time: "2026-12-25T08:00:00Z", funding_rate_pct: -0.16 },
+      { exchange: "hyperliquid", dex: "io", symbol: "OAIUSDT", funding_time: "2026-12-25T11:00:00Z", funding_rate_pct: 0.01 }
+    ];
+
+    const data = chartData(r, r.points);
+    const startSec = Date.parse("2026-12-25T11:30:00Z") / 1000;
+    const at16Sec = Date.parse("2026-12-25T16:00:00Z") / 1000;
+    expect(data.leftIntervalHours).toBe(8);
+    expect(data.rightIntervalHours).toBe(1);
+    expect(data.mixedFundingIntervals).toBe(true);
+    expect(data.netFundingUnit).toBe("%/h");
+    // 左端必须精确补齐在 spread[0].time，绝不把时间轴拉回 08:00
+    expect(data.netFunding[0].time).toBe(startSec);
+    expect(data.netFunding[0].value).toBeCloseTo(0.01 / 1 - (-0.16) / 8, 6);
+    expect(data.netFunding[0].source).toBe("history");
+    expect(data.leftFunding[0]).toEqual({ time: startSec, value: -0.16 });
+    expect(data.rightFunding[0]).toEqual({ time: startSec, value: 0.01 });
+    expect(data.netFunding.find((pt) => pt.time === at16Sec)?.value).toBeCloseTo(0.02 / 1 - (-0.08) / 8, 6);
+    // 严格隔离：回测 settlements 不含 08:00 / 11:00 锚点
+    expect(data.settlements[0].time).toBe(Date.parse("2026-12-25T12:00:00Z") / 1000);
+    expect(data.settlements).toHaveLength(12);
+
+    // 短窗 4h（左腿窗内 0 条、仅靠锚点 + funding_next_time 或锚点 + 首条推断 4h 周期）
+    const short4h = chartFixture();
+    short4h.leg1 = { exchange: "gate", market_type: "future", symbol: "TESTUSDT" };
+    short4h.leg2 = { exchange: "hyperliquid", market_type: "future", dex: "main", symbol: "TESTUSDT" };
+    short4h.hours = 4;
+    short4h.current = null;
+    short4h.realtime_funding = [];
+    short4h.points = [
+      { bucket_at: "2026-12-26T01:00:00Z", leg1_close: 100, leg2_close: 101, spread_abs: 1, spread_pct: 1 },
+      { bucket_at: "2026-12-26T05:00:00Z", leg1_close: 100, leg2_close: 101, spread_abs: 1, spread_pct: 1 }
+    ];
+    short4h.funding_history = [
+      { exchange: "gate", symbol: "TESTUSDT", funding_time: "2026-12-26T04:00:00Z", funding_rate_pct: 0.04 },
+      { exchange: "hyperliquid", dex: "main", symbol: "TESTUSDT", funding_time: "2026-12-26T01:00:00Z", funding_rate_pct: 0.01 },
+      { exchange: "hyperliquid", dex: "main", symbol: "TESTUSDT", funding_time: "2026-12-26T02:00:00Z", funding_rate_pct: 0.02 }
+    ];
+    short4h.funding_anchors = [
+      { exchange: "gate", symbol: "TESTUSDT", funding_time: "2026-12-26T00:00:00Z", funding_rate_pct: 0.08 },
+      { exchange: "hyperliquid", dex: "main", symbol: "TESTUSDT", funding_time: "2026-12-26T00:00:00Z", funding_rate_pct: 0.01 }
+    ];
+    const shortData = chartData(short4h, short4h.points);
+    expect(shortData.leftIntervalHours).toBe(4);
+    expect(shortData.netFunding[0].time).toBe(Date.parse("2026-12-26T01:00:00Z") / 1000);
+    expect(shortData.netFunding[0].value).toBeCloseTo(0.01 / 1 - 0.08 / 4, 6);
+
+    // 现货腿 SF + 合约锚点
+    const spotFuture = { ...short4h, leg1: { ...short4h.leg1, market_type: "spot" as const }, funding_history: [], funding_anchors: [
+      { exchange: "hyperliquid", dex: "main", symbol: "TESTUSDT", funding_time: "2026-12-26T00:00:00Z", funding_rate_pct: 0.03 }
+    ] };
+    const sfData = chartData(spotFuture, spotFuture.points);
+    expect(sfData.netFunding).toEqual([
+      { time: Date.parse("2026-12-26T01:00:00Z") / 1000, value: 0.03, leftRate: 0, rightRate: 0.03, source: "history" }
+    ]);
+
+    // 新上线无锚点合约：诚实留空，不造假点
+    const newListing = { ...short4h, funding_anchors: [] };
+    const newData = chartData(newListing, newListing.points);
+    expect(newData.netFunding[0].time).toBe(Date.parse("2026-12-26T04:00:00Z") / 1000);
+
+    // 恒 1h 协议（Hyperliquid）锚点与首条结算间存在缺口（2h 间距）时不得误判为 2h 周期
+    const hlGap = {
+      ...short4h,
+      funding_history: [
+        { exchange: "gate", symbol: "TESTUSDT", funding_time: "2026-12-26T04:00:00Z", funding_rate_pct: 0.04 },
+        { exchange: "hyperliquid", dex: "main", symbol: "TESTUSDT", funding_time: "2026-12-26T02:00:00Z", funding_rate_pct: 0.02 }
+      ],
+      funding_anchors: [
+        { exchange: "gate", symbol: "TESTUSDT", funding_time: "2026-12-26T00:00:00Z", funding_rate_pct: 0.08 },
+        { exchange: "hyperliquid", dex: "main", symbol: "TESTUSDT", funding_time: "2026-12-26T00:00:00Z", funding_rate_pct: 0.01 }
+      ]
+    };
+    const hlGapData = chartData(hlGap, hlGap.points);
+    expect(hlGapData.rightIntervalHours).toBe(1);
+    expect(hlGapData.netFunding[0].value).toBeCloseTo(0.01 / 1 - 0.08 / 4, 6);
+    expect(inferFundingIntervalHours(hlGap.leg2, null, [...hlGap.funding_anchors, ...hlGap.funding_history])).toBe(1);
   });
 });

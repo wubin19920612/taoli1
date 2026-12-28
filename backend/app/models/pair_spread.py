@@ -401,6 +401,7 @@ class PairSpreadQueryResult(BaseModel):
     open_interest_leg1_source: str = "unavailable"
     open_interest_leg2_source: str = "unavailable"
     funding_history: list[PairSpreadFundingPoint] = Field(default_factory=list)
+    funding_anchors: list[PairSpreadFundingPoint] = Field(default_factory=list)
     realtime_funding: list[PairSpreadRealtimeFundingPoint] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
 

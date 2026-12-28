@@ -12,7 +12,7 @@ import type { PairSpreadPoint, PairSpreadQueryResult, PairSpreadRealtimeFundingP
 import { formatPriceRatio } from "../../utils/pairRatio";
 import { startAdaptivePoll } from "../../utils/pageVisibility";
 import {
-  chartData, exactAt, fundingSourceLabel, isFiniteNumber, latestAt, latestWithin, legPremiumPlainText, MAX_CHART_HOURS,
+  chartData, compactLegLabel, exactAt, fundingSourceLabel, isFiniteNumber, latestAt, latestWithin, legPremiumPlainText, MAX_CHART_HOURS,
   priceFormatFor, readoutVerdict, spreadTurningPoints, thresholdMetric, utcSeconds,
   type PremiumCompareInput, type ValuePoint
 } from "./data";
@@ -126,7 +126,7 @@ function FundingSummary({
       const countdown = remaining !== null && remaining >= 0
         ? `${Math.floor(remaining / 3600)}:${String(Math.floor(remaining % 3600 / 60)).padStart(2, "0")}:${String(remaining % 60).padStart(2, "0")}` : null;
       return <span key={leg} style={{ color: index === 0 ? colors.left : colors.right }}>
-        {index === 0 ? "左" : "右"} {result?.[leg].exchange} {isSpot ? "现货 0%" : percent(latest)}
+        {index === 0 ? "左" : "右"} {compactLegLabel(result?.[leg], result?.[index === 0 ? "leg2" : "leg1"])} {isSpot ? "现货 0%" : percent(latest)}
         {iv ? ` / ${iv}h` : ""}
         {countdown !== null ? ` · 下次结算 ${countdown}` : ""}
       </span>;
@@ -361,8 +361,10 @@ export function PairChartV2({
     series.spread.applyOptions({ title: ratioMode ? "价格比值" : "价差", priceFormat: { type: "custom", formatter: ratioMode ? formatPriceRatio : percent, minMove: 0.000001 } });
     series.left.applyOptions({ title: labels[0], priceFormat: priceFormatFor(data.left[data.left.length - 1]?.value, ratioMode) });
     series.right.applyOptions({ title: labels[1], priceFormat: priceFormatFor(data.right[data.right.length - 1]?.value, ratioMode) });
-    series.leftFunding.applyOptions({ title: `${result?.leg1.exchange ?? "左"} 费率` });
-    series.rightFunding.applyOptions({ title: `${result?.leg2.exchange ?? "右"} 费率` });
+    const leftLabel = compactLegLabel(result?.leg1, result?.leg2, "左");
+    const rightLabel = compactLegLabel(result?.leg2, result?.leg1, "右");
+    series.leftFunding.applyOptions({ title: `${leftLabel} 费率` });
+    series.rightFunding.applyOptions({ title: `${rightLabel} 费率` });
     series.netFunding.applyOptions({
       title: data.mixedFundingIntervals ? "净费率(%/h)" : "实时净费率",
       priceFormat: { type: "custom", formatter: netRateFormatter, minMove: 0.0001 }
@@ -386,13 +388,13 @@ export function PairChartV2({
     let zeroLine: ReturnType<ISeriesApi<"Line">["createPriceLine"]> | null = null;
     if (series.leftPremium && series.rightPremium) {
       series.leftPremium.applyOptions({
-        title: `买腿(左) ${result?.leg1.exchange ?? ""} 溢价`.trim(),
+        title: `买腿(左) ${compactLegLabel(result?.leg1, result?.leg2, "")} 溢价`.replace(/\s+/g, " ").trim(),
         lineVisible: !data.leftPremiumSparse,
         pointMarkersVisible: data.leftPremiumSparse,
         pointMarkersRadius: 3.5
       });
       series.rightPremium.applyOptions({
-        title: `卖腿(右) ${result?.leg2.exchange ?? ""} 溢价`.trim(),
+        title: `卖腿(右) ${compactLegLabel(result?.leg2, result?.leg1, "")} 溢价`.replace(/\s+/g, " ").trim(),
         lineVisible: !data.rightPremiumSparse,
         pointMarkersVisible: data.rightPremiumSparse,
         pointMarkersRadius: 3.5
@@ -433,7 +435,7 @@ export function PairChartV2({
         zeroLineHost.removePriceLine(zeroLine);
       }
     };
-  }, [data, labels[0], labels[1], ratioMode, result?.leg1.exchange, result?.leg2.exchange, paneMode]);
+  }, [data, labels[0], labels[1], ratioMode, result?.leg1.exchange, result?.leg1.dex, result?.leg1.symbol, result?.leg2.exchange, result?.leg2.dex, result?.leg2.symbol, paneMode]);
 
   useEffect(() => {
     const series = seriesRef.current, chart = chartRef.current;
@@ -591,15 +593,15 @@ export function PairChartV2({
   return <div className="pair-chart-card pair-chart-v2" data-testid="pair-chart-v2" data-pane-mode={paneMode}>
     <div className="pair-v2-toolbar">
       <Typography.Title level={5}>{title}</Typography.Title>
-      <span>{result?.leg1.exchange ?? "左腿"} 多 / {result?.leg2.exchange ?? "右腿"} 空</span>
+      <span>{compactLegLabel(result?.leg1, result?.leg2, "左腿")} 多 / {compactLegLabel(result?.leg2, result?.leg1, "右腿")} 空</span>
       <Button size="small" disabled={!result || loading} onClick={onSwap}>⇆ 切换</Button>
-      <QuoteAge label={result?.leg1.exchange ?? "左腿"} age={result?.current?.leg1.age_ms} />
-      <span>·</span><QuoteAge label={result?.leg2.exchange ?? "右腿"} age={result?.current?.leg2.age_ms} />
-      <Tooltip title={atHistoryCap ? "超过 7 天后端会改为小时周期" : undefined}>
+      <QuoteAge label={compactLegLabel(result?.leg1, result?.leg2, "左腿")} age={result?.current?.leg1.age_ms} />
+      <span>·</span><QuoteAge label={compactLegLabel(result?.leg2, result?.leg1, "右腿")} age={result?.current?.leg2.age_ms} />
+      <Tooltip title={atHistoryCap ? "已达 30 天快捷上限（超过 7 天后端会改为小时周期）" : undefined}>
         <span><Button size="small" loading={loading} disabled={!result || loading || atHistoryCap}
           onClick={() => onLoadHours(Math.min(MAX_CHART_HOURS, (result?.hours ?? 0) + 24))}>再加载 1 天</Button></span>
       </Tooltip>
-      <Button size="small" loading={loading} disabled={!result || loading || atHistoryCap} onClick={() => onLoadHours(MAX_CHART_HOURS)}>加载至 7 天</Button>
+      <Button size="small" loading={loading} disabled={!result || loading || atHistoryCap} onClick={() => onLoadHours(MAX_CHART_HOURS)}>加载至 30 天</Button>
       <Switch size="small" checked={rangeMode} onChange={setRangeMode} aria-label="区间" /><span>区间</span>
       <Button size="small" aria-label="清除" onClick={clear}>清除</Button>
       <Popover trigger="click" title="阈值设置" content={<div className="pair-v2-settings">
@@ -727,8 +729,8 @@ export function PairChartV2({
         <div className="pair-v2-readout-row2">
           {premiumEnabled && !ratioMode && (activeLeftPrem || activeRightPrem || activeBaseline) ? (
             <span>
-              谁偏了：买腿 <strong style={{ color: colors.left }}>{result?.leg1.exchange ?? "左"}</strong> {legPremiumPlainText(activeLeftPrem?.value, data.leftIsSpot)}
-              {" · "}卖腿 <strong style={{ color: colors.right }}>{result?.leg2.exchange ?? "右"}</strong> {legPremiumPlainText(activeRightPrem?.value, data.rightIsSpot)}
+              谁偏了：买腿 <strong style={{ color: colors.left }}>{compactLegLabel(result?.leg1, result?.leg2, "左")}</strong> {legPremiumPlainText(activeLeftPrem?.value, data.leftIsSpot)}
+              {" · "}卖腿 <strong style={{ color: colors.right }}>{compactLegLabel(result?.leg2, result?.leg1, "右")}</strong> {legPremiumPlainText(activeRightPrem?.value, data.rightIsSpot)}
             </span>
           ) : null}
           <span>左价：{activePrice?.leg1_close ?? "—"} · 右价：{activePrice?.leg2_close ?? "—"}</span>

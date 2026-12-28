@@ -1,7 +1,7 @@
 import { PairTemplateCard, type TemplateDexSelection } from "../components/pairTemplate/PairTemplateCard";
 import type { TemplateLines } from "../components/pairTemplate/recommend";
 import {
-  chartData, exactAt, formatAxisPct, fundingSourceLabel, latestAt, latestWithin, legPremiumPlainText, MAX_CHART_HOURS,
+  chartData, compactLegLabel, exactAt, formatAxisPct, fundingSourceLabel, latestAt, latestWithin, legPremiumPlainText, MAX_CHART_HOURS,
   readoutVerdict, thresholdMetric, utcMs, utcSeconds,
   type BaselinePoint, type ValuePoint
 } from "../components/pairChartV2/data";
@@ -33,6 +33,7 @@ import {
   Table,
   Tabs,
   Tag,
+  Tooltip,
   Typography
 } from "antd";
 import type { TabsProps } from "antd";
@@ -275,7 +276,8 @@ const CHART_RANGE_PRESETS: ReadonlyArray<{ label: string; hours: number; interva
   { label: "12h", hours: 12, intervalSeconds: 300 },
   { label: "24h", hours: 24, intervalSeconds: 300 },
   { label: "72h", hours: 72, intervalSeconds: 900 },
-  { label: "7d", hours: 168, intervalSeconds: 3_600 }
+  { label: "7d", hours: 168, intervalSeconds: 3_600 },
+  { label: "30d", hours: 720, intervalSeconds: 3_600 }
 ];
 
 const marketTypeOptions: Array<{ label: string; value: MarketType }> = [
@@ -974,6 +976,7 @@ function isPairSpreadQueryResult(value: unknown): value is PairSpreadQueryResult
     Array.isArray(item.points) &&
     (item.hourly_volume === undefined || Array.isArray(item.hourly_volume)) &&
     Array.isArray(item.funding_history) &&
+    (item.funding_anchors === undefined || Array.isArray(item.funding_anchors)) &&
     (item.realtime_funding === undefined || Array.isArray(item.realtime_funding)) &&
     Array.isArray(item.warnings)
   );
@@ -1230,6 +1233,57 @@ function dataRangeLabel(result: PairSpreadQueryResult | null, fallbackHours: num
     return durationLabel(fallbackHours);
   }
   return `${time(result.first_seen_at)} - ${time(result.last_seen_at)}`;
+}
+
+function historyShortfallHint(
+  result: PairSpreadQueryResult | null
+): { label: string; detail: string } | null {
+  if (!result || result.hours < 1 || !result.first_seen_at || !result.last_seen_at || result.points.length === 0) {
+    return null;
+  }
+  const intervalSec = result.interval_seconds || result.interval_minutes * 60;
+  // 秒级实时采样已有独立的 complete 样本不足徽标，仅在历史 K 线查询时提示实际跨度短缺。
+  if (intervalSec < 60 || (result.complete !== undefined && result.complete !== null)) {
+    return null;
+  }
+  const start = dayjs.utc(result.first_seen_at);
+  const end = dayjs.utc(result.last_seen_at);
+  if (!start.isValid() || !end.isValid()) {
+    return null;
+  }
+  const actualHours = Math.max(0, end.diff(start, "second") / 3600);
+  const intervalHours = intervalSec / 3600;
+  const shortfallWarning = result.warnings.find(
+    (w) =>
+      w.includes("最早可对齐K线") ||
+      w.includes("自动改查最近") ||
+      (w.includes("Hyperliquid") && w.includes("只提供最近"))
+  );
+  // 留出头尾双侧整桶对齐容差，避免 6h/4h 或 7d/1d 合法满窗无 warning 时误报不足。
+  const significantlyShort = actualHours + 2 * intervalHours < result.hours * 0.9;
+  if (!significantlyShort && !shortfallWarning) {
+    return null;
+  }
+  const actualText = actualHours >= 48
+    ? `${(actualHours / 24).toFixed(1)}天`
+    : `${actualHours.toFixed(1)}h`;
+  const earliestText = start.utcOffset(8).format("MM-DD HH:mm");
+  const legMatch = shortfallWarning?.match(
+    /((?:左|右)腿\s+[^\s（），。]+)\s*最早\s*(?:\d{4}-)?(\d{2}-\d{2}\s+\d{2}:\d{2})/
+  );
+  let reason = `上游最早 ${earliestText}`;
+  if (legMatch) {
+    const legLabel = legMatch[1].replace(/hyperliquid\(([^)]+)\)/i, "hl:$1");
+    reason = `${legLabel} 最早 ${legMatch[2]}`;
+  } else if (shortfallWarning?.includes("Hyperliquid") && shortfallWarning.includes("只提供最近")) {
+    reason = `HL K线数量上限 · 最早 ${earliestText}`;
+  }
+  return {
+    label: `实际仅 ${actualText}（${reason}）`,
+    detail:
+      shortfallWarning ??
+      `请求 ${durationLabel(result.hours)}，实际返回 ${actualText}（${time(result.first_seen_at)} - ${time(result.last_seen_at)}）`
+  };
 }
 
 function rightLegLabel(result: PairSpreadQueryResult | null): string {
@@ -3433,8 +3487,8 @@ export function PairSpreadChart({
           <div className="pair-v2-readout-row2">
             {hasLegPremData && (activeLeftPrem || activeRightPrem || activeBaseline) ? (
               <span>
-                谁偏了：买腿 <strong style={{ color: "#0891b2" }}>{result.leg1.exchange}</strong> {legPremiumPlainText(activeLeftPrem?.value, syncData.leftIsSpot)}
-                {" · "}卖腿 <strong style={{ color: "#ea580c" }}>{result.leg2.exchange}</strong> {legPremiumPlainText(activeRightPrem?.value, syncData.rightIsSpot)}
+                谁偏了：买腿 <strong style={{ color: "#0891b2" }}>{compactLegLabel(result.leg1, result.leg2)}</strong> {legPremiumPlainText(activeLeftPrem?.value, syncData.leftIsSpot)}
+                {" · "}卖腿 <strong style={{ color: "#ea580c" }}>{compactLegLabel(result.leg2, result.leg1)}</strong> {legPremiumPlainText(activeRightPrem?.value, syncData.rightIsSpot)}
               </span>
             ) : null}
             <span>左价：{price(activePoint.leg1_close)} · 右价：{price(activePoint.leg2_close)}</span>
@@ -3668,7 +3722,7 @@ export function PairSpreadChart({
             <text className="pair-chart-axis-label" x={padding.left + 8} y={fundTop + 14} style={{ fontWeight: 600 }}>
               ②{" "}
               {splitRates
-                ? `两腿实时费率 · 左(青 ${result.leg1.exchange}) / 右(橙 ${result.leg2.exchange})`
+                ? `两腿实时费率 · 左(青 ${compactLegLabel(result.leg1, result.leg2)}) / 右(橙 ${compactLegLabel(result.leg2, result.leg1)})`
                 : `实时净费率（${syncData.netFundingUnit}）· 绿=拿单收息 / 红=拿单付息${syncData.mixedFundingIntervals ? ` · 异周期(${syncData.leftIntervalHours}h/${syncData.rightIntervalHours}h)已折算` : ""}${fundingRecordWatched ? " · 分钟记录" : ""}`}
             </text>
             {!splitRates && latestNetFunding ? (() => {
@@ -3743,7 +3797,7 @@ export function PairSpreadChart({
               />
             ))}
             <text className="pair-chart-axis-label" x={padding.left + 8} y={premTop + 14} style={{ fontWeight: 600 }}>
-              {showFundingPane ? "③ " : "② "}辅助明细：两腿各自溢价指数 · 买(青 {result.leg1.exchange}) / 卖(橙 {result.leg2.exchange})（0% = 自家现货）
+              {showFundingPane ? "③ " : "② "}辅助明细：两腿各自溢价指数 · 买(青 {compactLegLabel(result.leg1, result.leg2)}) / 卖(橙 {compactLegLabel(result.leg2, result.leg1)})（0% = 自家现货）
             </text>
             {lastLeftPrem || lastRightPrem ? (() => {
               const leftTxt = lastLeftPrem ? `买 ${v1SignedPct(lastLeftPrem.value, 2)}` : "";
@@ -7201,6 +7255,16 @@ export function PairMonitorPage() {
         <div className="pair-spread-context">
           <span>周期 {intervalLabel(result ? resultIntervalSeconds(result) : intervalSeconds)}</span>
           <span>{result ? `${dataRangeLabel(result, hours)} · ${fullTime(result.observed_at)}` : durationLabel(hours)}</span>
+          {(() => {
+            const shortfall = historyShortfallHint(result);
+            return shortfall ? (
+              <Tooltip title={shortfall.detail}>
+                <Tag color="gold" data-testid="pair-history-shortfall-tag" className="pair-history-shortfall-tag">
+                  {shortfall.label}
+                </Tag>
+              </Tooltip>
+            ) : null;
+          })()}
           {result?.complete === false ? (
             <Tag color="default">
               样本不足 {result.actual_samples ?? "-"}/{result.expected_samples ?? "-"}，最大缺口 {typeof result.max_gap_ms === "number" ? `${(result.max_gap_ms / 1000).toFixed(1)}s` : "未知"}
