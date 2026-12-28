@@ -30,12 +30,12 @@ MANDATORY_BANNED_LIVE_ASSETS: frozenset[str] = frozenset({
     "H#CONFLICT_BYBIT",
 })
 
-# 已知 KRX / TSE 标的归类（对接 m02::is_krx_or_tse_open）
+# 已知 KRX / TSE 标的归类（对接 m02::is_krx_or_tse_open；含 HL/CEX 常见别称 SMSN/SKHY/SKDD）
 KRX_TRADFI_SYMBOLS: frozenset[str] = frozenset({
-    "SKHYNIX", "SAMSUNG", "EWY", "HYUNDAI", "NAVER", "KAKAO", "POSCO", "LGES",
+    "SKHYNIX", "SKHY", "SKDD", "SAMSUNG", "SMSN", "EWY", "HYUNDAI", "NAVER", "KAKAO", "POSCO", "LGES",
 })
 TSE_TRADFI_SYMBOLS: frozenset[str] = frozenset({
-    "SOFTBANK", "SONY", "TOYOTA", "NINTENDO", "KEYENCE", "FASTRETAILING", "NIKKEI", "EWJ",
+    "SOFTBANK", "SONY", "TOYOTA", "NINTENDO", "KEYENCE", "FASTRETAILING", "NIKKEI", "EWJ", "ADVANTEST",
 })
 
 
@@ -142,8 +142,11 @@ def strip_quote_base(symbol: str) -> str:
 class V23OperationalPools:
     tier_d_blacklist: frozenset[str]
     tradfi_us_symbols: frozenset[str]
+    commodity_fx_symbols: frozenset[str]
     krx_symbols: frozenset[str]
     tse_symbols: frozenset[str]
+    hkex_symbols: frozenset[str]
+    cn_ashare_symbols: frozenset[str]
     uta_pulse_assets: frozenset[str]
     uta_carry_evergreen: frozenset[str]
     uta_carry_dynamic: frozenset[str]
@@ -173,15 +176,52 @@ def get_operational_pools() -> V23OperationalPools:
     )
 
     tier_c = alist.get("tier_c_tradfi_rth_calendar_list") or {}
-    tradfi_all = set()
+    # 生效 v2.2 误标加密豁免名单（如 PUMP / ZEC），避免被历史已下架子 DEX 遗骸误判为 TradFi
+    override_v22 = tier_c.get("active_only_tradfi_override_v22") or {}
+    rescued_crypto = {
+        strip_quote_base(s)
+        for s in _extract_syms(override_v22.get("false_tradfi_rescued_assets"))
+        if s
+    }
+
+    # 按 JSON 显式 category 拆分全球 TradFi / 大宗 / 亚太股市，严禁全部一刀切塞入美股 RTH
+    commodity_fx: set[str] = set()
+    krx_cat: set[str] = set(KRX_TRADFI_SYMBOLS)
+    tse_cat: set[str] = set(TSE_TRADFI_SYMBOLS)
+    hkex_cat: set[str] = set()
+    cn_ashare_cat: set[str] = set()
+    us_tradfi_raw: set[str] = set()
+
     for key in (
         "c_star_rth_reversion_stars",
         "c1_multi_venue_active_tradfi",
         "c2_single_venue_active_tradfi",
-        "c3_bitget_rwa_stock_active_symbols",
     ):
-        tradfi_all.update(_extract_syms(tier_c.get(key)))
-    tradfi_all = {strip_quote_base(s) for s in tradfi_all if s} - {""}
+        for item in tier_c.get(key) or ():
+            if not isinstance(item, dict):
+                continue
+            asset = strip_quote_base(str(item.get("asset") or item.get("symbol") or ""))
+            if not asset or asset in rescued_crypto:
+                continue
+            cat = str(item.get("category") or "").strip().upper()
+            if cat == "COMMODITY_FX":
+                commodity_fx.add(asset)
+            elif cat in ("KRX_EQUITY", "KRX_INDEX"):
+                krx_cat.add(asset)
+            elif cat == "TSE_EQUITY":
+                tse_cat.add(asset)
+            elif cat == "HKEX_EQUITY":
+                hkex_cat.add(asset)
+            elif cat == "CN_ASHARE_EQUITY":
+                cn_ashare_cat.add(asset)
+            else:
+                us_tradfi_raw.add(asset)
+
+    # Bitget RWA 股票活跃池并入美股默认池，但扣除已归属非美盘/大宗及误标豁免币
+    for tok in _extract_syms(tier_c.get("c3_bitget_rwa_stock_active_symbols")):
+        asset = strip_quote_base(tok)
+        if asset and asset not in rescued_crypto:
+            us_tradfi_raw.add(asset)
 
     emp = alist.get("v23_bybit_usdc_perp_empirical_pools") or {}
     uta_ev = frozenset(
@@ -231,15 +271,22 @@ def get_operational_pools() -> V23OperationalPools:
         | {"APEX", "CTR", "DATA", "ARC", "GMX", "DRV", "BMNR", "GEV"}
     )
 
-    krx = KRX_TRADFI_SYMBOLS
-    tse = TSE_TRADFI_SYMBOLS
-    us_tradfi = frozenset((tradfi_all | lt_tradfi) - krx - tse)
+    krx = frozenset(krx_cat - rescued_crypto)
+    tse = frozenset(tse_cat - rescued_crypto)
+    hkex = frozenset(hkex_cat - rescued_crypto)
+    cn_ashare = frozenset(cn_ashare_cat - rescued_crypto)
+    comm_fx = frozenset(commodity_fx - rescued_crypto)
+    non_us_all = krx | tse | hkex | cn_ashare | comm_fx | rescued_crypto
+    us_tradfi = frozenset((us_tradfi_raw | lt_tradfi) - non_us_all)
 
     return V23OperationalPools(
         tier_d_blacklist=blacklist,
         tradfi_us_symbols=us_tradfi,
+        commodity_fx_symbols=comm_fx,
         krx_symbols=krx,
         tse_symbols=tse,
+        hkex_symbols=hkex,
+        cn_ashare_symbols=cn_ashare,
         uta_pulse_assets=uta_pulse,
         uta_carry_evergreen=uta_ev,
         uta_carry_dynamic=uta_dyn,

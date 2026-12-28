@@ -640,3 +640,69 @@ def test_runtime_live_probe_fixes_supervisor_beat_and_dossier_eval_lookup() -> N
     mob_body = mob_dossier.json()
     assert mob_body["huice_v23_mode"] == "shadow"
     assert mob_body["huice_v23_eval"]["rejects"][0]["code"] == "V23_TRADFI_CLOSED"
+
+
+def test_plan_a_tradfi_soft_warning_category_split_velocity_sf_neg_and_uta_carry() -> None:
+    """方案 A 专项回归：大宗/亚太分类精准拆分、盘外改黄标不硬杀、5s 微抖不误爆毒单、禁负息 SF 召回、释放 O 观察与同所 UTA 动态吃息。"""
+    # 周一 01:35 UTC = 10:35 KST (KRX 开盘 / CME 24x5 开盘 / 美东周日 20:35 美股休市)
+    mon_asia = datetime(2026, 12, 28, 1, 35, tzinfo=UTC)
+    sat_closed = datetime(2026, 12, 26, 12, 0, tzinfo=UTC)
+
+    # 1) 分类精准拆分：贵金属 24x5 / 韩股 SMSN,SKDD,SKHY / 误标加密 PUMP,ZEC 均不再被当成美股周末休市
+    assert is_tradfi_symbol_session_open("XAUUSDT", mon_asia) == (True, None)
+    assert is_tradfi_symbol_session_open("XAUUSDT", sat_closed)[0] is False
+    assert is_tradfi_symbol_session_open("SMSNUSDT", mon_asia) == (True, None)
+    assert is_tradfi_symbol_session_open("SKDDUSDT", mon_asia) == (True, None)
+    assert is_tradfi_symbol_session_open("SKHYUSDT", mon_asia) == (True, None)
+    assert is_tradfi_symbol_session_open("PUMPUSDT", sat_closed) == (True, None)
+    assert is_tradfi_symbol_session_open("ZECUSDT", sat_closed) == (True, None)
+    assert is_tradfi_symbol_session_open("NVDUSDT", mon_asia)[0] is False
+
+    ev = HuiceV23ShadowEvaluator(mode="shadow")
+
+    # 2) 5s 内 1.5bp 微小抖动不再按 ×12 放大为 18bp/m 误触发 V23_TOXIC_VEL；真实 25bp 跳变仍触发
+    t0 = int(mon_asia.timestamp())
+    assert ev._track_velocity_1m_bp("jitter-rk", 1.00, t0) == 0.0
+    v_jitter = ev._track_velocity_1m_bp("jitter-rk", 1.015, t0 + 5)
+    assert v_jitter < 5.0
+
+    # 3) 美股盘外 NVDUSDT（强价差 + 高流动）改挂 [盘外休市] 软警告、不硬拦截
+    nvd_bb = _mkt("bybit", "NVDUSDT", 10.000, 10.002, funding_rate_pct=-0.20, now=mon_asia)
+    nvd_bg = _mkt("bitget", "NVDUSDT", 10.220, 10.222, funding_rate_pct=0.05, now=mon_asia)
+    nvd_res = ev._evaluate_standard_pair(
+        nvd_bb, nvd_bg, now_utc=mon_asia, now_s=t0, baseline=None, delisting_context=None, excluded_exchanges=frozenset(),
+    )
+    assert nvd_res["passed"] is True
+    assert nvd_res["tradfi_offhours"] is True
+    assert any(w["code"] == "V23_TRADFI_OFFHOURS" and w["label"] == "盘外休市" for w in nvd_res["soft_warnings"])
+
+    # 4) SF 现合负资费（RUNE 8h息 -20bp, open=1.25%）不再走 Core45 降阈召回
+    rune_spot = _mkt("binance", "RUNEUSDT", 1.000, 1.001, market_type=MarketType.SPOT, now=mon_asia)
+    rune_perp = _mkt("bybit", "RUNEUSDT", 1.0135, 1.0145, funding_rate_pct=-0.20, funding_interval_hours=8, now=mon_asia)
+    rune_res = ev._evaluate_standard_pair(
+        rune_spot, rune_perp, now_utc=mon_asia, now_s=t0, baseline=None, delisting_context=None, excluded_exchanges=frozenset(),
+    )
+    assert rune_res["passed"] is False
+    assert rune_res["recalled_by"] is None
+
+    # 5) 正息 FF（V* 落在 0.55%~0.80%）作为 O 观察档呈现，不再误丢进新拦
+    o_bn = _mkt("binance", "ARBUSDT", 1.0000, 1.0002, funding_rate_pct=-0.04, funding_interval_hours=8, now=mon_asia)
+    o_by = _mkt("bybit", "ARBUSDT", 1.0092, 1.0094, funding_rate_pct=0.04, funding_interval_hours=8, now=mon_asia)
+    o_res = ev._evaluate_standard_pair(
+        o_bn, o_by, now_utc=mon_asia, now_s=t0, baseline=None, delisting_context=None, excluded_exchanges=frozenset(), allow_core45_recall=False,
+    )
+    assert o_res["passed"] is True and o_res["tier"] == "O"
+
+    # 6) Bybit 同所 UTA 吃息（MM_UTA）：5万U 成交额 + 非白名单高息币 XMR (+1.0bp/h) 正常检出
+    xmr_u = _mkt("bybit", "XMRUSDT", 200.0, 200.1, raw_symbol="XMRUSDT", funding_rate_pct=0.0, funding_interval_hours=8, volume_24h_usdt=3_000_000.0, now=mon_asia)
+    xmr_c = _mkt(
+        "bybit", "XMRUSDT", 200.0, 200.1, raw_symbol="XMRPERP",
+        original_quote_currency="USDC",
+        quote_conversion_source="Binance public USDCUSDT bookTicker",
+        quote_conversion_valid_until=mon_asia + timedelta(seconds=60),
+        funding_rate_pct=0.08, funding_interval_hours=8, volume_24h_usdt=50_000.0, now=mon_asia,
+    )
+    hits = ev._scan_four_new_weapons(
+        [xmr_u, xmr_c], now_utc=mon_asia, now_s=t0, baseline=None, delisting_context=None, excluded_exchanges=frozenset(),
+    )
+    assert any(h["symbol"] == "XMRUSDT" and h["sub_track"] == "SAME_EXCHANGE_USDC_CARRY" for h in hits)

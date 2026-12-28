@@ -135,6 +135,19 @@ def is_bitget_rtoken_spot_open(
     return is_us_stock_market_open(at)
 
 
+def _is_commodity_fx_session_open(dt_utc: datetime) -> bool:
+    """CME/LBMA 24/5 贵金属与外汇时段：周日 22:00 UTC 开盘至周五 21:00 UTC 收盘，剔除每日 21:00-22:00 UTC 维护窗。"""
+    wd = dt_utc.weekday()  # Mon=0 .. Sun=6
+    hr = dt_utc.hour
+    if wd == 5:  # Saturday closed
+        return False
+    if wd == 6:  # Sunday opens 22:00 UTC
+        return hr >= 22
+    if wd == 4 and hr >= 21:  # Friday closes 21:00 UTC
+        return False
+    return hr != 21  # Mon-Thu 21:00-22:00 UTC daily maintenance
+
+
 def is_tradfi_symbol_session_open(
     symbol: str,
     at: datetime | None = None,
@@ -142,7 +155,7 @@ def is_tradfi_symbol_session_open(
     close_buffer_min: int = 30,
     idx_range_60m_bp: float | None = None,
 ) -> tuple[bool, str | None]:
-    """Huice v2.3 m02 全 8 所 TradFi / KRX / TSE 休市硬门禁（非 TradFi 标的恒返 True, None）。"""
+    """Huice v2.3 m02 全 8 所 TradFi / 大宗 24x5 / KRX / TSE / HKEX / A股 时段判定（非 TradFi 恒返 True, None）。"""
     from app.services.huice_v23.bundle_loader import get_operational_pools, strip_quote_base
     from app.services.huice_v23.m02_tradfi_calendar_and_session_reset import (
         is_krx_or_tse_open,
@@ -154,6 +167,10 @@ def is_tradfi_symbol_session_open(
         return True, None
     pools = get_operational_pools()
     dt_utc = _as_utc(at or datetime.now(UTC))
+    if base in pools.commodity_fx_symbols:
+        if not _is_commodity_fx_session_open(dt_utc):
+            return False, "TRADFI_COMMODITY_FX_CLOSED"
+        return True, None
     if base in pools.krx_symbols:
         if not is_krx_or_tse_open(dt_utc, "KRX", close_buffer_min=close_buffer_min, idx_range_60m_bp=idx_range_60m_bp):
             return False, "TRADFI_KRX_CLOSED"
@@ -161,6 +178,14 @@ def is_tradfi_symbol_session_open(
     if base in pools.tse_symbols:
         if not is_krx_or_tse_open(dt_utc, "TSE", close_buffer_min=close_buffer_min, idx_range_60m_bp=idx_range_60m_bp):
             return False, "TRADFI_TSE_CLOSED"
+        return True, None
+    if base in pools.hkex_symbols:
+        if not cn_hk_session_at(dt_utc).hkex_open:
+            return False, "TRADFI_HKEX_CLOSED"
+        return True, None
+    if base in pools.cn_ashare_symbols:
+        if not cn_hk_session_at(dt_utc).sse_open:
+            return False, "TRADFI_CN_ASHARE_CLOSED"
         return True, None
     if base in pools.tradfi_us_symbols:
         dt_ny = dt_utc.astimezone(US_STOCK_TIMEZONE)

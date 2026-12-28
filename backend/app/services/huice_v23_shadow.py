@@ -99,7 +99,7 @@ REJECT_LABELS: dict[str, str] = {
     "V23_TOXIC_VEL": "1m 毒单急拉",
     "V23_COLLAR_OR_INDEX": "毒指数/HIP-3 撞板",
     "V23_ANCHOR_DRIFT": "基线 P50 漂移 > 0.45%",
-    "V23_VSTAR_LOW": "V* 不足 (< 0.80%)",
+    "V23_VSTAR_LOW": "V* 不足 (< 0.55%)",
     "V23_STALE_OR_MISSING": "双腿行情缺失/过旧",
 }
 
@@ -397,11 +397,12 @@ class HuiceV23ShadowEvaluator:
             win.popleft()
         vel_bp = 0.0
         if win:
-            # 取 60s 滑窗内首样本估算分钟速率，同时保留单拍突变下界防 5s 急拉被低估
+            # 采样跨度不足 30s 时禁止 60/5=12x 放大微观 BBO 抖动；满 30s 再按分钟斜率估算，始终保留单拍真实剧烈跳变
             old_s, old_sp = win[0]
             last_s, last_sp = win[-1]
             span = max(1, now_s - old_s)
-            win_vel = abs(open_spread_pct - old_sp) * 100.0 * (60.0 / max(5.0, float(span)))
+            raw_delta_bp = abs(open_spread_pct - old_sp) * 100.0
+            win_vel = raw_delta_bp * (60.0 / float(span)) if span >= 30 else raw_delta_bp
             step_jump = abs(open_spread_pct - last_sp) * 100.0 if (now_s - last_s) <= 60 else 0.0
             vel_bp = max(win_vel, step_jump)
         if not win or win[-1][0] != now_s:
@@ -561,6 +562,9 @@ class HuiceV23ShadowEvaluator:
         settling_this_hour = (min_to_settle is not None and min_to_settle <= 60.0) or (fast_iv_h <= 1)
 
         rejects: list[dict[str, str]] = []
+        soft_warnings: list[dict[str, str]] = []
+        tradfi_offhours = False
+        tradfi_session_reason: str | None = None
 
         def _reject(code: str, detail: str) -> None:
             rejects.append({"code": code, "label": REJECT_LABELS.get(code, code), "detail": detail})
@@ -597,14 +601,17 @@ class HuiceV23ShadowEvaluator:
             except Exception:  # noqa: BLE001
                 pass
 
-        # 2) m02: 全 8 所 TradFi US RTH / KRX / TSE 休市硬拒
+        # 2) m02: TradFi / 亚太休市软提醒（方案 A：不硬拦截，挂 [盘外休市] 黄标由交易员人工拍板；真退市与 HIP-3 撞板仍硬拦）
         for leg_label, leg_m in (("买腿", buy_leg), ("卖腿", sell_leg)):
-            tradfi_open, tradfi_reason = is_tradfi_symbol_session_open(leg_m.symbol, now_utc)
+            tradfi_open, t_reason = is_tradfi_symbol_session_open(leg_m.symbol, now_utc)
             if not tradfi_open:
-                _reject(
-                    "V23_TRADFI_CLOSED",
-                    f"{leg_label} {leg_m.exchange}:{leg_m.raw_symbol} 当前处于 TradFi/KRX/TSE 休市窗 ({tradfi_reason})",
-                )
+                tradfi_offhours = True
+                tradfi_session_reason = t_reason
+                soft_warnings.append({
+                    "code": "V23_TRADFI_OFFHOURS",
+                    "label": "盘外休市",
+                    "detail": f"{leg_label} {leg_m.exchange}:{leg_m.raw_symbol} 当前处于盘外/休市窗 ({t_reason})，请注意盘外指数同源性与开盘跳空",
+                })
                 break
 
         # 3) m01: HIP-3 -4.85% 撞板封锁 & 跨所原生指数撕裂
@@ -778,7 +785,9 @@ class HuiceV23ShadowEvaluator:
                 tier = "J"
             else:
                 cur_tier = "O" if v_star >= O_ENTER_V_STAR_PCT else "DROPPED"
-                if allow_core45_recall:
+                # 方案 A：SF（现合）禁止在负资费（carry_8h < 0）下走 Core45 降阈召回，不再放出“要付资费等价差回归”的 SF
+                sf_neg_funding = pair_type == "SF" and carry_8h_pct < 0.0
+                if allow_core45_recall and not sf_neg_funding:
                     ok_rec, rec_code, rec_v = evaluate_dual_channel_core45_recall(
                         is_hard_rejected=False,
                         current_tier=cur_tier,
@@ -804,11 +813,20 @@ class HuiceV23ShadowEvaluator:
                         trigger_mode = rec_code
                         recalled_by = rec_code
                         v_star = max(v_star, round(rec_v, 4))
-                if tier not in ("S", "J"):
-                    _reject(
-                        "V23_VSTAR_LOW",
-                        f"v2.3 V*={v_star:+.2f}% < 进场线 {J_ENTER_V_STAR_PCT:.2f}%（H*={h_star}, 成本={eff_cost_pct:.2f}%, η={eta_prod:.2f}）",
-                    )
+                # 释放 O 级观察档（0.55% <= V* < 0.80%，负息 SF 同样不给 O 级低门槛）
+                if tier == "DROPPED" and cur_tier == "O" and not sf_neg_funding:
+                    tier = "O"
+                if tier not in ("S", "J", "O"):
+                    if sf_neg_funding and v_star >= O_ENTER_V_STAR_PCT:
+                        _reject(
+                            "V23_VSTAR_LOW",
+                            f"SF 现合负资费 ({carry_8h_bp:+.1f}bp/8h) 禁用降阈召回，须满足 V* ≥ {J_ENTER_V_STAR_PCT:.2f}%（当前 {v_star:+.2f}%）",
+                        )
+                    else:
+                        _reject(
+                            "V23_VSTAR_LOW",
+                            f"v2.3 V*={v_star:+.2f}% < 观察进场线 {O_ENTER_V_STAR_PCT:.2f}%（H*={h_star}, 成本={eff_cost_pct:.2f}%, η={eta_prod:.2f}）",
+                        )
 
         preset_id = _pick_core_preset_id(
             pair_type=pair_type,
@@ -821,7 +839,7 @@ class HuiceV23ShadowEvaluator:
             sell_raw=sell_leg.raw_symbol,
         )
         preset = _preset_params_for_card(preset_id, target_notional_u=round(1500.0 * sess_guard.size_multiplier, 2))
-        passed = tier in ("S", "J") and not rejects
+        passed = tier in ("S", "J", "O") and not rejects
 
         return {
             "engine_version": V23_ENGINE_VERSION,
@@ -867,6 +885,9 @@ class HuiceV23ShadowEvaluator:
             "session": sess_guard.session,
             "settle_tier": sess_guard.settle_tier,
             "session_size_mult": sess_guard.size_multiplier,
+            "tradfi_offhours": tradfi_offhours,
+            "tradfi_session_reason": tradfi_session_reason,
+            "soft_warnings": soft_warnings,
             "rejects": rejects,
             **preset,
         }
@@ -948,16 +969,22 @@ class HuiceV23ShadowEvaluator:
                     continue
                 m_usdt = usdt_legs[0]
                 m_usdc = usdc_legs[0]
-                tradfi_ok, _ = is_tradfi_symbol_session_open(sym, now_utc)
-                if not tradfi_ok:
-                    continue
+                tradfi_ok, uta_tradfi_reason = is_tradfi_symbol_session_open(sym, now_utc)
+                uta_offhours = not tradfi_ok
+                uta_soft_warnings = (
+                    [{
+                        "code": "V23_TRADFI_OFFHOURS",
+                        "label": "盘外休市",
+                        "detail": f"同所 UTA 标的 {sym} 当前处于盘外/休市窗 ({uta_tradfi_reason})",
+                    }]
+                    if uta_offhours
+                    else []
+                )
                 vols = [v for v in (_safe_float(m_usdt.volume_24h_usdt), _safe_float(m_usdc.volume_24h_usdt)) if v is not None]
                 min_vol = min(vols) if vols else 0.0
-                if vols and min_vol < 200_000.0:
-                    continue
                 max_bbo = max(_leg_bbo_full_bp(m_usdt), _leg_bbo_full_bp(m_usdc))
 
-                # 双方向择优：脉冲轨（MT_USDC_MAKER）
+                # 双方向择优：脉冲轨（MT_USDC_MAKER，维持 20万U 与紧盘 12bp）
                 sp_a = midpoint_spread_pct(m_usdt.ask, m_usdc.bid)
                 sp_b = midpoint_spread_pct(m_usdc.ask, m_usdt.bid)
                 buy_l, sell_l, open_sp = (m_usdt, m_usdc, sp_a) if sp_a >= sp_b else (m_usdc, m_usdt, sp_b)
@@ -966,7 +993,8 @@ class HuiceV23ShadowEvaluator:
                 open_bp = open_sp * 100.0
                 close_bp = close_sp * 100.0
                 if (
-                    canon not in self.pools.uta_carry_banned_majors
+                    (not vols or min_vol >= 200_000.0)
+                    and canon not in self.pools.uta_carry_banned_majors
                     and not _is_delist_hard_blocked(buy_l, sell_l)
                     and open_bp >= th_bp
                     and close_bp >= 0.85 * th_bp
@@ -1024,6 +1052,9 @@ class HuiceV23ShadowEvaluator:
                                 "session": sess_guard.session,
                                 "settle_tier": sess_guard.settle_tier,
                                 "session_size_mult": sess_guard.size_multiplier,
+                                "tradfi_offhours": uta_offhours,
+                                "tradfi_session_reason": uta_tradfi_reason if uta_offhours else None,
+                                "soft_warnings": uta_soft_warnings,
                                 "reasons": [
                                     f"{ex_name.upper()} 同所 UTA 零强平脉冲（{open_bp:.1f}bp ≥ {th_bp:.0f}bp, G85 通过）",
                                     f"0bp FX + MT_USDC_MAKER（预估往返 {rt_cost_pct*100:.1f}bp）",
@@ -1032,8 +1063,12 @@ class HuiceV23ShadowEvaluator:
                                 **preset,
                             })
 
-                # 武器①-B：同所 UTA 吃息轨（MM_UTA，白名单池且禁主流零差币）
-                if canon in (self.pools.uta_carry_evergreen | self.pools.uta_carry_dynamic) and canon not in self.pools.uta_carry_banned_majors:
+                # 武器①-B：同所 UTA 吃息轨（MM_UTA 被动挂单零跨所强平；成交额放宽至 3万U + BBO<=25bp，向全部非禁主流币动态开放）
+                if (
+                    canon not in self.pools.uta_carry_banned_majors
+                    and (not vols or min_vol >= 30_000.0)
+                    and max_bbo <= 25.0
+                ):
                     u_fr = _safe_float(m_usdt.funding_rate_pct)
                     c_fr = _safe_float(m_usdc.funding_rate_pct)
                     u_iv = int(m_usdt.funding_interval_hours or 8)
@@ -1051,6 +1086,8 @@ class HuiceV23ShadowEvaluator:
                             rt_bp = 9.6 if ex_name == "binance" else 14.0
                             carry_8h_bp = round(net_hr_bp * 8.0, 2)
                             v_star = round((carry_8h_bp * 3.0 + c_open_sp * 100.0 - rt_bp) / 100.0, 4)
+                            in_evergreen = canon in (self.pools.uta_carry_evergreen | self.pools.uta_carry_dynamic)
+                            pool_note = "常青吃息池" if in_evergreen else "动态高息捕获"
                             preset = _preset_params_for_card("ASTRO_SAME_EXCHANGE_USDC_CARRY_V23")
                             _emit({
                                 "engine_version": V23_ENGINE_VERSION,
@@ -1061,7 +1098,7 @@ class HuiceV23ShadowEvaluator:
                                 "pair_type": "FF",
                                 "route": _route_dict_from_legs(cb, cs),
                                 "passed": True,
-                                "tier": "S" if net_hr_bp >= 1.20 else "J",
+                                "tier": "S" if net_hr_bp >= 1.00 else ("J" if (net_hr_bp >= 0.55 or in_evergreen) else "O"),
                                 "sub_track": "SAME_EXCHANGE_USDC_CARRY",
                                 "sub_track_badge": SUB_TRACK_BADGES["SAME_EXCHANGE_USDC_CARRY"],
                                 "trigger_mode": "MM_UTA",
@@ -1084,9 +1121,12 @@ class HuiceV23ShadowEvaluator:
                                 "session": "CONTINUOUS",
                                 "settle_tier": "8H_MAJOR",
                                 "session_size_mult": 1.0,
+                                "tradfi_offhours": uta_offhours,
+                                "tradfi_session_reason": uta_tradfi_reason if uta_offhours else None,
+                                "soft_warnings": uta_soft_warnings,
                                 "reasons": [
-                                    f"{ex_name.upper()} 同所 UTA 底仓吃息（净资费 +{net_hr_bp:.2f}bp/h, 8h +{carry_8h_bp:.1f}bp）",
-                                    f"MM_UTA 双边 Post-Only（RT {rt_bp:.1f}bp，禁用 X1_P25 早平）",
+                                    f"{ex_name.upper()} 同所 UTA {pool_note}（净资费 +{net_hr_bp:.2f}bp/h, 8h +{carry_8h_bp:.1f}bp）",
+                                    f"MM_UTA 双边 Post-Only 零跨所强平（RT {rt_bp:.1f}bp，禁用 X1_P25 早平）",
                                 ],
                                 "rejects": [],
                                 **preset,
@@ -1178,10 +1218,18 @@ class HuiceV23ShadowEvaluator:
                 is_lt_tradfi = canon in self.pools.lighter_tight_tradfi
                 if is_lt_crypto or is_lt_tradfi:
                     lt = lighter_legs[0]
-                    lt_tradfi_ok, _ = is_tradfi_symbol_session_open(sym, now_utc)
-                    if is_lt_tradfi and not lt_tradfi_ok:
-                        pass
-                    else:
+                    lt_tradfi_ok, lt_tradfi_reason = is_tradfi_symbol_session_open(sym, now_utc)
+                    lt_offhours = is_lt_tradfi and not lt_tradfi_ok
+                    lt_soft_warnings = (
+                        [{
+                            "code": "V23_TRADFI_OFFHOURS",
+                            "label": "盘外休市",
+                            "detail": f"Lighter TradFi 标的 {sym} 当前处于盘外/休市窗 ({lt_tradfi_reason})",
+                        }]
+                        if lt_offhours
+                        else []
+                    )
+                    if True:
                         peers = [m for m in legs if m.exchange.lower() in {"binance", "okx", "bybit", "hyperliquid"}]
                         for peer in peers:
                             sp1 = midpoint_spread_pct(lt.ask, peer.bid)
@@ -1270,6 +1318,9 @@ class HuiceV23ShadowEvaluator:
                                 "session": sess_guard.session,
                                 "settle_tier": sess_guard.settle_tier,
                                 "session_size_mult": sess_guard.size_multiplier,
+                                "tradfi_offhours": lt_offhours,
+                                "tradfi_session_reason": lt_tradfi_reason if lt_offhours else None,
+                                "soft_warnings": lt_soft_warnings,
                                 "reasons": [
                                     f"Lighter 0-Fee 反转路由（{exec_dec.exec_mode}，Maker={exec_dec.maker_exchange or 'TT'}）",
                                     f"紧盘 BBO={max_bbo:.1f}bp ≤ 6bp，开/平 {osp*100:.1f}/{csp*100:.1f}bp 通过 G85",
@@ -1761,8 +1812,9 @@ class HuiceV23ShadowEvaluator:
         legacy_only_blocked.sort(
             key=lambda x: (0 if x["legacy"]["legacy_queue"] == "actionable" else 1, -float(x["legacy"].get("open_spread_pct") or 0.0))
         )
+        _tier_rank = {"S": 0, "J": 1, "O": 2}
         both_matched.sort(
-            key=lambda x: (0 if x["v23"]["tier"] == "S" else 1, -float(x["v23"].get("v_star") or 0.0))
+            key=lambda x: (_tier_rank.get(str(x["v23"].get("tier") or ""), 3), -float(x["v23"].get("v_star") or 0.0))
         )
         v23_only_added.sort(
             key=lambda x: (
@@ -1770,7 +1822,7 @@ class HuiceV23ShadowEvaluator:
                     "SAME_EXCHANGE_USDC_PULSE", "SAME_EXCHANGE_USDC_CARRY",
                     "CROSS_USDC_ZERO_FX", "DEX_ZERO_FEE_PULSE", "UNPRICED_LOCKED_TWAP",
                 } else 1,
-                0 if x["v23"]["tier"] == "S" else 1,
+                _tier_rank.get(str(x["v23"].get("tier") or ""), 3),
                 -float(x["v23"].get("v_star") or 0.0),
             )
         )
@@ -1781,7 +1833,7 @@ class HuiceV23ShadowEvaluator:
 
         all_v23_sorted = sorted(
             all_v23_passed_by_rk.values(),
-            key=lambda x: (0 if x.get("tier") == "S" else 1, -float(x.get("v_star") or 0.0)),
+            key=lambda x: (_tier_rank.get(str(x.get("tier") or ""), 3), -float(x.get("v_star") or 0.0)),
         )
         self._latest_v23_signals = [
             self._to_active_signal_dict(item, now_ms=now_ms)

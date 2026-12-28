@@ -2425,14 +2425,22 @@ class TriageDossierService:
                 "detail": "该交易所上的此标的已被您加入研判黑名单（仅屏蔽该所该币，不影响其他所或其他币，可在「黑名单」中随时移除）",
             })
         if opp is not None:
-            tradfi_open, tradfi_reason = is_tradfi_symbol_session_open(opp.symbol, now)
-            if not is_opportunity_tradable(opp, now) or not tradfi_open:
+            if not is_opportunity_tradable(opp, now):
                 hard_flags.append({
                     "code": "MARKET_CLOSED",
                     "severity": "hard",
-                    "title": "标的当前休市（全 8 所 TradFi/KRX/TSE 门禁）" if not tradfi_open else "标的当前休市",
-                    "detail": f"不可开仓 ({tradfi_reason})" if not tradfi_open else "不可开仓",
+                    "title": "标的当前休市",
+                    "detail": "不可开仓",
                 })
+            else:
+                tradfi_open, tradfi_reason = is_tradfi_symbol_session_open(opp.symbol, now)
+                if not tradfi_open:
+                    soft_warnings.append({
+                        "code": "TRADFI_OFFHOURS",
+                        "severity": "warning",
+                        "title": "盘外休市·慎扛隔夜",
+                        "detail": f"标的当前处于盘外/休市窗（{tradfi_reason}），请自行核实双所盘外指数同源性、未撞板及开盘跳空风险",
+                    })
             is_frozen = "frozen_leg" in (opp.fake_reasons or ())
             if not is_frozen and fake_scorer is not None:
                 b_key, s_key = opportunity_keys(opp)

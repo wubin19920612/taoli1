@@ -4404,7 +4404,7 @@ export function TriagePage() {
                               className="triage-2a-v23-inline is-matched triage-mono"
                               title={`Huice v2.3 (${matchedHit.v23.preset_card_id || matchedHit.v23.sub_track})`}
                             >
-                              ✓ v2.3 双中 · {matchedHit.v23.tier} · V*{fmtSignedPct(matchedHit.v23.v_star)} · H*={matchedHit.v23.h_star || "—"} · {matchedHit.v23.exec_mode}
+                              ✓ v2.3 双中 · {matchedHit.v23.tier === "O" ? "O观察" : matchedHit.v23.tier} · V*{fmtSignedPct(matchedHit.v23.v_star)} · H*={matchedHit.v23.h_star || "—"} · {matchedHit.v23.exec_mode}{matchedHit.v23.tradfi_offhours ? " · ⚠盘外休市" : ""}
                             </div>
                           );
                         }

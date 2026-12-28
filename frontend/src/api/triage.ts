@@ -167,6 +167,9 @@ export interface HuiceV23EvalDetail {
   session_size_mult?: number;
   aftershock_guard_anchor?: string;
   minutes_to_settle?: number | null;
+  tradfi_offhours?: boolean;
+  tradfi_session_reason?: string | null;
+  soft_warnings?: HuiceV23RejectItem[];
   reasons?: string[];
   rejects: HuiceV23RejectItem[];
 }

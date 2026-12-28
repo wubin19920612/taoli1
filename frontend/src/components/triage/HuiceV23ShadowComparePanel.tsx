@@ -310,9 +310,14 @@ export function HuiceV23ShadowComparePanel({
           <div className="hv23-sb-row">
             <div className="hv23-sb-left">
               <strong className="hv23-sym">{row.symbol.replace(/USDT$/i, "")}</strong>
-              <Tag color="green" style={{ marginInlineEnd: 0 }}>
-                双中·{row.v23.tier}
+              <Tag color={row.v23.tier === "O" ? "orange" : "green"} style={{ marginInlineEnd: 0 }}>
+                双中·{row.v23.tier === "O" ? "O观察" : row.v23.tier}
               </Tag>
+              {row.v23.tradfi_offhours ? (
+                <Tag color="warning" style={{ marginInlineEnd: 0 }}>
+                  盘外休市
+                </Tag>
+              ) : null}
               {row.v23.sub_track_badge ? (
                 <Tag
                   color={SUB_TRACK_TAG_COLOR[row.v23.sub_track || ""] || "blue"}
@@ -353,9 +358,10 @@ export function HuiceV23ShadowComparePanel({
           <div className="hv23-card-title">
             <strong className="hv23-sym">{row.symbol}</strong>
             <Tag color="default">{row.pair_type}</Tag>
-            <Tag color="green" icon={<CheckCircleOutlined />}>
-              新旧双命中 · {row.v23.tier}
+            <Tag color={row.v23.tier === "O" ? "orange" : "green"} icon={<CheckCircleOutlined />}>
+              新旧双命中 · {row.v23.tier === "O" ? "O 观察" : row.v23.tier}
             </Tag>
+            {row.v23.tradfi_offhours ? <Tag color="warning">盘外休市</Tag> : null}
             {row.v23.sub_track_badge ? (
               <Tag color={SUB_TRACK_TAG_COLOR[row.v23.sub_track || ""] || "blue"}>
                 {row.v23.sub_track_badge}
@@ -463,9 +469,17 @@ export function HuiceV23ShadowComparePanel({
           <div className="hv23-sb-row">
             <div className="hv23-sb-left">
               <strong className="hv23-sym">{row.symbol.replace(/USDT$/i, "")}</strong>
-              <Tag color={row.v23.tier === "S" ? "green" : "gold"} style={{ marginInlineEnd: 0 }}>
-                {row.v23.tier} 级
+              <Tag
+                color={row.v23.tier === "S" ? "green" : row.v23.tier === "J" ? "gold" : "orange"}
+                style={{ marginInlineEnd: 0 }}
+              >
+                {row.v23.tier === "O" ? "O 观察" : `${row.v23.tier} 级`}
               </Tag>
+              {row.v23.tradfi_offhours ? (
+                <Tag color="warning" style={{ marginInlineEnd: 0 }}>
+                  盘外休市
+                </Tag>
+              ) : null}
               {row.v23.sub_track_badge ? (
                 <Tag
                   color={SUB_TRACK_TAG_COLOR[row.v23.sub_track || ""] || "purple"}
@@ -511,7 +525,10 @@ export function HuiceV23ShadowComparePanel({
               {row.v23.sub_track_badge}
             </Tag>
           ) : null}
-          <Tag color={row.v23.tier === "S" ? "green" : "gold"}>{row.v23.tier} 级</Tag>
+          <Tag color={row.v23.tier === "S" ? "green" : row.v23.tier === "J" ? "gold" : "orange"}>
+            {row.v23.tier === "O" ? "O 观察" : `${row.v23.tier} 级`}
+          </Tag>
+          {row.v23.tradfi_offhours ? <Tag color="warning">盘外休市</Tag> : null}
           <span className="hv23-route">{fmtRouteLabel(row.route)}</span>
         </div>
         <Button
@@ -815,9 +832,14 @@ export function HuiceV23DossierCompareStrip({ blocked, matched, added, routeEval
     return (
       <div className="hv23-dossier-strip is-matched" data-testid="hv23-dossier-compare-strip">
         <div className="hv23-ds-head">
-          <Tag color="green" icon={<CheckCircleOutlined />} style={{ marginInlineEnd: 0 }}>
-            Huice v2.3 双命中对照
+          <Tag color={matched.v23.tier === "O" ? "orange" : "green"} icon={<CheckCircleOutlined />} style={{ marginInlineEnd: 0 }}>
+            Huice v2.3 双命中对照{matched.v23.tier === "O" ? " · O观察" : ""}
           </Tag>
+          {matched.v23.tradfi_offhours ? (
+            <Tag color="warning" style={{ marginInlineEnd: 0 }}>
+              盘外休市·慎扛隔夜
+            </Tag>
+          ) : null}
           {matched.v23.sub_track_badge ? (
             <Tag
               color={SUB_TRACK_TAG_COLOR[matched.v23.sub_track || ""] || "blue"}
@@ -895,6 +917,11 @@ export function HuiceV23DossierCompareStrip({ blocked, matched, added, routeEval
           <Tag color="purple" icon={<PlusCircleOutlined />} style={{ marginInlineEnd: 0 }}>
             {added.shadow_badge || "[v2.3 影子新增]"}
           </Tag>
+          {added.v23.tradfi_offhours ? (
+            <Tag color="warning" style={{ marginInlineEnd: 0 }}>
+              盘外休市·慎扛隔夜
+            </Tag>
+          ) : null}
           {added.v23.sub_track_badge ? (
             <Tag
               color={SUB_TRACK_TAG_COLOR[added.v23.sub_track || ""] || "cyan"}
