@@ -286,6 +286,12 @@ def recommend_astro_params(
         or utc(opportunity.validation.expires_at) <= datetime.now(UTC)
     ):
         can_create_paused = False
+        warnings.append(
+            format_manual_card_blockers(
+                opportunity.validation,
+                mode=validation_mode,
+            )
+        )
     # #T055: 归一化价格比 >= 2.0× 量级/面值异常硬禁生成暂停卡推荐
     scale_bad, scale_ratio = is_price_scale_anomaly(
         opportunity.buy_bid,
@@ -299,12 +305,6 @@ def recommend_astro_params(
         s_mid = (opportunity.sell_bid + opportunity.sell_ask) * 0.5
         _, diag = classify_scale_factor(scale_ratio, direction="low" if b_mid < s_mid else "high")
         warnings.append(f"双腿归一化价格差 {scale_ratio:.2f}×（{diag}），已阻断半自动建暂停卡防错仓")
-        warnings.append(
-            format_manual_card_blockers(
-                opportunity.validation,
-                mode=validation_mode,
-            )
-        )
 
     # 2) 单一执行路线变体（禁止 both）
     pref_variant = settings.card_variant if settings.card_variant in ("non_gc", "gc") else "non_gc"
