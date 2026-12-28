@@ -23,6 +23,7 @@ from app.services.astro_planner import (
 )
 from app.services.astro_thresholds import compact_decimal
 from app.services.funding_edge import current_cycle_funding_edge_pct, next_cycle_funding_edge_pct
+from app.services.instrument_spreads import classify_scale_factor, is_price_scale_anomaly
 from app.services.huice_v23.m06_astro_card_tranche_and_sdk_guard import (
     build_sdk_safe_card_payload,
     resolve_effective_crossex_leverage,
@@ -285,6 +286,19 @@ def recommend_astro_params(
         or utc(opportunity.validation.expires_at) <= datetime.now(UTC)
     ):
         can_create_paused = False
+    # #T055: 归一化价格比 >= 2.0× 量级/面值异常硬禁生成暂停卡推荐
+    scale_bad, scale_ratio = is_price_scale_anomaly(
+        opportunity.buy_bid,
+        opportunity.buy_ask,
+        opportunity.sell_bid,
+        opportunity.sell_ask,
+    )
+    if scale_bad and scale_ratio is not None:
+        can_create_paused = False
+        b_mid = (opportunity.buy_bid + opportunity.buy_ask) * 0.5
+        s_mid = (opportunity.sell_bid + opportunity.sell_ask) * 0.5
+        _, diag = classify_scale_factor(scale_ratio, direction="low" if b_mid < s_mid else "high")
+        warnings.append(f"双腿归一化价格差 {scale_ratio:.2f}×（{diag}），已阻断半自动建暂停卡防错仓")
         warnings.append(
             format_manual_card_blockers(
                 opportunity.validation,

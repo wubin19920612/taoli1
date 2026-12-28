@@ -19,7 +19,12 @@ from app.models.pair_spread import normalize_hyperliquid_dex, normalize_pair_spr
 from app.models.settings import RiskSettings
 from app.services.astro_thresholds import astro_pair_bases
 from app.services.data_filters import ignored_exchange_set
-from app.services.instrument_spreads import build_instrument_spreads, instrument_market_id
+from app.services.instrument_spreads import (
+    build_instrument_spreads,
+    detect_outlier_markets,
+    instrument_market_id,
+    instrument_market_is_fresh,
+)
 from app.services.symbol_aliases import (
     SymbolAliasResolver,
     build_symbol_alias_groups,
@@ -408,6 +413,27 @@ async def _lookup_instrument(
             exact_markets,
         )
     base = canonical_symbol.removesuffix("USDT")
+    spreads = build_instrument_spreads(
+        spread_markets,
+        stale_after_seconds=settings.stale_after_seconds,
+        require_fresh_quotes=not historical_statistics,
+    )
+    active_scale_markets = [
+        market
+        for market in spread_markets
+        if historical_statistics
+        or instrument_market_is_fresh(
+            market,
+            stale_after_seconds=settings.stale_after_seconds,
+            now=now,
+        )
+    ]
+    scale_median, outlier_markets, outlier_ids, clean_min, clean_max = detect_outlier_markets(active_scale_markets)
+    price_scale_conflict = bool(outlier_markets) or any(item.price_scale_anomaly for item in spreads)
+    # 若仅 2 个市场冲突或偶数分裂无共识，不输出误导性价格区间
+    if price_scale_conflict and not outlier_ids:
+        clean_min = None
+        clean_max = None
     return InstrumentLookupResult(
         query=symbol,
         symbol=canonical_symbol,
@@ -419,14 +445,15 @@ async def _lookup_instrument(
         asset_groups=list(groups.values()),
         identity_ambiguous=identity_ambiguous,
         symbol_alias_groups=build_symbol_alias_groups(settings.symbol_aliases),
+        price_scale_median=scale_median,
+        outlier_markets=outlier_markets,
+        price_scale_conflict=price_scale_conflict,
+        clean_price_min=clean_min,
+        clean_price_max=clean_max,
         astro_routes=astro_routes,
         route_errors=route_errors,
         exchanges=exchanges,
-        spreads=build_instrument_spreads(
-            spread_markets,
-            stale_after_seconds=settings.stale_after_seconds,
-            require_fresh_quotes=not historical_statistics,
-        ),
+        spreads=spreads,
     )
 
 

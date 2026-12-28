@@ -22,6 +22,7 @@ from app.services.astro_thresholds import (
     strict_close_position,
 )
 from app.services.funding_edge import current_cycle_funding_edge_pct, next_cycle_funding_edge_pct
+from app.services.instrument_spreads import classify_scale_factor, is_price_scale_anomaly
 from app.services.market_labels import astro_exchange_id, astro_exchange_route_variants
 from app.services.market_sessions import is_opportunity_tradable
 
@@ -363,6 +364,17 @@ class AstroPairPlanner:
             or parse_positive_decimal(opportunity.sell_price_multiplier) is None
         ):
             blockers.append("市场价格倍率无效，必须为正的有限数。")
+        scale_bad, scale_ratio = is_price_scale_anomaly(
+            opportunity.buy_bid,
+            opportunity.buy_ask,
+            opportunity.sell_bid,
+            opportunity.sell_ask,
+        )
+        if scale_bad and scale_ratio is not None:
+            b_mid = (opportunity.buy_bid + opportunity.buy_ask) * 0.5
+            s_mid = (opportunity.sell_bid + opportunity.sell_ask) * 0.5
+            _, diag = classify_scale_factor(scale_ratio, direction="low" if b_mid < s_mid else "high")
+            blockers.append(f"双腿归一化价格差 {scale_ratio:.2f}×（{diag}），已阻断建卡防错仓。")
         futures_card_type, can_use_ff = self._futures_card_options(opportunity)
         pair_type = futures_card_type or ("FS" if allow_manual_override and is_reverse_sf else str(opportunity.type))
         fr_pair_bases = _future_pair_bases(opportunity) if pair_type == "FR" else None

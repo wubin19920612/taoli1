@@ -115,10 +115,17 @@ import {
   formatVenueShort,
   isExchangeMuteItem,
   isExchangeSymbolMuteItem,
+  matchMuteForSpreadRow,
   muteItemKey,
   normalizeMuteSymbolClient,
   parseCustomMuteHours
 } from "../utils/triageMutes";
+import {
+  buildUnifiedActionableEntries,
+  getV23SubTrackShortLabel,
+  type UnifiedActionableEntry,
+  type UnifiedSourceFilter
+} from "./triageUnifiedQueue";
 import {
   HuiceV23DossierCompareStrip,
   HuiceV23ShadowComparePanel
@@ -955,8 +962,9 @@ function readTriageQueryFromUrl(): TriageDossierQuery | null {
 function buildSignalDossierQuery(sig: TriageSignalItem): TriageDossierQuery {
   const r = sig.route;
   const offlinePin = isOfflinePinnedSignal(sig);
+  const syntheticV23 = sig.signal_id.startsWith("v23:");
   return {
-    signal_id: offlinePin ? null : sig.signal_id,
+    signal_id: offlinePin || syntheticV23 ? null : sig.signal_id,
     symbol: r?.symbol || sig.symbol,
     pair_type: r?.pair_type || sig.pair_type,
     buy_exchange: r?.buy_exchange,
@@ -1049,6 +1057,7 @@ interface NewSymbolAlertEntry {
 }
 
 const NEW_SYMBOL_MODE_STORAGE_KEY = "taoli1:triage-new-symbol-mode.v1";
+const HIDE_LEGACY_ONLY_STORAGE_KEY = "taoli1:triage-hide-legacy-only.v1";
 const NEW_SYMBOL_COOLDOWN_MS = 10 * 60 * 1000;
 const NEW_SYMBOL_HIGHLIGHT_TTL_MS = 120 * 1000;
 
@@ -1115,6 +1124,7 @@ export function TriagePage() {
   const indexLiveAbortRef = useRef<AbortController | null>(null);
   const hideDetail = queueOnlyMode || detailHidden;
   const [queueTab, setQueueTab] = useState<QueueTab>("actionable");
+  const [unifiedSourceFilter, setUnifiedSourceFilter] = useState<UnifiedSourceFilter>("all");
   const [strategyFilter, setStrategyFilter] = useState<StrategyFilter>("ALL");
   const [searchKeyword, setSearchKeyword] = useState("");
   const [hours, setHours] = useState<number>(24);
@@ -1150,7 +1160,14 @@ export function TriagePage() {
   const quickDraftSeqRef = useRef(0);
   const quickDraftAbortRef = useRef<AbortController | null>(null);
   const [mutes, setMutes] = useState<TriageMuteItem[]>([]);
+  const mutesRef = useRef<TriageMuteItem[]>(mutes);
+  mutesRef.current = mutes;
   const [aliasGroups, setAliasGroups] = useState<string[][]>([]);
+  const aliasGroupsRef = useRef<string[][]>(aliasGroups);
+  aliasGroupsRef.current = aliasGroups;
+  const [hideLegacyOnly, setHideLegacyOnly] = useState<boolean>(() => readBoolStorage(HIDE_LEGACY_ONLY_STORAGE_KEY, false));
+  const hideLegacyOnlyRef = useRef<boolean>(hideLegacyOnly);
+  hideLegacyOnlyRef.current = hideLegacyOnly;
   const [defaultExcludedExchanges, setDefaultExcludedExchanges] = useState<string[]>([]);
   const [mutesDrawerOpen, setMutesDrawerOpen] = useState(false);
   const [removingMuteKey, setRemovingMuteKey] = useState<string | null>(null);
@@ -1283,11 +1300,63 @@ export function TriagePage() {
       setQueueLastUpdatedMs(syncedNowMs);
       setSignalsError(null);
 
-      // #T029 新标的进队检测（首次加载静默建基线 0 误报；待判+观察双池按 Symbol；10m 防闪回；观察->待判升级必再提醒）
+      // #T029 新标的进队检测（首次加载静默建基线 0 误报；待判含 v2.3 新增 S/J + 观察双池按 Symbol；10m 防闪回；观察->待判升级必再提醒）
+      // 必须读取实时 ref 而非闭包旧值，防止 skipMutes 或 queueOnly 3s 静默轮询时已静音 v2.3 卡闪回
       const nextActionableMap = new Map<string, TriageSignalItem>();
+      const effectiveMutes = mutesResp && Array.isArray(mutesResp.items) ? mutesResp.items : mutesRef.current;
+      const effectiveAliases = Array.isArray(sigResp.alias_groups) ? sigResp.alias_groups : aliasGroupsRef.current;
+      const hideLegacyNow = hideLegacyOnlyRef.current;
+      const shadowMatchedKeys = new Set(
+        sigResp.huice_v23_shadow?.enabled
+          ? (sigResp.huice_v23_shadow.both_matched ?? []).map((r) => r.route_key)
+          : []
+      );
+      const shadowBlockedKeys = new Set(
+        sigResp.huice_v23_shadow?.enabled
+          ? (sigResp.huice_v23_shadow.legacy_only_blocked ?? []).map((r) => r.route_key)
+          : []
+      );
       for (const s of sigResp.actionable) {
+        const rk = getSignalRouteKey(s);
+        if (hideLegacyNow && sigResp.huice_v23_shadow?.enabled && shadowBlockedKeys.has(rk) && !shadowMatchedKeys.has(rk)) {
+          continue;
+        }
         const sym = String(s.symbol || "").trim().toUpperCase();
         if (sym && !nextActionableMap.has(sym)) nextActionableMap.set(sym, s);
+      }
+      if (sigResp.huice_v23_shadow?.enabled) {
+        for (const row of sigResp.huice_v23_shadow.v23_only_added ?? []) {
+          const tierUp = (row.v23.tier || "").trim().toUpperCase();
+          if (tierUp !== "S" && tierUp !== "J") continue;
+          const sym = String(row.symbol || "").trim().toUpperCase();
+          if (!sym || nextActionableMap.has(sym)) continue;
+          const muted = matchMuteForSpreadRow({
+            symbol: sym,
+            buyExchange: row.route.buy_exchange,
+            buyDex: row.route.buy_hl_dex,
+            buyRawSymbol: row.route.buy_raw_symbol,
+            sellExchange: row.route.sell_exchange,
+            sellDex: row.route.sell_hl_dex,
+            sellRawSymbol: row.route.sell_raw_symbol,
+            mutes: effectiveMutes,
+            aliasGroups: effectiveAliases
+          });
+          if (muted) continue;
+          nextActionableMap.set(sym, {
+            signal_id: `v23:${row.route_key}`,
+            signal_key: row.route_key,
+            route_key: row.route_key,
+            strategy_type: "SPREAD_REVERSION",
+            symbol: row.symbol,
+            pair_type: row.pair_type || "FF",
+            route: row.route,
+            metrics: { open_spread_pct: row.v23.open_spread_pct ?? null },
+            red_flags: [],
+            score: tierUp === "S" ? 80 : 60,
+            expires_at_ms: 0,
+            created_at_ms: syncedNowMs
+          });
+        }
       }
       const nextWatchMap = new Map<string, TriageSignalItem>();
       for (const s of sigResp.watch) {
@@ -2568,10 +2637,23 @@ export function TriagePage() {
       });
       if (Array.isArray(res.items)) {
         setMutes(res.items);
+        mutesRef.current = res.items;
       }
       if (Array.isArray(res.default_excluded_exchanges)) {
         setDefaultExcludedExchanges(res.default_excluded_exchanges);
       }
+      setUnackedNewAlerts((cur) => {
+        const next: Record<string, NewSymbolAlertEntry> = {};
+        let changed = false;
+        for (const [k, v] of Object.entries(cur)) {
+          const hit = v.signalId.startsWith("v23:")
+            ? v.signalId.toLowerCase().includes(`|${ex}|`)
+            : false;
+          if (hit) { changed = true; continue; }
+          next[k] = v;
+        }
+        return changed ? next : cur;
+      });
       message.success(`已永久拉黑交易所 ${formatVenueShort(ex)}，同步撤旧 ${res.dismissed_signals} 条活跃信号`);
       void loadSignals({ silent: true, skipMutes: Array.isArray(res.items) });
       if (snapshotRoute && JSON.stringify(activeQueryRef.current ?? null) === startQueryJson) {
@@ -2630,10 +2712,24 @@ export function TriagePage() {
       });
       if (Array.isArray(res.items)) {
         setMutes(res.items);
+        mutesRef.current = res.items;
       }
       if (Array.isArray(res.default_excluded_exchanges)) {
         setDefaultExcludedExchanges(res.default_excluded_exchanges);
       }
+      setUnackedNewAlerts((cur) => {
+        const symNorm = normalizeMuteSymbolClient(res.symbol);
+        const next: Record<string, NewSymbolAlertEntry> = {};
+        let changed = false;
+        for (const [k, v] of Object.entries(cur)) {
+          if (normalizeMuteSymbolClient(v.symbol) === symNorm) {
+            changed = true;
+            continue;
+          }
+          next[k] = v;
+        }
+        return changed ? next : cur;
+      });
       message.success(`已永久拉黑 ${formatVenueShort(ex)} 的 ${res.symbol}，同步撤旧 ${res.dismissed_signals} 条活跃信号`);
       void loadSignals({ silent: true, skipMutes: Array.isArray(res.items) });
       const hitsCurrent =
@@ -2705,10 +2801,24 @@ export function TriagePage() {
       });
       if (Array.isArray(res.items)) {
         setMutes(res.items);
+        mutesRef.current = res.items;
       }
       if (Array.isArray(res.default_excluded_exchanges)) {
         setDefaultExcludedExchanges(res.default_excluded_exchanges);
       }
+      setUnackedNewAlerts((cur) => {
+        const symNorm = normalizeMuteSymbolClient(res.symbol);
+        const next: Record<string, NewSymbolAlertEntry> = {};
+        let changed = false;
+        for (const [k, v] of Object.entries(cur)) {
+          if (normalizeMuteSymbolClient(v.symbol) === symNorm) {
+            changed = true;
+            continue;
+          }
+          next[k] = v;
+        }
+        return changed ? next : cur;
+      });
       const label = permanent
         ? `已永久拉黑整币 ${res.symbol}`
         : `已静音整币 ${res.symbol}（${durationHours}h）`;
@@ -2994,15 +3104,50 @@ export function TriagePage() {
     });
   }, [huiceShadow?.enabled, huiceShadowLookup, dossier?.route, activeQuery]);
 
-  const filteredSignals = useMemo(() => {
-    const list =
-      queueTab === "actionable" || queueTab === "v23"
-        ? actionable
-        : queueTab === "pinned"
-          ? pinnedQueue
-          : watchQueue;
+  const pinnedRouteKeySet = useMemo(() => {
+    const keys = new Set<string>();
+    for (const item of pinnedQueue) {
+      keys.add(getSignalRouteKey(item));
+    }
+    return keys;
+  }, [pinnedQueue]);
+
+  const unmutedHuiceShadow = useMemo<HuiceV23ShadowComparison | null>(() => {
+    if (!huiceShadow?.enabled) return huiceShadow;
+    if (mutes.length === 0) return huiceShadow;
+    const nextAdded = (huiceShadow.v23_only_added ?? []).filter(
+      (row) =>
+        matchMuteForSpreadRow({
+          symbol: row.symbol,
+          buyExchange: row.route.buy_exchange,
+          buyDex: row.route.buy_hl_dex,
+          buyRawSymbol: row.route.buy_raw_symbol,
+          sellExchange: row.route.sell_exchange,
+          sellDex: row.route.sell_hl_dex,
+          sellRawSymbol: row.route.sell_raw_symbol,
+          mutes,
+          aliasGroups
+        }) === null
+    );
+    if (nextAdded.length === (huiceShadow.v23_only_added ?? []).length) return huiceShadow;
+    return { ...huiceShadow, v23_only_added: nextAdded };
+  }, [huiceShadow, mutes, aliasGroups]);
+
+  const unifiedActionable = useMemo(() => {
+    return buildUnifiedActionableEntries({
+      actionable,
+      huiceShadow: unmutedHuiceShadow,
+      resolveShadow: huiceShadowLookup.resolve,
+      getRouteKey: getSignalRouteKey,
+      pinnedKeys: pinnedRouteKeySet,
+      hideLegacyOnly,
+      generatedAtMs: queueNowMs
+    });
+  }, [actionable, unmutedHuiceShadow, huiceShadowLookup, pinnedRouteKeySet, hideLegacyOnly, queueNowMs]);
+
+  const filteredEntries = useMemo<UnifiedActionableEntry[]>(() => {
     const kw = searchKeyword.trim();
-    return list.filter((item) => {
+    const matchesSearchAndStrategy = (item: TriageSignalItem) => {
       if (queueTab !== "pinned" && strategyFilter !== "ALL" && item.strategy_type !== strategyFilter) return false;
       if (!kw) return true;
       const buyVenueKey = formatVenueKey(item.route.buy_exchange, item.route.buy_hl_dex, item.route.buy_raw_symbol);
@@ -3023,8 +3168,31 @@ export function TriagePage() {
         kw,
         aliasGroups
       );
-    });
-  }, [queueTab, actionable, watchQueue, pinnedQueue, strategyFilter, searchKeyword, aliasGroups]);
+    };
+
+    if (queueTab === "actionable") {
+      return unifiedActionable.entries.filter((entry) => {
+        if (unifiedSourceFilter === "all" && hideLegacyOnly && entry.source === "legacy_only") {
+          return false;
+        }
+        if (unifiedSourceFilter !== "all" && entry.source !== unifiedSourceFilter) {
+          return false;
+        }
+        return matchesSearchAndStrategy(entry.signal);
+      });
+    }
+
+    const list = queueTab === "pinned" ? pinnedQueue : watchQueue;
+    return list.filter(matchesSearchAndStrategy).map((sig) => ({
+      signal: sig,
+      source: "legacy_plain" as const,
+      routeKey: getSignalRouteKey(sig),
+      isSyntheticV23: sig.signal_id.startsWith("v23:"),
+      blockedHit: null,
+      matchedHit: null,
+      addedHit: null
+    }));
+  }, [queueTab, unifiedActionable.entries, unifiedSourceFilter, hideLegacyOnly, watchQueue, pinnedQueue, strategyFilter, searchKeyword, aliasGroups]);
 
   // 4 列全大白话盘口深度表（已删除 VWAP、费用/资费、扣费净差）
   const depthColumns: ColumnsType<TriageDepthTier> = [
@@ -3943,7 +4111,7 @@ export function TriagePage() {
                   <span className="triage-queue-tab-label">
                     <span>待判</span>
                     <span className={`triage-queue-tab-count triage-mono${stealthMode ? " is-stealth" : " is-actionable"}`}>
-                      {actionable.length}
+                      {unifiedActionable.counts.allVisible}
                     </span>
                     {hasUnackedActionable ? (
                       <span
@@ -4086,6 +4254,47 @@ export function TriagePage() {
                   ]}
                 />
               ) : null}
+            </div>
+          ) : null}
+
+          {queueTab === "actionable" && huiceShadow?.enabled ? (
+            <div className="triage-unified-filter-bar" data-testid="triage-unified-filter-bar">
+              <div className="triage-unified-filter-pills">
+                {(
+                  [
+                    { key: "all", label: `全部可做 ${unifiedActionable.counts.allVisible}` },
+                    { key: "both", label: `双中 ${unifiedActionable.counts.both}` },
+                    { key: "v23_added", label: `v2.3新增 ${unifiedActionable.counts.v23Added}` },
+                    { key: "legacy_only", label: `仅旧 ${unifiedActionable.counts.legacyOnly}` }
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.key}
+                    type="button"
+                    data-testid={`triage-unified-chip-${opt.key}`}
+                    className={`triage-unified-chip${opt.key !== "all" ? ` is-${opt.key}` : ""}${unifiedSourceFilter === opt.key ? " is-active" : ""}`}
+                    onClick={() => setUnifiedSourceFilter(opt.key)}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+              <label className="triage-unified-hide-legacy" title="仅隐藏旧推但被 v2.3 建议拦的信号">
+                <input
+                  type="checkbox"
+                  checked={hideLegacyOnly}
+                  data-testid="triage-hide-legacy-checkbox"
+                  onChange={(e) => {
+                    const next = e.target.checked;
+                    setHideLegacyOnly(next);
+                    writeBoolStorage(HIDE_LEGACY_ONLY_STORAGE_KEY, next);
+                    if (next && unifiedSourceFilter === "legacy_only") {
+                      setUnifiedSourceFilter("all");
+                    }
+                  }}
+                />
+                <span>藏仅旧</span>
+              </label>
             </div>
           ) : null}
 
@@ -4285,7 +4494,7 @@ export function TriagePage() {
                   ) : null}
                 </>
               )
-            ) : filteredSignals.length === 0 ? (
+            ) : filteredEntries.length === 0 ? (
               <Empty
                 image={Empty.PRESENTED_IMAGE_SIMPLE}
                 description={
@@ -4297,10 +4506,12 @@ export function TriagePage() {
                 }
               />
             ) : (
-              filteredSignals.map((sig) => {
-                const routeKey = getSignalRouteKey(sig);
+              filteredEntries.map((entry) => {
+                const sig = entry.signal;
+                const routeKey = entry.routeKey;
+                const isSyntheticV23 = entry.isSyntheticV23;
                 const isOfflinePin = isOfflinePinnedSignal(sig);
-                const isPinned = Boolean(sig.pinned) || queueTab === "pinned";
+                const isPinned = Boolean(sig.pinned) || queueTab === "pinned" || pinnedRouteKeySet.has(routeKey);
                 const pinBusy = Boolean(pinBusyKeys[routeKey]);
                 const activeRouteKey = activeQuery
                   ? buildCanonicalRouteKey({
@@ -4315,7 +4526,7 @@ export function TriagePage() {
                       sell_hl_dex: activeQuery.sell_hl_dex
                     })
                   : "";
-                const selected = isOfflinePin
+                const selected = isOfflinePin || isSyntheticV23
                   ? Boolean(activeQuery && !activeQuery.signal_id && !activeQuery.draft_id && activeRouteKey === routeKey)
                   : activeQuery?.signal_id === sig.signal_id;
                 const liveOpen = readNumMetric(sig.metrics, "open_spread_pct") ?? readNumMetric(sig.metrics, "executable_open_pct");
@@ -4404,10 +4615,15 @@ export function TriagePage() {
                 const isNewCard =
                   (queueTab === "actionable" || queueTab === "watch") &&
                   unackedNewAlerts[sig.symbol.trim().toUpperCase()]?.pool === queueTab;
+                const unifiedCls =
+                  queueTab === "actionable" && entry.source !== "legacy_plain"
+                    ? ` is-unified-${entry.source}`
+                    : "";
                 return (
                   <div
                     key={`${queueTab}-${sig.signal_id}`}
-                    className={`triage-signal-card-wrap${selected ? " is-selected" : ""}${queueTab === "pinned" && isPinned ? " is-pinned-card" : ""}${isNewCard ? ` is-new-card is-${queueTab}` : ""}${stealthMode ? " is-stealth" : ""}`}
+                    data-unified-source={queueTab === "actionable" ? entry.source : undefined}
+                    className={`triage-signal-card-wrap${unifiedCls}${selected ? " is-selected" : ""}${queueTab === "pinned" && isPinned ? " is-pinned-card" : ""}${isNewCard ? ` is-new-card is-${queueTab}` : ""}${stealthMode ? " is-stealth" : ""}`}
                   >
                     <div className="triage-signal-main-zone">
                     <button
@@ -4434,22 +4650,34 @@ export function TriagePage() {
                           {shortSym !== sig.symbol ? (
                             <span className="triage-sr-only">{sig.symbol}</span>
                           ) : null}
-                          {!stealthMode && !isOfflinePin && queueTier === "S" ? (
+                          {!stealthMode && queueTab === "actionable" && entry.source === "both" ? (
+                            <span className="triage-2a-badge is-unified-both" data-testid="triage-unified-badge-both">
+                              双中·{(entry.matchedHit?.v23.tier || queueTier || "").toUpperCase()}
+                            </span>
+                          ) : !stealthMode && queueTab === "actionable" && entry.source === "v23_added" ? (
+                            <span className="triage-2a-badge is-unified-added" data-testid="triage-unified-badge-added">
+                              v2.3增·{queueTier}
+                            </span>
+                          ) : !stealthMode && queueTab === "actionable" && entry.source === "legacy_only" ? (
+                            <span className="triage-2a-badge is-unified-legacy" data-testid="triage-unified-badge-legacy">
+                              仅旧{queueTier ? `·${queueTier}` : ""}
+                            </span>
+                          ) : !stealthMode && !isOfflinePin && queueTier === "S" ? (
                             <span className="triage-2a-badge is-tier-s" data-testid="triage-tier-badge-s">S 强</span>
                           ) : !stealthMode && !isOfflinePin && queueTier === "J" ? (
                             <span className="triage-2a-badge is-tier-j" data-testid="triage-tier-badge-j">J 待判</span>
                           ) : null}
                           <span className={`triage-2a-badge ${badgeToneClass}`}>
-                            {sigBadge.label}
+                            {isSyntheticV23 ? getV23SubTrackShortLabel(sig.sub_track, sig.sub_track_badge) : sigBadge.label}
                           </span>
-                          {!stealthMode && sig.engine_version === "v2.3" ? (
+                          {!stealthMode && sig.engine_version === "v2.3" && entry.source !== "v23_added" ? (
                             <span
                               className="triage-2a-badge is-tier-s"
                               title={`Huice v2.3 (${sig.params_hash || ""})`}
                             >
                               {sig.sub_track_badge || "[v2.3]"}
                             </span>
-                          ) : !stealthMode && huiceShadow?.enabled && !isOfflinePin ? (
+                          ) : !stealthMode && huiceShadow?.enabled && !isOfflinePin && queueTab !== "actionable" ? (
                             <span
                               className="triage-2a-badge"
                               title={`旧引擎 (${sig.params_hash || "legacy"})`}
@@ -4480,6 +4708,8 @@ export function TriagePage() {
                         <div className="triage-2a-head-right">
                           {isOfflinePin ? (
                             <span className="triage-2a-remain">实时盯盘</span>
+                          ) : isSyntheticV23 ? (
+                            <span className="triage-2a-remain">v2.3 实时</span>
                           ) : (
                             <>
                               {remainSec !== null ? (
@@ -4605,7 +4835,7 @@ export function TriagePage() {
                         if (addedHit) {
                           return (
                             <div
-                              className="triage-2a-v23-inline is-matched triage-mono"
+                              className="triage-2a-v23-inline is-added triage-mono"
                               title={`Huice v2.3 (${addedHit.v23.preset_card_id || addedHit.v23.sub_track})`}
                             >
                               ★ v2.3 新增 · {addedHit.v23.tier === "O" ? "O观察" : addedHit.v23.tier} · V*{fmtSignedPct(addedHit.v23.v_star)} · H*={addedHit.v23.h_star || "—"} · {addedHit.v23.exec_mode || "MT"}{addedHit.v23.tradfi_offhours ? " · ⚠盘外休市" : ""}{addedHit.v23.reset_blackout ? " · ⚠整点防踩踏" : ""}
@@ -4649,7 +4879,7 @@ export function TriagePage() {
                       {isPinned ? <PushpinFilled /> : <PushpinOutlined />}
                     </button>
                     <div className={`triage-2a-feedback-row${stealthMode ? " is-stealth" : ""}`}>
-                      {!stealthMode && !isOfflinePin ? (
+                      {!stealthMode && !isOfflinePin && !isSyntheticV23 ? (
                         <>
                           <button
                             type="button"
@@ -6285,7 +6515,7 @@ export function TriagePage() {
         onClose={() => setMutesDrawerOpen(false)}
       >
         <Space direction="vertical" size={12} style={{ width: "100%" }}>
-          <Card size="small" title="按交易所快速永久拉黑（不影响行情采集与标的查询）">
+          <Card size="small" title="按交易所快速永久拉黑（不中断行情采集；标的查询页默认隐藏，可勾临时查看）">
             <Space size={[6, 6]} wrap>
               {Array.from(
                 new Set([

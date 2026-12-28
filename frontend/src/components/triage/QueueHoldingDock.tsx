@@ -4,6 +4,7 @@ import {
   buildPairMonitorUrlForCard,
   buildTriageUrlForCard,
   formatCardDisplayTitle,
+  formatFundingIntervalLabel,
   formatStepTiersTooltip,
 } from "../astro/AstroCardFormatters";
 import { startAdaptivePoll } from "../../utils/pageVisibility";
@@ -77,9 +78,55 @@ function formatSignedPct(val: number | null | undefined, digits = 2): string {
 
 function formatNetHourly(val: number | null | undefined): string {
   if (val === null || val === undefined || !Number.isFinite(val)) return "--";
-  if (Math.abs(val) < 0.0005) return "0.00%/h";
+  if (Math.abs(val) < 0.0005) return "0.000%/h";
   const sign = val > 0 ? "+" : "";
-  return `${sign}${val.toFixed(2)}%/h`;
+  return `${sign}${val.toFixed(3)}%/h`;
+}
+
+function formatLegFundingRate(rate: number | null | undefined): string {
+  if (rate === null || rate === undefined || !Number.isFinite(rate)) return "--";
+  if (Math.abs(rate) < 0.0005) return "0.000";
+  const sign = rate > 0 ? "+" : "";
+  return `${sign}${rate.toFixed(3)}`;
+}
+
+function isSpotLegType(card: WebAstroCard, side: "A" | "B"): boolean {
+  const t = String(card.type || "").trim().toUpperCase();
+  if (t.length < 2) return false;
+  return side === "A" ? t[0] === "S" : t[1] === "S";
+}
+
+function formatLegFundingCell(
+  rate: number | null | undefined,
+  intervalHours: number | null | undefined,
+  isSpot: boolean,
+  stealthMode: boolean
+) {
+  if (isSpot) {
+    return <span className="qhd-leg-muted">--</span>;
+  }
+  const ivLabel = formatFundingIntervalLabel(intervalHours ?? null);
+  const ivNum =
+    typeof intervalHours === "number" && Number.isFinite(intervalHours)
+      ? Math.round(intervalHours)
+      : null;
+  const ivCls = stealthMode
+    ? ""
+    : ivNum === 1
+      ? " is-iv-1h"
+      : ivNum === 4
+        ? " is-iv-4h"
+        : "";
+  const hasRate = rate !== null && rate !== undefined && Number.isFinite(rate);
+  return (
+    <span className="qhd-leg-item">
+      <span className={hasRate && Math.abs(rate) >= 0.0005 ? "qhd-leg-rate-hot" : ""}>
+        {formatLegFundingRate(rate)}
+      </span>
+      <span className="qhd-leg-muted">/</span>
+      <span className={`qhd-leg-iv${ivCls}`}>{ivLabel}</span>
+    </span>
+  );
 }
 
 function buildAstroCardDestination(card: WebAstroCard): string {
@@ -95,7 +142,11 @@ interface HoldingRowMeta {
   title: string;
   routeText: string;
   notionalText: string;
-  liveSpread: number | null;
+  liveOpen: number | null;
+  liveClose: number | null;
+  openCond: number | null;
+  hasStepOpen: boolean;
+  stepOpenTip: string;
   closeCond: number | null;
   hasStepClose: boolean;
   stepCloseTip: string;
@@ -120,12 +171,21 @@ function buildHoldingRowMeta(card: WebAstroCard): HoldingRowMeta {
   const legB = formatCompactVenue(card.sell_ex || card.venue_b, card.dex_b);
   const routeText = `${legA}→${legB}`;
   const notionalText = formatCompactNotional(card.notional_usdt);
-  const liveSpread =
+  const liveOpen =
+    typeof card.open_spread_now === "number" && Number.isFinite(card.open_spread_now)
+      ? card.open_spread_now
+      : null;
+  const liveClose =
     typeof card.close_spread_now === "number" && Number.isFinite(card.close_spread_now)
       ? card.close_spread_now
-      : typeof card.open_spread_now === "number" && Number.isFinite(card.open_spread_now)
-        ? card.open_spread_now
-        : null;
+      : null;
+  const autoOpenActive = Boolean(card.status && !card.disable_open && card.open_auto);
+  const openCond =
+    autoOpenActive &&
+    typeof card.open_condition_pct === "number" &&
+    Number.isFinite(card.open_condition_pct)
+      ? card.open_condition_pct
+      : null;
   const autoCloseActive = Boolean(card.status && !card.disable_close && card.close_auto);
   const closeCond =
     autoCloseActive &&
@@ -141,10 +201,9 @@ function buildHoldingRowMeta(card: WebAstroCard): HoldingRowMeta {
   } else if (
     autoCloseActive &&
     closeCond !== null &&
-    typeof card.close_spread_now === "number" &&
-    Number.isFinite(card.close_spread_now)
+    liveClose !== null
   ) {
-    distanceToClose = card.close_spread_now - closeCond;
+    distanceToClose = liveClose - closeCond;
   }
   const isCloseReached = distanceToClose !== null && distanceToClose <= 0;
   const isNearClose =
@@ -188,6 +247,8 @@ function buildHoldingRowMeta(card: WebAstroCard): HoldingRowMeta {
   const hasWarnRisk = !hasCriticalRisk && (liqTone === "warn" || guardianTone === "warn" || isNearClose || isCloseReached);
   const severityRank = hasCriticalRisk ? 0 : hasWarnRisk ? 1 : 2;
 
+  const hasStepOpen = Boolean(card.has_step_open);
+  const stepOpenTip = hasStepOpen ? formatStepTiersTooltip("梯度开仓档位", card.step_open_tiers) : "";
   const hasStepClose = Boolean(card.has_step_close);
   const stepCloseTip = hasStepClose ? formatStepTiersTooltip("梯度清仓档位", card.step_close_tiers) : "";
   const tipParts = [
@@ -197,6 +258,7 @@ function buildHoldingRowMeta(card: WebAstroCard): HoldingRowMeta {
   if (g?.primary_reason) tipParts.push(`保镖：${g.primary_reason}`);
   if (card.risk?.liq_note) tipParts.push(`强平：${card.risk.liq_note}`);
   if (card.risk?.spot_exit_limit_brief) tipParts.push(`限价：${card.risk.spot_exit_limit_brief}`);
+  if (stepOpenTip) tipParts.push(stepOpenTip);
   if (stepCloseTip) tipParts.push(stepCloseTip);
   tipParts.push("点击在主窗口打开 Astro 卡片详情");
 
@@ -206,7 +268,11 @@ function buildHoldingRowMeta(card: WebAstroCard): HoldingRowMeta {
     title,
     routeText,
     notionalText,
-    liveSpread,
+    liveOpen,
+    liveClose,
+    openCond,
+    hasStepOpen,
+    stepOpenTip,
     closeCond,
     hasStepClose,
     stepCloseTip,
@@ -399,6 +465,13 @@ export function QueueHoldingDock({ stealthMode, onOpenDestination }: QueueHoldin
                   : r.isNearClose
                     ? `差 ${r.distanceToClose.toFixed(2)}%`
                     : `离清 +${r.distanceToClose.toFixed(2)}%`;
+            const openText = r.card.disable_open
+              ? "禁开"
+              : !r.card.status
+                ? "已暂停"
+                : r.openCond !== null
+                  ? `开 ${formatSignedPct(r.openCond, 2)}`
+                  : "开 手动";
             const closeText = r.card.disable_close
               ? "禁平"
               : !r.card.status
@@ -415,6 +488,8 @@ export function QueueHoldingDock({ stealthMode, onOpenDestination }: QueueHoldin
                   : netFunding < -0.0005
                     ? "is-neg"
                     : "";
+            const legASpot = isSpotLegType(r.card, "A");
+            const legBSpot = isSpotLegType(r.card, "B");
             const rowCls = [
               "qhd-row",
               r.hasCriticalRisk ? "is-danger" : r.hasWarnRisk ? "is-warn" : "",
@@ -429,10 +504,11 @@ export function QueueHoldingDock({ stealthMode, onOpenDestination }: QueueHoldin
                   title={r.tip}
                   onClick={() => onOpenDestination(r.cardUrl)}
                 >
+                  {/* 行 1：标的 / 双腿(≥380px) / 仓位 / 风险标 ｜ 实时开/平价差 */}
                   <div className="qhd-line qhd-line-top">
                     <div className="qhd-line-left">
                       <span className="qhd-sym">{r.title}</span>
-                      <span className="qhd-route">{r.routeText}</span>
+                      <span className="qhd-route qhd-route-inline">{r.routeText}</span>
                       <span className="qhd-badge is-size">{r.notionalText}</span>
                       {r.card.leg_imbalance ? (
                         <span className="qhd-badge is-danger">失衡</span>
@@ -453,19 +529,27 @@ export function QueueHoldingDock({ stealthMode, onOpenDestination }: QueueHoldin
                       className={`qhd-live-spread${
                         r.hasCriticalRisk ? " is-danger" : r.hasWarnRisk ? " is-warn" : " is-ok"
                       }`}
+                      title="实时开仓价差 / 实时平仓价差"
                     >
-                      {formatSignedPct(r.liveSpread, 2)}
+                      <span className="qhd-live-open">{formatSignedPct(r.liveOpen, 2)}</span>
+                      <span className="qhd-live-sep">/</span>
+                      <span>{formatSignedPct(r.liveClose, 2)}</span>
                     </span>
                   </div>
 
-                  <div className="qhd-line qhd-line-bot">
-                    <div className="qhd-line-left">
-                      <span className="qhd-meta-item" title={r.stepCloseTip || undefined}>
+                  {/* 行 2：设定开/清条件（<380px 窄窗下移双腿至此） ｜ 离清距离 */}
+                  <div className="qhd-line qhd-line-mid">
+                    <div className="qhd-line-left qhd-cond-group">
+                      <span className="qhd-route qhd-route-narrow">{r.routeText}</span>
+                      <span className="qhd-cond-sep qhd-route-narrow">·</span>
+                      <span className="qhd-meta-item qhd-cond-open" title={r.stepOpenTip || undefined}>
+                        {openText}
+                        {r.hasStepOpen && r.openCond !== null ? <span className="qhd-step-tag">[梯]</span> : null}
+                      </span>
+                      <span className="qhd-cond-sep">·</span>
+                      <span className="qhd-meta-item qhd-cond-close" title={r.stepCloseTip || undefined}>
                         {closeText}
                         {r.hasStepClose && r.closeCond !== null ? <span className="qhd-step-tag">[梯]</span> : null}
-                      </span>
-                      <span className={`qhd-meta-item qhd-funding ${fundingCls}`}>
-                        净 {formatNetHourly(netFunding)}
                       </span>
                     </div>
                     <span
@@ -474,6 +558,18 @@ export function QueueHoldingDock({ stealthMode, onOpenDestination }: QueueHoldin
                       }`}
                     >
                       {distText ?? "--"}
+                    </span>
+                  </div>
+
+                  {/* 行 3：净每小时资费 ｜ 买腿费率/周期 | 卖腿费率/周期 */}
+                  <div className="qhd-line qhd-line-bot">
+                    <span className={`qhd-meta-item qhd-funding ${fundingCls}`}>
+                      资费 {formatNetHourly(netFunding)}
+                    </span>
+                    <span className="qhd-leg-funding" title="买腿费率/周期 | 卖腿费率/周期">
+                      {formatLegFundingCell(r.card.funding_rate_a, r.card.funding_interval_h_a, legASpot, stealthMode)}
+                      <span className="qhd-leg-pipe">|</span>
+                      {formatLegFundingCell(r.card.funding_rate_b, r.card.funding_interval_h_b, legBSpot, stealthMode)}
                     </span>
                   </div>
                 </button>

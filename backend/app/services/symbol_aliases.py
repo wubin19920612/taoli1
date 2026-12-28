@@ -67,6 +67,13 @@ KNOWN_SYMBOL_ALIASES: tuple[SymbolAlias, ...] = (
         market_type=MarketType.FUTURE,
         price_multiplier=10,
     ),
+    SymbolAlias(
+        exchange="okx",
+        symbol="OPENAI",
+        canonical_symbol="OPENAI",
+        market_type=MarketType.FUTURE,
+        price_multiplier=10,
+    ),
 )
 
 KNOWN_QUERY_SYMBOL_ALIASES: dict[str, str] = {

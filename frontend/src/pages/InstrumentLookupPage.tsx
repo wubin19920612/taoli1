@@ -22,6 +22,7 @@ import {
   AutoComplete,
   Button,
   Checkbox,
+  Drawer,
   Empty,
   Form,
   Input,
@@ -90,10 +91,12 @@ import { resolveHistoryIntervalSeconds } from "../constants/queryLimits";
 import { addFloatingWatchSymbol } from "../utils/floatingWatch";
 import { formatAliasOriginalBadge, matchesWithAliasGroups } from "../utils/symbolAliases";
 import {
+  exchangeRuleMatches,
   exchangeSymbolMuteVenue,
   formatVenueKey,
   formatVenueShort,
   isExchangeMuteItem,
+  isExchangeSymbolMuteItem,
   matchMuteForSpreadRow,
   muteItemKey,
   relevantMutesForSymbol
@@ -640,8 +643,11 @@ function reverseInstrumentSpread(
     opportunity_type: directionalOpportunityType(buyMarket.market_type, sellMarket.market_type),
     reference_only: spread.reference_only,
     validation_reasons: spread.validation_reasons,
-    astro_supported: !spread.reference_only && !spread.validation_reasons?.length,
-    astro_blocker: spread.validation_reasons?.join("；") || null
+    price_scale_anomaly: spread.price_scale_anomaly,
+    price_scale_ratio: spread.price_scale_ratio,
+    price_scale_reason: spread.price_scale_reason,
+    astro_supported: !spread.price_scale_anomaly && !spread.reference_only && !spread.validation_reasons?.length,
+    astro_blocker: spread.price_scale_reason || spread.validation_reasons?.join("；") || null
   };
 }
 
@@ -1094,9 +1100,54 @@ function weightPct(value: number | null): string {
   return value === null ? "未返回" : `${(value * 100).toFixed(2)}%`;
 }
 
+const GLOBAL_MUTE_QUICK_VENUES = [
+  "binance",
+  "okx",
+  "bybit",
+  "bitget",
+  "gate",
+  "hyperliquid",
+  "hyperliquid:xyz",
+  "hyperliquid:io",
+  "lighter",
+  "aster"
+] as const;
+
+function outlierMarketIdSet(result: InstrumentLookupResult | null): Set<string> {
+  return new Set((result?.outlier_markets ?? []).map((item) => item.market_id));
+}
+
+function marketMatchesOutlier(
+  market: MarketSnapshot | null | undefined,
+  result: InstrumentLookupResult | null
+): boolean {
+  if (!market || !result?.outlier_markets?.length) return false;
+  const dex = marketDex(market);
+  return result.outlier_markets.some(
+    (o) =>
+      o.exchange.toLowerCase() === market.exchange.toLowerCase()
+      && o.market_type === market.market_type
+      && o.raw_symbol === market.raw_symbol
+      && (o.dex ?? null) === (dex ?? null)
+  );
+}
+
 function resultPriceRange(result: InstrumentLookupResult | null): { min: number; max: number } | null {
   if (!result) return null;
+  if (result.price_scale_conflict && (!result.outlier_markets || result.outlier_markets.length === 0)) {
+    return null;
+  }
+  if (
+    typeof result.clean_price_min === "number"
+    && Number.isFinite(result.clean_price_min)
+    && typeof result.clean_price_max === "number"
+    && Number.isFinite(result.clean_price_max)
+  ) {
+    return { min: result.clean_price_min, max: result.clean_price_max };
+  }
+  const outlierIds = outlierMarketIdSet(result);
   const values = exactMarkets(result)
+    .filter((market) => !(market.market_id && outlierIds.has(market.market_id)))
     .map((market) => displayPrice(market))
     .filter((value): value is number => value !== null && Number.isFinite(value));
   return values.length ? { min: Math.min(...values), max: Math.max(...values) } : null;
@@ -1104,7 +1155,13 @@ function resultPriceRange(result: InstrumentLookupResult | null): { min: number;
 
 function maxBasis(result: InstrumentLookupResult | null): { exchange: string; value: number } | null {
   if (!result) return null;
+  if (result.price_scale_conflict && (!result.outlier_markets || result.outlier_markets.length === 0)) {
+    return null;
+  }
   return result.exchanges.reduce<{ exchange: string; value: number } | null>((best, item) => {
+    if (marketMatchesOutlier(item.spot, result) || marketMatchesOutlier(item.future, result)) {
+      return best;
+    }
     const value = spotFutureBasis(item);
     if (value === null || (best && Math.abs(best.value) >= Math.abs(value))) return best;
     return { exchange: item.exchange, value };
@@ -1297,7 +1354,13 @@ export function InstrumentLookupPage() {
   const [spreadSort, setSpreadSort] = useState<SpreadSort>({ key: "executable_spread_pct", order: "descend" });
   const [spreadOrderLock, setSpreadOrderLock] = useState<SpreadOrderLock | null>(null);
   const [triageMutes, setTriageMutes] = useState<TriageMuteItem[]>([]);
+  const [defaultExcludedExchanges, setDefaultExcludedExchanges] = useState<string[]>([]);
   const [showMutedSpreads, setShowMutedSpreads] = useState(false);
+  const [tempHiddenVenues, setTempHiddenVenues] = useState<string[]>([]);
+  const [openVenuePillKey, setOpenVenuePillKey] = useState<string | null>(null);
+  const [restoreMenuOpen, setRestoreMenuOpen] = useState(false);
+  const [globalMuteDrawerOpen, setGlobalMuteDrawerOpen] = useState(false);
+  const [showScaleAnomalies, setShowScaleAnomalies] = useState(false);
   const [muteBusyKey, setMuteBusyKey] = useState("");
   const [openMuteMenuRowId, setOpenMuteMenuRowId] = useState<string | null>(null);
   const [astroSymbol, setAstroSymbol] = useState("");
@@ -1347,7 +1410,12 @@ export function InstrumentLookupPage() {
     const changesInstrument = !background && selection.symbol !== "" &&
       (normalized !== selection.symbol || assetId !== selection.assetId);
     setSwitchingInstrument(changesInstrument);
-    if (changesInstrument) resetAstroPreview();
+    if (changesInstrument) {
+      resetAstroPreview();
+      setTempHiddenVenues([]);
+      setOpenVenuePillKey(null);
+      setShowScaleAnomalies(false);
+    }
     const requestId = requestIdRef.current + 1;
     requestIdRef.current = requestId;
     background ? setRefreshing(true) : setLoading(true);
@@ -1419,6 +1487,9 @@ export function InstrumentLookupPage() {
       const resp = await listTriageMutes();
       if (Array.isArray(resp.items)) {
         setTriageMutes(resp.items);
+      }
+      if (Array.isArray(resp.default_excluded_exchanges)) {
+        setDefaultExcludedExchanges(resp.default_excluded_exchanges);
       }
     } catch {
       // 云端屏蔽读取失败时不阻断标的查询主流程
@@ -1730,32 +1801,51 @@ export function InstrumentLookupPage() {
     (spread) => !hiddenSpreadTypeSet.has(spreadTypeFilter(spread.opportunity_type))
       && spreadMatchesSearch(spread)
   );
+  const matchTempHiddenForSpread = (spread: InstrumentSpreadRow) => {
+    if (tempHiddenVenues.length === 0) return null;
+    for (const rule of tempHiddenVenues) {
+      if (
+        exchangeRuleMatches(rule, spread.buy_exchange, spread.buy_dex, spread.buy_raw_symbol)
+        || exchangeRuleMatches(rule, spread.sell_exchange, spread.sell_dex, spread.sell_raw_symbol)
+      ) {
+        return {
+          scope: "temp" as const,
+          venue: rule,
+          item: null,
+          label: `临时隐藏 ${formatVenueShort(rule)}`
+        };
+      }
+    }
+    return null;
+  };
   const spreadMuteMatchById = new Map(
     typeAndSearchSpreads.map((spread) => {
       const buyMkt = result ? exactSpreadMarket(result, spread.buy_exchange, spread.buy_market_type, spread.buy_raw_symbol, spread.buy_dex) : null;
       const sellMkt = result ? exactSpreadMarket(result, spread.sell_exchange, spread.sell_market_type, spread.sell_raw_symbol, spread.sell_dex) : null;
-      return [
-        spread.id,
-        matchMuteForSpreadRow({
-          symbol: result?.symbol ?? "",
-          buyExchange: spread.buy_exchange,
-          buyDex: spread.buy_dex,
-          buyRawSymbol: spread.buy_raw_symbol,
-          buyAliasOriginalSymbol: buyMkt?.symbol_alias_original_symbol,
-          sellExchange: spread.sell_exchange,
-          sellDex: spread.sell_dex,
-          sellRawSymbol: spread.sell_raw_symbol,
-          sellAliasOriginalSymbol: sellMkt?.symbol_alias_original_symbol,
-          mutes: triageMutes,
-          aliasGroups
-        })
-      ];
+      const cloudMatch = matchMuteForSpreadRow({
+        symbol: result?.symbol ?? "",
+        buyExchange: spread.buy_exchange,
+        buyDex: spread.buy_dex,
+        buyRawSymbol: spread.buy_raw_symbol,
+        buyAliasOriginalSymbol: buyMkt?.symbol_alias_original_symbol,
+        sellExchange: spread.sell_exchange,
+        sellDex: spread.sell_dex,
+        sellRawSymbol: spread.sell_raw_symbol,
+        sellAliasOriginalSymbol: sellMkt?.symbol_alias_original_symbol,
+        mutes: triageMutes,
+        aliasGroups
+      });
+      return [spread.id, cloudMatch ?? matchTempHiddenForSpread(spread)];
     })
   );
   const mutedSpreadCount = typeAndSearchSpreads.filter((spread) => spreadMuteMatchById.get(spread.id) != null).length;
-  const visibleInstrumentSpreads = showMutedSpreads
+  const unmutedSpreads = showMutedSpreads
     ? typeAndSearchSpreads
     : typeAndSearchSpreads.filter((spread) => spreadMuteMatchById.get(spread.id) == null);
+  const scaleAnomalySpreadCount = unmutedSpreads.filter((spread) => spread.price_scale_anomaly === true).length;
+  const visibleInstrumentSpreads = showScaleAnomalies
+    ? unmutedSpreads
+    : unmutedSpreads.filter((spread) => spread.price_scale_anomaly !== true);
   const aliasedVenueOriginals = result
     ? exactMarkets(result)
         .filter((market) => Boolean(formatAliasOriginalBadge(market.symbol_alias_original_symbol, result.symbol)))
@@ -1765,6 +1855,124 @@ export function InstrumentLookupPage() {
         }))
     : [];
   const activeMuteChips = relevantMutesForSymbol(result?.symbol ?? "", triageMutes, aliasGroups, aliasedVenueOriginals);
+  const currentSymbolVenueKeys = useMemo(() => {
+    const keys = new Set<string>();
+    if (result) {
+      for (const market of exactMarkets(result)) {
+        keys.add(formatVenueKey(market.exchange, marketDex(market), market.raw_symbol));
+      }
+      for (const spread of result.spreads ?? []) {
+        keys.add(formatVenueKey(spread.buy_exchange, spread.buy_dex, spread.buy_raw_symbol));
+        keys.add(formatVenueKey(spread.sell_exchange, spread.sell_dex, spread.sell_raw_symbol));
+      }
+    }
+    for (const item of activeMuteChips.symbolMutes) {
+      if (isExchangeSymbolMuteItem(item)) {
+        const rule = exchangeSymbolMuteVenue(item);
+        // 若当前币已含 hyperliquid:<dex> 子 DEX，避免再额外塞入重复的 "hyperliquid" 整所胶囊导致同一 muteItemKey 重复渲染
+        if (rule === "hyperliquid" && Array.from(keys).some((k) => k.startsWith("hyperliquid:"))) {
+          continue;
+        }
+        keys.add(rule);
+      }
+    }
+    for (const vk of tempHiddenVenues) {
+      keys.add(vk);
+    }
+    return Array.from(keys).filter(Boolean);
+  }, [result, activeMuteChips.symbolMutes, tempHiddenVenues]);
+
+  const toggleTempHideVenue = (venueKey: string) => {
+    const norm = venueKey.trim().toLowerCase();
+    if (!norm) return;
+    setTempHiddenVenues((prev) => (prev.includes(norm) ? prev.filter((item) => item !== norm) : [...prev, norm]));
+    setOpenVenuePillKey(null);
+    setOpenMuteMenuRowId(null);
+  };
+
+  const getVenuePillMuteState = (venueKey: string): {
+    status: "none" | "global" | "symbol" | "temp";
+    item: TriageMuteItem | null;
+    viaWholeHl?: boolean;
+  } => {
+    const [ex, dex] = venueKey.includes(":") ? venueKey.split(":", 2) : [venueKey, null];
+    for (const item of activeMuteChips.globalMutes) {
+      const rule = (item.exchange || item.buy_exchange || "").trim().toLowerCase();
+      if (exchangeRuleMatches(rule, ex, dex)) {
+        return { status: "global", item, viaWholeHl: Boolean(dex && rule === "hyperliquid") };
+      }
+    }
+    for (const item of activeMuteChips.symbolMutes) {
+      if (!isExchangeSymbolMuteItem(item)) continue;
+      const rule = exchangeSymbolMuteVenue(item);
+      if (exchangeRuleMatches(rule, ex, dex)) {
+        return { status: "symbol", item, viaWholeHl: Boolean(dex && rule === "hyperliquid") };
+      }
+    }
+    for (const rule of tempHiddenVenues) {
+      if (exchangeRuleMatches(rule, ex, dex)) {
+        return { status: "temp", item: null, viaWholeHl: Boolean(dex && rule === "hyperliquid") };
+      }
+    }
+    return { status: "none", item: null };
+  };
+
+  const relevantGlobalMutesForCurrentBar = activeMuteChips.globalMutes.filter((item) => {
+    const rule = (item.exchange || item.buy_exchange || "").trim().toLowerCase();
+    return currentSymbolVenueKeys.some((vk) => {
+      const [ex, dex] = vk.includes(":") ? vk.split(":", 2) : [vk, null];
+      // 若全局屏蔽为 hyperliquid 整所而当前币仅挂有子 DEX，仅匹配精确规则，不静默混入「相关全局」防误清全站子 DEX
+      if (dex && rule === "hyperliquid") return false;
+      return exchangeRuleMatches(rule, ex, dex);
+    });
+  });
+
+  const handleRestoreScopedMutes = async (includeRelevantGlobals: boolean) => {
+    if (muteBusyKey) return;
+    setRestoreMenuOpen(false);
+    setTempHiddenVenues([]);
+    const targets: TriageMuteItem[] = [
+      ...activeMuteChips.symbolMutes,
+      ...(includeRelevantGlobals ? relevantGlobalMutesForCurrentBar : [])
+    ];
+    if (targets.length === 0) {
+      message.success("已恢复本页临时隐藏项");
+      return;
+    }
+    setMuteBusyKey("restore_all");
+    try {
+      let latestItems = triageMutes;
+      let removed = 0;
+      for (const item of targets) {
+        const isGlobal = isExchangeMuteItem(item);
+        const exName = (item.exchange || item.buy_exchange || "").trim().toLowerCase();
+        const resp = await removeTriageMute(
+          isGlobal
+            ? { symbol: "*", exchange: exName, buy_exchange: exName, sell_exchange: "*" }
+            : {
+                symbol: item.symbol,
+                buy_exchange: item.buy_exchange,
+                sell_exchange: item.sell_exchange
+              }
+        );
+        if (Array.isArray(resp.items)) {
+          latestItems = resp.items;
+        }
+        removed += 1;
+      }
+      setTriageMutes(latestItems);
+      message.success(
+        includeRelevantGlobals
+          ? `已恢复本币/临时与相关全局屏蔽共 ${removed} 项`
+          : `已恢复本币/临时屏蔽（保留全局屏蔽）共 ${removed} 项`
+      );
+    } catch (exc) {
+      message.error(exc instanceof Error ? exc.message : String(exc));
+      await refreshTriageMutes();
+    } finally {
+      setMuteBusyKey("");
+    }
+  };
 
   const handleQuickMute = async (scope: "symbol" | "global", venueKey: string) => {
     if (!result || muteBusyKey) return;
@@ -1793,6 +2001,7 @@ export function InstrumentLookupPage() {
         await refreshTriageMutes();
       }
       setOpenMuteMenuRowId(null);
+      setOpenVenuePillKey(null);
       message.success(
         scope === "global"
           ? `已全局屏蔽 ${formatVenueShort(venueKey)}（不中断采集）`
@@ -2170,6 +2379,13 @@ export function InstrumentLookupPage() {
         return (
           <div className="instrument-spread-type-cell">
             <SpreadTypeTag spread={spread} />
+            {spread.price_scale_anomaly ? (
+              <Tooltip title={spread.price_scale_reason || "归一化价格量级异常，已禁用建卡"}>
+                <Tag color="error" data-testid="instrument-scale-anomaly-tag">
+                  量级异常{spread.price_scale_ratio ? ` (${spread.price_scale_ratio.toFixed(spread.price_scale_ratio >= 10 ? 0 : 1)}×)` : ""}
+                </Tag>
+              </Tooltip>
+            ) : null}
             {muteMatch ? (
               <Tag className={`instrument-muted-inline-tag is-${muteMatch.scope}`} data-testid="instrument-muted-row-tag">
                 {muteMatch.label}
@@ -2389,17 +2605,42 @@ export function InstrumentLookupPage() {
                 ) : null}
               </div>
             </div>
+            <div className="instrument-quick-mute-group">
+              <span className="instrument-quick-mute-title">仅本页临时隐藏（不写黑名单）</span>
+              <div className="instrument-quick-mute-btns">
+                {venueOptions.map((venueKey) => (
+                  <button
+                    key={`temp-${venueKey}`}
+                    type="button"
+                    className="instrument-mute-pill is-temp"
+                    onClick={() => toggleTempHideVenue(venueKey)}
+                  >
+                    临时隐藏 {formatVenueShort(venueKey)}
+                  </button>
+                ))}
+              </div>
+            </div>
           </div>
         );
         return (
           <div className="instrument-spread-actions">
-            <Tooltip title={spread.quoteUnavailable ? "行情暂不可用，等待刷新" : spread.astro_blocker ? `${spread.astro_blocker}；人工建卡仅提示，不会拦截` : "按当前方向创建卡片"}>
+            <Tooltip
+              title={
+                spread.price_scale_anomaly
+                  ? spread.price_scale_reason || "归一化价格量级异常，已禁用建卡防错仓"
+                  : spread.quoteUnavailable
+                    ? "行情暂不可用，等待刷新"
+                    : spread.astro_blocker
+                      ? `${spread.astro_blocker}；人工建卡仅提示，不会拦截`
+                      : "按当前方向创建卡片"
+              }
+            >
               <Button
                 className="instrument-spread-action-primary"
                 size="small"
                 type="primary"
                 icon={<PlusOutlined />}
-                disabled={spread.quoteUnavailable || switchingInstrument}
+                disabled={spread.quoteUnavailable || switchingInstrument || Boolean(spread.price_scale_anomaly)}
                 onClick={() => void openAstroPreview(spread)}
               >
                 建卡
@@ -2430,11 +2671,19 @@ export function InstrumentLookupPage() {
                   />
                 </span>
               </Tooltip>
-              <Tooltip title={spread.quoteUnavailable ? "行情暂不可用，等待刷新" : "交换买卖方向，按反向盘口创建卡片"}>
+              <Tooltip
+                title={
+                  spread.price_scale_anomaly
+                    ? spread.price_scale_reason || "归一化价格量级异常，已禁用反向建卡防错仓"
+                    : spread.quoteUnavailable
+                      ? "行情暂不可用，等待刷新"
+                      : "交换买卖方向，按反向盘口创建卡片"
+                }
+              >
                 <Button
                   size="small"
                   icon={<SwapOutlined />}
-                  disabled={spread.quoteUnavailable || switchingInstrument}
+                  disabled={spread.quoteUnavailable || switchingInstrument || Boolean(spread.price_scale_anomaly)}
                   onClick={() => void openAstroPreview(spread, true)}
                 >
                   反向
@@ -2557,8 +2806,8 @@ export function InstrumentLookupPage() {
           <div><span>规范标的</span><strong>{result?.symbol ?? "-"}</strong></div>
           <div><span>覆盖交易所</span><strong>{result ? `${result.exchange_count} / ${result.exchanges.length}` : "-"}</strong></div>
           <div><span>市场</span><strong>{result ? `${marketCounts.spot} 现货 · ${marketCounts.future} 永续` : "-"}</strong></div>
-          <div><span>价格区间</span><strong>{summaryAmbiguous ? "先选择底层资产" : priceRange ? `${price(priceRange.min)} - ${price(priceRange.max)}` : "-"}</strong></div>
-          <div><span>最大现永基差</span><strong className={`instrument-rate-${tone(strongestBasis?.value ?? null)}`}>{strongestBasis ? `${signedPct(strongestBasis.value)} · ${exchangeLabels[strongestBasis.exchange]}` : "-"}</strong></div>
+          <div><span>价格区间</span><strong>{summaryAmbiguous ? "先选择底层资产" : result?.price_scale_conflict && !result?.outlier_markets?.length ? "量级冲突待核验" : priceRange ? `${price(priceRange.min)} - ${price(priceRange.max)}` : "-"}</strong></div>
+          <div><span>最大现永基差</span><strong className={`instrument-rate-${tone(strongestBasis?.value ?? null)}`}>{result?.price_scale_conflict && !result?.outlier_markets?.length ? "量级冲突待核验" : strongestBasis ? `${signedPct(strongestBasis.value)} · ${exchangeLabels[strongestBasis.exchange]}` : "-"}</strong></div>
           <div><span>快照时间</span><strong>{fullTime(result?.observed_at)}</strong></div>
           <div><span>合约 / 流通市值</span><strong>{capRatio === null ? "-" : `≈${multiple(capRatio)}`}</strong></div>
           <div><span>合约 / 现货</span><strong>{multiple(spotRatio)}</strong></div>
@@ -2690,58 +2939,252 @@ export function InstrumentLookupPage() {
               ))}
             </div>
           ) : null}
+          {scaleAnomalySpreadCount > 0 || (result?.outlier_markets?.length ?? 0) > 0 ? (
+            <div className="instrument-scale-anomaly-banner" data-testid="instrument-scale-anomaly-banner" role="alert">
+              <div className="instrument-scale-anomaly-text">
+                <strong>⚠ 检测到 {result?.outlier_markets?.length ? `${result.outlier_markets.length} 个量级异常市场` : "量级冲突"}：</strong>
+                {result?.outlier_markets?.length ? (
+                  <span>
+                    {result.outlier_markets.map((o) => {
+                      const vk = formatVenueKey(o.exchange, o.dex, o.raw_symbol);
+                      return `${formatVenueShort(vk)} ${price(o.mid_price)}（${o.diagnosis}）`;
+                    }).join("；")}
+                  </span>
+                ) : (
+                  <span>两家市场归一化价格差超过 2.0×，无法凭中位数判定哪家离群，已默认折叠。</span>
+                )}
+                {scaleAnomalySpreadCount > 0 ? (
+                  <span> · {showScaleAnomalies ? `已展开 ${scaleAnomalySpreadCount} 组异常差价（已禁建卡）` : `已折叠 ${scaleAnomalySpreadCount} 组异常差价`}</span>
+                ) : null}
+              </div>
+              <div className="instrument-scale-anomaly-actions">
+                {scaleAnomalySpreadCount > 0 ? (
+                  <Button
+                    size="small"
+                    data-testid="instrument-scale-anomaly-toggle"
+                    onClick={() => setShowScaleAnomalies((prev) => !prev)}
+                  >
+                    {showScaleAnomalies ? `收起异常 (${scaleAnomalySpreadCount})` : `展开查看 (${scaleAnomalySpreadCount})`}
+                  </Button>
+                ) : null}
+                {(result?.outlier_markets ?? []).map((o) => {
+                  const vk = formatVenueKey(o.exchange, o.dex, o.raw_symbol);
+                  const alreadyMuted = getVenuePillMuteState(vk).status !== "none";
+                  if (alreadyMuted) return null;
+                  return (
+                    <Button
+                      key={`outlier-mute-${o.market_id}`}
+                      size="small"
+                      danger
+                      disabled={Boolean(muteBusyKey)}
+                      onClick={() => void handleQuickMute("symbol", vk)}
+                    >
+                      本币屏蔽 {formatVenueShort(vk)}
+                    </Button>
+                  );
+                })}
+              </div>
+            </div>
+          ) : null}
           <div className="instrument-mute-bar" data-testid="instrument-mute-bar">
-            <span className="instrument-mute-bar-label">已屏蔽：</span>
-            {activeMuteChips.symbolMutes.map((item) => {
-              const key = muteItemKey(item);
-              const venueLabel = item.scope === "symbol"
-                ? `整币 ${item.symbol}`
-                : item.scope === "route"
-                  ? `${formatVenueShort(item.buy_exchange)}↔${formatVenueShort(item.sell_exchange)}`
-                  : `本币 ${formatVenueShort(exchangeSymbolMuteVenue(item))}`;
-              return (
-                <button
-                  key={key}
-                  type="button"
-                  className="instrument-mute-pill is-symbol"
-                  data-testid={`instrument-mute-chip-${key}`}
-                  disabled={muteBusyKey === key}
-                  onClick={() => void handleQuickUnmute(item)}
-                  title="点击一键解除此屏蔽（云端同步）"
-                >
-                  <span>{venueLabel}</span>
-                  <b>×</b>
-                </button>
-              );
-            })}
-            {activeMuteChips.globalMutes.map((item) => {
-              const key = muteItemKey(item);
-              const exName = (item.exchange || item.buy_exchange || "").trim().toLowerCase();
-              return (
-                <button
-                  key={key}
-                  type="button"
-                  className="instrument-mute-pill is-global"
-                  data-testid={`instrument-mute-chip-${key}`}
-                  disabled={muteBusyKey === key}
-                  onClick={() => void handleQuickUnmute(item)}
-                  title="点击一键解除全局屏蔽（云端同步，不影响行情采集）"
-                >
-                  <span>全局 {formatVenueShort(exName)}</span>
-                  <b>×</b>
-                </button>
-              );
-            })}
-            {activeMuteChips.symbolMutes.length === 0 && activeMuteChips.globalMutes.length === 0 ? (
-              <span className="instrument-mute-bar-empty">无屏蔽项</span>
-            ) : null}
-            <span className="instrument-mute-bar-hint">点右侧 ⊘ 快速屏蔽所/子DEX · 点 × 秒解禁</span>
+            <div className="instrument-mute-bar-pills">
+              <span className="instrument-mute-bar-label">⊘ 屏蔽所：</span>
+              {currentSymbolVenueKeys.length === 0 ? (
+                <span className="instrument-mute-bar-empty">暂无覆盖市场</span>
+              ) : (
+                currentSymbolVenueKeys.map((venueKey) => {
+                  const pillState = getVenuePillMuteState(venueKey);
+                  const shortLabel = formatVenueShort(venueKey);
+                  if (pillState.status === "none") {
+                    const isSubDex = venueKey.startsWith("hyperliquid:");
+                    return (
+                      <Popover
+                        key={`pill-${venueKey}`}
+                        trigger="click"
+                        placement="bottomLeft"
+                        open={openVenuePillKey === venueKey}
+                        onOpenChange={(open) => setOpenVenuePillKey(open ? venueKey : null)}
+                        content={
+                          <div className="instrument-pill-popover" data-testid={`instrument-pill-menu-${venueKey}`}>
+                            <div className="instrument-pill-popover-title">屏蔽 {shortLabel}</div>
+                            <button
+                              type="button"
+                              className="instrument-pill-pop-item"
+                              disabled={Boolean(muteBusyKey)}
+                              onClick={() => void handleQuickMute("symbol", venueKey)}
+                            >
+                              <span className="is-symbol-text">仅对 {result?.base ?? "本币"} 屏蔽</span>
+                              <small>云同步</small>
+                            </button>
+                            <button
+                              type="button"
+                              className="instrument-pill-pop-item"
+                              disabled={Boolean(muteBusyKey)}
+                              onClick={() => void handleQuickMute("global", venueKey)}
+                            >
+                              <span className="is-global-text">全局屏蔽 {isSubDex ? shortLabel : "此所"}</span>
+                              <small>不中断采集</small>
+                            </button>
+                            {isSubDex ? (
+                              <button
+                                type="button"
+                                className="instrument-pill-pop-item"
+                                disabled={Boolean(muteBusyKey)}
+                                onClick={() => void handleQuickMute("global", "hyperliquid")}
+                              >
+                                <span className="is-global-text">全局屏蔽 hl 整所</span>
+                                <small>不中断采集</small>
+                              </button>
+                            ) : null}
+                            <button
+                              type="button"
+                              className="instrument-pill-pop-item"
+                              onClick={() => toggleTempHideVenue(venueKey)}
+                            >
+                              <span>仅本页临时隐藏</span>
+                              <small>不入黑名单</small>
+                            </button>
+                          </div>
+                        }
+                      >
+                        <button
+                          type="button"
+                          className="instrument-venue-pill"
+                          data-testid={`instrument-venue-pill-${venueKey}`}
+                        >
+                          {shortLabel}
+                        </button>
+                      </Popover>
+                    );
+                  }
+                  const prefix = pillState.status === "global" ? "全局" : pillState.status === "symbol" ? "本币" : "临时";
+                  const chipKey = pillState.item ? muteItemKey(pillState.item) : `temp-${venueKey}`;
+                  const displayVenue = pillState.viaWholeHl ? "hl整所" : shortLabel;
+                  return (
+                    <button
+                      key={`pill-${venueKey}`}
+                      type="button"
+                      className={`instrument-mute-pill is-${pillState.status} is-strike`}
+                      data-testid={pillState.viaWholeHl ? `instrument-mute-chip-${chipKey}-${venueKey}` : `instrument-mute-chip-${chipKey}`}
+                      disabled={pillState.item ? muteBusyKey === chipKey : false}
+                      onClick={() => {
+                        if (pillState.status === "temp") {
+                          const targetRule = pillState.viaWholeHl ? "hyperliquid" : venueKey;
+                          toggleTempHideVenue(targetRule);
+                        } else if (pillState.item) {
+                          void handleQuickUnmute(pillState.item);
+                        }
+                      }}
+                      title={pillState.viaWholeHl ? "当前受 hl 整所屏蔽覆盖，点击将解除整所屏蔽（影响全部 HL 子 DEX）" : "点击立即恢复"}
+                    >
+                      <span className="instrument-mute-strike-text">{prefix} {displayVenue}</span>
+                      <b>×</b>
+                    </button>
+                  );
+                })
+              )}
+              {activeMuteChips.symbolMutes
+                .filter((item) => !isExchangeSymbolMuteItem(item))
+                .map((item) => {
+                  const key = muteItemKey(item);
+                  const label = item.scope === "symbol"
+                    ? `整币 ${item.symbol}`
+                    : `${formatVenueShort(item.buy_exchange)}↔${formatVenueShort(item.sell_exchange)}`;
+                  return (
+                    <button
+                      key={key}
+                      type="button"
+                      className="instrument-mute-pill is-symbol is-strike"
+                      data-testid={`instrument-mute-chip-${key}`}
+                      disabled={muteBusyKey === key}
+                      onClick={() => void handleQuickUnmute(item)}
+                      title="点击一键解除此屏蔽（云端同步）"
+                    >
+                      <span className="instrument-mute-strike-text">{label}</span>
+                      <b>×</b>
+                    </button>
+                  );
+                })}
+            </div>
+            <div className="instrument-mute-bar-right">
+              {tempHiddenVenues.length > 0 || activeMuteChips.symbolMutes.length > 0 || relevantGlobalMutesForCurrentBar.length > 0 ? (
+                relevantGlobalMutesForCurrentBar.length > 0 ? (
+                  <Popover
+                    trigger="click"
+                    placement="bottomRight"
+                    open={restoreMenuOpen}
+                    onOpenChange={setRestoreMenuOpen}
+                    content={
+                      <div className="instrument-pill-popover" data-testid="instrument-restore-popover">
+                        <div className="instrument-pill-popover-title">选择「全部恢复」范围（ESC 取消零副作用）</div>
+                        {tempHiddenVenues.length > 0 || activeMuteChips.symbolMutes.length > 0 ? (
+                          <button
+                            type="button"
+                            className="instrument-pill-pop-item"
+                            onClick={() => void handleRestoreScopedMutes(false)}
+                          >
+                            <span className="is-symbol-text">仅恢复本币 / 临时</span>
+                            <small>保留全局</small>
+                          </button>
+                        ) : null}
+                        <button
+                          type="button"
+                          className="instrument-pill-pop-item"
+                          onClick={() => void handleRestoreScopedMutes(true)}
+                        >
+                          <span className="is-global-text">连同相关全局恢复 ({relevantGlobalMutesForCurrentBar.length})</span>
+                          <small>不含整所</small>
+                        </button>
+                        <button
+                          type="button"
+                          className="instrument-pill-pop-item"
+                          onClick={() => setRestoreMenuOpen(false)}
+                        >
+                          <span>取消（不做更改）</span>
+                        </button>
+                      </div>
+                    }
+                  >
+                    <button
+                      type="button"
+                      className="instrument-mute-restore-btn"
+                      data-testid="instrument-mute-restore-all"
+                      disabled={Boolean(muteBusyKey)}
+                    >
+                      全部恢复
+                    </button>
+                  </Popover>
+                ) : (
+                  <button
+                    type="button"
+                    className="instrument-mute-restore-btn"
+                    data-testid="instrument-mute-restore-all"
+                    disabled={Boolean(muteBusyKey)}
+                    onClick={() => void handleRestoreScopedMutes(false)}
+                  >
+                    全部恢复
+                  </button>
+                )
+              ) : null}
+              <Button
+                size="small"
+                data-testid="instrument-global-mute-manage-btn"
+                onClick={() => setGlobalMuteDrawerOpen(true)}
+              >
+                全局管理 ({triageMutes.length})
+              </Button>
+            </div>
           </div>
           <Table<InstrumentSpreadRow>
             className="instrument-spread-table"
             tableLayout="fixed"
             rowKey={spreadGroupKey}
-            rowClassName={(spread) => spreadMuteMatchById.get(spread.id) ? "instrument-spread-row-muted" : ""}
+            rowClassName={(spread) => {
+              const classes: string[] = [];
+              if (spreadMuteMatchById.get(spread.id)) classes.push("instrument-spread-row-muted");
+              if (spread.price_scale_anomaly) classes.push("instrument-spread-row-anomaly");
+              return classes.join(" ");
+            }}
             columns={spreadColumns.map((column) => {
               const key = (column.key ?? ("dataIndex" in column ? column.dataIndex : undefined)) as SpreadSortKey;
               return column.sorter ? {
@@ -3012,6 +3455,107 @@ export function InstrumentLookupPage() {
         submitAstroCard={submitAstroCard}
         changeCardTarget={changeCardTarget}
       />
+      <Drawer
+        title={`全局屏蔽与黑名单管理（共 ${triageMutes.length} 项）`}
+        open={globalMuteDrawerOpen}
+        width={460}
+        onClose={() => setGlobalMuteDrawerOpen(false)}
+        data-testid="instrument-global-mute-drawer"
+      >
+        <Space direction="vertical" size={14} style={{ width: "100%" }}>
+          <div>
+            <Typography.Text strong style={{ display: "block", marginBottom: 6 }}>
+              按交易所 / HL 子 DEX 快速全局屏蔽（不中断行情采集；标的查询默认隐藏，可勾临时查看）
+            </Typography.Text>
+            <Space size={[6, 6]} wrap>
+              {Array.from(
+                new Set([
+                  ...GLOBAL_MUTE_QUICK_VENUES,
+                  ...currentSymbolVenueKeys.filter((vk) => vk.includes(":"))
+                ])
+              ).map((venueKey) => {
+                const matchedItem = triageMutes.find(
+                  (m) => isExchangeMuteItem(m) && (m.exchange || m.buy_exchange || "").trim().toLowerCase() === venueKey
+                );
+                const isDefault = defaultExcludedExchanges.includes(venueKey);
+                const shortLabel = formatVenueShort(venueKey);
+                return matchedItem ? (
+                  <Button
+                    key={`gm-${venueKey}`}
+                    size="small"
+                    type="primary"
+                    danger
+                    ghost
+                    disabled={Boolean(muteBusyKey)}
+                    onClick={() => void handleQuickUnmute(matchedItem)}
+                  >
+                    已屏蔽 {shortLabel} ×
+                  </Button>
+                ) : (
+                  <Button
+                    key={`gm-${venueKey}`}
+                    size="small"
+                    danger={!isDefault}
+                    disabled={isDefault || Boolean(muteBusyKey)}
+                    onClick={() => void handleQuickMute("global", venueKey)}
+                  >
+                    {isDefault ? `${shortLabel} (默认排除)` : `+ 全局屏蔽 ${shortLabel}`}
+                  </Button>
+                );
+              })}
+            </Space>
+            {defaultExcludedExchanges.length > 0 ? (
+              <Typography.Text type="secondary" style={{ display: "block", marginTop: 6, fontSize: 12 }}>
+                服务端默认排除：{defaultExcludedExchanges.join("、")}
+              </Typography.Text>
+            ) : null}
+          </div>
+
+          <div>
+            <Typography.Text strong style={{ display: "block", marginBottom: 6 }}>
+              当前全部云端屏蔽规则（{triageMutes.length}）
+            </Typography.Text>
+            {triageMutes.length === 0 ? (
+              <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无云端屏蔽项" />
+            ) : (
+              <div className="instrument-drawer-mute-list">
+                {triageMutes.map((item) => {
+                  const key = muteItemKey(item);
+                  const isGlobal = isExchangeMuteItem(item);
+                  const isExSym = isExchangeSymbolMuteItem(item);
+                  const title = isGlobal
+                    ? formatVenueShort((item.exchange || item.buy_exchange || "").toLowerCase())
+                    : isExSym
+                      ? `${item.symbol} · ${formatVenueShort(exchangeSymbolMuteVenue(item))}`
+                      : item.scope === "symbol"
+                        ? item.symbol
+                        : `${item.symbol} · ${formatVenueShort(item.buy_exchange)}↔${formatVenueShort(item.sell_exchange)}`;
+                  return (
+                    <div key={`dr-${key}`} className="instrument-drawer-mute-item">
+                      <div className="instrument-drawer-mute-meta">
+                        <Tag color={isGlobal ? "red" : "orange"} style={{ marginInlineEnd: 0 }}>
+                          {isGlobal ? "全局" : isExSym ? "本币所" : item.scope === "symbol" ? "整币" : "路线"}
+                        </Tag>
+                        <strong>{title}</strong>
+                        <small>{item.until ? `至 ${dayjs(item.until).format("MM-DD HH:mm")}` : "永久"}</small>
+                      </div>
+                      <Button
+                        size="small"
+                        danger
+                        type="link"
+                        disabled={muteBusyKey === key}
+                        onClick={() => void handleQuickUnmute(item)}
+                      >
+                        解除
+                      </Button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </Space>
+      </Drawer>
     </div>
   );
 }

@@ -92,6 +92,23 @@ class InstrumentSpreadComparison(BaseModel):
     astro_blocker: str | None = None
     reference_only: bool = False
     validation_reasons: list[str] = Field(default_factory=list)
+    price_scale_anomaly: bool = False
+    price_scale_ratio: float | None = None
+    price_scale_reason: str | None = None
+
+
+class InstrumentOutlierMarket(BaseModel):
+    market_id: str
+    exchange: str
+    market_type: MarketType
+    raw_symbol: str
+    dex: str | None = None
+    mid_price: float = Field(gt=0)
+    median_price: float = Field(gt=0)
+    ratio: float = Field(ge=1)
+    expected_factor: int | None = None
+    direction: Literal["low", "high"]
+    diagnosis: str
 
 
 class InstrumentLookupResult(BaseModel):
@@ -110,6 +127,11 @@ class InstrumentLookupResult(BaseModel):
     asset_groups: list[dict[str, object]] = Field(default_factory=list)
     identity_ambiguous: bool = False
     symbol_alias_groups: list[list[str]] = Field(default_factory=list)
+    price_scale_median: float | None = None
+    outlier_markets: list[InstrumentOutlierMarket] = Field(default_factory=list)
+    price_scale_conflict: bool = False
+    clean_price_min: float | None = None
+    clean_price_max: float | None = None
 
 
 class InstrumentPriceChangeStats(BaseModel):

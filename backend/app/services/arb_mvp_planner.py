@@ -6,7 +6,13 @@ from app.models.astro import AstroPairPlan
 from app.models.market import MarketType
 from app.models.opportunity import Opportunity, OpportunityType
 from app.models.settings import AstroCardSettings
-from app.services.astro_planner import AstroPairPlanner, AstroPlannerConfig, _base_name, _distinct_fr_pair_bases
+from app.services.astro_planner import (
+    AstroPairPlanner,
+    AstroPlannerConfig,
+    _base_name,
+    _distinct_fr_pair_bases,
+)
+from app.services.instrument_spreads import classify_scale_factor, is_price_scale_anomaly
 from app.services.astro_thresholds import parse_positive_decimal
 
 
@@ -70,6 +76,17 @@ class ArbMvpPlanner:
                 blockers.extend(issue.message for issue in validation.blockers)
                 if not validation.blockers:
                     blockers.append("市场核验已过期，请刷新报价。")
+        scale_bad, scale_ratio = is_price_scale_anomaly(
+            opportunity.buy_bid,
+            opportunity.buy_ask,
+            opportunity.sell_bid,
+            opportunity.sell_ask,
+        )
+        if scale_bad and scale_ratio is not None:
+            b_mid = (opportunity.buy_bid + opportunity.buy_ask) * 0.5
+            s_mid = (opportunity.sell_bid + opportunity.sell_ask) * 0.5
+            _, diag = classify_scale_factor(scale_ratio, direction="low" if b_mid < s_mid else "high")
+            blockers.append(f"双腿归一化价格差 {scale_ratio:.2f}×（{diag}），已阻断建卡防错仓。")
         pair = None
         if not blockers:
             try:

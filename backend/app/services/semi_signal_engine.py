@@ -54,6 +54,7 @@ from app.services.arb_regime_analyzer import (
     analyze_arb_regime,
 )
 from app.services.big_spread_alert import big_spread_is_muted, route_is_muted
+from app.services.instrument_spreads import is_price_scale_anomaly
 from app.services.binance_tradfi_schedule import resolve_binance_tradfi_regime
 from app.services.data_filters import ignored_exchange_set, symbol_is_excluded
 from app.services.delisting_context import DELISTING_FLAG_CODE, DelistingContextIndex
@@ -5104,6 +5105,8 @@ class SemiSignalEngine:
                 continue
             if symbol_is_excluded(opp.symbol, risk_settings):
                 continue
+            if is_price_scale_anomaly(opp.buy_bid, opp.buy_ask, opp.sell_bid, opp.sell_ask)[0]:
+                continue
             if venues_match_any(effective_excluded, opp.buy_exchange, opp.buy_dex, opp.buy_raw_symbol) or venues_match_any(
                 effective_excluded, opp.sell_exchange, opp.sell_dex, opp.sell_raw_symbol
             ):
@@ -5767,6 +5770,9 @@ class SemiSignalEngine:
             if symbol_is_excluded(opp.symbol, risk_settings):
                 continue
             if big_spread_is_muted(opp, risk_settings, current):
+                continue
+            # #T055: 归一化价格比 >= 2.0× 的未核验量级/面值异常绝不进入半自动机会队列
+            if is_price_scale_anomaly(opp.buy_bid, opp.buy_ask, opp.sell_bid, opp.sell_ask)[0]:
                 continue
             if venues_match_any(effective_excluded, opp.buy_exchange, opp.buy_dex, opp.buy_raw_symbol) or venues_match_any(
                 effective_excluded, opp.sell_exchange, opp.sell_dex, opp.sell_raw_symbol
@@ -7461,6 +7467,8 @@ class SemiSignalEngine:
                 )
                 if not is_opportunity_tradable(probe_opp, current):
                     continue
+                if is_price_scale_anomaly(probe_opp.buy_bid, probe_opp.buy_ask, probe_opp.sell_bid, probe_opp.sell_ask)[0]:
+                    continue
                 if big_spread_is_muted(probe_opp, risk_settings, current):
                     continue
 
@@ -7954,6 +7962,9 @@ class SemiSignalEngine:
             if symbol_is_excluded(opp.symbol, risk_settings):
                 continue
             if big_spread_is_muted(opp, risk_settings, current):
+                continue
+            # #T055: 归一化价格比 >= 2.0× 的未核验量级/面值异常绝不进入半自动机会队列
+            if is_price_scale_anomaly(opp.buy_bid, opp.buy_ask, opp.sell_bid, opp.sell_ask)[0]:
                 continue
             if venues_match_any(effective_excluded, opp.buy_exchange, opp.buy_dex, opp.buy_raw_symbol) or venues_match_any(
                 effective_excluded, opp.sell_exchange, opp.sell_dex, opp.sell_raw_symbol
@@ -9497,6 +9508,9 @@ class SemiSignalEngine:
             if symbol_is_excluded(opp.symbol, risk_settings):
                 continue
             if big_spread_is_muted(opp, risk_settings, current):
+                continue
+            # #T055: 归一化价格比 >= 2.0× 的未核验量级/面值异常绝不进入半自动机会队列
+            if is_price_scale_anomaly(opp.buy_bid, opp.buy_ask, opp.sell_bid, opp.sell_ask)[0]:
                 continue
             if venues_match_any(effective_excluded, opp.buy_exchange, opp.buy_dex, opp.buy_raw_symbol) or venues_match_any(
                 effective_excluded, opp.sell_exchange, opp.sell_dex, opp.sell_raw_symbol
@@ -12855,6 +12869,11 @@ class SemiSignalEngine:
             if big_spread_is_muted(opp, risk_settings, current):
                 for rk_i in opp_route_keys:
                     hard_rejected_by_route.setdefault(rk_i, "USER_MUTED")
+                continue
+            # #T055: 现网主队列入口拦截 >= 2.0× 量级/面值异常，收口在途波次且绝不污染 p50 基线
+            if is_price_scale_anomaly(opp.buy_bid, opp.buy_ask, opp.sell_bid, opp.sell_ask)[0]:
+                for rk_i in opp_route_keys:
+                    hard_rejected_by_route.setdefault(rk_i, "PRICE_SCALE_ANOMALY")
                 continue
             if self._is_v23_usdc_or_same_ex_opp(opp):
                 continue

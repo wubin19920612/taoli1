@@ -17,6 +17,7 @@ from app.services.alert_delivery_store import AlertDeliveryState
 from app.services.alert_engine import EPSILON, AlertEngine, AlertMatch
 from app.services.alert_metrics import observe_alert_metrics
 from app.services.data_filters import ignored_exchange_set, symbol_is_excluded
+from app.services.instrument_spreads import is_price_scale_anomaly
 from app.services.risk_labels import known_volume_24h_usdt
 
 BIG_SPREAD_RULE_ID = "big_spread"
@@ -139,6 +140,14 @@ def big_spread_eligible(
     opportunity: Opportunity, rule: AlertRule, settings: RiskSettings, now: datetime,
 ) -> bool:
     if not settings.big_spread_alert_enabled or big_spread_is_muted(opportunity, settings, now):
+        return False
+    # #T055: 归一化价格比 >= 2.0× 的未核验量级/面值异常绝不推送大价差提醒
+    if is_price_scale_anomaly(
+        opportunity.buy_bid,
+        opportunity.buy_ask,
+        opportunity.sell_bid,
+        opportunity.sell_ask,
+    )[0]:
         return False
     if opportunity.identity_enforced and (
         opportunity.validation is None

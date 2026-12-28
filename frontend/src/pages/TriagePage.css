@@ -104,11 +104,20 @@
   border-radius: 0;
 }
 
+.triage-page.is-queue-only .triage-layout {
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+  align-items: stretch;
+}
+
 .triage-page.is-queue-only .triage-layout.is-detail-hidden {
   flex: 1 1 auto;
   min-height: 0;
+  width: 100%;
   display: flex;
   flex-direction: column;
+  align-items: stretch;
   max-width: 100%;
   overflow: hidden;
 }
@@ -116,6 +125,7 @@
 .triage-page.is-queue-only .triage-queue-card {
   flex: 1 1 auto;
   min-height: 0;
+  width: 100%;
   display: flex;
   flex-direction: column;
   border-radius: 0;
@@ -3805,4 +3815,155 @@
 
 .taoli-theme-dark .triage-2a-v23-inline.is-matched {
   color: #6ee7b7;
+}
+
+/* #T056: 统一「待判」可做合集（方案 A）：单行来源快筛 + 三梯队左亮条 */
+.triage-unified-filter-bar {
+  flex: 0 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 6px;
+  padding: 2px 0;
+  font-size: 11px;
+}
+
+.triage-unified-filter-pills {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.triage-unified-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 21px;
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1px solid var(--triage-border);
+  background: var(--triage-surface);
+  color: var(--triage-muted);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color 0.14s ease, background 0.14s ease, color 0.14s ease;
+}
+
+.triage-unified-chip:hover {
+  border-color: var(--triage-accent);
+  color: var(--triage-text);
+}
+
+.triage-unified-chip.is-active {
+  border-color: var(--triage-accent);
+  background: color-mix(in srgb, var(--triage-accent) 14%, var(--triage-surface));
+  color: var(--triage-accent);
+  font-weight: 700;
+}
+
+.triage-unified-chip.is-active.is-both {
+  border-color: #10b981;
+  background: rgba(16, 185, 129, 0.14);
+  color: #047857;
+}
+
+.taoli-theme-dark .triage-unified-chip.is-active.is-both {
+  color: #34d399;
+}
+
+.triage-unified-chip.is-active.is-v23_added {
+  border-color: #7c3aed;
+  background: rgba(124, 58, 237, 0.14);
+  color: #6d28d9;
+}
+
+.taoli-theme-dark .triage-unified-chip.is-active.is-v23_added {
+  color: #c4b5fd;
+}
+
+.triage-unified-hide-legacy {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--triage-muted);
+  font-size: 11px;
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+}
+
+.triage-unified-hide-legacy input {
+  accent-color: var(--triage-accent);
+  margin: 0;
+  cursor: pointer;
+}
+
+.triage-signal-card-wrap.is-unified-both {
+  border-left: 3.5px solid #10b981;
+}
+
+.triage-signal-card-wrap.is-unified-v23_added {
+  border-left: 3.5px solid #7c3aed;
+}
+
+.triage-signal-card-wrap.is-unified-legacy_only {
+  border-left: 3.5px solid #94a3b8;
+  opacity: 0.88;
+}
+
+.triage-signal-card-wrap.is-stealth.is-unified-both,
+.triage-signal-card-wrap.is-stealth.is-unified-v23_added,
+.triage-signal-card-wrap.is-stealth.is-unified-legacy_only {
+  border-left: 2px solid var(--triage-border);
+  opacity: 1;
+}
+
+.triage-2a-badge.is-unified-both {
+  background: rgba(16, 185, 129, 0.15);
+  color: #047857;
+  border: 1px solid rgba(16, 185, 129, 0.38);
+}
+
+.taoli-theme-dark .triage-2a-badge.is-unified-both {
+  color: #34d399;
+}
+
+.triage-2a-badge.is-unified-added {
+  background: rgba(124, 58, 237, 0.14);
+  color: #6d28d9;
+  border: 1px solid rgba(124, 58, 237, 0.35);
+}
+
+.taoli-theme-dark .triage-2a-badge.is-unified-added {
+  color: #c4b5fd;
+}
+
+.triage-2a-badge.is-unified-legacy {
+  background: rgba(148, 163, 184, 0.16);
+  color: var(--triage-muted);
+  border: 1px solid var(--triage-border);
+}
+
+.triage-2a-v23-inline.is-added {
+  color: #6d28d9;
+  background: rgba(124, 58, 237, 0.1);
+  border: 1px solid rgba(124, 58, 237, 0.28);
+}
+
+.taoli-theme-dark .triage-2a-v23-inline.is-added {
+  color: #c4b5fd;
+}
+
+.app-shell-quiet .triage-unified-chip.is-active,
+.app-shell-quiet .triage-unified-chip.is-active.is-both,
+.app-shell-quiet .triage-unified-chip.is-active.is-v23_added {
+  border-color: #586b66;
+  background: #e7eeeb;
+  color: #303836;
 }

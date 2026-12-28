@@ -22,6 +22,7 @@ from app.services.dividend_context import (
     DIVIDEND_FLAG_CODE,
     DIVIDEND_PREPRICE_FLAG_CODE,
 )
+from app.services.instrument_spreads import classify_scale_factor, is_price_scale_anomaly
 from app.services.huice_v23.bundle_loader import (
     get_astro_presets,
     get_operational_pools,
@@ -851,6 +852,19 @@ class HuiceV23ShadowEvaluator:
             if not leg_ok and leg_err:
                 _reject("V23_STALE_OR_MISSING", leg_err)
                 break
+
+        # 0b) #T055: 归一化价格比 >= 2.0× 的未核验量级/面值异常硬拦，严防假机会进队列
+        scale_bad, scale_ratio = is_price_scale_anomaly(
+            buy_leg.bid, buy_leg.ask, sell_leg.bid, sell_leg.ask
+        )
+        if scale_bad and scale_ratio is not None:
+            b_mid = (buy_leg.bid + buy_leg.ask) * 0.5
+            s_mid = (sell_leg.bid + sell_leg.ask) * 0.5
+            _, diag = classify_scale_factor(
+                scale_ratio,
+                direction="low" if b_mid < s_mid else "high",
+            )
+            _reject("V23_COLLAR_OR_INDEX", f"量级/面值异常 {scale_ratio:.2f}×（{diag}）")
 
         # 1) m01: Tier-D 黑名单 / 下架硬拒
         if (
@@ -2044,24 +2058,30 @@ class HuiceV23ShadowEvaluator:
         )
         weapon_hits: list[dict[str, Any]] = []
         for hit in raw_weapon_hits:
+            rt = hit.get("route") or {}
+            b_leg_w = self._lookup_leg_from_index(
+                exact_index, raw_index, sym_index,
+                symbol=str(hit.get("symbol") or ""),
+                exchange=str(rt.get("buy_exchange") or ""),
+                market_type=str(rt.get("buy_market_type") or "future"),
+                raw_symbol=rt.get("buy_raw_symbol"),
+                hl_dex=rt.get("buy_hl_dex"),
+            )
+            s_leg_w = self._lookup_leg_from_index(
+                exact_index, raw_index, sym_index,
+                symbol=str(hit.get("symbol") or ""),
+                exchange=str(rt.get("sell_exchange") or ""),
+                market_type=str(rt.get("sell_market_type") or "future"),
+                raw_symbol=rt.get("sell_raw_symbol"),
+                hl_dex=rt.get("sell_hl_dex"),
+            )
+            if (
+                b_leg_w is not None
+                and s_leg_w is not None
+                and is_price_scale_anomaly(b_leg_w.bid, b_leg_w.ask, s_leg_w.bid, s_leg_w.ask)[0]
+            ):
+                continue
             if dividend_context is not None:
-                rt = hit.get("route") or {}
-                b_leg_w = self._lookup_leg_from_index(
-                    exact_index, raw_index, sym_index,
-                    symbol=str(hit.get("symbol") or ""),
-                    exchange=str(rt.get("buy_exchange") or ""),
-                    market_type=str(rt.get("buy_market_type") or "future"),
-                    raw_symbol=rt.get("buy_raw_symbol"),
-                    hl_dex=rt.get("buy_hl_dex"),
-                )
-                s_leg_w = self._lookup_leg_from_index(
-                    exact_index, raw_index, sym_index,
-                    symbol=str(hit.get("symbol") or ""),
-                    exchange=str(rt.get("sell_exchange") or ""),
-                    market_type=str(rt.get("sell_market_type") or "future"),
-                    raw_symbol=rt.get("sell_raw_symbol"),
-                    hl_dex=rt.get("sell_hl_dex"),
-                )
                 try:
                     w_div = dividend_context.evaluate_route(
                         str(hit.get("symbol") or ""),

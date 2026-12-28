@@ -86,6 +86,7 @@ from app.services.astro_thresholds import (
     parse_rate_multiply,
     position_to_pct,
 )
+from app.services.instrument_spreads import classify_scale_factor, is_price_scale_anomaly
 from app.services.astro_alerts import (
     _attempt_routes,
     _is_verified_paused_empty,
@@ -1489,6 +1490,20 @@ async def preview_paused_draft(
                         status_code=422,
                         detail="双腿合约价格倍率缺失或无效，无法锁定 FR regressionValue",
                     )
+            scale_bad, scale_ratio = is_price_scale_anomaly(
+                matched_opp.buy_bid,
+                matched_opp.buy_ask,
+                matched_opp.sell_bid,
+                matched_opp.sell_ask,
+            )
+            if scale_bad and scale_ratio is not None:
+                b_mid = (matched_opp.buy_bid + matched_opp.buy_ask) * 0.5
+                s_mid = (matched_opp.sell_bid + matched_opp.sell_ask) * 0.5
+                _, diag = classify_scale_factor(scale_ratio, direction="low" if b_mid < s_mid else "high")
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"双腿归一化价格差 {scale_ratio:.2f}×（{diag}），已阻断半自动暂停卡预览防错仓",
+                )
         else:
             all_markets = snapshot_store.get_all_markets()
             buy_mkt = next(
@@ -1522,6 +1537,20 @@ async def preview_paused_draft(
                 None,
             )
             if buy_mkt is not None and sell_mkt is not None:
+                scale_bad, scale_ratio = is_price_scale_anomaly(
+                    buy_mkt.bid,
+                    buy_mkt.ask,
+                    sell_mkt.bid,
+                    sell_mkt.ask,
+                )
+                if scale_bad and scale_ratio is not None:
+                    b_mid = (buy_mkt.bid + buy_mkt.ask) * 0.5
+                    s_mid = (sell_mkt.bid + sell_mkt.ask) * 0.5
+                    _, diag = classify_scale_factor(scale_ratio, direction="low" if b_mid < s_mid else "high")
+                    raise HTTPException(
+                        status_code=422,
+                        detail=f"双腿归一化价格差 {scale_ratio:.2f}×（{diag}），已阻断半自动暂停卡预览防错仓",
+                    )
                 if validation_service is not None:
                     candidate_opp = build_directional_opportunity(
                         buy_mkt,
@@ -2021,6 +2050,53 @@ async def execute_confirm_paused_draft(
                 if rec.source != "event_intel_hmac":
                     rec.plan["spot_exit_blocked"] = spot_blocked_now
                     rec.plan["spot_exit_block_detail"] = spot_detail_now or None
+
+            # #T055: 确认暂停卡前再次按实时快照拦截 >= 2.0× 量级/面值异常，杜绝旧草案绕过建卡
+            snapshot_store_confirm = getattr(request.app.state, "snapshot_store", None)
+            if snapshot_store_confirm is not None:
+                c_sym = str(rec.plan.get("symbol") or expected_name).strip().upper()
+                c_buy_ex = str(rec.plan.get("buy_exchange") or authoritative_pair.get("buyEx") or "").strip().lower().removeprefix("gc-")
+                c_sell_ex = str(rec.plan.get("sell_exchange") or authoritative_pair.get("sellEx") or "").strip().lower().removeprefix("gc-")
+                c_buy_raw = rec.plan.get("buy_raw_symbol")
+                c_sell_raw = rec.plan.get("sell_raw_symbol")
+                c_buy_dex = (str(rec.plan.get("buy_hl_dex") or "").strip().lower() or None)
+                c_sell_dex = (str(rec.plan.get("sell_hl_dex") or "").strip().lower() or None)
+                c_ptype = str(authoritative_pair.get("type") or rec.plan.get("pair_type") or "FF").strip().upper()
+                c_buy_mt = MarketType.SPOT if c_ptype in {"SF", "SS"} else MarketType.FUTURE
+                c_sell_mt = MarketType.SPOT if c_ptype in {"FS", "SS"} else MarketType.FUTURE
+                c_all_mkts = snapshot_store_confirm.get_all_markets()
+                c_buy_mkt = next(
+                    (
+                        m for m in c_all_mkts
+                        if m.symbol.upper() == c_sym
+                        and m.exchange.lower() == c_buy_ex
+                        and m.market_type == c_buy_mt
+                        and (not c_buy_raw or m.raw_symbol == c_buy_raw)
+                        and (c_buy_dex is None or (m.dex.strip().lower() if (m.dex and m.dex.strip()) else "main") == c_buy_dex)
+                    ),
+                    None,
+                )
+                c_sell_mkt = next(
+                    (
+                        m for m in c_all_mkts
+                        if m.symbol.upper() == c_sym
+                        and m.exchange.lower() == c_sell_ex
+                        and m.market_type == c_sell_mt
+                        and (not c_sell_raw or m.raw_symbol == c_sell_raw)
+                        and (c_sell_dex is None or (m.dex.strip().lower() if (m.dex and m.dex.strip()) else "main") == c_sell_dex)
+                    ),
+                    None,
+                )
+                if c_buy_mkt is not None and c_sell_mkt is not None:
+                    c_bad, c_ratio = is_price_scale_anomaly(c_buy_mkt.bid, c_buy_mkt.ask, c_sell_mkt.bid, c_sell_mkt.ask)
+                    if c_bad and c_ratio is not None:
+                        b_mid = (c_buy_mkt.bid + c_buy_mkt.ask) * 0.5
+                        s_mid = (c_sell_mkt.bid + c_sell_mkt.ask) * 0.5
+                        _, diag = classify_scale_factor(c_ratio, direction="low" if b_mid < s_mid else "high")
+                        raise HTTPException(
+                            status_code=422,
+                            detail=f"实时双腿归一化价格差 {c_ratio:.2f}×（{diag}），已拦截提交暂停卡防错仓",
+                        )
 
             if body.dry_run:
                 draft_public = rec.to_public_dict(now_ms=now_ms)

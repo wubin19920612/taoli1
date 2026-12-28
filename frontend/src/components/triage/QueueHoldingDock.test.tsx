@@ -229,8 +229,14 @@ describe("QueueHoldingDock (#T051)", () => {
     expect(rows[1].textContent).toContain("INIT");
     expect(rows[1].textContent).toContain("差 0.12%");
     expect(rows[2].textContent).toContain("OPENAI-OAI");
+    expect(rows[2].textContent).toContain("+6.90%/+7.15%");
+    expect(rows[2].textContent).toContain("开 +6.44%");
+    expect(rows[2].textContent).toContain("清 +5.05%");
     expect(rows[2].textContent).toContain("[梯]");
     expect(rows[2].textContent).toContain("离清 +2.10%");
+    expect(rows[2].textContent).toContain("资费 +0.110%/h");
+    expect(rows[2].textContent).toContain("-0.050/8h|+0.060/1h");
+    expect(rows[2].querySelector(".qhd-leg-iv.is-iv-1h")).not.toBeNull();
 
     // 点击持仓整行 -> 主窗打开 Astro 卡片详情；点击 📈 -> 主窗打开价差曲线图
     fireEvent.click(rows[2].querySelector(".qhd-row-main")!);

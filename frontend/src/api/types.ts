@@ -211,12 +211,34 @@ export interface InstrumentSpreadComparison {
   opportunity_type: OpportunityType | null;
   astro_supported: boolean;
   astro_blocker: string | null;
+  price_scale_anomaly?: boolean;
+  price_scale_ratio?: number | null;
+  price_scale_reason?: string | null;
+}
+
+export interface InstrumentOutlierMarket {
+  market_id: string;
+  exchange: string;
+  market_type: MarketType;
+  raw_symbol: string;
+  dex: string | null;
+  mid_price: number;
+  median_price: number;
+  ratio: number;
+  expected_factor: number | null;
+  direction: "low" | "high";
+  diagnosis: string;
 }
 
 export interface InstrumentLookupResult {
   asset_groups?: Array<{ asset_id: string | null; display_name: string; market_ids: string[] }>;
   identity_ambiguous?: boolean;
   symbol_alias_groups?: string[][];
+  price_scale_median?: number | null;
+  outlier_markets?: InstrumentOutlierMarket[];
+  price_scale_conflict?: boolean;
+  clean_price_min?: number | null;
+  clean_price_max?: number | null;
   query: string;
   symbol: string;
   base: string;
