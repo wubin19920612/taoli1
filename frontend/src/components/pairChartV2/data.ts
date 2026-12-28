@@ -53,7 +53,7 @@ export type ChartDataOptions = {
 };
 
 export const isFiniteNumber = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
-export const MAX_CHART_HOURS = 168;
+export const MAX_CHART_HOURS = 720;
 
 export function fundingSourceLabel(source: NetFundingSource): string {
   if (source === "minute_record") return "分钟记录";
@@ -186,6 +186,34 @@ function matchesLeg(row: PairSpreadFundingPoint, leg: PairSpreadLegQuery): boole
   return key !== null && key === identity(leg.symbol, leg.dex);
 }
 
+function hyperliquidEffectiveDex(leg: PairSpreadLegQuery | null | undefined): string {
+  if (!leg || leg.exchange.trim().toLowerCase() !== "hyperliquid") return "";
+  const parts = leg.symbol.split(":");
+  const prefix = parts.length > 1 ? parts[0].trim().toLowerCase() : "";
+  return leg.dex?.trim().toLowerCase() || prefix || "";
+}
+
+function shortLegSymbol(symbol: string): string {
+  const bare = symbol.trim().toUpperCase().split(":").pop() ?? "";
+  return bare.replace(/[-_/]?(USDT|USDC|BUSD|FDUSD|USD)$/i, "") || bare;
+}
+
+export function compactLegLabel(
+  leg: PairSpreadLegQuery | null | undefined,
+  peerLeg?: PairSpreadLegQuery | null,
+  fallback = "—"
+): string {
+  if (!leg) return fallback;
+  const exchange = leg.exchange.trim().toLowerCase();
+  const dex = hyperliquidEffectiveDex(leg);
+  const peerDex = hyperliquidEffectiveDex(peerLeg);
+  const hasSubDex = Boolean((dex && dex !== "main") || (peerDex && peerDex !== "main"));
+  const differentSymbol = Boolean(peerLeg && !sameUnderlyingSymbol(leg, peerLeg));
+  if (!hasSubDex && !differentSymbol) return leg.exchange;
+  const venue = exchange === "hyperliquid" ? `hl:${dex || "main"}` : leg.exchange;
+  return `${venue} ${shortLegSymbol(leg.symbol)}`;
+}
+
 export function sameUnderlyingSymbol(left?: PairSpreadLegQuery | null, right?: PairSpreadLegQuery | null): boolean {
   if (!left || !right) return false;
   const normalize = (symbol: string) => {
@@ -226,6 +254,9 @@ export function inferFundingIntervalHours(
   if (isFiniteNumber(options?.premiumIntervalHours) && options.premiumIntervalHours > 0) {
     return options.premiumIntervalHours;
   }
+  if (options?.allowProtocolDefault !== false && ALWAYS_HOURLY_FUNDING_EXCHANGES.has(leg.exchange.toLowerCase())) {
+    return 1;
+  }
   const rates = historyRates(history, leg);
   if (rates.length >= 2) {
     const counts = new Map<number, { count: number; lastSeen: number }>();
@@ -264,7 +295,13 @@ export function inferFundingIntervalHours(
   return null;
 }
 
-function historyIntervalAt(rates: readonly ValuePoint[], time: number, fallback: number): number {
+function historyIntervalAt(
+  rates: readonly ValuePoint[],
+  time: number,
+  fallback: number,
+  exchange?: string
+): number {
+  if (exchange && ALWAYS_HOURLY_FUNDING_EXCHANGES.has(exchange.toLowerCase())) return fallback;
   if (rates.length < 2) return fallback;
   let low = 0;
   let high = rates.length;
@@ -470,30 +507,58 @@ export function chartData(
   const rightIsSpot = result?.leg2.market_type === "spot";
   const leftHistory = result ? historyRates(result.funding_history, result.leg1) : [];
   const rightHistory = result ? historyRates(result.funding_history, result.leg2) : [];
+  const leftAnchors = result ? historyRates(result.funding_anchors ?? [], result.leg1) : [];
+  const rightAnchors = result ? historyRates(result.funding_anchors ?? [], result.leg2) : [];
+  const windowStartSec = spread[0]?.time ?? null;
+
+  const leadingAnchorFor = (history: ValuePoint[], anchors: ValuePoint[]): ValuePoint | null => {
+    if (!anchors.length) return null;
+    const firstHistTime = history[0]?.time ?? Infinity;
+    const valid = anchors.filter((row) =>
+      row.time < firstHistTime && (windowStartSec === null || row.time < windowStartSec)
+    );
+    return valid.length ? valid[valid.length - 1] : null;
+  };
+  const leftLeadingAnchor = leftIsSpot ? null : leadingAnchorFor(leftHistory, leftAnchors);
+  const rightLeadingAnchor = rightIsSpot ? null : leadingAnchorFor(rightHistory, rightAnchors);
+  // 真实时间戳的锚点序列仅用于费率周期推断，避免将图表时间轴拉早到窗口起点之前。
+  const leftHistoryWithAnchor = leftLeadingAnchor ? [leftLeadingAnchor, ...leftHistory] : leftHistory;
+  const rightHistoryWithAnchor = rightLeadingAnchor ? [rightLeadingAnchor, ...rightHistory] : rightHistory;
+  const anchorFundingHistory = result
+    ? (result.funding_anchors?.length ? [...result.funding_anchors, ...result.funding_history] : result.funding_history)
+    : [];
   const mergedSamples = mergeRealtimeFundingSamples(result, options?.fundingRecordSamples);
 
-  const rateLine = (side: "left" | "right", history: ValuePoint[]) => {
+  const rateLine = (side: "left" | "right", history: ValuePoint[], leadingAnchor: ValuePoint | null) => {
     const line = mergedSamples
       .map((row) => ({ time: row.time, value: side === "left" ? row.leftRate : row.rightRate }))
       .filter((row): row is ValuePoint => isFiniteNumber(row.value));
     if (line.length >= 2) return line;
     const latest = line[0];
-    return latest ? [...history.filter((row) => row.time < latest.time), latest] : history;
+    const base = latest ? [...history.filter((row) => row.time < latest.time), latest] : history;
+    if (
+      leadingAnchor &&
+      windowStartSec !== null &&
+      (base.length === 0 || base[0].time > windowStartSec)
+    ) {
+      return [{ time: windowStartSec, value: leadingAnchor.value }, ...base];
+    }
+    return base;
   };
 
-  const leftFunding = rateLine("left", leftHistory);
-  const rightFunding = rateLine("right", rightHistory);
+  const leftFunding = rateLine("left", leftHistory, leftLeadingAnchor);
+  const rightFunding = rateLine("right", rightHistory, rightLeadingAnchor);
 
   let leftIntervalHours = inferFundingIntervalHours(
     result?.leg1,
     result?.current?.leg1,
-    result?.funding_history ?? [],
+    anchorFundingHistory,
     { premiumIntervalHours: options?.premiumCompare?.left?.current?.funding_interval_hours }
   );
   let rightIntervalHours = inferFundingIntervalHours(
     result?.leg2,
     result?.current?.leg2,
-    result?.funding_history ?? [],
+    anchorFundingHistory,
     { premiumIntervalHours: options?.premiumCompare?.right?.current?.funding_interval_hours }
   );
   // 若对手腿已确认异于 8h（如 Hyperliquid 1h）而另一条主所 CEX 合约腿因短窗口/降级缺少周期，兜底按 8h 折算防拿 1h 硬减 8h
@@ -519,7 +584,8 @@ export function chartData(
       rightIntervalHours = 8;
     }
   }
-  const hasHistoricalIntervalChange = (rates: readonly ValuePoint[], curIv: number | null) => {
+  const hasHistoricalIntervalChange = (rates: readonly ValuePoint[], curIv: number | null, exchange: string) => {
+    if (ALWAYS_HOURLY_FUNDING_EXCHANGES.has(exchange.toLowerCase())) return false;
     if (curIv === null || rates.length < 2) return false;
     for (let i = 1; i < rates.length; i += 1) {
       const diff = Math.round((rates[i].time - rates[i - 1].time) / 3600);
@@ -534,8 +600,8 @@ export function chartData(
     rightIntervalHours !== null &&
     (
       leftIntervalHours !== rightIntervalHours ||
-      hasHistoricalIntervalChange(leftHistory, leftIntervalHours) ||
-      hasHistoricalIntervalChange(rightHistory, rightIntervalHours)
+      hasHistoricalIntervalChange(leftHistoryWithAnchor, leftIntervalHours, result?.leg1.exchange ?? "") ||
+      hasHistoricalIntervalChange(rightHistoryWithAnchor, rightIntervalHours, result?.leg2.exchange ?? "")
     )
   );
   const netFundingUnit: "%/h" | "%" = mixedFundingIntervals ? "%/h" : "%";
@@ -557,26 +623,42 @@ export function chartData(
   const rightFullTimeline: ValuePoint[] = rightIsSpot
     ? []
     : [...rightHistory.filter((row) => row.time < firstRightSampleTime), ...rightSamplePoints];
+  const leftLookupTimeline: ValuePoint[] =
+    leftLeadingAnchor && leftLeadingAnchor.time < firstLeftSampleTime
+      ? [leftLeadingAnchor, ...leftFullTimeline]
+      : leftFullTimeline;
+  const rightLookupTimeline: ValuePoint[] =
+    rightLeadingAnchor && rightLeadingAnchor.time < firstRightSampleTime
+      ? [rightLeadingAnchor, ...rightFullTimeline]
+      : rightFullTimeline;
 
-  const allFundingTimes = [
+  const baseFundingTimes = [
     ...new Set([
       ...leftFullTimeline.map((row) => row.time),
       ...rightFullTimeline.map((row) => row.time)
     ])
   ].sort((a, b) => a - b);
+  const shouldInjectWindowStart = Boolean(
+    windowStartSec !== null &&
+    (leftLeadingAnchor || rightLeadingAnchor) &&
+    (baseFundingTimes.length === 0 || baseFundingTimes[0] > windowStartSec)
+  );
+  const allFundingTimes = shouldInjectWindowStart && windowStartSec !== null
+    ? [windowStartSec, ...baseFundingTimes]
+    : baseFundingTimes;
 
   const netFunding: NetFundingPoint[] = [];
   for (const time of allFundingTimes) {
     const sample = sampleByTime.get(time);
-    const leftRate = leftIsSpot ? 0 : (sample?.leftRate ?? latestAt(leftFullTimeline, time)?.value ?? null);
-    const rightRate = rightIsSpot ? 0 : (sample?.rightRate ?? latestAt(rightFullTimeline, time)?.value ?? null);
+    const leftRate = leftIsSpot ? 0 : (sample?.leftRate ?? latestAt(leftLookupTimeline, time)?.value ?? null);
+    const rightRate = rightIsSpot ? 0 : (sample?.rightRate ?? latestAt(rightLookupTimeline, time)?.value ?? null);
     if (!isFiniteNumber(leftRate) || !isFiniteNumber(rightRate)) continue;
     const source: NetFundingSource = sample ? sample.source : "history";
     const leftEffIv = source === "history" && leftIntervalHours !== null
-      ? historyIntervalAt(leftHistory, time, leftIntervalHours)
+      ? historyIntervalAt(leftHistoryWithAnchor, time, leftIntervalHours, result?.leg1.exchange)
       : leftIntervalHours;
     const rightEffIv = source === "history" && rightIntervalHours !== null
-      ? historyIntervalAt(rightHistory, time, rightIntervalHours)
+      ? historyIntervalAt(rightHistoryWithAnchor, time, rightIntervalHours, result?.leg2.exchange)
       : rightIntervalHours;
     const value = mixedFundingIntervals && leftEffIv !== null && rightEffIv !== null
       ? rightRate / rightEffIv - leftRate / leftEffIv

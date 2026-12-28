@@ -459,6 +459,36 @@ def _hourly_volume_totals(points: list[PairSpreadKlinePoint]) -> dict[datetime, 
     return totals
 
 
+FUNDING_ANCHOR_LOOKBACK_HOURS = 12
+
+
+def _leg_warning_label(side: str, leg: PairSpreadLegQuery) -> str:
+    if leg.exchange == "hyperliquid":
+        dex = leg.dex
+        if not dex and ":" in leg.symbol:
+            dex = leg.symbol.split(":", 1)[0].strip().lower() or None
+        if dex:
+            return f"{side} {leg.exchange}({dex})"
+    return f"{side} {leg.exchange}"
+
+
+def _extract_latest_funding_anchor(
+    points: list[PairSpreadFundingPoint],
+    *,
+    funding_start: datetime,
+    lookback: timedelta,
+) -> PairSpreadFundingPoint | None:
+    cutoff = funding_start - lookback
+    candidates = [
+        item
+        for item in points
+        if cutoff <= _as_utc(item.funding_time) < funding_start
+    ]
+    if not candidates:
+        return None
+    return max(candidates, key=lambda item: _as_utc(item.funding_time))
+
+
 def _duration_text(hours: int) -> str:
     if hours % 24 == 0:
         return f"{hours // 24}天"
@@ -1413,6 +1443,8 @@ class PairSpreadQueryService:
         current_leg2: PairSpreadCurrentLeg | None = None
         funding1: list[PairSpreadFundingPoint] = []
         funding2: list[PairSpreadFundingPoint] = []
+        anchor_lookback = timedelta(hours=FUNDING_ANCHOR_LOOKBACK_HOURS)
+        funding_anchors: list[PairSpreadFundingPoint] = []
 
         first_kline_coros = [
             self._fetch_klines_with_warning(
@@ -1430,12 +1462,17 @@ class PairSpreadQueryService:
         parallel_current = include_current and self._can_parallelize_current_with_klines()
         if parallel_current:
             if include_series:
+                # 历史费率起点前移 12h 仅用于提取窗口前置锚点，funding_history 仍严格限定在窗口内。
                 gathered_first = await asyncio.gather(
                     *first_kline_coros,
                     self._fetch_current_with_warning(leg1, cur1_warnings),
                     self._fetch_current_with_warning(leg2, cur2_warnings),
-                    self._fetch_funding_with_warning(leg1, first_window_start, end, fund1_warnings),
-                    self._fetch_funding_with_warning(leg2, first_window_start, end, fund2_warnings),
+                    self._fetch_funding_with_warning(
+                        leg1, first_window_start - anchor_lookback, end, fund1_warnings
+                    ),
+                    self._fetch_funding_with_warning(
+                        leg2, first_window_start - anchor_lookback, end, fund2_warnings
+                    ),
                 )
                 kline_count = len(first_kline_coros)
                 first_kline_results = list(gathered_first[:kline_count])
@@ -1504,6 +1541,9 @@ class PairSpreadQueryService:
             raise PairSpreadQueryError(f"没有拿到可对齐的历史K线{suffix}")
 
         earliest_expected = used_start + timedelta(minutes=interval_minutes)
+        pending_shortfall_warning: str | None = None
+        pending_shortfall_leg_side: str | None = None
+        pending_shortfall_first_at: datetime | None = None
         if points[0].bucket_at > earliest_expected:
             history_limit_warning = _hyperliquid_history_limit_warning(
                 {
@@ -1514,14 +1554,27 @@ class PairSpreadQueryService:
                 hours=hours,
                 interval_minutes=interval_minutes,
             )
-            warnings.insert(
-                0,
-                history_limit_warning
-                or (
+            if history_limit_warning is not None:
+                pending_shortfall_warning = history_limit_warning
+            elif leg1_klines and leg2_klines:
+                leg1_first = leg1_klines[0].bucket_at
+                leg2_first = leg2_klines[0].bucket_at
+                if leg1_first > leg2_first and leg1_first > earliest_expected:
+                    pending_shortfall_leg_side = "左腿"
+                    pending_shortfall_first_at = leg1_first
+                elif leg2_first > leg1_first and leg2_first > earliest_expected:
+                    pending_shortfall_leg_side = "右腿"
+                    pending_shortfall_first_at = leg2_first
+                else:
+                    pending_shortfall_warning = (
+                        f"请求{_duration_text(hours)}，最早可对齐K线为"
+                        f"{_display_time(points[0].bucket_at)}，已按可获取数据展示。"
+                    )
+            else:
+                pending_shortfall_warning = (
                     f"请求{_duration_text(hours)}，最早可对齐K线为"
                     f"{_display_time(points[0].bucket_at)}，已按可获取数据展示。"
-                ),
-            )
+                )
 
         current: PairSpreadCurrentSnapshot | None = None
         if include_current:
@@ -1532,8 +1585,12 @@ class PairSpreadQueryService:
                     current_leg1, current_leg2, funding1, funding2 = await asyncio.gather(
                         self._fetch_current_with_warning(leg1, cur1_warnings),
                         self._fetch_current_with_warning(leg2, cur2_warnings),
-                        self._fetch_funding_with_warning(leg1, funding_start, funding_end, fund1_warnings),
-                        self._fetch_funding_with_warning(leg2, funding_start, funding_end, fund2_warnings),
+                        self._fetch_funding_with_warning(
+                            leg1, funding_start - anchor_lookback, funding_end, fund1_warnings
+                        ),
+                        self._fetch_funding_with_warning(
+                            leg2, funding_start - anchor_lookback, funding_end, fund2_warnings
+                        ),
                     )
                 else:
                     current_leg1, current_leg2 = await asyncio.gather(
@@ -1545,9 +1602,30 @@ class PairSpreadQueryService:
             if include_series:
                 _extend_unique(warnings, fund1_warnings)
                 _extend_unique(warnings, fund2_warnings)
-                if parallel_current and self._has_default_funding_methods():
-                    funding_start = points[0].bucket_at
-                    funding_end = points[-1].bucket_at
+                funding_start = points[0].bucket_at
+                funding_end = points[-1].bucket_at
+                anchor1 = _extract_latest_funding_anchor(
+                    funding1, funding_start=funding_start, lookback=anchor_lookback
+                )
+                anchor2 = _extract_latest_funding_anchor(
+                    funding2, funding_start=funding_start, lookback=anchor_lookback
+                )
+                deduped_anchors: list[PairSpreadFundingPoint] = []
+                seen_anchor_keys: set[tuple[str, str, str | None, datetime]] = set()
+                for anchor in (anchor1, anchor2):
+                    if anchor is None:
+                        continue
+                    anchor_key = (
+                        anchor.exchange,
+                        anchor.symbol,
+                        anchor.dex,
+                        _as_utc(anchor.funding_time),
+                    )
+                    if anchor_key not in seen_anchor_keys:
+                        seen_anchor_keys.add(anchor_key)
+                        deduped_anchors.append(anchor)
+                funding_anchors = sorted(deduped_anchors, key=lambda item: _as_utc(item.funding_time))
+                if self._has_default_funding_methods():
                     funding1 = [
                         item
                         for item in funding1
@@ -1557,6 +1635,14 @@ class PairSpreadQueryService:
                         item
                         for item in funding2
                         if funding_start <= _as_utc(item.funding_time) <= funding_end
+                    ]
+                else:
+                    # 防止单测覆盖费率方法时窗口前锚点混入 funding_history，同时兼容既有上界夹具。
+                    funding1 = [
+                        item for item in funding1 if _as_utc(item.funding_time) >= funding_start
+                    ]
+                    funding2 = [
+                        item for item in funding2 if _as_utc(item.funding_time) >= funding_start
                     ]
             current = (
                 self._build_current_snapshot(
@@ -1625,6 +1711,20 @@ class PairSpreadQueryService:
                 self._resolved_result_leg(leg2),
             )
 
+        if pending_shortfall_warning is not None:
+            warnings.insert(0, pending_shortfall_warning)
+        elif pending_shortfall_leg_side is not None and pending_shortfall_first_at is not None:
+            bottleneck_leg = resolved_leg1 if pending_shortfall_leg_side == "左腿" else resolved_leg2
+            shortfall_detail = (
+                f"（{_leg_warning_label(pending_shortfall_leg_side, bottleneck_leg)} "
+                f"最早 {_display_time(pending_shortfall_first_at)}）"
+            )
+            warnings.insert(
+                0,
+                f"请求{_duration_text(hours)}，最早可对齐K线为"
+                f"{_display_time(points[0].bucket_at)}{shortfall_detail}，已按可获取数据展示。",
+            )
+
         return PairSpreadQueryResult(
             leg1=resolved_leg1,
             leg2=resolved_leg2,
@@ -1654,6 +1754,7 @@ class PairSpreadQueryService:
                 if include_series
                 else []
             ),
+            funding_anchors=funding_anchors if include_series else [],
             realtime_funding=realtime_funding if include_series else [],
             warnings=warnings,
         )

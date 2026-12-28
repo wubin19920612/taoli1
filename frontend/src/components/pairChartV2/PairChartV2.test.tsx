@@ -73,29 +73,29 @@ describe("PairChartV2", () => {
     }
   });
 
-  it.each([145, 160, 167])("caps one more day at 168 hours from %s and explains disabled loading at the cap", async (hours) => {
+  it.each([697, 712, 719])("caps one more day at 720 hours from %s and explains disabled loading at the cap", async (hours) => {
     const p = props(); p.result.hours = hours;
     const { rerender } = render(<PairChartV2 {...p} />);
     fireEvent.click(screen.getByRole("button", { name: "再加载 1 天" }));
     expect(p.onLoadHours).toHaveBeenCalledTimes(1);
-    expect(p.onLoadHours).toHaveBeenCalledWith(168);
-    rerender(<PairChartV2 {...p} result={{ ...p.result, hours: 168 }} />);
+    expect(p.onLoadHours).toHaveBeenCalledWith(720);
+    rerender(<PairChartV2 {...p} result={{ ...p.result, hours: 720 }} />);
     const more = screen.getByRole("button", { name: "再加载 1 天" });
-    const sevenDays = screen.getByRole("button", { name: "加载至 7 天" });
+    const thirtyDays = screen.getByRole("button", { name: "加载至 30 天" });
     expect(more.hasAttribute("disabled")).toBe(true);
-    expect(sevenDays.hasAttribute("disabled")).toBe(true);
-    fireEvent.click(more); fireEvent.click(sevenDays);
+    expect(thirtyDays.hasAttribute("disabled")).toBe(true);
+    fireEvent.click(more); fireEvent.click(thirtyDays);
     expect(p.onLoadHours).toHaveBeenCalledTimes(1);
     fireEvent.mouseEnter(more.parentElement!);
-    expect((await screen.findByRole("tooltip")).textContent).toBe("超过 7 天后端会改为小时周期");
+    expect((await screen.findByRole("tooltip")).textContent).toBe("已达 30 天快捷上限（超过 7 天后端会改为小时周期）");
   });
 
   it("loads more, swaps, toggles series and manages empty/visible threshold lines", () => {
     const p = props(); render(<PairChartV2 {...p} />);
     const chart = chartMocks[0];
     fireEvent.click(screen.getByRole("button", { name: "再加载 1 天" }));
-    fireEvent.click(screen.getByRole("button", { name: "加载至 7 天" }));
-    expect(p.onLoadHours.mock.calls).toEqual([[28], [168]]);
+    fireEvent.click(screen.getByRole("button", { name: "加载至 30 天" }));
+    expect(p.onLoadHours.mock.calls).toEqual([[28], [720]]);
     fireEvent.click(screen.getByRole("button", { name: "⇆ 切换" })); expect(p.onSwap).toHaveBeenCalledTimes(1);
     fireEvent.click(screen.getByRole("button", { name: "价格 A · Binance BTC" }));
     expect(chart.series[1].applyOptions).toHaveBeenLastCalledWith({ visible: false });
@@ -353,6 +353,25 @@ describe("PairChartV2", () => {
       lineVisible: false,
       pointMarkersVisible: true,
       pointMarkersRadius: 3.5
+    }));
+  });
+
+  it("shows explicit HL sub-DEX and aliased symbols in V2 summary, toolbar, and premium legend (#T044)", () => {
+    const p = props();
+    p.result.leg1 = { exchange: "hyperliquid", market_type: "future", dex: "xyz", symbol: "OPENAIUSDT" };
+    p.result.leg2 = { exchange: "hyperliquid", market_type: "future", dex: "io", symbol: "OAIUSDT" };
+    render(<PairChartV2 {...p} premiumEnabled premiumSupported premiumCompare={premiumCompareFixture()} />);
+    expect(document.querySelector(".pair-v2-toolbar")?.textContent).toContain("hl:xyz OPENAI 多 / hl:io OAI 空");
+    expect(document.querySelector(".pair-v2-funding-summary")?.textContent).toContain("左 hl:xyz OPENAI");
+    expect(document.querySelector(".pair-v2-funding-summary")?.textContent).toContain("右 hl:io OAI");
+    // 切换展开 3pane，确认溢价序列标题带上完整子 DEX 和短标
+    fireEvent.click(screen.getByRole("button", { name: "两腿溢价" }));
+    const secondChart = chartMocks[1];
+    expect(secondChart.series[8].applyOptions).toHaveBeenCalledWith(expect.objectContaining({
+      title: "买腿(左) hl:xyz OPENAI 溢价"
+    }));
+    expect(secondChart.series[9].applyOptions).toHaveBeenCalledWith(expect.objectContaining({
+      title: "卖腿(右) hl:io OAI 溢价"
     }));
   });
 });

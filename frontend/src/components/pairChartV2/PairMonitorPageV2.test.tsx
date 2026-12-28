@@ -65,7 +65,7 @@ describe("PairMonitorPage v2 integration", () => {
     second.unmount();
   });
 
-  it("reuses query and swap callbacks, preserving identity and interval while limiting history requests to seven days", async () => {
+  it("reuses query and swap callbacks, preserving identity and interval while limiting history requests to 30 days", async () => {
     render(<PairMonitorPage />);
     await waitFor(() => expect(screen.getByRole("button", { name: "再加载 1 天" }).hasAttribute("disabled")).toBe(false));
     const original = latestQuery().searchParams;
@@ -74,15 +74,15 @@ describe("PairMonitorPage v2 integration", () => {
     for (const key of ["leg1_exchange", "leg2_exchange", "leg1_symbol", "leg2_symbol", "interval_seconds"]) {
       expect(latestQuery().searchParams.get(key)).toBe(original.get(key));
     }
-    await waitFor(() => expect(screen.getByRole("button", { name: "加载至 7 天" }).className).not.toContain("loading"));
-    fireEvent.click(screen.getByRole("button", { name: "加载至 7 天" }));
-    await waitFor(() => expect(latestQuery().searchParams.get("hours")).toBe("168"));
+    await waitFor(() => expect(screen.getByRole("button", { name: "加载至 30 天" }).className).not.toContain("loading"));
+    fireEvent.click(screen.getByRole("button", { name: "加载至 30 天" }));
+    await waitFor(() => expect(latestQuery().searchParams.get("hours")).toBe("720"));
     await waitFor(() => expect(screen.getByRole("button", { name: "再加载 1 天" }).className).not.toContain("loading"));
     const queries = requests.filter((r) => r.pathname.endsWith("/pair-spread/query")).length;
     expect(screen.getByRole("button", { name: "再加载 1 天" }).hasAttribute("disabled")).toBe(true);
-    expect(screen.getByRole("button", { name: "加载至 7 天" }).hasAttribute("disabled")).toBe(true);
+    expect(screen.getByRole("button", { name: "加载至 30 天" }).hasAttribute("disabled")).toBe(true);
     fireEvent.click(screen.getByRole("button", { name: "再加载 1 天" }));
-    fireEvent.click(screen.getByRole("button", { name: "加载至 7 天" }));
+    fireEvent.click(screen.getByRole("button", { name: "加载至 30 天" }));
     expect(requests.filter((r) => r.pathname.endsWith("/pair-spread/query"))).toHaveLength(queries);
     expect(latestQuery().searchParams.get("interval_seconds")).toBe("60");
     await waitFor(() => expect(screen.getByRole("button", { name: "⇆ 切换" }).hasAttribute("disabled")).toBe(false));
@@ -90,20 +90,20 @@ describe("PairMonitorPage v2 integration", () => {
     await waitFor(() => expect(latestQuery().searchParams.get("leg1_exchange")).toBe("bitget"));
     expect(latestQuery().searchParams.get("leg2_exchange")).toBe("binance");
     for (const request of requests.filter((r) => r.pathname.endsWith("/pair-spread/query"))) {
-      expect(Number(request.searchParams.get("hours"))).toBeLessThanOrEqual(168);
+      expect(Number(request.searchParams.get("hours"))).toBeLessThanOrEqual(720);
     }
   });
 
-  it("requests only the remaining hours when one more day would exceed seven days", async () => {
-    window.history.replaceState({}, "", window.location.href.replace("hours=4", "hours=160"));
+  it("requests only the remaining hours when one more day would exceed 30 days", async () => {
+    window.history.replaceState({}, "", window.location.href.replace("hours=4", "hours=712"));
     render(<PairMonitorPage />);
     await waitFor(() => expect(screen.getByRole("button", { name: "再加载 1 天" }).hasAttribute("disabled")).toBe(false));
     fireEvent.click(screen.getByRole("button", { name: "再加载 1 天" }));
-    await waitFor(() => expect(latestQuery().searchParams.get("hours")).toBe("168"));
-    expect(latestQuery().searchParams.get("interval_seconds")).toBe("60");
+    await waitFor(() => expect(latestQuery().searchParams.get("hours")).toBe("720"));
+    expect(latestQuery().searchParams.get("interval_seconds")).toBe("3600");
     await waitFor(() => expect(screen.getByRole("button", { name: "再加载 1 天" }).hasAttribute("disabled")).toBe(true));
     for (const request of requests.filter((r) => r.pathname.endsWith("/pair-spread/query"))) {
-      expect(Number(request.searchParams.get("hours"))).toBeLessThanOrEqual(168);
+      expect(Number(request.searchParams.get("hours"))).toBeLessThanOrEqual(720);
     }
   });
 
@@ -189,5 +189,108 @@ describe("PairMonitorPage v2 integration", () => {
     await waitFor(() => expect(latestQuery().searchParams.get("hours")).toBe("168"));
     expect(latestQuery().searchParams.get("interval_seconds")).toBe("3600");
     expect((screen.getByRole("spinbutton", { name: "查询小时" }) as HTMLInputElement).value).toBe("168");
+
+    // 30d 快捷范围 (#T046)
+    await waitFor(() => expect(screen.getByTestId("chart-range-30d").hasAttribute("disabled")).toBe(false));
+    fireEvent.click(screen.getByTestId("chart-range-30d"));
+    await waitFor(() => expect(latestQuery().searchParams.get("hours")).toBe("720"));
+    expect(latestQuery().searchParams.get("interval_seconds")).toBe("3600");
+    expect((screen.getByRole("spinbutton", { name: "查询小时" }) as HTMLInputElement).value).toBe("720");
+  });
+
+  it("shows shortfall tag in context row for truncated history, hides it on full window, and fills V1 left funding edge without hatch (#T044/#T045)", async () => {
+    localStorage.setItem("pair-chart-version", "v1");
+    window.history.replaceState({}, "", "/?page=pair-monitor&leg1_exchange=gate&leg1_market_type=future&leg1_symbol=OPENAIUSDT&leg2_exchange=hyperliquid&leg2_market_type=future&leg2_dex=xyz&leg2_symbol=OPENAIUSDT&hours=72&interval_seconds=900");
+    let returnFull = false;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input), "http://localhost");
+      requests.push(url);
+      if (url.pathname.endsWith("/pair-spread/presets")) return Response.json([]);
+      if (url.pathname.endsWith("/pair-spread/hyperliquid-markets")) {
+        return Response.json([
+          { dex: "xyz", full_name: "XYZ DEX", assets: [{ raw_symbol: "xyz:OPENAI", symbol: "OPENAIUSDT", base: "OPENAI", delisted: false }] }
+        ]);
+      }
+      if (url.pathname.endsWith("/pair-spread/funding-records/status")) return Response.json({ watched: false, item: null, samples: [], warnings: [] });
+      if (url.pathname.endsWith("/pair-spread/query")) {
+        const result = chartFixture();
+        result.leg1 = { exchange: "gate", market_type: "future", symbol: "OPENAIUSDT" };
+        result.leg2 = { exchange: "hyperliquid", market_type: "future", dex: "xyz", symbol: "OPENAIUSDT" };
+        result.hours = 72;
+        result.interval_seconds = 900;
+        result.interval_minutes = 15;
+        result.realtime_funding = [];
+        if (returnFull) {
+          result.first_seen_at = "2026-12-22T19:00:00Z";
+          result.last_seen_at = "2026-12-25T19:00:00Z";
+          result.points = [
+            { bucket_at: result.first_seen_at, leg1_close: 100, leg2_close: 101, spread_abs: 1, spread_pct: 1 },
+            { bucket_at: result.last_seen_at, leg1_close: 100, leg2_close: 101, spread_abs: 1, spread_pct: 1 }
+          ];
+          result.warnings = [];
+        } else {
+          result.first_seen_at = "2026-12-24T14:30:00Z";
+          result.last_seen_at = "2026-12-25T11:18:00Z";
+          result.points = [
+            { bucket_at: "2026-12-24T14:30:00Z", leg1_close: 100, leg2_close: 101, spread_abs: 1, spread_pct: 1 },
+            { bucket_at: "2026-12-25T00:00:00Z", leg1_close: 100, leg2_close: 101, spread_abs: 1, spread_pct: 1 },
+            { bucket_at: "2026-12-25T11:18:00Z", leg1_close: 100, leg2_close: 101, spread_abs: 1, spread_pct: 1 }
+          ];
+          result.funding_history = [
+            { exchange: "gate", symbol: "OPENAIUSDT", funding_time: "2026-12-25T00:00:00Z", funding_rate_pct: -0.05 },
+            { exchange: "hyperliquid", dex: "xyz", symbol: "OPENAIUSDT", funding_time: "2026-12-25T00:00:00Z", funding_rate_pct: 0.02 }
+          ];
+          result.funding_anchors = [
+            { exchange: "gate", symbol: "OPENAIUSDT", funding_time: "2026-12-24T08:00:00Z", funding_rate_pct: -0.04 },
+            { exchange: "hyperliquid", dex: "xyz", symbol: "OPENAIUSDT", funding_time: "2026-12-24T14:00:00Z", funding_rate_pct: 0.01 }
+          ];
+          result.warnings = ["请求3天，最早可对齐K线为2026-12-24 22:30（右腿 hyperliquid(xyz) 最早 2026-12-24 22:30），已按可获取数据展示。"];
+        }
+        return Response.json(result);
+      }
+      if (url.pathname.endsWith("/premium-index/query")) {
+        const exchange = url.searchParams.get("exchange") ?? "gate";
+        return Response.json(premiumSideFixture(exchange, "OPENAIUSDT", []));
+      }
+      return Response.json({});
+    }));
+
+    render(<PairMonitorPage />);
+    const tag = await screen.findByTestId("pair-history-shortfall-tag");
+    expect(tag.textContent).toContain("实际仅 20.8h（右腿 hl:xyz 最早 12-24 22:30）");
+    expect(screen.getByTestId("pair-v1-funding-pane")).toBeTruthy();
+    expect(document.querySelector(".pair-v1-no-funding-gap")).toBeNull();
+    // 切换满窗后不应再误报
+    returnFull = true;
+    fireEvent.click(screen.getByTestId("chart-range-72h"));
+    await waitFor(() => expect(screen.queryByTestId("pair-history-shortfall-tag")).toBeNull());
+  });
+
+  it("does not falsely flag full-window coarse-interval queries (e.g. 6h with 4h buckets) as shortfall", async () => {
+    window.history.replaceState({}, "", "/?page=pair-monitor&leg1_exchange=binance&leg1_market_type=future&leg1_symbol=BTCUSDT&leg2_exchange=bitget&leg2_market_type=future&leg2_symbol=BTCUSDT&hours=6&interval_seconds=14400");
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname.endsWith("/pair-spread/presets")) return Response.json([]);
+      if (url.pathname.endsWith("/pair-spread/funding-records/status")) return Response.json({ watched: false, item: null, samples: [], warnings: [] });
+      if (url.pathname.endsWith("/pair-spread/query")) {
+        const result = chartFixture();
+        result.hours = 6;
+        result.interval_seconds = 14400;
+        result.interval_minutes = 240;
+        result.first_seen_at = "2026-12-25T12:00:00Z";
+        result.last_seen_at = "2026-12-25T12:00:00Z";
+        result.points = [{ bucket_at: "2026-12-25T12:00:00Z", leg1_close: 100, leg2_close: 101, spread_abs: 1, spread_pct: 1 }];
+        result.warnings = [];
+        return Response.json(result);
+      }
+      if (url.pathname.endsWith("/premium-index/query")) {
+        return Response.json(premiumSideFixture(url.searchParams.get("exchange") ?? "binance", "BTCUSDT", []));
+      }
+      return Response.json({});
+    }));
+
+    render(<PairMonitorPage />);
+    await waitFor(() => expect(screen.getByTestId("pair-chart-v2")).toBeTruthy());
+    expect(screen.queryByTestId("pair-history-shortfall-tag")).toBeNull();
   });
 });

@@ -377,6 +377,10 @@ def apply_pair_spread_symbol_aliases(
         point.model_copy(update={"symbol": _funding_symbol(point, leg1_alias, leg2_alias)})
         for point in result.funding_history
     ]
+    funding_anchors = [
+        point.model_copy(update={"symbol": _funding_symbol(point, leg1_alias, leg2_alias)})
+        for point in result.funding_anchors
+    ]
     return result.model_copy(
         update={
             "leg1": result.leg1.model_copy(update={"symbol": leg1_alias.canonical_symbol}),
@@ -390,6 +394,7 @@ def apply_pair_spread_symbol_aliases(
             else result.spread_pct,
             "current": current,
             "funding_history": funding_history,
+            "funding_anchors": funding_anchors,
         }
     )
 
