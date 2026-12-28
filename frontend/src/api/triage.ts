@@ -169,6 +169,8 @@ export interface HuiceV23EvalDetail {
   minutes_to_settle?: number | null;
   tradfi_offhours?: boolean;
   tradfi_session_reason?: string | null;
+  reset_blackout?: boolean;
+  reset_blackout_reason?: string | null;
   soft_warnings?: HuiceV23RejectItem[];
   reasons?: string[];
   rejects: HuiceV23RejectItem[];

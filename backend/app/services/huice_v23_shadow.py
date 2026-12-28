@@ -11,7 +11,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict, defaultdict, deque
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from math import isfinite
 from typing import Any, Literal, Sequence
 
@@ -165,12 +165,184 @@ def _estimate_depth_slip_bp(m: MarketSnapshot, target_notional_u: float = 1500.0
     elif vol >= 20_000_000.0:
         liq_slip = 1.5
     elif vol >= 5_000_000.0:
-        liq_slip = 3.0
+        liq_slip = 2.5
     elif vol >= 1_000_000.0:
-        liq_slip = 5.5
+        liq_slip = 3.5
     else:
-        liq_slip = 9.0
+        liq_slip = 6.0
     return round(min(45.0, max(0.5, bbo_half + liq_slip)), 2)
+
+
+def _leg_has_funding_source(leg: MarketSnapshot) -> bool:
+    if leg.market_type == MarketType.SPOT:
+        return True
+    if _safe_float(leg.funding_rate_pct) is not None or _safe_float(leg.funding_next_rate_pct) is not None:
+        return True
+    if _safe_float(leg.premium_index_pct) is not None:
+        return True
+    mp = _safe_float(leg.mark_price)
+    ip = _safe_float(leg.index_price)
+    return mp is not None and ip is not None and mp > 0.0 and ip > 0.0
+
+
+def _is_any_leg_settling_this_hour(
+    legs: Sequence[MarketSnapshot],
+    now_utc: datetime,
+    *,
+    min_to_settle: float | None = None,
+) -> bool:
+    """统一判断本小时（含刚过整点 :00~:04 的 4h/8h 结算余震窗）是否有永续腿发生资金费率结算。"""
+    now_u = now_utc.replace(tzinfo=UTC) if now_utc.tzinfo is None else now_utc.astimezone(UTC)
+    if min_to_settle is not None and min_to_settle <= 60.0:
+        return True
+    future_ivs = [
+        int(m.funding_interval_hours or 8)
+        for m in legs
+        if m.market_type == MarketType.FUTURE and int(m.funding_interval_hours or 8) > 0
+    ]
+    if not future_ivs:
+        return False
+    if any(iv <= 1 for iv in future_ivs):
+        return True
+    if now_u.minute < 5 and any(now_u.hour % iv == 0 for iv in future_ivs):
+        return True
+    next_hour = (now_u.hour + 1) % 24
+    if now_u.minute >= 55 and any(next_hour % iv == 0 for iv in future_ivs):
+        return True
+    return False
+
+
+def _project_pair_funding_profile(
+    buy_leg: MarketSnapshot,
+    sell_leg: MarketSnapshot,
+    now_utc: datetime,
+) -> dict[str, Any]:
+    """复用主引擎 project_leg_funding 做实时溢价资费预测与离散结算现金流汇总（纯计算，失败优雅回落静态费率，缺资费不伪造高息）。"""
+    from app.services.triage_equilibrium import (
+        EVENT_MERGE_TOLERANCE_SECONDS,
+        _cashflow_for_side,
+        _notional_weights,
+        project_leg_funding,
+    )
+
+    now_u = now_utc.replace(tzinfo=UTC) if now_utc.tzinfo is None else now_utc.astimezone(UTC)
+    buy_iv = int(buy_leg.funding_interval_hours or 8) if buy_leg.market_type == MarketType.FUTURE else 0
+    sell_iv = int(sell_leg.funding_interval_hours or 8) if sell_leg.market_type == MarketType.FUTURE else 0
+    missing_funding_leg = (not _leg_has_funding_source(buy_leg)) or (not _leg_has_funding_source(sell_leg))
+    buy_fr_static = 0.0 if buy_leg.market_type == MarketType.SPOT else (_safe_float(buy_leg.funding_rate_pct, 0.0) or 0.0)
+    sell_fr_static = 0.0 if sell_leg.market_type == MarketType.SPOT else (_safe_float(sell_leg.funding_rate_pct, 0.0) or 0.0)
+    static_net_hr_pct = ((sell_fr_static / sell_iv) if sell_iv > 0 else 0.0) - ((buy_fr_static / buy_iv) if buy_iv > 0 else 0.0)
+    if missing_funding_leg and static_net_hr_pct > 0.0:
+        static_net_hr_pct = 0.0
+
+    buy_proj = None
+    sell_proj = None
+    steps_by_h: dict[str, list[tuple[float, bool]]] = {}
+    used_discrete = False
+    try:
+        w_b, w_s = _notional_weights(buy_leg, sell_leg)
+        buy_proj = project_leg_funding(buy_leg, side="long", now=now_u, notional_weight=w_b)
+        sell_proj = project_leg_funding(sell_leg, side="short", now=now_u, notional_weight=w_s)
+
+        def _discrete_steps(horizon_hours: float) -> list[tuple[float, bool]]:
+            if horizon_hours <= 0.0 or (buy_proj is None and sell_proj is None):
+                return []
+            raw_events: list[tuple[datetime, float, bool]] = []
+            for proj in (buy_proj, sell_proj):
+                if proj is None or proj.market_type == MarketType.SPOT.value:
+                    continue
+                if proj.next_settlement_at is None or not proj.interval_hours or proj.interval_hours <= 0:
+                    continue
+                iv_h = int(proj.interval_hours)
+                t = proj.next_settlement_at
+                t = t.replace(tzinfo=UTC) if t.tzinfo is None else t.astimezone(UTC)
+                step = timedelta(hours=iv_h)
+                # 覆盖整点滚期时钟微偏（容差 EVENT_MERGE_TOLERANCE_SECONDS），同时按周期上限封顶拍数防 :59:59.x 双倍计息
+                if horizon_hours >= float(iv_h):
+                    limit_end = now_u + timedelta(hours=horizon_hours, seconds=EVENT_MERGE_TOLERANCE_SECONDS)
+                    max_events = int(horizon_hours // iv_h)
+                else:
+                    limit_end = now_u + timedelta(hours=horizon_hours, seconds=1)
+                    max_events = 1
+                idx = 0
+                while idx < max_events and t <= limit_end:
+                    rate = float(proj.projected_current_rate_pct) if idx == 0 else float(proj.steady_rate_pct)
+                    cf = _cashflow_for_side(rate, proj.side) * float(proj.notional_weight)
+                    # 仅对正在收息（cf > 0）且自身已锁定的当拍标记 locked，禁止 0 息 1h 腿跨腿抬升未锁 8h 腿
+                    is_recv_locked = bool(cf > 0.0 and idx == 0 and (proj.current_locked or proj.progress_ratio >= 0.5))
+                    raw_events.append((t, cf, is_recv_locked))
+                    t = t + step
+                    idx += 1
+            if not raw_events:
+                return []
+            raw_events.sort(key=lambda item: item[0])
+            merged: list[tuple[float, bool]] = []
+            i = 0
+            while i < len(raw_events):
+                anchor_t = raw_events[i][0]
+                step_cf = 0.0
+                step_locked = False
+                j = i
+                while j < len(raw_events) and (raw_events[j][0] - anchor_t).total_seconds() <= EVENT_MERGE_TOLERANCE_SECONDS:
+                    step_cf += raw_events[j][1]
+                    step_locked = step_locked or raw_events[j][2]
+                    j += 1
+                if missing_funding_leg and step_cf > 0.0:
+                    step_cf = 0.0
+                    step_locked = False
+                merged.append((step_cf, step_locked))
+                i = j
+            return merged
+
+        for h_key, h_hours in HORIZON_HOURS_MAP.items():
+            steps_by_h[h_key] = _discrete_steps(h_hours)
+        used_discrete = bool(steps_by_h.get("8h"))
+    except Exception:  # noqa: BLE001
+        buy_proj = None
+        sell_proj = None
+        steps_by_h = {}
+        used_discrete = False
+
+    if used_discrete:
+        carry_8h_pct = sum(cf for cf, _ in steps_by_h["8h"])
+        if missing_funding_leg and carry_8h_pct > 0.0:
+            carry_8h_pct = 0.0
+        net_hr_pct = carry_8h_pct / 8.0
+        abs_single_fr_bp = max(
+            abs(float(buy_proj.projected_current_rate_pct)) if buy_proj is not None else 0.0,
+            abs(float(sell_proj.projected_current_rate_pct)) if sell_proj is not None else 0.0,
+            abs(buy_fr_static),
+            abs(sell_fr_static),
+        ) * 100.0
+        mts_vals = [
+            float(p.minutes_to_settlement)
+            for p in (buy_proj, sell_proj)
+            if p is not None and p.minutes_to_settlement is not None
+        ]
+        min_to_settle = round(min(mts_vals), 1) if mts_vals else None
+    else:
+        net_hr_pct = static_net_hr_pct
+        carry_8h_pct = net_hr_pct * 8.0
+        abs_single_fr_bp = max(abs(buy_fr_static), abs(sell_fr_static)) * 100.0
+        mts_vals = [
+            m for m in (_minutes_to_next_settle(buy_leg, now_u), _minutes_to_next_settle(sell_leg, now_u))
+            if m is not None
+        ]
+        min_to_settle = min(mts_vals) if mts_vals else None
+
+    return {
+        "used_discrete": used_discrete,
+        "missing_funding_leg": missing_funding_leg,
+        "steps_by_h": steps_by_h,
+        "net_hr_pct": net_hr_pct,
+        "static_net_hr_pct": static_net_hr_pct,
+        "carry_8h_pct": carry_8h_pct,
+        "carry_8h_bp": round(carry_8h_pct * 100.0, 2),
+        "abs_single_fr_bp": abs_single_fr_bp,
+        "min_to_settle": min_to_settle,
+        "buy_iv": buy_iv,
+        "sell_iv": sell_iv,
+    }
 
 
 def _minutes_to_next_settle(m: MarketSnapshot, now_utc: datetime) -> float | None:
@@ -497,6 +669,19 @@ class HuiceV23ShadowEvaluator:
             p50 = _safe_float(getattr(st, "p50", None))
             samples = int(getattr(st, "sample_count", 0) or 0)
             if p50 is not None and samples >= 6:
+                span_min = _safe_float(getattr(st, "span_minutes", None))
+                # 与主引擎 _structural_p50_weight 对齐：仅当 15m 桶覆盖度充足时线性放满权重，避免刚重启/短窗样本误扣全额 P50
+                if span_min is not None and span_min >= 0.0:
+                    if getattr(st, "new_listing_no_baseline", False):
+                        return 0.0, False
+                    expected_buckets = max(1.0, span_min / 15.0 + 1.0)
+                    coverage = min(1.0, samples / expected_buckets)
+                    w_count = min(1.0, max(0.0, (samples - 6.0) / 10.0))
+                    w_cov = min(1.0, max(0.0, (coverage - 0.25) / 0.20))
+                    weight = w_count * w_cov
+                    if weight <= 0.0:
+                        return 0.0, False
+                    return round(p50 * weight, 4), True
                 return round(p50, 4), True
         except Exception:  # noqa: BLE001
             pass
@@ -539,32 +724,26 @@ class HuiceV23ShadowEvaluator:
         bbo_sell_bp = _leg_bbo_full_bp(sell_leg)
         max_bbo_bp = round(max(bbo_buy_bp, bbo_sell_bp), 2)
 
-        # 资费与周期特征
-        buy_fr = 0.0 if buy_leg.market_type == MarketType.SPOT else (_safe_float(buy_leg.funding_rate_pct, 0.0) or 0.0)
-        sell_fr = 0.0 if sell_leg.market_type == MarketType.SPOT else (_safe_float(sell_leg.funding_rate_pct, 0.0) or 0.0)
-        buy_iv = int(buy_leg.funding_interval_hours or 8) if buy_leg.market_type == MarketType.FUTURE else 0
-        sell_iv = int(sell_leg.funding_interval_hours or 8) if sell_leg.market_type == MarketType.FUTURE else 0
-        buy_hr = (buy_fr / buy_iv) if buy_iv > 0 else 0.0
-        sell_hr = (sell_fr / sell_iv) if sell_iv > 0 else 0.0
-        net_hr_pct = sell_hr - buy_hr
-        carry_8h_pct = net_hr_pct * 8.0
-        carry_8h_bp = round(carry_8h_pct * 100.0, 2)
+        # 资费与周期特征（接入 project_leg_funding 实时溢价预测与离散结算现金流）
+        fprof = _project_pair_funding_profile(buy_leg, sell_leg, now_utc)
+        buy_iv = fprof["buy_iv"]
+        sell_iv = fprof["sell_iv"]
+        net_hr_pct = fprof["net_hr_pct"]
+        carry_8h_pct = fprof["carry_8h_pct"]
+        carry_8h_bp = fprof["carry_8h_bp"]
         active_ivs = [iv for iv in (buy_iv, sell_iv) if iv > 0]
         fast_iv_h = min(active_ivs) if active_ivs else 8
         is_iv_mismatch = len(active_ivs) == 2 and active_ivs[0] != active_ivs[1]
-        abs_single_fr_bp = max(abs(buy_fr), abs(sell_fr)) * 100.0
-
-        min_to_settle_vals = [
-            m for m in (_minutes_to_next_settle(buy_leg, now_utc), _minutes_to_next_settle(sell_leg, now_utc))
-            if m is not None
-        ]
-        min_to_settle = min(min_to_settle_vals) if min_to_settle_vals else None
-        settling_this_hour = (min_to_settle is not None and min_to_settle <= 60.0) or (fast_iv_h <= 1)
+        abs_single_fr_bp = fprof["abs_single_fr_bp"]
+        min_to_settle = fprof["min_to_settle"]
+        settling_this_hour = _is_any_leg_settling_this_hour((buy_leg, sell_leg), now_utc, min_to_settle=min_to_settle)
 
         rejects: list[dict[str, str]] = []
         soft_warnings: list[dict[str, str]] = []
         tradfi_offhours = False
         tradfi_session_reason: str | None = None
+        reset_blackout = False
+        reset_blackout_reason: str | None = None
 
         def _reject(code: str, detail: str) -> None:
             rejects.append({"code": code, "label": REJECT_LABELS.get(code, code), "detail": detail})
@@ -636,7 +815,7 @@ class HuiceV23ShadowEvaluator:
                         _reject("V23_COLLAR_OR_INDEX", f"HIP-3 原生溢价 {prem_pct:.2f}% 触发双向撞板封锁")
                         break
 
-        # 4) m02: 四时段缩仓 + 整点 :58~:01 黑洞
+        # 4) m02: 四时段缩仓 + 整点 :58~:01 防踩踏软提醒（不硬拦截、不向常态 V* 注入临时负惩罚）
         is_longtail = min_vol_24h < 3_000_000.0
         est_depth_u = max(
             5_000.0,
@@ -655,7 +834,13 @@ class HuiceV23ShadowEvaluator:
             is_longtail=is_longtail,
         )
         if sess_guard.block_open_reason:
-            _reject("V23_RESET_BLACKOUT", f"{sess_guard.block_open_reason} ({sess_guard.session}/{sess_guard.settle_tier})")
+            reset_blackout = True
+            reset_blackout_reason = sess_guard.block_open_reason
+            soft_warnings.append({
+                "code": "V23_RESET_BLACKOUT",
+                "label": "整点防踩踏",
+                "detail": f"当前处于整点结算窗 ({sess_guard.block_open_reason}, {sess_guard.session}/{sess_guard.settle_tier})，建议避开 :58~:01 市价追单或改挂 Maker",
+            })
 
         # 5) 流动性与 BBO 硬底线
         if vols and min_vol_24h < 200_000.0:
@@ -663,9 +848,9 @@ class HuiceV23ShadowEvaluator:
         if max_bbo_bp > 45.0:
             _reject("V23_WIDE_BBO", f"最宽腿盘口点差 {max_bbo_bp:.1f}bp > 45bp 红线")
 
-        # 6) m03: COST_OPTIMAL_MT_TT 执行路由 + 毒单速度硬拦
-        slip_buy_bp = _estimate_depth_slip_bp(buy_leg) * sess_guard.slip_multiplier
-        slip_sell_bp = _estimate_depth_slip_bp(sell_leg) * sess_guard.slip_multiplier
+        # 6) m03: COST_OPTIMAL_MT_TT 执行路由 + 毒单速度硬拦（按常态滑点估值，整点防踩踏仅作软提示不砸负 V*）
+        slip_buy_bp = _estimate_depth_slip_bp(buy_leg)
+        slip_sell_bp = _estimate_depth_slip_bp(sell_leg)
         as_buy_bp = round(4.2 + 0.08 * min(80.0, vel_1m_bp), 2)
         as_sell_bp = round(4.2 + 0.08 * min(80.0, vel_1m_bp), 2)
         exec_mode_hint = "MODE2_CONFLUENCE" if carry_8h_bp >= 25.0 else "MODE1_PULSE"
@@ -688,7 +873,7 @@ class HuiceV23ShadowEvaluator:
         if exec_dec.exec_mode == "BLOCK":
             _reject("V23_TOXIC_VEL", f"1m 价差速率 {vel_1m_bp:.1f}bp/m 触发毒单拦截 ({exec_dec.blocked_reason})")
 
-        # 7) m04: 正交双查表 (ETA_PROD_TABLE x HORIZON_ALPHAS_BY_REGIME) + H*(x) 倒计时
+        # 7) m04: 正交双查表 (ETA_PROD_TABLE x HORIZON_ALPHAS_BY_REGIME) + 实时预测离散结算 + H*(x) 倒计时
         p50_pct, p50_known = self._baseline_p50(
             baseline,
             pair_type=pair_type,
@@ -701,12 +886,19 @@ class HuiceV23ShadowEvaluator:
             now_s=now_s,
         )
         eff_anchor = p50_pct if p50_known else 0.0
-        if p50_known and abs(eff_anchor) > 0.45 and carry_8h_bp < 25.0:
+        # 仅对非顺风 Carry / 逆风脉冲启用 |P50| > 0.45% 漂移硬拦；顺风吃息（carry_8h >= 10bp 且正开仓）的高 P50 属正常资费定价基差，不再误杀
+        if p50_known and abs(eff_anchor) > 0.45 and (carry_8h_bp < 10.0 or open_sp < 0.0):
             _reject("V23_ANCHOR_DRIFT", f"24h 基线 |P50|={abs(eff_anchor):.2f}% > 0.45% 漂移拦截")
 
-        room_pct = open_sp - max(0.0, eff_anchor)
+        # 正价差开仓保底 room >= 0（不再把低于 P50 的正开 Carry 倒扣成负数）；负价差开仓全额扣减即期倒挂（严禁乘 alpha 缩水）
+        room_pct = max(0.0, open_sp - max(0.0, eff_anchor)) if open_sp >= 0.0 else open_sp
         streak_k = 2 if carry_8h_bp >= 25.0 else 1
         eta_prod = lookup_eta_prod(fast_iv_h, streak_k, abs_single_fr_bp)
+        # 仅当已扣高 P50 (>=0.25%) 的持续顺风 Carry 时，对整段 8h 放开 0.60/0.55 防双重折损；未扣高 P50 时仅对收息主导腿已锁定的当拍局部抬至 0.60
+        has_high_p50_carry = (not fprof["missing_funding_leg"]) and carry_8h_bp >= 20.0 and open_sp >= 0.0 and eff_anchor >= 0.25
+        carry_eta_first = max(eta_prod, 0.60) if has_high_p50_carry else eta_prod
+        carry_eta_next = max(eta_prod, 0.55) if has_high_p50_carry else eta_prod
+        allow_locked_first_boost = (not fprof["missing_funding_leg"]) and carry_8h_bp >= 20.0 and open_sp >= 0.0
         hw_pen = resolve_headwind_penalty(net_hr_pct * 100.0, headwind_streak=0)
 
         fb_t, fb_m = _leg_fee_bp(buy_ex, buy_leg.market_type, buy_q)
@@ -739,7 +931,7 @@ class HuiceV23ShadowEvaluator:
                     fx_fee_bp=fx_bp,
                 ),
             )
-        eff_cost_pct = (cost_tt_pct if exec_dec.exec_mode == "TT" else cost_mt_pct) + sess_guard.extra_edge_pad_bp / 100.0
+        eff_cost_pct = cost_tt_pct if exec_dec.exec_mode == "TT" else cost_mt_pct
 
         if carry_8h_bp >= 40.0 and room_pct < 0.60:
             regime = "CARRY_PRICED_IN"
@@ -751,12 +943,32 @@ class HuiceV23ShadowEvaluator:
         alphas = HORIZON_ALPHAS_BY_REGIME[regime]
         v_by_h: dict[str, float] = {}
         for h_key, h_hours in HORIZON_HOURS_MAP.items():
-            fr_term = (
-                (net_hr_pct * h_hours * eta_prod)
-                if net_hr_pct >= 0.0
-                else (net_hr_pct * h_hours * hw_pen)
+            if fprof["used_discrete"]:
+                fr_term = 0.0
+                for step_idx, (step_cf, step_locked) in enumerate(fprof["steps_by_h"].get(h_key, ())):
+                    if step_cf >= 0.0:
+                        if has_high_p50_carry:
+                            step_eta = carry_eta_first if step_idx == 0 else carry_eta_next
+                        elif allow_locked_first_boost and step_idx == 0 and step_locked:
+                            step_eta = max(eta_prod, 0.60)
+                        else:
+                            step_eta = eta_prod
+                        fr_term += step_cf * step_eta
+                    else:
+                        fr_term += step_cf * hw_pen
+            else:
+                fr_term = (
+                    (net_hr_pct * h_hours * carry_eta_first)
+                    if net_hr_pct >= 0.0
+                    else (net_hr_pct * h_hours * hw_pen)
+                )
+            # 负价差开仓（open_sp < 0）严禁乘以 alpha 缩水即期倒挂，并叠加向正中枢回归的平仓损耗
+            spread_term = (
+                alphas[h_key] * room_pct
+                if open_sp >= 0.0
+                else (open_sp - alphas[h_key] * max(0.0, eff_anchor))
             )
-            v_by_h[h_key] = round(alphas[h_key] * room_pct + fr_term - eff_cost_pct, 4)
+            v_by_h[h_key] = round(spread_term + fr_term - eff_cost_pct, 4)
 
         h_star, hold_min, policy_tier = select_optimal_horizon_v22(
             v_by_h,
@@ -768,10 +980,17 @@ class HuiceV23ShadowEvaluator:
             fast_iv_h=fast_iv_h,
             streak_k=streak_k,
         )
+        # 顺风吃息（4h/8h 周期且 carry_8h >= 15bp）若被 D1(15m/1h) 锁死错过结算拍，允许升级到更优的 4h/8h 持仓视界
+        if carry_8h_bp >= 15.0 and open_sp >= 0.0 and h_star in ("15m", "1h"):
+            best_carry_h = max(("4h", "8h"), key=lambda hk: v_by_h.get(hk, -999.0))
+            if v_by_h.get(best_carry_h, -999.0) > v_by_h.get(h_star, -999.0) + 0.05:
+                h_star = best_carry_h
+                hold_min = int(round(HORIZON_HOURS_MAP[h_star] * 60.0))
+                policy_tier = "D4_CARRY_HOLD_480M" if h_star == "8h" else "D3_SLOW_REVERT_240M"
         v_star = round(v_by_h.get(h_star, max(v_by_h.values())), 4)
 
         has_hard_reject = bool(rejects)
-        sub_track = "MODE2_CONFLUENCE" if (carry_8h_bp >= 25.0 and open_sp >= 0.55) else "MODE1_PULSE"
+        sub_track = "MODE2_CONFLUENCE" if (carry_8h_bp >= 25.0 and open_sp >= 0.0) else "MODE1_PULSE"
         if is_iv_mismatch and carry_8h_bp >= 20.0 and not has_hard_reject:
             sub_track = "MODE3_INTERMEDIATE_HARVEST"
         trigger_mode = sub_track
@@ -785,8 +1004,12 @@ class HuiceV23ShadowEvaluator:
                 tier = "J"
             else:
                 cur_tier = "O" if v_star >= O_ENTER_V_STAR_PCT else "DROPPED"
-                # 方案 A：SF（现合）禁止在负资费（carry_8h < 0）下走 Core45 降阈召回，不再放出“要付资费等价差回归”的 SF
-                sf_neg_funding = pair_type == "SF" and carry_8h_pct < 0.0
+                # 方案 A + 选项 2：SF（现合）只要实时预测或当前已报资费任一为负，或永续腿缺资费，即禁止走 Core45 降阈召回与 O 级低门槛
+                sf_neg_funding = pair_type == "SF" and (
+                    carry_8h_pct < 0.0
+                    or fprof["static_net_hr_pct"] < 0.0
+                    or fprof["missing_funding_leg"]
+                )
                 if allow_core45_recall and not sf_neg_funding:
                     ok_rec, rec_code, rec_v = evaluate_dual_channel_core45_recall(
                         is_hard_rejected=False,
@@ -862,7 +1085,7 @@ class HuiceV23ShadowEvaluator:
             "policy_tier": policy_tier,
             "policy_label": HORIZON_POLICY_LABELS.get(policy_tier, policy_tier),
             "regime": regime,
-            "eta_prod": eta_prod,
+            "eta_prod": round(carry_eta_first, 4),
             "open_spread_pct": round(open_sp, 4),
             "close_spread_pct": round(close_sp, 4),
             "p50_pct": round(eff_anchor, 4),
@@ -887,6 +1110,8 @@ class HuiceV23ShadowEvaluator:
             "session_size_mult": sess_guard.size_multiplier,
             "tradfi_offhours": tradfi_offhours,
             "tradfi_session_reason": tradfi_session_reason,
+            "reset_blackout": reset_blackout,
+            "reset_blackout_reason": reset_blackout_reason,
             "soft_warnings": soft_warnings,
             "rejects": rejects,
             **preset,
@@ -993,7 +1218,7 @@ class HuiceV23ShadowEvaluator:
                 open_bp = open_sp * 100.0
                 close_bp = close_sp * 100.0
                 if (
-                    (not vols or min_vol >= 200_000.0)
+                    len(vols) == 2 and min_vol >= 200_000.0
                     and canon not in self.pools.uta_carry_banned_majors
                     and not _is_delist_hard_blocked(buy_l, sell_l)
                     and open_bp >= th_bp
@@ -1005,20 +1230,29 @@ class HuiceV23ShadowEvaluator:
                     vel_bp = self._track_velocity_1m_bp(rk, open_sp, now_s, tick_vel_cache=tick_vel_cache)
                     sess_guard = evaluate_session_and_reset_guard(
                         ts_utc=now_utc, buy_exchange=ex_name, sell_exchange=ex_name,
-                        min_depth20_u=30_000.0, target_notional_u=1500.0, any_leg_settling_this_hour=False,
+                        min_depth20_u=30_000.0, target_notional_u=1500.0,
+                        any_leg_settling_this_hour=_is_any_leg_settling_this_hour((buy_l, sell_l), now_utc),
                     )
-                    if not sess_guard.block_open_reason:
-                        exec_dec = select_exec_route_v23(
-                            buy_ex=ex_name, buy_mkt="perp", buy_quote=_leg_quote(buy_l),
-                            sell_ex=ex_name, sell_mkt="perp", sell_quote=_leg_quote(sell_l),
-                            slip_buy_bp=_estimate_depth_slip_bp(buy_l), slip_sell_bp=_estimate_depth_slip_bp(sell_l),
-                            as_buy_bp=3.0, as_sell_bp=3.0,
-                            bbo_half_buy_bp=0.5 * _leg_bbo_full_bp(buy_l), bbo_half_sell_bp=0.5 * _leg_bbo_full_bp(sell_l),
-                            vel_1m_spread_bp=vel_bp, mode="MODE1_PULSE", is_same_exchange_carry=False,
-                        )
-                        if exec_dec.exec_mode != "BLOCK":
-                            rt_cost_pct = round(2.0 * exec_dec.est_one_way_cost_bp / 100.0, 4)
-                            v_star = round(open_sp * 0.85 - rt_cost_pct, 4)
+                    pulse_warnings = list(uta_soft_warnings)
+                    pulse_rb = bool(sess_guard.block_open_reason)
+                    if pulse_rb:
+                        pulse_warnings.append({
+                            "code": "V23_RESET_BLACKOUT",
+                            "label": "整点防踩踏",
+                            "detail": f"当前处于整点结算窗 ({sess_guard.block_open_reason})，建议避开 :58~:01 市价追单",
+                        })
+                    exec_dec = select_exec_route_v23(
+                        buy_ex=ex_name, buy_mkt="perp", buy_quote=_leg_quote(buy_l),
+                        sell_ex=ex_name, sell_mkt="perp", sell_quote=_leg_quote(sell_l),
+                        slip_buy_bp=_estimate_depth_slip_bp(buy_l), slip_sell_bp=_estimate_depth_slip_bp(sell_l),
+                        as_buy_bp=3.0, as_sell_bp=3.0,
+                        bbo_half_buy_bp=0.5 * _leg_bbo_full_bp(buy_l), bbo_half_sell_bp=0.5 * _leg_bbo_full_bp(sell_l),
+                        vel_1m_spread_bp=vel_bp, mode="MODE1_PULSE", is_same_exchange_carry=False,
+                    )
+                    if exec_dec.exec_mode != "BLOCK":
+                        rt_cost_pct = round(2.0 * exec_dec.est_one_way_cost_bp / 100.0, 4)
+                        v_star = round(open_sp * 0.85 - rt_cost_pct, 4)
+                        if v_star >= 0.10:
                             preset = _preset_params_for_card("ASTRO_SAME_EXCHANGE_USDC_PULSE_V23")
                             _emit({
                                 "engine_version": V23_ENGINE_VERSION,
@@ -1054,7 +1288,9 @@ class HuiceV23ShadowEvaluator:
                                 "session_size_mult": sess_guard.size_multiplier,
                                 "tradfi_offhours": uta_offhours,
                                 "tradfi_session_reason": uta_tradfi_reason if uta_offhours else None,
-                                "soft_warnings": uta_soft_warnings,
+                                "reset_blackout": pulse_rb,
+                                "reset_blackout_reason": sess_guard.block_open_reason,
+                                "soft_warnings": pulse_warnings,
                                 "reasons": [
                                     f"{ex_name.upper()} 同所 UTA 零强平脉冲（{open_bp:.1f}bp ≥ {th_bp:.0f}bp, G85 通过）",
                                     f"0bp FX + MT_USDC_MAKER（预估往返 {rt_cost_pct*100:.1f}bp）",
@@ -1063,32 +1299,46 @@ class HuiceV23ShadowEvaluator:
                                 **preset,
                             })
 
-                # 武器①-B：同所 UTA 吃息轨（MM_UTA 被动挂单零跨所强平；成交额放宽至 3万U + BBO<=25bp，向全部非禁主流币动态开放）
+                # 武器①-B：同所 UTA 真高息吃息轨（严控质量：双腿成交额已知且>=10万U + BBO<=15bp + 8h净息>=15bp + 衰减净值 V*>=0.30%，彻底封杀鸡肋低息单）
                 if (
                     canon not in self.pools.uta_carry_banned_majors
-                    and (not vols or min_vol >= 30_000.0)
-                    and max_bbo <= 25.0
+                    and len(vols) == 2 and min_vol >= 100_000.0
+                    and max_bbo <= 15.0
+                    and _leg_has_funding_source(m_usdt)
+                    and _leg_has_funding_source(m_usdc)
                 ):
-                    u_fr = _safe_float(m_usdt.funding_rate_pct)
-                    c_fr = _safe_float(m_usdc.funding_rate_pct)
-                    u_iv = int(m_usdt.funding_interval_hours or 8)
-                    c_iv = int(m_usdc.funding_interval_hours or 8)
-                    if u_fr is not None and c_fr is not None and u_iv > 0 and c_iv > 0:
-                        u_hr_bp = (u_fr / u_iv) * 100.0
-                        c_hr_bp = (c_fr / c_iv) * 100.0
-                        if (c_hr_bp - u_hr_bp) >= (u_hr_bp - c_hr_bp):
-                            cb, cs, net_hr_bp = m_usdt, m_usdc, c_hr_bp - u_hr_bp
-                        else:
-                            cb, cs, net_hr_bp = m_usdc, m_usdt, u_hr_bp - c_hr_bp
-                        c_open_sp = midpoint_spread_pct(cb.ask, cs.bid)
-                        if net_hr_bp >= 0.40 and (c_open_sp * 100.0) >= -25.0 and not _is_delist_hard_blocked(cb, cs):
+                    prof_ab = _project_pair_funding_profile(m_usdt, m_usdc, now_utc)
+                    prof_ba = _project_pair_funding_profile(m_usdc, m_usdt, now_utc)
+                    if prof_ab["carry_8h_bp"] >= prof_ba["carry_8h_bp"]:
+                        cb, cs, carry_8h_bp = m_usdt, m_usdc, prof_ab["carry_8h_bp"]
+                    else:
+                        cb, cs, carry_8h_bp = m_usdc, m_usdt, prof_ba["carry_8h_bp"]
+                    net_hr_bp = carry_8h_bp / 8.0
+                    c_open_sp = midpoint_spread_pct(cb.ask, cs.bid)
+                    if carry_8h_bp >= 15.0 and (c_open_sp * 100.0) >= -10.0 and not _is_delist_hard_blocked(cb, cs):
+                        rt_bp = 9.6 if ex_name == "binance" else 14.0
+                        # 24h 衰减留存系数 1.65 (0.75 + 0.55 + 0.35)，负开仓全额扣减、正开仓折半计入，严要求 V* >= 0.30%
+                        open_term_bp = (c_open_sp * 100.0 * 0.5) if c_open_sp >= 0.0 else (c_open_sp * 100.0)
+                        v_star = round((carry_8h_bp * 1.65 + open_term_bp - rt_bp) / 100.0, 4)
+                        if v_star >= 0.30:
                             rk = _route_key_from_legs(cb, cs)
-                            rt_bp = 9.6 if ex_name == "binance" else 14.0
-                            carry_8h_bp = round(net_hr_bp * 8.0, 2)
-                            v_star = round((carry_8h_bp * 3.0 + c_open_sp * 100.0 - rt_bp) / 100.0, 4)
+                            sess_guard_c = evaluate_session_and_reset_guard(
+                                ts_utc=now_utc, buy_exchange=ex_name, sell_exchange=ex_name,
+                                min_depth20_u=30_000.0, target_notional_u=1500.0,
+                                any_leg_settling_this_hour=_is_any_leg_settling_this_hour((cb, cs), now_utc),
+                            )
+                            carry_rb = bool(sess_guard_c.block_open_reason)
+                            carry_warnings = list(uta_soft_warnings)
+                            if carry_rb:
+                                carry_warnings.append({
+                                    "code": "V23_RESET_BLACKOUT",
+                                    "label": "整点防踩踏",
+                                    "detail": f"当前处于整点结算窗 ({sess_guard_c.block_open_reason})，建议避开 :58~:01 追单",
+                                })
                             in_evergreen = canon in (self.pools.uta_carry_evergreen | self.pools.uta_carry_dynamic)
-                            pool_note = "常青吃息池" if in_evergreen else "动态高息捕获"
+                            pool_note = "常青高息池" if in_evergreen else "动态高息捕获"
                             preset = _preset_params_for_card("ASTRO_SAME_EXCHANGE_USDC_CARRY_V23")
+                            uta_tier = "S" if (v_star >= 0.80 and carry_8h_bp >= 45.0) else ("J" if (v_star >= 0.50 and carry_8h_bp >= 25.0) else "O")
                             _emit({
                                 "engine_version": V23_ENGINE_VERSION,
                                 "params_hash": self.params_hash,
@@ -1098,7 +1348,7 @@ class HuiceV23ShadowEvaluator:
                                 "pair_type": "FF",
                                 "route": _route_dict_from_legs(cb, cs),
                                 "passed": True,
-                                "tier": "S" if net_hr_bp >= 1.00 else ("J" if (net_hr_bp >= 0.55 or in_evergreen) else "O"),
+                                "tier": uta_tier,
                                 "sub_track": "SAME_EXCHANGE_USDC_CARRY",
                                 "sub_track_badge": SUB_TRACK_BADGES["SAME_EXCHANGE_USDC_CARRY"],
                                 "trigger_mode": "MM_UTA",
@@ -1116,17 +1366,19 @@ class HuiceV23ShadowEvaluator:
                                 "limit_pricing": "POST_ONLY_BOTH",
                                 "maker_ttl_sec": 180,
                                 "eff_cost_pct": round(rt_bp / 100.0, 4),
-                                "min_vol_24h_usdt": round(min_vol, 2) if vols else None,
+                                "min_vol_24h_usdt": round(min_vol, 2),
                                 "max_bbo_bp": round(max_bbo, 2),
-                                "session": "CONTINUOUS",
-                                "settle_tier": "8H_MAJOR",
-                                "session_size_mult": 1.0,
+                                "session": sess_guard_c.session,
+                                "settle_tier": sess_guard_c.settle_tier,
+                                "session_size_mult": sess_guard_c.size_multiplier,
                                 "tradfi_offhours": uta_offhours,
                                 "tradfi_session_reason": uta_tradfi_reason if uta_offhours else None,
-                                "soft_warnings": uta_soft_warnings,
+                                "reset_blackout": carry_rb,
+                                "reset_blackout_reason": sess_guard_c.block_open_reason,
+                                "soft_warnings": carry_warnings,
                                 "reasons": [
-                                    f"{ex_name.upper()} 同所 UTA {pool_note}（净资费 +{net_hr_bp:.2f}bp/h, 8h +{carry_8h_bp:.1f}bp）",
-                                    f"MM_UTA 双边 Post-Only 零跨所强平（RT {rt_bp:.1f}bp，禁用 X1_P25 早平）",
+                                    f"{ex_name.upper()} 同所 UTA {pool_note}（8h 净息 +{carry_8h_bp:.1f}bp / +{net_hr_bp:.2f}bp/h）",
+                                    f"MM_UTA 双边 Post-Only 零跨所强平（RT {rt_bp:.1f}bp，衰减净值 V* +{v_star:.2f}%）",
                                 ],
                                 "rejects": [],
                                 **preset,
@@ -1154,23 +1406,36 @@ class HuiceV23ShadowEvaluator:
                         csp = midpoint_spread_pct(bl.bid, sl.ask)
                         obp = osp * 100.0
                         cbp = csp * 100.0
-                        b_hr = ((_safe_float(bl.funding_rate_pct, 0.0) or 0.0) / max(1, int(bl.funding_interval_hours or 8)))
-                        s_hr = ((_safe_float(sl.funding_rate_pct, 0.0) or 0.0) / max(1, int(sl.funding_interval_hours or 8)))
-                        c8_bp = round((s_hr - b_hr) * 800.0, 2)
-                        if not (obp >= 30.0 and cbp >= 25.5 and abs(obp - cbp) <= 15.0) and not (c8_bp >= 25.0 and obp >= -15.0):
+                        cu_fprof = _project_pair_funding_profile(bl, sl, now_utc)
+                        c8_bp = cu_fprof["carry_8h_bp"]
+                        pulse_ok = obp >= 30.0 and cbp >= 25.5 and abs(obp - cbp) <= 15.0
+                        carry_ok = (not cu_fprof["missing_funding_leg"]) and c8_bp >= 25.0 and obp >= -10.0
+                        if not (pulse_ok or carry_ok):
                             continue
                         if _is_delist_hard_blocked(bl, sl):
                             continue
                         rk = _route_key_from_legs(bl, sl)
                         sess_guard = evaluate_session_and_reset_guard(
                             ts_utc=now_utc, buy_exchange=bl.exchange, sell_exchange=sl.exchange,
-                            min_depth20_u=25_000.0, target_notional_u=1500.0, any_leg_settling_this_hour=False,
+                            min_depth20_u=25_000.0, target_notional_u=1500.0,
+                            any_leg_settling_this_hour=_is_any_leg_settling_this_hour((bl, sl), now_utc, min_to_settle=cu_fprof["min_to_settle"]),
                         )
-                        if sess_guard.block_open_reason:
-                            continue
+                        cu_rb = bool(sess_guard.block_open_reason)
+                        cu_warnings = (
+                            [{
+                                "code": "V23_RESET_BLACKOUT",
+                                "label": "整点防踩踏",
+                                "detail": f"当前处于整点结算窗 ({sess_guard.block_open_reason})，建议避开 :58~:01 市价追单",
+                            }]
+                            if cu_rb
+                            else []
+                        )
                         preset_id = "ASTRO_RESOLVPERP_ACE_V23" if is_resolv_ace else "ASTRO_CROSS_VENUE_DUAL_USDC_ZERO_FX_V23"
                         preset = _preset_params_for_card(preset_id)
-                        v_star = round(max(osp * 0.85, c8_bp / 100.0 * 0.6) - 0.12, 4)
+                        cu_open_term = osp * 0.85 if osp >= 0.0 else osp
+                        v_star = round(max(cu_open_term, (c8_bp / 100.0 * 0.6 + min(0.0, osp))) - 0.12, 4)
+                        if v_star < 0.20:
+                            continue
                         _emit({
                             "engine_version": V23_ENGINE_VERSION,
                             "params_hash": self.params_hash,
@@ -1203,6 +1468,9 @@ class HuiceV23ShadowEvaluator:
                             "session": sess_guard.session,
                             "settle_tier": sess_guard.settle_tier,
                             "session_size_mult": sess_guard.size_multiplier,
+                            "reset_blackout": cu_rb,
+                            "reset_blackout_reason": sess_guard.block_open_reason,
+                            "soft_warnings": cu_warnings,
                             "reasons": [
                                 "复活独苗 RESOLVPERP 王牌路由（仅永续，禁现货吃息）" if is_resolv_ace else f"跨所双 USDC 零 FX（{bl.exchange}↔{sl.exchange}, 0bp 换汇）",
                                 f"当前开仓价差 {obp:+.1f}bp / 8h 净息 {c8_bp:+.1f}bp",
@@ -1278,14 +1546,23 @@ class HuiceV23ShadowEvaluator:
                                 continue
                             sess_guard = evaluate_session_and_reset_guard(
                                 ts_utc=now_utc, buy_exchange=bl.exchange, sell_exchange=sl.exchange,
-                                min_depth20_u=est_d20, target_notional_u=1500.0, any_leg_settling_this_hour=False,
+                                min_depth20_u=est_d20, target_notional_u=1500.0,
+                                any_leg_settling_this_hour=_is_any_leg_settling_this_hour((bl, sl), now_utc),
                             )
-                            if sess_guard.block_open_reason:
-                                continue
+                            dex_rb = bool(sess_guard.block_open_reason)
+                            dex_warnings = list(lt_soft_warnings)
+                            if dex_rb:
+                                dex_warnings.append({
+                                    "code": "V23_RESET_BLACKOUT",
+                                    "label": "整点防踩踏",
+                                    "detail": f"当前处于整点结算窗 ({sess_guard.block_open_reason})，建议避开 :58~:01 市价追单",
+                                })
                             is_hl_lt = {bl.exchange.lower(), sl.exchange.lower()} == {"hyperliquid", "lighter"}
                             preset_id = "ASTRO_HL_LIGHTER_CROSS_DEX_25BP_V23" if is_hl_lt else "ASTRO_LIGHTER_ZERO_FEE_25BP_V23"
                             preset = _preset_params_for_card(preset_id)
                             v_star = round((osp * 100.0 * 0.85 - f_rt_bp) / 100.0, 4)
+                            if v_star < 0.15:
+                                continue
                             _emit({
                                 "engine_version": V23_ENGINE_VERSION,
                                 "params_hash": self.params_hash,
@@ -1320,7 +1597,9 @@ class HuiceV23ShadowEvaluator:
                                 "session_size_mult": sess_guard.size_multiplier,
                                 "tradfi_offhours": lt_offhours,
                                 "tradfi_session_reason": lt_tradfi_reason if lt_offhours else None,
-                                "soft_warnings": lt_soft_warnings,
+                                "reset_blackout": dex_rb,
+                                "reset_blackout_reason": sess_guard.block_open_reason,
+                                "soft_warnings": dex_warnings,
                                 "reasons": [
                                     f"Lighter 0-Fee 反转路由（{exec_dec.exec_mode}，Maker={exec_dec.maker_exchange or 'TT'}）",
                                     f"紧盘 BBO={max_bbo:.1f}bp ≤ 6bp，开/平 {osp*100:.1f}/{csp*100:.1f}bp 通过 G85",
@@ -1367,6 +1646,9 @@ class HuiceV23ShadowEvaluator:
                         opp_prem = _safe_float(opp_leg.premium_index_pct)
                         if opp_prem is None and opp_leg.mark_price and opp_leg.index_price and opp_leg.index_price > 0:
                             opp_prem = (opp_leg.mark_price - opp_leg.index_price) / opp_leg.index_price * 100.0
+                        opp_rep = _safe_float(opp_leg.funding_rate_pct)
+                        if opp_prem is None and opp_rep is None and opp_iv <= dom_iv:
+                            continue
                         opp_pred_bp = (
                             estimate_locked_period_funding_bp(
                                 exchange=opp_leg.exchange,
@@ -1374,7 +1656,7 @@ class HuiceV23ShadowEvaluator:
                                 twap_premium_bp=opp_prem * 100.0,
                             )
                             if opp_prem is not None
-                            else ((_safe_float(opp_leg.funding_rate_pct, 0.0) or 0.0) * 100.0)
+                            else ((opp_rep or 0.0) * 100.0)
                         )
                         # 正息卖 dom 买 opp；负息买 dom 卖 opp
                         if dom_pred_bp > 0:
@@ -1465,6 +1747,17 @@ class HuiceV23ShadowEvaluator:
         """将 Huice v2.3 候选转成兼容前端 Triage 队列的信号结构（用于 active 模式或影子点击研判）。"""
         rk = item["route_key"]
         route = item["route"]
+        soft_warnings = list(item.get("soft_warnings") or [])
+        defects = [
+            {
+                "code": str(w.get("code") or "V23_WARN"),
+                "severity": "minor",
+                "label": str(w.get("label") or w.get("code") or "提示"),
+                "detail": str(w.get("detail") or ""),
+            }
+            for w in soft_warnings
+            if isinstance(w, dict)
+        ]
         return {
             "signal_id": f"v23:{rk}",
             "signal_key": rk,
@@ -1483,6 +1776,7 @@ class HuiceV23ShadowEvaluator:
             "score": round(max(10.0, min(99.0, 50.0 + float(item["v_star"]) * 35.0)), 1),
             "status": "ACTIVE",
             "red_flags": [],
+            "defects": defects,
             "metrics": {
                 "engine_version": V23_ENGINE_VERSION,
                 "params_hash": self.params_hash,
@@ -1502,6 +1796,9 @@ class HuiceV23ShadowEvaluator:
                 "tranche_weights": item["tranche_weights"],
                 "preset_card_id": item["preset_card_id"],
                 "volume_24h_usdt": item.get("min_vol_24h_usdt"),
+                "tradfi_offhours": bool(item.get("tradfi_offhours")),
+                "reset_blackout": bool(item.get("reset_blackout")),
+                "soft_warnings": soft_warnings,
             },
             "created_at_ms": now_ms,
             "updated_at_ms": now_ms,

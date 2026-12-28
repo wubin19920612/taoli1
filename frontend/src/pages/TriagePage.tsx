@@ -4388,6 +4388,7 @@ export function TriagePage() {
                         });
                         const blockedHit = shadowMatch.blocked;
                         const matchedHit = shadowMatch.matched;
+                        const addedHit = shadowMatch.added;
                         if (blockedHit) {
                           return (
                             <div
@@ -4404,7 +4405,17 @@ export function TriagePage() {
                               className="triage-2a-v23-inline is-matched triage-mono"
                               title={`Huice v2.3 (${matchedHit.v23.preset_card_id || matchedHit.v23.sub_track})`}
                             >
-                              ✓ v2.3 双中 · {matchedHit.v23.tier === "O" ? "O观察" : matchedHit.v23.tier} · V*{fmtSignedPct(matchedHit.v23.v_star)} · H*={matchedHit.v23.h_star || "—"} · {matchedHit.v23.exec_mode}{matchedHit.v23.tradfi_offhours ? " · ⚠盘外休市" : ""}
+                              ✓ v2.3 双中 · {matchedHit.v23.tier === "O" ? "O观察" : matchedHit.v23.tier} · V*{fmtSignedPct(matchedHit.v23.v_star)} · H*={matchedHit.v23.h_star || "—"} · {matchedHit.v23.exec_mode}{matchedHit.v23.tradfi_offhours ? " · ⚠盘外休市" : ""}{matchedHit.v23.reset_blackout ? " · ⚠整点防踩踏" : ""}
+                            </div>
+                          );
+                        }
+                        if (addedHit) {
+                          return (
+                            <div
+                              className="triage-2a-v23-inline is-matched triage-mono"
+                              title={`Huice v2.3 (${addedHit.v23.preset_card_id || addedHit.v23.sub_track})`}
+                            >
+                              ★ v2.3 新增 · {addedHit.v23.tier === "O" ? "O观察" : addedHit.v23.tier} · V*{fmtSignedPct(addedHit.v23.v_star)} · H*={addedHit.v23.h_star || "—"} · {addedHit.v23.exec_mode || "MT"}{addedHit.v23.tradfi_offhours ? " · ⚠盘外休市" : ""}{addedHit.v23.reset_blackout ? " · ⚠整点防踩踏" : ""}
                             </div>
                           );
                         }

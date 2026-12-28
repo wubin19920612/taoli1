@@ -304,7 +304,7 @@ describe("HuiceV23ShadowComparePanel", () => {
     expect(screen.getByText("Huice v2.3 双命中对照")).toBeTruthy();
   });
 
-  it("renders Plan A off-hours warning badge and O-tier observe tag without hard blocking", () => {
+  it("renders Plan A off-hours warning badge, Option 2 reset soft warning and O-tier observe tag without hard blocking", () => {
     const offhoursMatched = {
       ...MOCK_SHADOW.both_matched[0],
       route_key: "FF:NVDUSDT:bybit:future:NVDUSDT::bitget:future:NVDUSDT:",
@@ -314,11 +314,18 @@ describe("HuiceV23ShadowComparePanel", () => {
         symbol: "NVDUSDT",
         tier: "O",
         tradfi_offhours: true,
-        tradfi_session_reason: "TRADFI_US_HOLIDAY_OR_WEEKEND"
+        tradfi_session_reason: "TRADFI_US_HOLIDAY_OR_WEEKEND",
+        reset_blackout: true,
+        reset_blackout_reason: "POST_RESET_STAMPEDE_BLACKOUT(:00,1H_MINOR)"
       }
     };
     const shadowWithOffhours = {
       ...MOCK_SHADOW,
+      summary: {
+        ...MOCK_SHADOW.summary,
+        blackout_active: true,
+        blackout_reason: "POST_RESET_STAMPEDE_BLACKOUT(:00,1H_MINOR)"
+      },
       both_matched: [offhoursMatched]
     };
     render(
@@ -336,5 +343,7 @@ describe("HuiceV23ShadowComparePanel", () => {
     expect(screen.getByText("双中·O观察")).toBeTruthy();
     expect(screen.getByText("盘外休市")).toBeTruthy();
     expect(screen.getByText("盘外休市·慎扛隔夜")).toBeTruthy();
+    expect(screen.getAllByText("整点防踩踏").length).toBeGreaterThanOrEqual(2);
+    expect(screen.getByText(/整点防踩踏窗/)).toBeTruthy();
   });
 });

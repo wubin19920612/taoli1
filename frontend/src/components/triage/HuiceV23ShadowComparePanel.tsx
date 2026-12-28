@@ -318,6 +318,11 @@ export function HuiceV23ShadowComparePanel({
                   盘外休市
                 </Tag>
               ) : null}
+              {row.v23.reset_blackout ? (
+                <Tag color="warning" style={{ marginInlineEnd: 0 }}>
+                  整点防踩踏
+                </Tag>
+              ) : null}
               {row.v23.sub_track_badge ? (
                 <Tag
                   color={SUB_TRACK_TAG_COLOR[row.v23.sub_track || ""] || "blue"}
@@ -362,6 +367,7 @@ export function HuiceV23ShadowComparePanel({
               新旧双命中 · {row.v23.tier === "O" ? "O 观察" : row.v23.tier}
             </Tag>
             {row.v23.tradfi_offhours ? <Tag color="warning">盘外休市</Tag> : null}
+            {row.v23.reset_blackout ? <Tag color="warning">整点防踩踏</Tag> : null}
             {row.v23.sub_track_badge ? (
               <Tag color={SUB_TRACK_TAG_COLOR[row.v23.sub_track || ""] || "blue"}>
                 {row.v23.sub_track_badge}
@@ -480,6 +486,11 @@ export function HuiceV23ShadowComparePanel({
                   盘外休市
                 </Tag>
               ) : null}
+              {row.v23.reset_blackout ? (
+                <Tag color="warning" style={{ marginInlineEnd: 0 }}>
+                  整点防踩踏
+                </Tag>
+              ) : null}
               {row.v23.sub_track_badge ? (
                 <Tag
                   color={SUB_TRACK_TAG_COLOR[row.v23.sub_track || ""] || "purple"}
@@ -529,6 +540,7 @@ export function HuiceV23ShadowComparePanel({
             {row.v23.tier === "O" ? "O 观察" : `${row.v23.tier} 级`}
           </Tag>
           {row.v23.tradfi_offhours ? <Tag color="warning">盘外休市</Tag> : null}
+          {row.v23.reset_blackout ? <Tag color="warning">整点防踩踏</Tag> : null}
           <span className="hv23-route">{fmtRouteLabel(row.route)}</span>
         </div>
         <Button
@@ -594,7 +606,9 @@ export function HuiceV23ShadowComparePanel({
         </div>
 
         {summary.blackout_active ? (
-          <div className="hv23-sb-blackout">⛔ 黑洞禁入窗：{summary.blackout_reason}</div>
+          <div className="hv23-sb-blackout" title={summary.blackout_reason || undefined}>
+            ⚠ 整点防踩踏窗（避开 :58~:01 市价追单）
+          </div>
         ) : null}
 
         <Segmented
@@ -704,9 +718,9 @@ export function HuiceV23ShadowComparePanel({
               legacy:{summary.legacy_params_hash} vs v2.3:{summary.v23_params_hash}
             </span>
           </Tooltip>
-          <Tag color={summary.blackout_active ? "red" : "default"}>
+          <Tag color={summary.blackout_active ? "warning" : "default"}>
             {summary.blackout_active
-              ? `黑洞禁入 (${summary.blackout_reason})`
+              ? `整点防踩踏 (${summary.blackout_reason})`
               : `${summary.session} · ${summary.settle_tier}`}
           </Tag>
         </div>
@@ -840,6 +854,11 @@ export function HuiceV23DossierCompareStrip({ blocked, matched, added, routeEval
               盘外休市·慎扛隔夜
             </Tag>
           ) : null}
+          {matched.v23.reset_blackout ? (
+            <Tag color="warning" style={{ marginInlineEnd: 0 }}>
+              整点防踩踏
+            </Tag>
+          ) : null}
           {matched.v23.sub_track_badge ? (
             <Tag
               color={SUB_TRACK_TAG_COLOR[matched.v23.sub_track || ""] || "blue"}
@@ -920,6 +939,11 @@ export function HuiceV23DossierCompareStrip({ blocked, matched, added, routeEval
           {added.v23.tradfi_offhours ? (
             <Tag color="warning" style={{ marginInlineEnd: 0 }}>
               盘外休市·慎扛隔夜
+            </Tag>
+          ) : null}
+          {added.v23.reset_blackout ? (
+            <Tag color="warning" style={{ marginInlineEnd: 0 }}>
+              整点防踩踏
             </Tag>
           ) : null}
           {added.v23.sub_track_badge ? (

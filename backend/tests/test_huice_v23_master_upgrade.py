@@ -64,8 +64,8 @@ def _mkt(
         funding_rate_pct=funding_rate_pct,
         funding_interval_hours=funding_interval_hours,
         funding_next_time=funding_next_time,
-        mark_price=mark_price or (0.5 * (bid + ask)),
-        index_price=index_price or (0.5 * (bid + ask)),
+        mark_price=mark_price,
+        index_price=index_price,
         premium_index_pct=premium_index_pct,
         timestamp=ts,
         raw_symbol=raw_symbol or symbol,
@@ -693,16 +693,200 @@ def test_plan_a_tradfi_soft_warning_category_split_velocity_sf_neg_and_uta_carry
     )
     assert o_res["passed"] is True and o_res["tier"] == "O"
 
-    # 6) Bybit 同所 UTA 吃息（MM_UTA）：5万U 成交额 + 非白名单高息币 XMR (+1.0bp/h) 正常检出
-    xmr_u = _mkt("bybit", "XMRUSDT", 200.0, 200.1, raw_symbol="XMRUSDT", funding_rate_pct=0.0, funding_interval_hours=8, volume_24h_usdt=3_000_000.0, now=mon_asia)
-    xmr_c = _mkt(
-        "bybit", "XMRUSDT", 200.0, 200.1, raw_symbol="XMRPERP",
+    # 6) Bybit 同所 UTA 吃息（MM_UTA）：严控质量，封杀低息鸡肋单 (+4bp/8h)，放行真高息 (+30bp/8h, >=10万U, V*>=0.30%)
+    uni_u = _mkt("bybit", "UNIUSDT", 10.0, 10.004, raw_symbol="UNIUSDT", funding_rate_pct=0.0, funding_interval_hours=8, volume_24h_usdt=3_000_000.0, now=mon_asia)
+    uni_c = _mkt(
+        "bybit", "UNIUSDT", 10.010, 10.014, raw_symbol="UNIPERP",
         original_quote_currency="USDC",
         quote_conversion_source="Binance public USDCUSDT bookTicker",
         quote_conversion_valid_until=mon_asia + timedelta(seconds=60),
-        funding_rate_pct=0.08, funding_interval_hours=8, volume_24h_usdt=50_000.0, now=mon_asia,
+        funding_rate_pct=0.04, funding_interval_hours=8, volume_24h_usdt=176_000.0, now=mon_asia,
+    )
+    xmr_u = _mkt("bybit", "XMRUSDT", 200.0, 200.05, raw_symbol="XMRUSDT", funding_rate_pct=0.0, funding_interval_hours=8, volume_24h_usdt=3_000_000.0, now=mon_asia)
+    xmr_c = _mkt(
+        "bybit", "XMRUSDT", 200.06, 200.11, raw_symbol="XMRPERP",
+        original_quote_currency="USDC",
+        quote_conversion_source="Binance public USDCUSDT bookTicker",
+        quote_conversion_valid_until=mon_asia + timedelta(seconds=60),
+        funding_rate_pct=0.30, funding_interval_hours=8, volume_24h_usdt=250_000.0, now=mon_asia,
     )
     hits = ev._scan_four_new_weapons(
-        [xmr_u, xmr_c], now_utc=mon_asia, now_s=t0, baseline=None, delisting_context=None, excluded_exchanges=frozenset(),
+        [uni_u, uni_c, xmr_u, xmr_c], now_utc=mon_asia, now_s=t0, baseline=None, delisting_context=None, excluded_exchanges=frozenset(),
     )
-    assert any(h["symbol"] == "XMRUSDT" and h["sub_track"] == "SAME_EXCHANGE_USDC_CARRY" for h in hits)
+    assert not any(h["symbol"] == "UNIUSDT" for h in hits)
+    xmr_hit = next((h for h in hits if h["symbol"] == "XMRUSDT" and h["sub_track"] == "SAME_EXCHANGE_USDC_CARRY"), None)
+    assert xmr_hit is not None and xmr_hit["v_star"] >= 0.30
+
+
+def test_option2_live_funding_projection_carry_p50_reset_soft_warning_and_uta_purge() -> None:
+    """选项 2 专项回归：整点软提醒不砸负 V*、接入实时溢价资费预测、不以 |P50| 误杀顺风 Carry、room>=0 保底与垃圾 UTA 封杀。"""
+    t_top = datetime(2026, 12, 28, 3, 0, tzinfo=UTC)   # 12:00 KST 整点防踩踏窗 (:00)
+    t_norm = datetime(2026, 12, 28, 3, 10, tzinfo=UTC) # 12:10 KST 常态
+
+    class _StubBaseline:
+        def __init__(self, p50: float, samples: int = 50, span: float = 1440.0) -> None:
+            self._p50 = p50
+            self._samples = samples
+            self._span = span
+
+        def stats(self, key: str, current_spread_pct: float = 0.0, now_s: int = 0):
+            class _S:
+                pass
+            s = _S()
+            s.p50 = self._p50
+            s.sample_count = self._samples
+            s.span_minutes = self._span
+            s.new_listing_no_baseline = False
+            return s
+
+    ev = HuiceV23ShadowEvaluator(mode="shadow")
+
+    # 1) 整点 :00 仅挂「整点防踩踏」软提示，不硬拦截、不向常态 V* 注入临时负惩罚（且高息 NVD 不被 P50+0.18 双重折损砸死）
+    nvd_bb_top = _mkt("bybit", "NVDUSDT", 99.80, 100.00, funding_rate_pct=-2.00, funding_interval_hours=8, volume_24h_usdt=1_013_000.0, now=t_top)
+    nvd_bg_top = _mkt("bitget", "NVDUSDT", 103.28, 103.48, funding_rate_pct=0.02, funding_interval_hours=8, volume_24h_usdt=1_013_000.0, now=t_top)
+    res_top = ev._evaluate_standard_pair(
+        nvd_bb_top, nvd_bg_top, now_utc=t_top, now_s=int(t_top.timestamp()),
+        baseline=_StubBaseline(2.69), delisting_context=None, excluded_exchanges=frozenset(),
+    )
+    nvd_bb_norm = _mkt("bybit", "NVDUSDT", 99.80, 100.00, funding_rate_pct=-2.00, funding_interval_hours=8, volume_24h_usdt=1_013_000.0, now=t_norm)
+    nvd_bg_norm = _mkt("bitget", "NVDUSDT", 103.28, 103.48, funding_rate_pct=0.02, funding_interval_hours=8, volume_24h_usdt=1_013_000.0, now=t_norm)
+    res_norm = ev._evaluate_standard_pair(
+        nvd_bb_norm, nvd_bg_norm, now_utc=t_norm, now_s=int(t_norm.timestamp()),
+        baseline=_StubBaseline(2.69), delisting_context=None, excluded_exchanges=frozenset(),
+    )
+    assert res_top["passed"] is True and res_top["tier"] == "S"
+    assert res_top["reset_blackout"] is True
+    assert any(w["code"] == "V23_RESET_BLACKOUT" and w["label"] == "整点防踩踏" for w in res_top["soft_warnings"])
+    assert res_top["tradfi_offhours"] is True
+    assert abs(res_top["v_star"] - res_norm["v_star"]) < 0.05  # 整点不再砸负 V*
+
+    # 2) 接入 project_leg_funding 实时溢价预测：当静态 funding_rate 偏小但实时 premium_index 大幅偏离时，carry_8h_bp 如实反映实时预测
+    koru_hl = _mkt(
+        "hyperliquid", "KORUUSDT", 100.00, 100.02, raw_symbol="xyz:KORU", dex="xyz",
+        funding_rate_pct=-0.02, funding_interval_hours=1, premium_index_pct=-1.20,
+        volume_24h_usdt=25_000_000.0, now=t_norm,
+    )
+    koru_bg = _mkt(
+        "bitget", "KORUUSDT", 101.62, 101.64, raw_symbol="KORUUSDT",
+        funding_rate_pct=0.01, funding_interval_hours=8, premium_index_pct=0.02,
+        volume_24h_usdt=25_000_000.0, now=t_norm,
+    )
+    koru_res = ev._evaluate_standard_pair(
+        koru_hl, koru_bg, now_utc=t_norm, now_s=int(t_norm.timestamp()),
+        baseline=_StubBaseline(1.38), delisting_context=None, excluded_exchanges=frozenset(),
+    )
+    assert koru_res["carry_8h_bp"] > 50.0  # 远大于静态 16bp
+    assert koru_res["passed"] is True
+
+    # 3) 顺风 Carry 不再被 |P50| > 0.45% 误杀，且正开仓 Carry 低于 P50 时 room>=0 不倒扣成负数
+    magma_bb = _mkt("bybit", "MAGMAUSDT", 99.97, 100.00, funding_rate_pct=-0.064, funding_interval_hours=4, volume_24h_usdt=153_000_000.0, now=t_top)
+    magma_bn = _mkt("binance", "MAGMAUSDT", 100.58, 100.61, funding_rate_pct=0.054, funding_interval_hours=4, volume_24h_usdt=153_000_000.0, now=t_top)
+    magma_res = ev._evaluate_standard_pair(
+        magma_bb, magma_bn, now_utc=t_top, now_s=int(t_top.timestamp()),
+        baseline=_StubBaseline(0.542), delisting_context=None, excluded_exchanges=frozenset(),
+    )
+    assert "V23_ANCHOR_DRIFT" not in [r["code"] for r in magma_res["rejects"]]
+    assert "V23_RESET_BLACKOUT" not in [r["code"] for r in magma_res["rejects"]]
+    assert magma_res["h_star"] in ("4h", "8h")  # 顺风 4h 吃息不被 D1 1h 锁死
+
+    skdd_bb = _mkt("bybit", "SKDDUSDT", 99.92, 100.00, funding_rate_pct=-0.65, funding_interval_hours=8, volume_24h_usdt=220_000.0, now=t_norm)
+    skdd_bg = _mkt("bitget", "SKDDUSDT", 100.24, 100.32, funding_rate_pct=0.11, funding_interval_hours=8, volume_24h_usdt=220_000.0, now=t_norm)
+    skdd_res = ev._evaluate_standard_pair(
+        skdd_bb, skdd_bg, now_utc=t_norm, now_s=int(t_norm.timestamp()),
+        baseline=_StubBaseline(0.58), delisting_context=None, excluded_exchanges=frozenset(),
+    )
+    assert skdd_res["v_star"] > 0.0  # room>=0 保底，不再因 open<p50 倒扣成负
+
+    # 4) 逆风漂移单（RUNE SF 负资费 + |P50|=1.22%）仍被 V23_ANCHOR_DRIFT 严格拦截
+    rune_s = _mkt("binance", "RUNEUSDT", 100.00, 100.05, market_type=MarketType.SPOT, volume_24h_usdt=10_000_000.0, now=t_norm)
+    rune_f = _mkt("bybit", "RUNEUSDT", 101.25, 101.30, funding_rate_pct=-0.20, funding_interval_hours=8, volume_24h_usdt=10_000_000.0, now=t_norm)
+    rune_res = ev._evaluate_standard_pair(
+        rune_s, rune_f, now_utc=t_norm, now_s=int(t_norm.timestamp()),
+        baseline=_StubBaseline(1.22), delisting_context=None, excluded_exchanges=frozenset(),
+    )
+    assert rune_res["passed"] is False
+    assert "V23_ANCHOR_DRIFT" in [r["code"] for r in rune_res["rejects"]]
+
+    # 5) 垃圾 UTA（低息 +3.7bp/8h 或薄量 <10万U）与缺资费腿全部封杀
+    aave_u = _mkt("bybit", "AAVEUSDT", 150.0, 150.05, raw_symbol="AAVEUSDT", funding_rate_pct=0.0, funding_interval_hours=8, volume_24h_usdt=5_000_000.0, now=t_norm)
+    aave_c = _mkt(
+        "bybit", "AAVEUSDT", 150.08, 150.13, raw_symbol="AAVEPERP",
+        original_quote_currency="USDC",
+        quote_conversion_source="Binance public USDCUSDT bookTicker",
+        quote_conversion_valid_until=t_norm + timedelta(seconds=60),
+        funding_rate_pct=0.037, funding_interval_hours=8, volume_24h_usdt=68_000.0, now=t_norm,
+    )
+    missing_fr_c = _mkt(
+        "bybit", "LINKUSDT", 20.0, 20.01, raw_symbol="LINKPERP",
+        original_quote_currency="USDC",
+        quote_conversion_source="Binance public USDCUSDT bookTicker",
+        quote_conversion_valid_until=t_norm + timedelta(seconds=60),
+        funding_rate_pct=None, funding_interval_hours=8, volume_24h_usdt=500_000.0, now=t_norm,
+    )
+    link_u = _mkt("bybit", "LINKUSDT", 20.0, 20.01, raw_symbol="LINKUSDT", funding_rate_pct=-0.40, funding_interval_hours=8, volume_24h_usdt=5_000_000.0, now=t_norm)
+    trash_hits = ev._scan_four_new_weapons(
+        [aave_u, aave_c, link_u, missing_fr_c], now_utc=t_norm, now_s=int(t_norm.timestamp()),
+        baseline=None, delisting_context=None, excluded_exchanges=frozenset(),
+    )
+    assert trash_hits == []
+
+    # 6) 红队 P1/P2 清零回归：
+    # 6A) 缺资费永续腿绝不伪造高息，且缺资费 SF 禁用 Core45 召回
+    mf_buy = _mkt("bybit", "SOLUSDT", 100.0, 100.02, funding_rate_pct=-0.50, funding_interval_hours=8, now=t_norm)
+    mf_sell = _mkt("binance", "SOLUSDT", 100.50, 100.52, funding_rate_pct=None, funding_interval_hours=8, now=t_norm)
+    mf_res = ev._evaluate_standard_pair(
+        mf_buy, mf_sell, now_utc=t_norm, now_s=int(t_norm.timestamp()),
+        baseline=_StubBaseline(0.60), delisting_context=None, excluded_exchanges=frozenset(),
+    )
+    assert mf_res["carry_8h_bp"] <= 0.0
+    assert "V23_ANCHOR_DRIFT" in [r["code"] for r in mf_res["rejects"]]
+
+    sf_spot = _mkt("binance", "APTUSDT", 10.0, 10.01, market_type=MarketType.SPOT, now=t_norm)
+    sf_perp_missing = _mkt("bybit", "APTUSDT", 10.12, 10.13, funding_rate_pct=None, funding_interval_hours=8, now=t_norm)
+    sf_mf = ev._evaluate_standard_pair(
+        sf_spot, sf_perp_missing, now_utc=t_norm, now_s=int(t_norm.timestamp()),
+        baseline=None, delisting_context=None, excluded_exchanges=frozenset(),
+    )
+    assert sf_mf["recalled_by"] is None
+
+    # 6B) 深度负价差开仓 (-1.99%，紧盘) 严禁乘以 alpha=0.05 缩水成 -0.10% 误放行
+    neg_b = _mkt("bybit", "DOGEUSDT", 1.0199, 1.0200, funding_rate_pct=-1.50, funding_interval_hours=8, funding_next_time=t_norm + timedelta(minutes=10), now=t_norm)
+    neg_s = _mkt("binance", "DOGEUSDT", 0.9999, 1.0000, funding_rate_pct=0.0, funding_interval_hours=8, funding_next_time=t_norm + timedelta(minutes=10), now=t_norm)
+    neg_res = ev._evaluate_standard_pair(
+        neg_b, neg_s, now_utc=t_norm, now_s=int(t_norm.timestamp()),
+        baseline=None, delisting_context=None, excluded_exchanges=frozenset(),
+    )
+    assert neg_res["passed"] is False and neg_res["v_star"] < 0.0 and neg_res["v_by_horizon"]["15m"] < -1.0
+
+    # 6C) 整点滚期时钟微偏（一侧提前 20s 滚到 +8h20s）不伪造单边 +200bp，且 :00:05 4h/8h Binance 仍亮整点防踩踏
+    t_roll = datetime(2026, 12, 28, 7, 59, 50, tzinfo=UTC)
+    r_b = _mkt("bybit", "ETHUSDT", 3000.0, 3000.5, funding_rate_pct=-2.00, funding_interval_hours=8, funding_next_time=t_roll + timedelta(hours=8, seconds=20), now=t_roll)
+    r_s = _mkt("binance", "ETHUSDT", 3001.0, 3001.5, funding_rate_pct=-2.00, funding_interval_hours=8, funding_next_time=t_roll + timedelta(seconds=10), now=t_roll)
+    r_res = ev._evaluate_standard_pair(
+        r_b, r_s, now_utc=t_roll, now_s=int(t_roll.timestamp()),
+        baseline=None, delisting_context=None, excluded_exchanges=frozenset(),
+    )
+    assert abs(r_res["carry_8h_bp"]) < 1.0
+
+    t_after = datetime(2026, 12, 28, 8, 0, 5, tzinfo=UTC)
+    bn_a = _mkt("binance", "BTCUSDT", 90000.0, 90005.0, funding_rate_pct=-0.05, funding_interval_hours=8, funding_next_time=t_after + timedelta(hours=7, minutes=59, seconds=55), now=t_after)
+    bn_b = _mkt("hyperliquid", "BTCUSDT", 91200.0, 91205.0, funding_rate_pct=0.05, funding_interval_hours=8, funding_next_time=t_after + timedelta(hours=7, minutes=59, seconds=55), now=t_after)
+    after_res = ev._evaluate_standard_pair(
+        bn_a, bn_b, now_utc=t_after, now_s=int(t_after.timestamp()),
+        baseline=None, delisting_context=None, excluded_exchanges=frozenset(),
+    )
+    assert after_res["reset_blackout"] is True
+    active_sig = ev._to_active_signal_dict(after_res, now_ms=int(t_after.timestamp() * 1000))
+    assert active_sig["metrics"]["reset_blackout"] is True
+    assert any(d["code"] == "V23_RESET_BLACKOUT" for d in active_sig["defects"])
+
+    # 6D) UTA 单腿缺成交额 (volume_24h_usdt=None) 严禁绕过 10万U 门禁
+    mv_u = _mkt("bybit", "ADAUSDT", 1.0, 1.0002, raw_symbol="ADAUSDT", funding_rate_pct=0.0, funding_interval_hours=8, volume_24h_usdt=5_000_000.0, now=t_norm)
+    mv_c = _mkt(
+        "bybit", "ADAUSDT", 1.0003, 1.0005, raw_symbol="ADAPERP",
+        original_quote_currency="USDC",
+        quote_conversion_source="Binance public USDCUSDT bookTicker",
+        quote_conversion_valid_until=t_norm + timedelta(seconds=60),
+        funding_rate_pct=0.35, funding_interval_hours=8, volume_24h_usdt=500_000.0, now=t_norm,
+    ).model_copy(update={"volume_24h_usdt": None})
+    assert ev._scan_four_new_weapons([mv_u, mv_c], now_utc=t_norm, now_s=int(t_norm.timestamp()), baseline=None, delisting_context=None, excluded_exchanges=frozenset()) == []
