@@ -1199,32 +1199,50 @@ def _sig_has_surviving_alt_route(
     buy_pat: str,
     sell_pat: str,
     both_directions: bool,
+    risk_settings: Any | None = None,
+    now: datetime | None = None,
 ) -> bool:
-    """统一波次行若在备选路线中仍存在未被本次规则命中的存活路线，禁止提前置 pending_dismiss。"""
-    if not sig.get("group_key"):
-        return False
+    """检查经典折叠或统一波次信号的 alt_routes 中是否仍有未被当前规则及全量生效静音拦截的存活备选。"""
     metrics = sig.get("metrics") if isinstance(sig.get("metrics"), dict) else {}
-    candidates = [
-        *(metrics.get("alt_routes") if isinstance(metrics.get("alt_routes"), list) else ()),
-        *(sig.get("frontier") if isinstance(sig.get("frontier"), list) else ()),
-    ]
-    for alt in candidates:
+    raw_alts = metrics.get("alt_routes")
+    if not isinstance(raw_alts, list) or not raw_alts:
+        return False
+    sym = str(sig.get("symbol") or (sig.get("route") or {}).get("symbol") or "").strip().upper()
+    now_dt = now or datetime.now(UTC)
+    for alt in raw_alts:
         if not isinstance(alt, dict):
             continue
         ab = str(alt.get("buy_exchange") or "").lower()
         as_ = str(alt.get("sell_exchange") or "").lower()
         if not ab or not as_:
             continue
-        ab_dex = effective_leg_hl_dex(ab, alt.get("buy_hl_dex"), alt.get("buy_raw_symbol"))
-        as_dex = effective_leg_hl_dex(as_, alt.get("sell_hl_dex"), alt.get("sell_raw_symbol"))
+        ab_raw = alt.get("buy_raw_symbol") if isinstance(alt.get("buy_raw_symbol"), str) else None
+        as_raw = alt.get("sell_raw_symbol") if isinstance(alt.get("sell_raw_symbol"), str) else None
+        ab_dex = effective_leg_hl_dex(ab, alt.get("buy_hl_dex"), ab_raw)
+        as_dex = effective_leg_hl_dex(as_, alt.get("sell_hl_dex"), as_raw)
         direct = exchange_rule_matches(buy_pat, ab, ab_dex) and exchange_rule_matches(sell_pat, as_, as_dex)
         reverse = (
             both_directions
             and exchange_rule_matches(buy_pat, as_, as_dex)
             and exchange_rule_matches(sell_pat, ab, ab_dex)
         )
-        if not (direct or reverse):
-            return True
+        if direct or reverse:
+            continue
+        if risk_settings is not None:
+            alt_sym = str(alt.get("symbol") or sym).strip().upper()
+            if alt_sym and route_is_muted(
+                alt_sym,
+                ab,
+                as_,
+                risk_settings,
+                now_dt,
+                buy_hl_dex=alt.get("buy_hl_dex") if isinstance(alt.get("buy_hl_dex"), str) else None,
+                sell_hl_dex=alt.get("sell_hl_dex") if isinstance(alt.get("sell_hl_dex"), str) else None,
+                buy_raw_symbol=ab_raw,
+                sell_raw_symbol=as_raw,
+            ):
+                continue
+        return True
     return False
 
 
@@ -2474,6 +2492,8 @@ class SemiSignalRepository:
         both_directions: bool = True,
         reason: str = "用户一键静音",
         now_ms: int | None = None,
+        risk_settings: Any | None = None,
+        now: datetime | None = None,
     ) -> int:
         ts = now_ms if now_ms is not None else int(time.time() * 1000)
         sym_norm = normalize_mute_symbol(symbol)
@@ -2497,7 +2517,12 @@ class SemiSignalRepository:
             )
             if direct or reverse:
                 if _sig_has_surviving_alt_route(
-                    sig, buy_pat=buy_pat, sell_pat=sell_pat, both_directions=both_directions
+                    sig,
+                    buy_pat=buy_pat,
+                    sell_pat=sell_pat,
+                    both_directions=both_directions,
+                    risk_settings=risk_settings,
+                    now=now,
                 ):
                     continue
                 if await self.mark_pending_dismiss(
@@ -2512,6 +2537,8 @@ class SemiSignalRepository:
         *,
         reason: str = "交易所已加入黑名单",
         now_ms: int | None = None,
+        risk_settings: Any | None = None,
+        now: datetime | None = None,
     ) -> int:
         ts = now_ms if now_ms is not None else int(time.time() * 1000)
         ex = exchange.strip().lower()
@@ -2527,7 +2554,12 @@ class SemiSignalRepository:
             s_dex = effective_leg_hl_dex(s, route.get("sell_hl_dex"), route.get("sell_raw_symbol"))
             if exchange_rule_matches(ex, b, b_dex) or exchange_rule_matches(ex, s, s_dex):
                 if _sig_has_surviving_alt_route(
-                    sig, buy_pat=ex, sell_pat="*", both_directions=True
+                    sig,
+                    buy_pat=ex,
+                    sell_pat="*",
+                    both_directions=True,
+                    risk_settings=risk_settings,
+                    now=now,
                 ):
                     continue
                 if await self.mark_pending_dismiss(
@@ -4958,8 +4990,10 @@ class SemiSignalEngine:
         buy_exchange: str = "*",
         sell_exchange: str = "*",
         both_directions: bool = True,
+        risk_settings: Any | None = None,
+        now: datetime | None = None,
     ) -> int:
-        """静音或加入黑名单后立即从内存三 WATCH 队列剔除匹配项，避免等待下一轮 5s/30s 刷新。"""
+        """静音或加入黑名单后立即从内存 WATCH 队列剔除无存活备选的匹配项，带存活备选时保留交由列表提拔。"""
         sym_norm = normalize_mute_symbol(symbol)
         buy_pat = buy_exchange.strip().lower() or "*"
         sell_pat = sell_exchange.strip().lower() or "*"
@@ -4980,6 +5014,16 @@ class SemiSignalEngine:
                         and exchange_rule_matches(sell_pat, b, b_dex)
                     )
                     if direct or reverse:
+                        if _sig_has_surviving_alt_route(
+                            {"symbol": item.symbol, "route": item.route, "metrics": item.metrics},
+                            buy_pat=buy_pat,
+                            sell_pat=sell_pat,
+                            both_directions=both_directions,
+                            risk_settings=risk_settings,
+                            now=now,
+                        ):
+                            kept.append(item)
+                            continue
                         removed_cnt += 1
                         continue
                 kept.append(item)
@@ -4999,8 +5043,14 @@ class SemiSignalEngine:
             self._interval_watch_queue = kept_interval
         return rem_o + rem_spread + rem_funding + rem_interval
 
-    def prune_watch_matching_exchange(self, exchange: str) -> int:
-        """交易所加入黑名单后立即从内存 WATCH / O 层队列剔除涉及该交易所的全部条目。"""
+    def prune_watch_matching_exchange(
+        self,
+        exchange: str,
+        *,
+        risk_settings: Any | None = None,
+        now: datetime | None = None,
+    ) -> int:
+        """交易所加入黑名单后立即从内存 WATCH / O 层队列剔除无存活备选的涉及该交易所条目。"""
         ex = exchange.strip().lower()
         if not ex:
             return 0
@@ -5014,6 +5064,16 @@ class SemiSignalEngine:
                 b_dex = effective_leg_hl_dex(b, item.route.get("buy_hl_dex"), item.route.get("buy_raw_symbol"))
                 s_dex = effective_leg_hl_dex(s, item.route.get("sell_hl_dex"), item.route.get("sell_raw_symbol"))
                 if exchange_rule_matches(ex, b, b_dex) or exchange_rule_matches(ex, s, s_dex):
+                    if _sig_has_surviving_alt_route(
+                        {"symbol": item.symbol, "route": item.route, "metrics": item.metrics},
+                        buy_pat=ex,
+                        sell_pat="*",
+                        both_directions=True,
+                        risk_settings=risk_settings,
+                        now=now,
+                    ):
+                        kept.append(item)
+                        continue
                     removed_cnt += 1
                     continue
                 kept.append(item)

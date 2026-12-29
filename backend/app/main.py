@@ -2135,6 +2135,7 @@ def create_app(
                                             excluded_exchanges=sorted(
                                                 getattr(app.state.semi_signal_engine, "excluded_signal_exchanges", ()) or ()
                                             ),
+                                            risk_settings=risk,
                                             now=now,
                                         )
                                         await app.state.huice_v23_shadow.sync_actionable_snapshots(

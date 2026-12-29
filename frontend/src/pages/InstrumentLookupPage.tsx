@@ -3089,7 +3089,7 @@ export function InstrumentLookupPage() {
                   const key = muteItemKey(item);
                   const label = item.scope === "symbol"
                     ? `整币 ${item.symbol}`
-                    : `${formatVenueShort(item.buy_exchange)}↔${formatVenueShort(item.sell_exchange)}`;
+                    : `${formatVenueShort(item.buy_exchange)}${item.both_directions ? "↔" : "→"}${formatVenueShort(item.sell_exchange)}${item.both_directions ? "" : "（单向）"}`;
                   return (
                     <button
                       key={key}
@@ -3529,12 +3529,12 @@ export function InstrumentLookupPage() {
                       ? `${item.symbol} · ${formatVenueShort(exchangeSymbolMuteVenue(item))}`
                       : item.scope === "symbol"
                         ? item.symbol
-                        : `${item.symbol} · ${formatVenueShort(item.buy_exchange)}↔${formatVenueShort(item.sell_exchange)}`;
+                        : `${item.symbol} · ${formatVenueShort(item.buy_exchange)}${item.both_directions ? "↔" : "→"}${formatVenueShort(item.sell_exchange)}`;
                   return (
                     <div key={`dr-${key}`} className="instrument-drawer-mute-item">
                       <div className="instrument-drawer-mute-meta">
                         <Tag color={isGlobal ? "red" : "orange"} style={{ marginInlineEnd: 0 }}>
-                          {isGlobal ? "全局" : isExSym ? "本币所" : item.scope === "symbol" ? "整币" : "路线"}
+                          {isGlobal ? "全局" : isExSym ? "本币所" : item.scope === "symbol" ? "整币" : item.both_directions ? "双向路线" : "单向路线"}
                         </Tag>
                         <strong>{title}</strong>
                         <small>{item.until ? `至 ${dayjs(item.until).format("MM-DD HH:mm")}` : "永久"}</small>

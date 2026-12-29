@@ -247,19 +247,140 @@ async def test_exact_hl_dex_and_fee_even_when_raw_tickers_match():
 
 
 async def test_staleness_uses_older_leg_and_astro_cache_and_frontend_errors():
-    rows = [
-        market("binance", 99, 100, base="OPENAI", age=31),
+    # #T063: 30s~180s 展示宽限窗内保留价差/盈亏/费率且仅标 quote_stale=True（不误触发顶栏 summary.stale=True）
+    rows_grace = [
+        market("binance", 99, 100, base="OPENAI", age=45),
         market("gate", 101, 102, base="OPENAI"),
     ]
-    held = dict(FF, aExPosition=5)
-    result = await summary(request_for(rows), [held])
-    assert result.stale and result.cards[0].quote_age_s >= 31
-    assert not (await summary(request_for(rows), [FF])).stale
-    assert (await summary(request_for([], age=31), [])).stale
+    held = dict(FF, aExPosition=5, avgOpenAExPrice=98)
+    grace_res = await summary(request_for(rows_grace), [held])
+    assert not grace_res.stale
+    grace_card = grace_res.cards[0]
+    assert grace_card.metric_error == ""
+    assert grace_card.quote_stale is True
+    assert grace_card.quote_stale_age_s is not None and grace_card.quote_stale_age_s >= 44.0
+    assert grace_card.open_spread_now is not None and grace_card.close_spread_now is not None
+    assert grace_card.unrealized_usdt is not None
+    assert grace_card.raw_symbol_a == "OPENAI"
+    assert not (await summary(request_for(rows_grace), [FF])).stale
+
+    # 超过 180s 真实断链才清空报 metric_error 并触发 summary.stale=True，且 raw_symbol_a 回退保活
+    rows_dead = [
+        market("binance", 99, 100, base="OPENAI", age=185),
+        market("gate", 101, 102, base="OPENAI"),
+    ]
+    dead_res = await summary(request_for(rows_dead), [held])
+    assert dead_res.stale is True
+    dead_card = dead_res.cards[0]
+    assert dead_card.metric_error == "未找到 Binance 永续实时行情"
+    assert dead_card.quote_stale is False
+    assert dead_card.raw_symbol_a == "OPENAI"
+
+    # Astro 缓存超 60s 才判定 summary.stale=True（31s 不再误报）
+    assert not (await summary(request_for([], age=31), [])).stale
+    assert (await summary(request_for([], age=61), [])).stale
     (invalid,) = (
         await summary(request_for([]), [dict(RATIO, name="SOL-", openPosition="Infinity")])
     ).cards
     assert invalid.metric_error == "无法从卡片名称识别两腿标的" and invalid.open_condition is None
+
+
+async def test_t063_ws_freshness_layer2_bbo_overlay_and_holding_keepalive():
+    """#T063: 验证 45s 增量 WS 鲜活、45s 底表+2s Layer 2 BBO 续命以及持仓卡 pin_coins/touch 保活。"""
+    now = datetime.now(UTC)
+    # 1) HL 增量 WS：received_age=2s 但盘口 45s 无跳价（upstream_timestamp），应正常实时且 quote_stale=False
+    ws_pair = {
+        "id": "ws-1",
+        "name": "OPENAI-OAI",
+        "type": "FR",
+        "status": True,
+        "buyEx": "gc-gate",
+        "sellEx": "gc-hl",
+        "bHlDex": "io",
+        "regressionValue": "1",
+        "rateMultiply": "1",
+        "aExPosition": 1,
+        "avgOpenAExPrice": 100,
+        "bExPosition": 1,
+        "avgOpenBExPrice": 106,
+        "openPosition": "0.94",
+        "closePosition": "0.96",
+    }
+    ws_rows = [
+        market(
+            "gate", 100.0, 100.1, base="OPENAI", age=2,
+            quote_kind="book", funding_rate_pct=0.01, funding_interval_hours=8,
+        ),
+        MarketSnapshot(
+            symbol="OAIUSDT",
+            base="OAI",
+            raw_symbol="io:OAI",
+            dex="io",
+            market_type="future",
+            exchange="hyperliquid",
+            bid=106.5,
+            ask=106.6,
+            quote_kind="book",
+            funding_rate_pct=-0.004,
+            funding_interval_hours=1,
+            timestamp=now - timedelta(seconds=2),
+            upstream_timestamp=now - timedelta(seconds=45),
+        ),
+    ]
+    hl_pins_seen = []
+    gate_pins_seen = []
+    cex_touches_seen = []
+    req_ws = request_for(ws_rows)
+    req_ws.app.state.hyperliquid_bbo_stream = SimpleNamespace(
+        pin_coins=lambda coins, replace=True, source="default": hl_pins_seen.append((list(coins), replace, source))
+    )
+    req_ws.app.state.gate_bbo_runtime = SimpleNamespace(
+        pin_subscriptions=lambda pins, replace=True: gate_pins_seen.append((dict(pins), replace))
+    )
+    req_ws.app.state.astro_card_live_bbo = SimpleNamespace(
+        touch=lambda targets, replace=True: cex_touches_seen.append((list(targets), replace))
+    )
+    ws_res = await summary(req_ws, [ws_pair])
+    assert ws_res.stale is False
+    (ws_card,) = ws_res.cards
+    assert ws_card.metric_error == ""
+    assert ws_card.quote_stale is False
+    assert ws_card.quote_stale_age_s is None
+    assert ws_card.dex_b == "io"
+    assert ws_card.raw_symbol_b == "io:OAI"
+    assert ws_card.open_spread_now is not None and ws_card.funding_diff is not None
+    # 验证持仓保活：replace=False 不冲掉 Web 置顶
+    assert hl_pins_seen == [(["io:OAI"], False, "astro")]
+    assert gate_pins_seen == [({"spot": [], "future": []}, False)] or len(gate_pins_seen) == 1
+
+    # 2) 底表 45s 陈旧，但 Layer 2 astro_card_live_bbo 提供 2s 鲜活报价 -> 正常实时投影且 quote_stale=False
+    from app.services.astro_card_live_bbo import LiveBboQuote
+
+    stale_base_rows = [
+        market("binance", 99.0, 99.2, base="OPENAI", age=45, funding_rate_pct=0.005, funding_interval_hours=8),
+        market("gate", 101.0, 101.2, base="OPENAI", age=1, quote_kind="book", funding_rate_pct=0.01, funding_interval_hours=8),
+    ]
+    req_l2 = request_for(stale_base_rows)
+    live_quote = LiveBboQuote(
+        bid=100.0,
+        ask=100.1,
+        bid_size=10.0,
+        ask_size=10.0,
+        upstream_timestamp=now - timedelta(seconds=2),
+        fetched_at=now - timedelta(seconds=2),
+        received_mono=time.monotonic() - 2.0,
+    )
+    req_l2.app.state.astro_card_live_bbo = SimpleNamespace(
+        get_fresh=lambda ex, mt, raw: live_quote if (ex, mt, raw) == ("binance", "future", "OPENAI") else None,
+        touch=lambda targets, replace=True: cex_touches_seen.append((list(targets), replace)),
+    )
+    l2_res = await summary(req_l2, [dict(FF, aExPosition=1, avgOpenAExPrice=99)])
+    assert l2_res.stale is False
+    (l2_card,) = l2_res.cards
+    assert l2_card.metric_error == ""
+    assert l2_card.quote_stale is False
+    assert l2_card.open_spread_now == pytest.approx((101.0 - 100.1) / ((101.0 + 100.1) / 2) * 100, rel=1e-4)
+    assert any(("binance", "future", "OPENAI") in t[0] and t[1] is False for t in cex_touches_seen)
 
 
 async def test_fifty_cards_time_and_single_snapshot_read():
@@ -302,7 +423,8 @@ async def test_hl_matches_floating_panel_instrument_candidates(card_dex, age, ex
     ), None)
     assert (web_match.raw_symbol if web_match else None) == expected_raw
     (card,) = (await summary(request, [pair])).cards
-    assert card.raw_symbol_a == expected_raw and card.dex_a == requested
+    expected_card_raw = "xyz:ANTH" if (card_dex == "io" and web_match is None) else expected_raw
+    assert card.raw_symbol_a == expected_card_raw and card.dex_a == requested
     if web_match is None:
         assert card.open_spread_now is None and card.metric_error == "未找到 Hyperliquid 永续实时行情"
     else:

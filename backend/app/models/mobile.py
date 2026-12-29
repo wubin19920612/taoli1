@@ -643,6 +643,8 @@ class MobileCard(BaseModel):
     next_funding_at_b: datetime | None
     metric_error: str
     quote_age_s: float | None
+    quote_stale: bool = False
+    quote_stale_age_s: float | None = None
 
 
 class CardParamsResult(BaseModel):

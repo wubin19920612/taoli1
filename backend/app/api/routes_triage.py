@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import UTC, datetime, timedelta
+import hashlib
 import logging
 from math import isfinite
 import re
@@ -43,6 +44,7 @@ from app.services.astro_card_projection import (
     apply_live_bbo_overlay,
     is_market_display_fresh as _is_market_display_fresh,
 )
+from app.services.big_spread_alert import route_is_muted
 from app.services.delisting_context import DELISTING_FLAG_CODE, DelistingContextIndex
 from app.services.dividend_context import (
     DIVIDEND_FLAG_CODE,
@@ -288,7 +290,7 @@ async def resolve_dossier_spec(
                     (item for item in shadow_svc.get_active_queue_signals(limit=100) if item.get("signal_id") == signal_id),
                     None,
                 )
-        if sig is None:
+        if sig is None and not signal_id.startswith("promoted:"):
             repo: SemiSignalRepository | None = getattr(request.app.state, "semi_signal_repo", None)
             if repo is not None:
                 try:
@@ -1111,6 +1113,192 @@ def _build_offline_pinned_signal(
     return enriched
 
 
+_PROMOTED_STALE_METRIC_KEYS = (
+    "open_spread_pct",
+    "close_spread_pct",
+    "executable_open_pct",
+    "buy_premium_pct",
+    "sell_premium_pct",
+    "premium_diff_pct",
+    "buy_funding_rate_pct",
+    "sell_funding_rate_pct",
+    "funding_diff_pct",
+    "buy_funding_interval_hours",
+    "sell_funding_interval_hours",
+    "buy_funding_cap_pct",
+    "sell_funding_cap_pct",
+    "buy_funding_floor_pct",
+    "sell_funding_floor_pct",
+    "buy_volume_24h_usdt",
+    "sell_volume_24h_usdt",
+    "volume_24h_usdt",
+    "min_volume_24h_usdt",
+    "net_edge_pct",
+    "conservative_net_edge_pct",
+    "expected_4h_net_funding_pct",
+    "reversion_net_edge_pct",
+    "max_positive_edge_usdt",
+    "cap_summary",
+    "pareto_style_tag",
+    "has_pareto_companion",
+)
+
+
+def _is_dict_route_muted(
+    route_obj: dict[str, Any] | None,
+    *,
+    fallback_symbol: str,
+    risk_settings: Any,
+    now_dt: datetime,
+) -> bool:
+    if risk_settings is None or not isinstance(route_obj, dict):
+        return False
+    sym = str(route_obj.get("symbol") or fallback_symbol or "").strip().upper()
+    buy_ex = str(route_obj.get("buy_exchange") or "").strip().lower()
+    sell_ex = str(route_obj.get("sell_exchange") or "").strip().lower()
+    if not (sym and buy_ex and sell_ex):
+        return False
+    try:
+        return route_is_muted(
+            sym,
+            buy_ex,
+            sell_ex,
+            risk_settings,
+            now_dt,
+            buy_hl_dex=route_obj.get("buy_hl_dex") if isinstance(route_obj.get("buy_hl_dex"), str) else None,
+            sell_hl_dex=route_obj.get("sell_hl_dex") if isinstance(route_obj.get("sell_hl_dex"), str) else None,
+            buy_raw_symbol=route_obj.get("buy_raw_symbol") if isinstance(route_obj.get("buy_raw_symbol"), str) else None,
+            sell_raw_symbol=route_obj.get("sell_raw_symbol") if isinstance(route_obj.get("sell_raw_symbol"), str) else None,
+        )
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _filter_and_promote_muted_signals(
+    signals: list[dict],
+    *,
+    risk_settings: Any | None,
+    now_dt: datetime,
+) -> list[dict]:
+    """按最新静音规则即时过滤队列卡片（严格单向 both_directions=False 与 hl:<dex>）；主路线被屏蔽但有存活备选时立即原地提拔首条备选。"""
+    if risk_settings is None or not signals:
+        return signals
+    out: list[dict] = []
+    for sig in signals:
+        if not isinstance(sig, dict):
+            continue
+        sym = str(sig.get("symbol") or "")
+        route = sig.get("route") if isinstance(sig.get("route"), dict) else {}
+        orig_metrics = sig.get("metrics") if isinstance(sig.get("metrics"), dict) else {}
+        raw_alts = orig_metrics.get("alt_routes")
+        alt_list = [a for a in raw_alts if isinstance(a, dict)] if isinstance(raw_alts, list) else []
+        surviving_alts = [
+            a
+            for a in alt_list
+            if not _is_dict_route_muted(a, fallback_symbol=sym, risk_settings=risk_settings, now_dt=now_dt)
+        ]
+        raw_frontier = sig.get("frontier")
+        frontier_list = [f for f in raw_frontier if isinstance(f, dict)] if isinstance(raw_frontier, list) else None
+        surviving_frontier = (
+            [
+                f
+                for f in frontier_list
+                if not _is_dict_route_muted(f, fallback_symbol=sym, risk_settings=risk_settings, now_dt=now_dt)
+            ]
+            if frontier_list is not None
+            else None
+        )
+        primary_muted = _is_dict_route_muted(
+            route,
+            fallback_symbol=sym,
+            risk_settings=risk_settings,
+            now_dt=now_dt,
+        )
+        if not primary_muted:
+            changed = len(surviving_alts) != len(alt_list) or (
+                surviving_frontier is not None and frontier_list is not None and len(surviving_frontier) != len(frontier_list)
+            )
+            if not changed:
+                out.append(sig)
+            else:
+                patched = dict(sig)
+                if len(surviving_alts) != len(alt_list):
+                    patched["metrics"] = {**orig_metrics, "alt_routes": surviving_alts}
+                if surviving_frontier is not None:
+                    patched["frontier"] = surviving_frontier
+                out.append(patched)
+            continue
+
+        if not surviving_alts:
+            continue
+
+        # 主路线已被屏蔽但仍有存活备选：立即原地提拔首条未屏蔽备选并更换 signal_id，防点进详情/建卡劫持回旧静音主路线
+        promoted = surviving_alts[0]
+        rest_alts = surviving_alts[1:]
+        new_sym = str(promoted.get("symbol") or route.get("symbol") or sym).strip().upper()
+        new_pair_type = str(promoted.get("pair_type") or route.get("pair_type") or sig.get("pair_type") or "FF").strip().upper()
+        new_route: dict[str, Any] = {
+            "symbol": new_sym,
+            "pair_type": new_pair_type,
+            "buy_exchange": str(promoted.get("buy_exchange") or "").strip().lower(),
+            "buy_market_type": str(promoted.get("buy_market_type") or "future").strip().lower(),
+            "buy_raw_symbol": promoted.get("buy_raw_symbol"),
+            "buy_hl_dex": promoted.get("buy_hl_dex"),
+            "sell_exchange": str(promoted.get("sell_exchange") or "").strip().lower(),
+            "sell_market_type": str(promoted.get("sell_market_type") or "future").strip().lower(),
+            "sell_raw_symbol": promoted.get("sell_raw_symbol"),
+            "sell_hl_dex": promoted.get("sell_hl_dex"),
+        }
+        promoted_rk = _canonical_route_key_from_dict(new_route, fallback_symbol=new_sym)
+        orig_sig_id = str(sig.get("signal_id") or "")
+        short_hash = hashlib.sha1(promoted_rk.encode("utf-8")).hexdigest()[:10]
+        new_metrics = {k: v for k, v in orig_metrics.items() if k not in _PROMOTED_STALE_METRIC_KEYS}
+        new_metrics["alt_routes"] = rest_alts
+        open_val = _finite_metric_float(promoted.get("executable_open_pct"))
+        if open_val is not None:
+            new_metrics["open_spread_pct"] = open_val
+            new_metrics["executable_open_pct"] = open_val
+        for copy_key in (
+            "net_edge_pct",
+            "expected_4h_net_funding_pct",
+            "reversion_net_edge_pct",
+            "max_positive_edge_usdt",
+            "trigger_mode",
+            "cap_summary",
+            "eval_track",
+            "eval_track_reason",
+            "short_window_scalp",
+            "scalp_window_minutes",
+            "scalp_zero_funding_net_pct",
+        ):
+            if promoted.get(copy_key) is not None:
+                new_metrics[copy_key] = promoted[copy_key]
+        if promoted.get("net_edge_pct") is not None:
+            new_metrics["conservative_net_edge_pct"] = promoted["net_edge_pct"]
+        if promoted.get("style_tag"):
+            new_metrics["pareto_style_tag"] = promoted["style_tag"]
+        promoted_score = _finite_metric_float(promoted.get("score"))
+        patched_sig: dict[str, Any] = {
+            **sig,
+            "signal_id": f"promoted:{orig_sig_id}:{short_hash}",
+            "promoted_from_signal_id": orig_sig_id,
+            "signal_key": str(promoted.get("signal_key") or promoted_rk),
+            "route_key": promoted_rk,
+            "symbol": new_sym,
+            "pair_type": new_pair_type,
+            "route": new_route,
+            "metrics": new_metrics,
+        }
+        if promoted_score is not None:
+            patched_sig["score"] = promoted_score
+        if surviving_frontier is not None:
+            patched_sig["frontier"] = surviving_frontier
+        if promoted.get("strategy_type"):
+            patched_sig["strategy_type"] = str(promoted["strategy_type"])
+        out.append(patched_sig)
+    return out
+
+
 @router.get("/signals")
 async def list_triage_signals(
     request: Request,
@@ -1172,6 +1360,8 @@ async def list_triage_signals(
 
     actionable = await repo.list_recent(active_only=active_only, limit=limit, now_ms=now_ms) if repo is not None else []
     watch = engine.watch_queue[:limit] if (include_watch and engine is not None) else []
+    actionable = _filter_and_promote_muted_signals(actionable, risk_settings=cached_risk, now_dt=now_dt)
+    watch = _filter_and_promote_muted_signals(watch, risk_settings=cached_risk, now_dt=now_dt)
     if delisting is not None:
         actionable = [_enrich_signal_delisting_flag(item, delisting, now_dt) for item in actionable]
         watch = [_enrich_signal_delisting_flag(item, delisting, now_dt) for item in watch]
@@ -1233,7 +1423,7 @@ async def list_triage_signals(
     shadow_svc: HuiceV23ShadowEvaluator | None = getattr(request.app.state, "huice_v23_shadow", None)
     huice_mode = shadow_svc.mode if shadow_svc is not None else "off"
     if shadow_svc is not None and huice_mode == "active":
-        v23_active_raw = shadow_svc.get_active_queue_signals(limit=limit)
+        v23_active_raw = shadow_svc.get_active_queue_signals(limit=limit, risk_settings=cached_risk, now=now_dt)
         if delisting is not None:
             v23_active_raw = [_enrich_signal_delisting_flag(item, delisting, now_dt) for item in v23_active_raw]
         v23_active_raw = [
@@ -1322,7 +1512,11 @@ async def list_triage_signals(
         "disfavored_exchanges": disfavored_exchanges,
         "alias_groups": build_symbol_alias_groups(list(getattr(cached_risk, "symbol_aliases", ()) or ())),
         "huice_v23_mode": huice_mode,
-        "huice_v23_shadow": shadow_svc.get_comparison_payload() if shadow_svc is not None else None,
+        "huice_v23_shadow": (
+            shadow_svc.get_comparison_payload(risk_settings=cached_risk, now=now_dt)
+            if shadow_svc is not None
+            else None
+        ),
     }
 
 
@@ -1332,7 +1526,14 @@ async def get_huice_v23_shadow_comparison(request: Request) -> dict:
     shadow_svc: HuiceV23ShadowEvaluator | None = getattr(request.app.state, "huice_v23_shadow", None)
     if shadow_svc is None:
         return {"enabled": False, "mode": "off", "summary": {"mode": "off"}, "legacy_only_blocked": [], "both_matched": [], "v23_only_added": []}
-    return shadow_svc.get_comparison_payload()
+    settings_repo = getattr(request.app.state, "settings_repo", None)
+    cached_risk = getattr(settings_repo, "_cached_risk_settings", None)
+    if cached_risk is None and settings_repo is not None:
+        try:
+            cached_risk = await settings_repo.get_risk_settings()
+        except Exception:  # noqa: BLE001
+            cached_risk = None
+    return shadow_svc.get_comparison_payload(risk_settings=cached_risk, now=datetime.now(UTC))
 
 
 @router.get("/snapshots")
@@ -1598,8 +1799,14 @@ async def mute_triage_route(payload: TriageMuteRequest, request: Request) -> dic
                 ex,
                 reason=f"{reason_text}（{ex}）",
                 now_ms=now_ms,
+                risk_settings=saved_risk,
+                now=now,
             )
-        pruned_watch = engine.prune_watch_matching_exchange(ex) if engine is not None else 0
+        pruned_watch = (
+            engine.prune_watch_matching_exchange(ex, risk_settings=saved_risk, now=now)
+            if engine is not None
+            else 0
+        )
         if engine is not None and repo is not None:
             fb_ref = getattr(request.app.state, "semi_feedback_store", None)
             for sym_u, active_w in list(engine.thesis_fsm._groups.items()):
@@ -1616,7 +1823,14 @@ async def mute_triage_route(payload: TriageMuteRequest, request: Request) -> dic
                 ws_dex = effective_leg_hl_dex(ws, w_route.get("sell_hl_dex"), w_route.get("sell_raw_symbol"))
                 if not (exchange_rule_matches(ex, wb, wb_dex) or exchange_rule_matches(ex, ws, ws_dex)):
                     continue
-                if _sig_has_surviving_alt_route(w_sig, buy_pat=ex, sell_pat="*", both_directions=True):
+                if _sig_has_surviving_alt_route(
+                    w_sig,
+                    buy_pat=ex,
+                    sell_pat="*",
+                    both_directions=True,
+                    risk_settings=saved_risk,
+                    now=now,
+                ):
                     continue
                 close_reason = f"{reason_text}（{ex}）"
                 engine.thesis_fsm._close_wave(active_w, now_ms=now_ms, reason=close_reason)
@@ -1736,6 +1950,7 @@ async def mute_triage_route(payload: TriageMuteRequest, request: Request) -> dic
     sentinel_svc: ArbSentinelService | None = getattr(request.app.state, "arb_sentinel_service", None)
     if sentinel_svc is not None:
         sentinel_svc.sync_runtime_mutes(saved_mutes)
+    risk_with_saved_mutes = current_risk.model_copy(update={"big_spread_alert_mutes": saved_mutes})
     dismissed = 0
     if repo is not None:
         dismissed = await repo.mark_dismiss_matching_symbol(
@@ -1745,6 +1960,8 @@ async def mute_triage_route(payload: TriageMuteRequest, request: Request) -> dic
             both_directions=new_mute.both_directions,
             reason=dismiss_label,
             now_ms=now_ms,
+            risk_settings=risk_with_saved_mutes,
+            now=now,
         )
     pruned_watch = 0
     if engine is not None:
@@ -1753,6 +1970,8 @@ async def mute_triage_route(payload: TriageMuteRequest, request: Request) -> dic
             buy_exchange=new_mute.buy_exchange,
             sell_exchange=new_mute.sell_exchange,
             both_directions=new_mute.both_directions,
+            risk_settings=risk_with_saved_mutes,
+            now=now,
         )
         # 仅当静音规则覆盖该币当前主推路线（或整币屏蔽）时才收口在途统一波次，防单向次路线静音误杀整币主波次
         sym_u = new_mute.symbol.strip().upper()
@@ -1788,6 +2007,8 @@ async def mute_triage_route(payload: TriageMuteRequest, request: Request) -> dic
                     buy_pat=new_mute.buy_exchange,
                     sell_pat=new_mute.sell_exchange,
                     both_directions=new_mute.both_directions,
+                    risk_settings=risk_with_saved_mutes,
+                    now=now,
                 ):
                     mute_hits_primary = False
             if mute_hits_primary:

@@ -10,6 +10,7 @@ from functools import cache
 from math import isfinite
 from sys import int_info
 from time import monotonic
+from types import SimpleNamespace
 
 from app.api.routes_instruments import (
     _astro_pair_bases,
@@ -448,20 +449,123 @@ def _card_leg_dex(leg, selected_market: MarketSnapshot | None, fallback_market: 
     return "main"
 
 
-def build_card(pair, legs, lookup, now, stale_after):
-    markets, fallback_markets, ages = [], [], []
+def _touch_mobile_holding_bbo_sources(app_state, cards: list[MobileCard]) -> None:
+    """非阻塞为手机端持仓卡保活 Gate/HL WS 置顶与 Layer 2 CEX BBO（replace=False，绝不冲掉 Web 目标）。"""
+    holding = [card for card in cards if card.holding]
+    if not holding:
+        return
+    try:
+        from app.services.astro_card_live_bbo import extract_live_bbo_targets
+
+        proxies = [
+            SimpleNamespace(
+                holding=card.holding,
+                state=card.state,
+                upstream_order=idx,
+                type=card.type,
+                buy_ex=card.buy_ex,
+                sell_ex=card.sell_ex,
+                raw_symbol_a=card.raw_symbol_a,
+                raw_symbol_b=card.raw_symbol_b,
+            )
+            for idx, card in enumerate(holding)
+        ]
+        gate_pins, cex_targets = extract_live_bbo_targets(proxies)
+    except Exception:  # noqa: BLE001 - 任何保活异常不得拖挂手机汇总主链路
+        logger.debug("mobile holding extract_live_bbo_targets failed", exc_info=False)
+        return
+
+    gate_rt = getattr(app_state, "gate_bbo_runtime", None)
+    pin_fn = getattr(gate_rt, "pin_subscriptions", None)
+    if callable(pin_fn):
+        try:
+            pin_fn(gate_pins, replace=False)
+        except Exception:  # noqa: BLE001
+            logger.debug("Gate BBO pin_subscriptions (mobile) failed", exc_info=False)
+
+    hl_stream = getattr(app_state, "hyperliquid_bbo_stream", None)
+    hl_pin_fn = getattr(hl_stream, "pin_coins", None)
+    if callable(hl_pin_fn):
+        try:
+            hl_pins: list[str] = []
+            hl_seen: set[str] = set()
+            for card in holding:
+                ctype = (card.type or "FF").strip().upper()
+                for ex, is_spot, raw_sym in (
+                    (card.buy_ex, ctype[0:1] == "S", card.raw_symbol_a),
+                    (card.sell_ex, ctype[1:2] == "S", card.raw_symbol_b),
+                ):
+                    norm_ex = (ex or "").strip().lower().removeprefix("gc-")
+                    if norm_ex not in ("hyperliquid", "hl", "hyper") or is_spot:
+                        continue
+                    cleaned = (raw_sym or "").strip()
+                    if cleaned and not cleaned.startswith("@") and "/" not in cleaned and cleaned not in hl_seen:
+                        hl_seen.add(cleaned)
+                        hl_pins.append(cleaned)
+            if hl_pins:
+                hl_pin_fn(hl_pins, replace=False, source="astro")
+        except Exception:  # noqa: BLE001
+            logger.debug("Hyperliquid BBO pin_coins (mobile) failed", exc_info=False)
+
+    live_bbo = getattr(app_state, "astro_card_live_bbo", None)
+    touch_fn = getattr(live_bbo, "touch", None)
+    if callable(touch_fn):
+        try:
+            touch_fn(cex_targets, replace=False)
+        except Exception:  # noqa: BLE001
+            logger.debug("AstroCardLiveBbo touch (mobile) failed", exc_info=False)
+
+
+def build_card(pair, legs, lookup, now, stale_after, *, grace_seconds: float | None = None):
+    # 懒加载共享展示新鲜度与宽限窗常量，避免与 astro_card_projection 产生顶层循环导入
+    from app.services.astro_card_projection import (
+        DISPLAY_STALE_GRACE_SECONDS,
+        _market_display_age_seconds,
+        is_market_display_fresh,
+    )
+
+    grace_limit = max(
+        stale_after,
+        DISPLAY_STALE_GRACE_SECONDS if grace_seconds is None else grace_seconds,
+    )
+    markets, fallback_markets, ages, stale_ages = [], [], [], []
     error = "" if legs else "无法从卡片名称识别两腿标的"
     for leg in legs:
-        candidates = [(row, _market_age_seconds(row, now)) for row in lookup(leg)]
-        # InstrumentMarketCandidate.data_status is live exactly at this cutoff.
-        selected = next(((row, age) for row, age in candidates if age <= stale_after), None)
-        markets.append(selected[0] if selected else None)
-        fallback_markets.append(candidates[0][0] if candidates else None)
-        ages.append(selected[1] if selected else min((age for _, age in candidates), default=None))
-        if not selected and not error:
-            venue = EXCHANGE_LABELS.get(leg.exchange, leg.exchange)
-            market_type = "现货" if leg.market_type == MarketType.SPOT else "永续"
-            error = f"未找到 {venue} {market_type}实时行情"
+        candidates = []
+        for row in lookup(leg):
+            strict_age = _market_age_seconds(row, now)
+            disp_age = _market_display_age_seconds(row, now)
+            ws_fresh, _ws_disp_age = is_market_display_fresh(row, now, stale_after)
+            candidates.append((row, strict_age, disp_age, ws_fresh))
+        selected_ws = next((item for item in candidates if item[3]), None)
+        selected_overlay = None if selected_ws is not None else next(
+            (item for item in candidates if item[2] <= stale_after),
+            None,
+        )
+        fb_best = min(candidates, key=lambda item: item[1], default=None)
+        if selected_ws is not None:
+            markets.append(selected_ws[0])
+            fallback_markets.append(fb_best[0] if fb_best else selected_ws[0])
+            ages.append(selected_ws[1])
+        elif selected_overlay is not None:
+            # Layer 2 实时 BBO 鲜活续命：展示态正常实时不标暂滞（写操作风控门禁独立不受影响）
+            markets.append(selected_overlay[0])
+            fallback_markets.append(fb_best[0] if fb_best else selected_overlay[0])
+            ages.append(selected_overlay[2])
+        elif fb_best is not None and fb_best[1] <= grace_limit:
+            # 30s~180s 展示宽限窗：保留回退价差/盈亏/费率，仅轻标暂滞
+            markets.append(fb_best[0])
+            fallback_markets.append(fb_best[0])
+            ages.append(fb_best[1])
+            stale_ages.append(fb_best[1])
+        else:
+            markets.append(None)
+            fallback_markets.append(fb_best[0] if fb_best else None)
+            ages.append(fb_best[1] if fb_best else None)
+            if not error:
+                venue = EXCHANGE_LABELS.get(leg.exchange, leg.exchange)
+                market_type = "现货" if leg.market_type == MarketType.SPOT else "永续"
+                error = f"未找到 {venue} {market_type}实时行情"
 
     a, b = markets or (None, None)
     fallback_a, fallback_b = fallback_markets or (None, None)
@@ -534,6 +638,8 @@ def build_card(pair, legs, lookup, now, stale_after):
     # A spot leg has no funding payment. A missing futures rate is unknown.
     cost_a = 0 if a and a.market_type == MarketType.SPOT else funding_a
     income_b = 0 if b and b.market_type == MarketType.SPOT else funding_b
+    quote_stale = bool(stale_ages) and not error
+    quote_stale_age_s = round(max(stale_ages), 1) if quote_stale else None
     return MobileCard(
         id=text_field(pair, "id", None),
         name=text_field(pair, "name"),
@@ -542,8 +648,8 @@ def build_card(pair, legs, lookup, now, stale_after):
         sell_ex=text_field(pair, "sellEx"),
         symbol_a=legs[0].symbol if legs else None,
         symbol_b=legs[1].symbol if legs else None,
-        raw_symbol_a=a.raw_symbol if a else None,
-        raw_symbol_b=b.raw_symbol if b else None,
+        raw_symbol_a=a.raw_symbol if a else (fallback_a.raw_symbol if fallback_a else None),
+        raw_symbol_b=b.raw_symbol if b else (fallback_b.raw_symbol if fallback_b else None),
         dex_a=_card_leg_dex(legs[0], a, fallback_a) if legs else None,
         dex_b=_card_leg_dex(legs[1], b, fallback_b) if legs else None,
         enabled=enabled,
@@ -591,6 +697,8 @@ def build_card(pair, legs, lookup, now, stale_after):
         next_funding_at_b=b.funding_next_time if b else None,
         metric_error=error,
         quote_age_s=max(ages) if ages and None not in ages else None,
+        quote_stale=quote_stale,
+        quote_stale_age_s=quote_stale_age_s,
     )
 
 
@@ -605,8 +713,28 @@ async def summary(request, pairs):
     # Astro stores its cache timestamp on the monotonic clock.
     cached_at = getattr(request.app.state.astro_client, "_pairs_cached_at", None)
     age = max(0.0, monotonic() - cached_at) if cached_at is not None else None
+    from app.services.astro_card_projection import apply_live_bbo_overlay
+
     settings = await _risk_settings(request)
-    lookup = market_lookup(request, settings)
+    base_lookup = market_lookup(request, settings)
+    app_state = request.app.state
+    stale_after = settings.stale_after_seconds
+
+    @cache
+    def lookup(leg):
+        rows = base_lookup(leg)
+        if not rows:
+            return rows
+        return [
+            apply_live_bbo_overlay(
+                row,
+                app_state=app_state,
+                now=now,
+                stale_after=stale_after,
+            )
+            for row in rows
+        ]
+
     try:
         pins = await request.app.state.mobile_pins_repo.list()
     except Exception:
@@ -621,7 +749,7 @@ async def summary(request, pairs):
                             "bEffectiveHlDex", "bHlDex")
             )
             legs = () if malformed_text else legs_for(pair)
-            card = build_card(pair, legs, lookup, now, settings.stale_after_seconds)
+            card = build_card(pair, legs, lookup, now, stale_after)
             malformed_number = legs and any(
                 malformed(pair.get(key), allow_infinity=key in CONDITION_FIELDS.values())
                 for key in ("openPosition", "closePosition", "regressionValue",
@@ -632,16 +760,23 @@ async def summary(request, pairs):
                 card.metric_error = "卡片数据格式异常"
         except Exception:  # noqa: BLE001 - isolate malformed cards from the rest of the summary.
             card = build_card(pair if isinstance(pair, dict) else {}, (), lookup, now,
-                              settings.stale_after_seconds)
+                              stale_after)
             card.metric_error = "卡片数据格式异常"
         card.pinned_at = pins.get(card.id)
         cards.append(card)
     cards.sort(key=_card_order)
+    _touch_mobile_holding_bbo_sources(app_state, cards)
     stale = (
         age is None
-        or age > 30
+        or age > 60
         or any(
-            card.holding and (card.quote_age_s is None or card.quote_age_s > 30) for card in cards
+            card.holding
+            and (
+                bool(card.metric_error)
+                or card.open_spread_now is None
+                or card.close_spread_now is None
+            )
+            for card in cards
         )
     )
     return MobileSummary(updated_at=now, astro_cache_age_s=age, stale=stale, cards=cards)

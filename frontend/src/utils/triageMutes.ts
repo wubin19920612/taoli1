@@ -245,7 +245,7 @@ export function matchMuteForSpreadRow(params: {
     }
     const label = item.scope === "symbol"
       ? `整币屏蔽 ${item.symbol}`
-      : `路线屏蔽 ${formatVenueShort(item.buy_exchange)}↔${formatVenueShort(item.sell_exchange)}`;
+      : `路线屏蔽 ${formatVenueShort(item.buy_exchange)}${item.both_directions ? "↔" : "→"}${formatVenueShort(item.sell_exchange)}${item.both_directions ? "" : "（单向）"}`;
     return {
       scope: "symbol",
       venue: item.scope === "symbol" ? "*" : `${item.buy_exchange}->${item.sell_exchange}`,

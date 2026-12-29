@@ -19,6 +19,7 @@ from typing import Any, Literal, Sequence
 from app.models.market import MarketSnapshot, MarketType
 from app.models.opportunity import Opportunity
 from app.models.settings import canonical_triage_route_key
+from app.services.big_spread_alert import route_is_muted
 from app.services.dividend_context import (
     DIVIDEND_FLAG_CODE,
     DIVIDEND_PREPRICE_FLAG_CODE,
@@ -640,11 +641,153 @@ class HuiceV23ShadowEvaluator:
             "v23_only_added": [],
         }
 
-    def get_comparison_payload(self) -> dict[str, Any]:
-        return self._latest_comparison
+    @staticmethod
+    def _is_route_muted(
+        symbol: str,
+        route: dict[str, Any] | None,
+        *,
+        risk_settings: Any | None,
+        now: datetime,
+    ) -> bool:
+        if risk_settings is None or not isinstance(route, dict):
+            return False
+        sym = str(route.get("symbol") or symbol or "").strip().upper()
+        buy_ex = str(route.get("buy_exchange") or "").strip().lower()
+        sell_ex = str(route.get("sell_exchange") or "").strip().lower()
+        if not (sym and buy_ex and sell_ex):
+            return False
+        try:
+            return route_is_muted(
+                sym,
+                buy_ex,
+                sell_ex,
+                risk_settings,
+                now,
+                buy_hl_dex=route.get("buy_hl_dex") if isinstance(route.get("buy_hl_dex"), str) else None,
+                sell_hl_dex=route.get("sell_hl_dex") if isinstance(route.get("sell_hl_dex"), str) else None,
+                buy_raw_symbol=route.get("buy_raw_symbol") if isinstance(route.get("buy_raw_symbol"), str) else None,
+                sell_raw_symbol=route.get("sell_raw_symbol") if isinstance(route.get("sell_raw_symbol"), str) else None,
+            )
+        except Exception:  # noqa: BLE001 - 单条静音规则异常绝不拖挂影子流
+            return False
 
-    def get_active_queue_signals(self, *, limit: int = 50) -> list[dict[str, Any]]:
-        return list(self._latest_v23_signals[: max(1, limit)])
+    def filter_comparison_payload(
+        self,
+        payload: dict[str, Any],
+        *,
+        risk_settings: Any | None,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """按运行时最新静音规则（严格尊重 both_directions=False 与 hl:<dex>）即时过滤三栏影子快照。"""
+        if risk_settings is None or not isinstance(payload, dict) or not payload.get("enabled"):
+            return payload
+        now_utc = now or datetime.now(UTC)
+        if now_utc.tzinfo is None:
+            now_utc = now_utc.replace(tzinfo=UTC)
+        else:
+            now_utc = now_utc.astimezone(UTC)
+
+        orig_blocked = list(payload.get("legacy_only_blocked") or ())
+        orig_both = list(payload.get("both_matched") or ())
+        orig_added = list(payload.get("v23_only_added") or ())
+
+        def _keep(row: Any) -> bool:
+            if not isinstance(row, dict):
+                return False
+            route = row.get("route") if isinstance(row.get("route"), dict) else None
+            return not self._is_route_muted(
+                str(row.get("symbol") or ""),
+                route,
+                risk_settings=risk_settings,
+                now=now_utc,
+            )
+
+        filtered_blocked = [r for r in orig_blocked if _keep(r)]
+        filtered_both = [r for r in orig_both if _keep(r)]
+        filtered_added = [r for r in orig_added if _keep(r)]
+        if (
+            len(filtered_blocked) == len(orig_blocked)
+            and len(filtered_both) == len(orig_both)
+            and len(filtered_added) == len(orig_added)
+        ):
+            return payload
+
+        by_sub_track: dict[str, int] = defaultdict(int)
+        v23_keys: set[str] = set()
+        for row in (*filtered_both, *filtered_added):
+            rk = str(row.get("route_key") or "")
+            if rk and rk in v23_keys:
+                continue
+            if rk:
+                v23_keys.add(rk)
+            v23 = row.get("v23") if isinstance(row.get("v23"), dict) else {}
+            by_sub_track[str(v23.get("sub_track") or "MODE1_PULSE")] += 1
+        by_reject_code: dict[str, int] = defaultdict(int)
+        for row in filtered_blocked:
+            for code in row.get("reject_codes") or ():
+                if code:
+                    by_reject_code[str(code)] += 1
+
+        orig_summary = payload.get("summary") if isinstance(payload.get("summary"), dict) else {}
+        return {
+            **payload,
+            "summary": {
+                **orig_summary,
+                "legacy_only_blocked_count": len(filtered_blocked),
+                "both_matched_count": len(filtered_both),
+                "v23_only_added_count": len(filtered_added),
+                "v23_total_count": len(v23_keys),
+                "by_sub_track": dict(by_sub_track),
+                "by_reject_code": dict(by_reject_code),
+            },
+            "legacy_only_blocked": filtered_blocked,
+            "both_matched": filtered_both,
+            "v23_only_added": filtered_added,
+        }
+
+    def get_comparison_payload(
+        self,
+        *,
+        risk_settings: Any | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        if risk_settings is None:
+            return self._latest_comparison
+        return self.filter_comparison_payload(
+            self._latest_comparison,
+            risk_settings=risk_settings,
+            now=now,
+        )
+
+    def get_active_queue_signals(
+        self,
+        *,
+        limit: int = 50,
+        risk_settings: Any | None = None,
+        now: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        cap = max(1, limit)
+        if risk_settings is None:
+            return list(self._latest_v23_signals[:cap])
+        now_utc = now or datetime.now(UTC)
+        if now_utc.tzinfo is None:
+            now_utc = now_utc.replace(tzinfo=UTC)
+        else:
+            now_utc = now_utc.astimezone(UTC)
+        kept: list[dict[str, Any]] = []
+        for sig in self._latest_v23_signals:
+            route = sig.get("route") if isinstance(sig.get("route"), dict) else None
+            if self._is_route_muted(
+                str(sig.get("symbol") or ""),
+                route,
+                risk_settings=risk_settings,
+                now=now_utc,
+            ):
+                continue
+            kept.append(sig)
+            if len(kept) >= cap:
+                break
+        return kept
 
     def get_snapshot_wave_overlay(self) -> dict[str, dict[str, Any]]:
         """供快照回溯接口读取在途/近期波次的实时峰值与最后可见时间（零写操作）。"""
@@ -2262,6 +2405,7 @@ class HuiceV23ShadowEvaluator:
         dividend_context: Any = None,
         interval_transition_tracker: Any = None,
         excluded_exchanges: Sequence[str] = (),
+        risk_settings: Any | None = None,
         now: datetime | None = None,
     ) -> dict[str, Any]:
         """对同一拍快照执行 Huice v2.3 全量影子/接管评估，生成三类可视化实时对照。"""
@@ -2328,6 +2472,13 @@ class HuiceV23ShadowEvaluator:
         weapon_hits: list[dict[str, Any]] = []
         for hit in raw_weapon_hits:
             rt = hit.get("route") or {}
+            if self._is_route_muted(
+                str(hit.get("symbol") or ""),
+                rt,
+                risk_settings=risk_settings,
+                now=now_utc,
+            ):
+                continue
             b_leg_w = self._lookup_leg_from_index(
                 exact_index, raw_index, sym_index,
                 symbol=str(hit.get("symbol") or ""),
@@ -2408,6 +2559,13 @@ class HuiceV23ShadowEvaluator:
             b_mt = str(route.get("buy_market_type") or "future").strip().lower()
             s_mt = str(route.get("sell_market_type") or "future").strip().lower()
             if not (sym and b_ex and s_ex):
+                continue
+            if self._is_route_muted(
+                sym,
+                {**route, "symbol": sym},
+                risk_settings=risk_settings,
+                now=now_utc,
+            ):
                 continue
             rk = canonical_triage_route_key(
                 symbol=sym,
@@ -2589,6 +2747,20 @@ class HuiceV23ShadowEvaluator:
             and o.buy_exchange.lower() not in excl
             and o.sell_exchange.lower() not in excl
             and (o.open_spread_pct >= 0.45 or abs(o.net_funding_hourly_pct or 0.0) >= 0.03)
+            and not self._is_route_muted(
+                o.symbol,
+                {
+                    "symbol": o.symbol,
+                    "buy_exchange": o.buy_exchange,
+                    "sell_exchange": o.sell_exchange,
+                    "buy_hl_dex": o.buy_dex,
+                    "sell_hl_dex": o.sell_dex,
+                    "buy_raw_symbol": o.buy_raw_symbol,
+                    "sell_raw_symbol": o.sell_raw_symbol,
+                },
+                risk_settings=risk_settings,
+                now=now_utc,
+            )
         ]
         candidate_opps.sort(
             key=lambda o: max(o.open_spread_pct, abs(o.net_funding_hourly_pct or 0.0) * 8.0),

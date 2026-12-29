@@ -1182,7 +1182,11 @@ export function TriagePage() {
   const [muteLoading, setMuteLoading] = useState<string | null>(null);
   const [quickExSymExchange, setQuickExSymExchange] = useState<string>("gate");
   const [quickExSymSymbol, setQuickExSymSymbol] = useState<string>("");
-  const [customMuteModalSymbol, setCustomMuteModalSymbol] = useState<string | null>(null);
+  const [customMuteTarget, setCustomMuteTarget] = useState<{
+    symbol: string;
+    buyVenue?: string;
+    sellVenue?: string;
+  } | null>(null);
   const [customMuteHoursInput, setCustomMuteHoursInput] = useState<string>("24");
   const [quickSymMuteSymbol, setQuickSymMuteSymbol] = useState<string>("");
   const [quickSymMuteMode, setQuickSymMuteMode] = useState<"24h" | "72h" | "custom" | "permanent">("24h");
@@ -2666,6 +2670,7 @@ export function TriagePage() {
       });
       if (Array.isArray(res.items)) {
         setMutes(res.items);
+        mutesRef.current = res.items;
       }
       const label = wholeSymbol
         ? `已永久拉黑整币 ${res.symbol}`
@@ -2945,8 +2950,178 @@ export function TriagePage() {
     }
   };
 
+  const handleMuteSingleDirectionRoute = async (
+    targetSymbol: string,
+    buyVenue: string,
+    sellVenue: string,
+    durationHours: number | null,
+    permanent: boolean,
+    opts: { loadingKey?: string } = {}
+  ): Promise<boolean> => {
+    const sym = normalizeMuteSymbolClient(targetSymbol);
+    const buyKey = buyVenue.trim().toLowerCase();
+    const sellKey = sellVenue.trim().toLowerCase();
+    if (!sym || sym === "*" || !buyKey || !sellKey || muteOpBusyRef.current) return false;
+    if (
+      !permanent
+      && (durationHours === null || !Number.isInteger(durationHours) || durationHours < MIN_CUSTOM_MUTE_HOURS || durationHours > MAX_CUSTOM_MUTE_HOURS)
+    ) {
+      message.error(`请输入 ${MIN_CUSTOM_MUTE_HOURS}–${MAX_CUSTOM_MUTE_HOURS} 之间的正整数小时`);
+      return false;
+    }
+    muteOpBusyRef.current = true;
+    setMuteLoading(opts.loadingKey ?? (permanent ? `perm_route_uni:${buyKey}->${sellKey}` : `route_uni_${durationHours}h:${buyKey}->${sellKey}`));
+    const snapshotRoute = dossier?.route ?? null;
+    const snapshotStrategy = dossier?.verdict.strategy_type;
+    const startQuery = activeQueryRef.current;
+    const startQueryJson = JSON.stringify(startQuery ?? null);
+    try {
+      const res = await muteTriageRoute({
+        symbol: sym,
+        buy_exchange: buyKey,
+        sell_exchange: sellKey,
+        duration_hours: permanent ? null : durationHours,
+        permanent,
+        both_directions: false,
+        reason: permanent ? "研判台单向交易对永久黑名单" : "研判台单向交易对定时静音"
+      });
+      if (Array.isArray(res.items)) {
+        setMutes(res.items);
+        mutesRef.current = res.items;
+      }
+      if (Array.isArray(res.default_excluded_exchanges)) {
+        setDefaultExcludedExchanges(res.default_excluded_exchanges);
+      }
+      // 基于结构体 route 与同池存活备选/兄弟路线精确清理未读新标提醒（兼容含冒号 HL 子 DEX 标的，覆盖主队列与 v2.3 新增）
+      setUnackedNewAlerts((cur) => {
+        const resSym = normalizeMuteSymbolClient(res.symbol);
+        const effMutes: TriageMuteItem[] = Array.isArray(res.items) ? res.items : mutesRef.current;
+        const uniItem: TriageMuteItem = {
+          symbol: res.symbol,
+          exchange: null,
+          buy_exchange: buyKey,
+          sell_exchange: sellKey,
+          both_directions: false,
+          permanent,
+          scope: "route",
+          until: res.expires_at ?? null,
+          note: "",
+          created_at: ""
+        };
+        const matchesRouteWithRule = (
+          symVal: string,
+          r: {
+            buy_exchange: string;
+            buy_hl_dex?: string | null;
+            buy_raw_symbol?: string | null;
+            sell_exchange: string;
+            sell_hl_dex?: string | null;
+            sell_raw_symbol?: string | null;
+          },
+          rules: ReadonlyArray<TriageMuteItem>
+        ) =>
+          Boolean(
+            matchMuteForSpreadRow({
+              symbol: symVal,
+              buyExchange: r.buy_exchange,
+              buyDex: r.buy_hl_dex,
+              buyRawSymbol: r.buy_raw_symbol,
+              sellExchange: r.sell_exchange,
+              sellDex: r.sell_hl_dex,
+              sellRawSymbol: r.sell_raw_symbol,
+              mutes: rules,
+              aliasGroups: aliasGroupsRef.current
+            })
+          );
+        const poolSurvives = (pool: NewSymbolPool, symKey: string): boolean => {
+          const baseList = pool === "watch" ? watchQueue : actionable;
+          for (const s of baseList) {
+            if (normalizeMuteSymbolClient(s.symbol) !== symKey) continue;
+            if (!matchesRouteWithRule(s.symbol, s.route, effMutes)) return true;
+            const alts = Array.isArray(s.metrics?.alt_routes) ? s.metrics.alt_routes : [];
+            for (const a of alts) {
+              if (!matchesRouteWithRule(s.symbol, a, effMutes)) return true;
+            }
+          }
+          if (pool === "actionable") {
+            const added = huiceShadow?.v23_only_added ?? [];
+            for (const row of added) {
+              if (normalizeMuteSymbolClient(row.symbol) !== symKey) continue;
+              if (row.v23?.tier !== "S" && row.v23?.tier !== "J") continue;
+              if (!matchesRouteWithRule(row.symbol, row.route, effMutes)) return true;
+            }
+          }
+          return false;
+        };
+        const next: Record<string, NewSymbolAlertEntry> = {};
+        let changed = false;
+        for (const [k, v] of Object.entries(cur)) {
+          const vSym = normalizeMuteSymbolClient(v.symbol);
+          if (vSym === resSym) {
+            const sigHit = [...actionable, ...watchQueue].find((s) => s.signal_id === v.signalId);
+            const v23Hit = (huiceShadow?.v23_only_added ?? []).find((r) => `v23:${r.route_key}` === v.signalId);
+            const hitRoute = sigHit?.route ?? v23Hit?.route ?? null;
+            const hitSym = sigHit?.symbol ?? v23Hit?.symbol ?? v.symbol;
+            if (hitRoute && matchesRouteWithRule(hitSym, hitRoute, [uniItem]) && !poolSurvives(v.pool, vSym)) {
+              changed = true;
+              continue;
+            }
+          }
+          next[k] = v;
+        }
+        return changed ? next : cur;
+      });
+      const dirLabel = `${formatVenueShort(res.buy_exchange)} → ${formatVenueShort(res.sell_exchange)}`;
+      const label = permanent
+        ? `已永久屏蔽 ${res.symbol}（${dirLabel} 单向）`
+        : `已静音 ${res.symbol}（${dirLabel} 单向 ${durationHours}h）`;
+      message.success(`${label}，同步撤旧 ${res.dismissed_signals} 条活跃信号`);
+      void loadSignals({ silent: true, skipMutes: Array.isArray(res.items) });
+      const hitsCurrent =
+        !queueOnlyMode
+        && snapshotRoute !== null
+        && normalizeMuteSymbolClient(snapshotRoute.symbol) === normalizeMuteSymbolClient(res.symbol)
+        && exchangeRuleMatches(buyKey, snapshotRoute.buy_exchange, snapshotRoute.buy_hl_dex, snapshotRoute.buy_raw_symbol)
+        && exchangeRuleMatches(sellKey, snapshotRoute.sell_exchange, snapshotRoute.sell_hl_dex, snapshotRoute.sell_raw_symbol);
+      if (hitsCurrent && snapshotRoute && JSON.stringify(activeQueryRef.current ?? null) === startQueryJson) {
+        const routeQuery: TriageDossierQuery = startQuery?.signal_id
+          ? {
+              symbol: snapshotRoute.symbol,
+              pair_type: snapshotRoute.pair_type,
+              buy_exchange: snapshotRoute.buy_exchange,
+              buy_market_type: snapshotRoute.buy_market_type,
+              sell_exchange: snapshotRoute.sell_exchange,
+              sell_market_type: snapshotRoute.sell_market_type,
+              buy_raw_symbol: snapshotRoute.buy_raw_symbol ?? undefined,
+              sell_raw_symbol: snapshotRoute.sell_raw_symbol ?? undefined,
+              buy_hl_dex: snapshotRoute.buy_hl_dex ?? undefined,
+              sell_hl_dex: snapshotRoute.sell_hl_dex ?? undefined,
+              strategy_type: snapshotStrategy
+            }
+          : (activeQueryRef.current ?? {});
+        if (startQuery?.signal_id) {
+          setActiveQuery(routeQuery);
+        } else {
+          void loadDossier(routeQuery, { forceRefresh: true });
+        }
+      }
+      return true;
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : String(err));
+      return false;
+    } finally {
+      muteOpBusyRef.current = false;
+      setMuteLoading(null);
+    }
+  };
+
   const openCustomMuteModal = (symbol: string, defaultHours = 24) => {
-    setCustomMuteModalSymbol(symbol);
+    setCustomMuteTarget({ symbol });
+    setCustomMuteHoursInput(String(defaultHours));
+  };
+
+  const openCustomRouteMuteModal = (symbol: string, buyVenue: string, sellVenue: string, defaultHours = 24) => {
+    setCustomMuteTarget({ symbol, buyVenue, sellVenue });
     setCustomMuteHoursInput(String(defaultHours));
   };
 
@@ -2970,6 +3145,7 @@ export function TriagePage() {
             }
       );
       setMutes(res.items);
+      mutesRef.current = res.items;
       message.success(
         `已移出屏蔽/黑名单：${
           isEx ? `交易所 ${formatVenueShort(exName)}` : isExSym ? `${formatVenueShort(exSymVenue)} · ${item.symbol}` : item.symbol
@@ -3636,6 +3812,44 @@ export function TriagePage() {
     const sellExLabel = formatVenueShort(sellVenueKey);
 
     return [
+      {
+        type: "group",
+        label: `本交易对（单向 ${buyExLabel} → ${sellExLabel}）`,
+        children: [
+          {
+            key: "mute_uni_24h",
+            label: (
+              <span className="triage-mute-menu-row">
+                <span>屏蔽本交易对 24h</span>
+                <Typography.Text type="secondary" style={{ fontSize: 11 }}>单向</Typography.Text>
+              </span>
+            ),
+            onClick: () => void handleMuteSingleDirectionRoute(dossier.route.symbol, buyVenueKey, sellVenueKey, 24, false)
+          },
+          {
+            key: "mute_uni_custom",
+            label: (
+              <span className="triage-mute-menu-row">
+                <span>本交易对定时静音...</span>
+                <Typography.Text type="secondary" style={{ fontSize: 11 }}>1–8760h</Typography.Text>
+              </span>
+            ),
+            onClick: () => openCustomRouteMuteModal(dossier.route.symbol, buyVenueKey, sellVenueKey, 24)
+          },
+          {
+            key: "mute_uni_perm",
+            danger: true,
+            label: (
+              <span className="triage-mute-menu-row">
+                <span>永久屏蔽本交易对</span>
+                <Typography.Text type="secondary" style={{ fontSize: 11 }}>黑名单</Typography.Text>
+              </span>
+            ),
+            onClick: () => void handleMuteSingleDirectionRoute(dossier.route.symbol, buyVenueKey, sellVenueKey, null, true)
+          }
+        ]
+      },
+      { type: "divider" },
       {
         type: "group",
         label: "临时静音（单条路线）",
@@ -5081,6 +5295,44 @@ export function TriagePage() {
                         const cardMuteItems: MenuProps["items"] = [
                           {
                             type: "group",
+                            label: `本交易对（单向 ${formatVenueShort(cardBuyKey)} → ${formatVenueShort(cardSellKey)}）`,
+                            children: [
+                              {
+                                key: "card-route-24h",
+                                label: (
+                                  <span className="triage-mute-menu-row">
+                                    <span>屏蔽本交易对 24h</span>
+                                    <Typography.Text type="secondary" style={{ fontSize: 11 }}>单向</Typography.Text>
+                                  </span>
+                                ),
+                                onClick: () => void handleMuteSingleDirectionRoute(sig.symbol, cardBuyKey, cardSellKey, 24, false)
+                              },
+                              {
+                                key: "card-route-custom",
+                                label: (
+                                  <span className="triage-mute-menu-row">
+                                    <span>本交易对定时静音...</span>
+                                    <Typography.Text type="secondary" style={{ fontSize: 11 }}>1–8760h</Typography.Text>
+                                  </span>
+                                ),
+                                onClick: () => openCustomRouteMuteModal(sig.symbol, cardBuyKey, cardSellKey, 24)
+                              },
+                              {
+                                key: "card-route-perm",
+                                danger: true,
+                                label: (
+                                  <span className="triage-mute-menu-row">
+                                    <span>永久屏蔽本交易对</span>
+                                    <Typography.Text type="secondary" style={{ fontSize: 11 }}>黑名单</Typography.Text>
+                                  </span>
+                                ),
+                                onClick: () => void handleMuteSingleDirectionRoute(sig.symbol, cardBuyKey, cardSellKey, null, true)
+                              }
+                            ]
+                          },
+                          { type: "divider" },
+                          {
+                            type: "group",
                             label: `整币定时静音（${shortSym}）`,
                             children: [
                               {
@@ -5227,6 +5479,64 @@ export function TriagePage() {
                                 >
                                   {altBusy ? "…" : "＋ 建备选卡"}
                                 </button>
+                                {(() => {
+                                  const altBuyKey = formatVenueKey(alt.buy_exchange, alt.buy_hl_dex, alt.buy_raw_symbol);
+                                  const altSellKey = formatVenueKey(alt.sell_exchange, alt.sell_hl_dex, alt.sell_raw_symbol);
+                                  const altMuteItems: MenuProps["items"] = [
+                                    {
+                                      type: "group",
+                                      label: `备选单向（${formatVenueShort(altBuyKey)} → ${formatVenueShort(altSellKey)}）`,
+                                      children: [
+                                        {
+                                          key: "alt-route-24h",
+                                          label: (
+                                            <span className="triage-mute-menu-row">
+                                              <span>屏蔽此备选 24h</span>
+                                              <Typography.Text type="secondary" style={{ fontSize: 11 }}>单向</Typography.Text>
+                                            </span>
+                                          ),
+                                          onClick: () => void handleMuteSingleDirectionRoute(sig.symbol, altBuyKey, altSellKey, 24, false)
+                                        },
+                                        {
+                                          key: "alt-route-custom",
+                                          label: (
+                                            <span className="triage-mute-menu-row">
+                                              <span>此备选定时静音...</span>
+                                              <Typography.Text type="secondary" style={{ fontSize: 11 }}>1–8760h</Typography.Text>
+                                            </span>
+                                          ),
+                                          onClick: () => openCustomRouteMuteModal(sig.symbol, altBuyKey, altSellKey, 24)
+                                        },
+                                        {
+                                          key: "alt-route-perm",
+                                          danger: true,
+                                          label: (
+                                            <span className="triage-mute-menu-row">
+                                              <span>永久屏蔽此备选</span>
+                                              <Typography.Text type="secondary" style={{ fontSize: 11 }}>黑名单</Typography.Text>
+                                            </span>
+                                          ),
+                                          onClick: () => void handleMuteSingleDirectionRoute(sig.symbol, altBuyKey, altSellKey, null, true)
+                                        }
+                                      ]
+                                    }
+                                  ];
+                                  return (
+                                    <Dropdown trigger={["click"]} menu={{ items: altMuteItems }}>
+                                      <button
+                                        type="button"
+                                        className="triage-2a-mute-btn is-alt"
+                                        data-testid="triage-alt-mute-btn"
+                                        title={`单向屏蔽备选 ${formatVenueShort(altBuyKey)} → ${formatVenueShort(altSellKey)}`}
+                                        aria-label={`单向屏蔽备选 ${shortSym} ${formatVenueShort(altBuyKey)} 到 ${formatVenueShort(altSellKey)}`}
+                                        disabled={muteLoading !== null}
+                                        onClick={(e) => e.stopPropagation()}
+                                      >
+                                        <StopOutlined />
+                                      </button>
+                                    </Dropdown>
+                                  );
+                                })()}
                               </div>
                             </div>
                           );
@@ -6884,16 +7194,24 @@ export function TriagePage() {
                       }`
                     : item.scope === "symbol"
                       ? "整币全部路线"
-                      : `${formatVenueShort(item.buy_exchange)} ${item.both_directions ? "↔" : "→"} ${formatVenueShort(item.sell_exchange)}`;
+                      : `${formatVenueShort(item.buy_exchange)} ${item.both_directions ? "↔" : "→"} ${formatVenueShort(item.sell_exchange)}${item.both_directions ? "（双向）" : "（单向）"}`;
                 const badgeText = isEx
                   ? "交易所黑名单"
                   : isExSym
                     ? item.permanent
                       ? "所+币黑名单"
                       : "所+币静音"
-                    : item.permanent
-                      ? "永久黑名单"
-                      : "临时静音";
+                    : item.scope === "route"
+                      ? item.permanent
+                        ? item.both_directions
+                          ? "永久黑名单"
+                          : "单向黑名单"
+                        : item.both_directions
+                          ? "临时静音"
+                          : "单向静音"
+                      : item.permanent
+                        ? "永久黑名单"
+                        : "临时静音";
                 return (
                   <Card key={key} size="small">
                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
@@ -7013,41 +7331,64 @@ export function TriagePage() {
       ) : null}
 
       <Modal
-        open={customMuteModalSymbol !== null}
-        title={`整币定时静音 · ${customMuteModalSymbol ? normalizeMuteSymbolClient(customMuteModalSymbol) || customMuteModalSymbol : ""}`}
-        width={340}
+        open={customMuteTarget !== null}
+        title={(() => {
+          if (!customMuteTarget) return "定时静音";
+          const symLabel = normalizeMuteSymbolClient(customMuteTarget.symbol) || customMuteTarget.symbol;
+          if (customMuteTarget.buyVenue && customMuteTarget.sellVenue) {
+            return `单向屏蔽交易对 · ${symLabel}（${formatVenueShort(customMuteTarget.buyVenue)} → ${formatVenueShort(customMuteTarget.sellVenue)}）`;
+          }
+          return `整币定时静音 · ${symLabel}`;
+        })()}
+        width={360}
         centered
         destroyOnClose
         okText={(() => {
           const h = parseCustomMuteHours(customMuteHoursInput);
-          return h !== null ? `静音整币 ${h}h` : "确认静音";
+          const isRoute = Boolean(customMuteTarget?.buyVenue && customMuteTarget?.sellVenue);
+          return h !== null ? (isRoute ? `单向静音 ${h}h` : `静音整币 ${h}h`) : "确认静音";
         })()}
         cancelText="取消"
         okButtonProps={{
           disabled: parseCustomMuteHours(customMuteHoursInput) === null || muteLoading !== null,
-          loading: muteLoading === "custom_sym_modal"
+          loading: muteLoading === "custom_sym_modal" || muteLoading === "custom_route_modal"
         }}
         onCancel={() => {
-          if (muteLoading === "custom_sym_modal") return;
-          setCustomMuteModalSymbol(null);
+          if (muteLoading === "custom_sym_modal" || muteLoading === "custom_route_modal") return;
+          setCustomMuteTarget(null);
         }}
         onOk={() => {
-          if (!customMuteModalSymbol) return;
+          if (!customMuteTarget) return;
           const h = parseCustomMuteHours(customMuteHoursInput);
           if (h === null) {
             message.error(`请输入 ${MIN_CUSTOM_MUTE_HOURS}–${MAX_CUSTOM_MUTE_HOURS} 之间的正整数小时`);
             return;
           }
-          void handleMuteWholeSymbol(customMuteModalSymbol, h, false, {
+          if (customMuteTarget.buyVenue && customMuteTarget.sellVenue) {
+            void handleMuteSingleDirectionRoute(
+              customMuteTarget.symbol,
+              customMuteTarget.buyVenue,
+              customMuteTarget.sellVenue,
+              h,
+              false,
+              { loadingKey: "custom_route_modal" }
+            ).then((ok) => {
+              if (ok) setCustomMuteTarget(null);
+            });
+            return;
+          }
+          void handleMuteWholeSymbol(customMuteTarget.symbol, h, false, {
             loadingKey: "custom_sym_modal"
           }).then((ok) => {
-            if (ok) setCustomMuteModalSymbol(null);
+            if (ok) setCustomMuteTarget(null);
           });
         }}
       >
         <Space direction="vertical" size={10} style={{ width: "100%" }}>
           <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-            覆盖该标的全部交易所路线，到期自动恢复推送；不影响已有持仓的爆仓与持仓保镖安全告警。
+            {customMuteTarget?.buyVenue && customMuteTarget?.sellVenue
+              ? `仅单向屏蔽「买 ${formatVenueShort(customMuteTarget.buyVenue)} → 卖 ${formatVenueShort(customMuteTarget.sellVenue)}」，保留反手方向与同币其他交易所组合，到期自动恢复。`
+              : "覆盖该标的全部交易所路线，到期自动恢复推送；不影响已有持仓的爆仓与持仓保镖安全告警。"}
           </Typography.Text>
           <div className="triage-mute-chip-row">
             {CUSTOM_MUTE_DURATION_PRESETS.map((h) => (
@@ -7071,13 +7412,26 @@ export function TriagePage() {
             status={customMuteHoursInput.trim() && parseCustomMuteHours(customMuteHoursInput) === null ? "error" : undefined}
             onChange={(e) => setCustomMuteHoursInput(e.target.value)}
             onPressEnter={() => {
-              if (!customMuteModalSymbol) return;
+              if (!customMuteTarget) return;
               const h = parseCustomMuteHours(customMuteHoursInput);
               if (h === null) return;
-              void handleMuteWholeSymbol(customMuteModalSymbol, h, false, {
+              if (customMuteTarget.buyVenue && customMuteTarget.sellVenue) {
+                void handleMuteSingleDirectionRoute(
+                  customMuteTarget.symbol,
+                  customMuteTarget.buyVenue,
+                  customMuteTarget.sellVenue,
+                  h,
+                  false,
+                  { loadingKey: "custom_route_modal" }
+                ).then((ok) => {
+                  if (ok) setCustomMuteTarget(null);
+                });
+                return;
+              }
+              void handleMuteWholeSymbol(customMuteTarget.symbol, h, false, {
                 loadingKey: "custom_sym_modal"
               }).then((ok) => {
-                if (ok) setCustomMuteModalSymbol(null);
+                if (ok) setCustomMuteTarget(null);
               });
             }}
           />
