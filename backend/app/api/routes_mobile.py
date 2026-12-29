@@ -50,6 +50,7 @@ from app.api.routes_triage import (
     attach_huice_v23_dossier_eval,
     get_huice_v23_shadow_comparison,
     get_triage_price_performance,
+    get_triage_snapshots,
     list_triage_mutes,
     list_triage_signals,
     mute_triage_route,
@@ -600,6 +601,16 @@ async def mobile_triage_signals(
 async def mobile_triage_huice_v23_shadow(request: Request):
     """手机端只读查询 Huice v2.3 双轨影子实时对照快照（① 旧推·新拦 / ② 新旧双命中 / ③ 旧漏·v2.3 新增）。"""
     return await get_huice_v23_shadow_comparison(request)
+
+
+@router.get("/triage/snapshots", dependencies=[Depends(require_session)])
+async def mobile_triage_snapshots(
+    request: Request,
+    hours: int = Query(default=24),
+    limit: int = Query(default=120, ge=1, le=300),
+):
+    """手机端只读查询待判信号快照回溯与通知验真（与 Web /api/triage/snapshots 同源）。"""
+    return await get_triage_snapshots(request, hours=hours, limit=limit)
 
 
 @router.post("/triage/pinned-routes", dependencies=[Depends(require_session)])

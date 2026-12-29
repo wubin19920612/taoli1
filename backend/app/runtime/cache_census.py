@@ -346,6 +346,7 @@ SERVICE_PATHS = (
     "huice_v23_shadow._eval_by_route_key",
     "huice_v23_shadow._tick_history",
     "huice_v23_shadow._latest_v23_signals",
+    "huice_v23_shadow._v23_snapshot_waves",
 )
 
 _QUERY_ATTRIBUTES = (

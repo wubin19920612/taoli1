@@ -64,6 +64,7 @@ from app.services.semi_signal_engine import (
 )
 from app.services.symbol_aliases import build_symbol_alias_groups, canonicalize_triage_mute_symbol
 from app.services.triage_dossier import DossierRouteSpec, TriageDossierService
+from app.services.triage_snapshots import ALLOWED_REPLAY_HOURS, build_triage_snapshots_payload
 
 router = APIRouter(prefix="/triage")
 _logger = logging.getLogger(__name__)
@@ -1332,6 +1333,66 @@ async def get_huice_v23_shadow_comparison(request: Request) -> dict:
     if shadow_svc is None:
         return {"enabled": False, "mode": "off", "summary": {"mode": "off"}, "legacy_only_blocked": [], "both_matched": [], "v23_only_added": []}
     return shadow_svc.get_comparison_payload()
+
+
+@router.get("/snapshots")
+async def get_triage_snapshots(
+    request: Request,
+    hours: int = Query(default=24),
+    limit: int = Query(default=120, ge=1, le=300),
+) -> dict:
+    """只读查询「待判信号快照回溯与通知验真」（复用 semi_snapshots + semi_outcomes，零 DB 迁移 / 零额外 REST）。"""
+    if hours not in ALLOWED_REPLAY_HOURS:
+        raise HTTPException(status_code=422, detail="hours 仅支持 6 / 24 / 72")
+    fb_store = getattr(request.app.state, "semi_feedback_store", None)
+    db = getattr(fb_store, "db", None)
+    repo: SemiSignalRepository | None = getattr(request.app.state, "semi_signal_repo", None)
+    if db is None and repo is not None:
+        db = getattr(repo, "db", None)
+    store = getattr(request.app.state, "snapshot_store", None)
+    pf_mem = getattr(request.app.state, "premium_funding_memory", None)
+    shadow_svc: HuiceV23ShadowEvaluator | None = getattr(request.app.state, "huice_v23_shadow", None)
+    settings_repo = getattr(request.app.state, "settings_repo", None)
+    cached_risk = getattr(settings_repo, "_cached_risk_settings", None)
+    if cached_risk is None and settings_repo is not None:
+        try:
+            cached_risk = await settings_repo.get_risk_settings()
+        except Exception:  # noqa: BLE001
+            cached_risk = None
+    stale_after = float(getattr(cached_risk, "stale_after_seconds", 120.0) or 120.0)
+    now_ms = int(time.time() * 1000)
+
+    legacy_keys: set[str] = set()
+    if repo is not None:
+        try:
+            active_rows = await repo.list_recent(active_only=True, limit=200, now_ms=now_ms)
+            for item in active_rows:
+                route = item.get("route") if isinstance(item.get("route"), dict) else {}
+                sym_u = str(item.get("symbol") or route.get("symbol") or "").strip().upper()
+                rk = _canonical_route_key_from_dict(route, fallback_symbol=sym_u)
+                if rk:
+                    legacy_keys.add(rk)
+        except Exception:  # noqa: BLE001 - 队列态瞬时读失败不阻断历史快照回溯
+            _logger.warning("get_triage_snapshots failed to read active legacy routes", exc_info=True)
+
+    return await build_triage_snapshots_payload(
+        db=db,
+        hours=hours,
+        limit=limit,
+        now_ms=now_ms,
+        app_state=request.app.state,
+        store=store,
+        pf_mem=pf_mem,
+        feedback_store=fb_store,
+        shadow_svc=shadow_svc,
+        legacy_actionable_keys=frozenset(legacy_keys),
+        stale_after=stale_after,
+        lookup_leg_market=_lookup_live_leg_market,
+        is_market_fresh=_is_market_display_fresh,
+        apply_bbo_overlay=apply_live_bbo_overlay,
+        timestamp_age_seconds=_timestamp_age_seconds,
+        premium_fn=_premium_metric_with_denoise,
+    )
 
 
 def attach_huice_v23_dossier_eval(

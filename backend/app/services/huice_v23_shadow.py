@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from collections import OrderedDict, defaultdict, deque
 from datetime import UTC, datetime, timedelta
+import logging
 from math import isfinite
 from typing import Any, Literal, Sequence
 
@@ -81,6 +82,11 @@ MAX_BLOCKED_ROWS = 40
 MAX_MATCHED_ROWS = 40
 MAX_ADDED_ROWS = 50
 MAX_ACTIVE_SIGNALS = 60
+MAX_V23_SNAPSHOT_WAVES = 256
+V23_SNAPSHOT_DEBOUNCE_MS = 10 * 60 * 1000
+V23_SNAPSHOT_CLOSE_COOLDOWN_MS = 60 * 1000
+
+_logger = logging.getLogger(__name__)
 
 # 子轨 → 肉眼可辨中文徽章映射
 SUB_TRACK_BADGES: dict[str, str] = {
@@ -593,6 +599,7 @@ class HuiceV23ShadowEvaluator:
         self._eval_by_route_key: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._tick_history: deque[dict[str, Any]] = deque(maxlen=MAX_TICK_HISTORY)
         self._latest_v23_signals: list[dict[str, Any]] = []
+        self._v23_snapshot_waves: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._tick_count: int = 0
         self._latest_comparison: dict[str, Any] = self._empty_comparison(now_ms=0)
 
@@ -638,6 +645,268 @@ class HuiceV23ShadowEvaluator:
 
     def get_active_queue_signals(self, *, limit: int = 50) -> list[dict[str, Any]]:
         return list(self._latest_v23_signals[: max(1, limit)])
+
+    def get_snapshot_wave_overlay(self) -> dict[str, dict[str, Any]]:
+        """供快照回溯接口读取在途/近期波次的实时峰值与最后可见时间（零写操作）。"""
+        return {
+            rk: {
+                "wave_id": w.get("wave_id"),
+                "last_seen_ms": w.get("last_seen_ms"),
+                "peak_open_spread_pct": w.get("peak_open_spread_pct"),
+                "active": bool(w.get("active")),
+            }
+            for rk, w in self._v23_snapshot_waves.items()
+        }
+
+    def _build_v23_snapshot_features(self, row: dict[str, Any], *, peak_open_spread_pct: float | None, entered_at_ms: int, close_reason: str | None = None) -> dict[str, Any]:
+        v23 = row.get("v23") if isinstance(row.get("v23"), dict) else {}
+        open_sp = _safe_float(v23.get("open_spread_pct"))
+        carry_bp = _safe_float(v23.get("carry_8h_bp"))
+        features: dict[str, Any] = {
+            "source_engine": "v23_shadow",
+            "entered_at_ms": entered_at_ms,
+            "open_exec_pct": open_sp,
+            "open_spread_pct": open_sp,
+            "close_spread_pct": _safe_float(v23.get("close_spread_pct")),
+            "peak_open_spread_pct": peak_open_spread_pct if peak_open_spread_pct is not None else open_sp,
+            "cost_pct": _safe_float(v23.get("eff_cost_pct"), 0.15),
+            "carry_8h_pct": round(carry_bp / 100.0, 4) if carry_bp is not None else None,
+            "v_by_horizon": v23.get("v_by_horizon") if isinstance(v23.get("v_by_horizon"), dict) else {},
+            "sub_track": v23.get("sub_track"),
+            "sub_track_badge": v23.get("sub_track_badge"),
+            "route": row.get("route") if isinstance(row.get("route"), dict) else {},
+            "volume_24h_usdt": _safe_float(v23.get("min_vol_24h_usdt")),
+            "buy_premium_pct": _safe_float(v23.get("buy_premium_pct")),
+            "sell_premium_pct": _safe_float(v23.get("sell_premium_pct")),
+            "buy_funding_rate_pct": _safe_float(v23.get("buy_funding_rate_pct")),
+            "sell_funding_rate_pct": _safe_float(v23.get("sell_funding_rate_pct")),
+            "buy_funding_interval_hours": v23.get("buy_funding_interval_hours"),
+            "sell_funding_interval_hours": v23.get("sell_funding_interval_hours"),
+            "buy_funding_cap_pct": _safe_float(v23.get("buy_funding_cap_pct")),
+            "sell_funding_cap_pct": _safe_float(v23.get("sell_funding_cap_pct")),
+        }
+        if close_reason:
+            features["close_reason"] = close_reason
+        return features
+
+    def _evict_v23_snapshot_waves(self) -> None:
+        if len(self._v23_snapshot_waves) <= MAX_V23_SNAPSHOT_WAVES:
+            return
+        # 优先淘汰已退队的旧波次，保留在途波次
+        inactive_keys = [k for k, v in self._v23_snapshot_waves.items() if not v.get("active")]
+        for k in inactive_keys:
+            if len(self._v23_snapshot_waves) <= MAX_V23_SNAPSHOT_WAVES:
+                break
+            self._v23_snapshot_waves.pop(k, None)
+        while len(self._v23_snapshot_waves) > MAX_V23_SNAPSHOT_WAVES:
+            self._v23_snapshot_waves.popitem(last=False)
+
+    async def sync_actionable_snapshots(
+        self,
+        feedback_store: Any,
+        *,
+        now_ms: int | None = None,
+    ) -> int:
+        """将 v23_only_added (仅 S/J) 进队/升档/离队写入 semi_snapshots（10m 防抖、有界容器、零 DB 迁移）。"""
+        if feedback_store is None or self.mode == "off":
+            return 0
+        comp = self._latest_comparison if isinstance(self._latest_comparison, dict) else {}
+        ts = int(now_ms if now_ms is not None else ((comp.get("summary") or {}).get("evaluated_at_ms") or 0))
+        if ts <= 0:
+            return 0
+
+        current_sj: dict[str, dict[str, Any]] = {}
+        keepalive_only_rows: dict[str, dict[str, Any]] = {}
+        for row in comp.get("v23_only_added") or ():
+            if not isinstance(row, dict):
+                continue
+            v23 = row.get("v23") if isinstance(row.get("v23"), dict) else {}
+            tier = str(v23.get("tier") or "").upper()
+            rk = str(row.get("route_key") or "").strip()
+            if tier not in {"S", "J"} or not rk:
+                continue
+            current_sj[rk] = row
+        # 补收 both_matched 中「旧 watch + 新 S/J」；对「旧 actionable + 新 S/J」仅保活已有 v23 波次防误写假 CLOSE
+        for row in comp.get("both_matched") or ():
+            if not isinstance(row, dict):
+                continue
+            v23 = row.get("v23") if isinstance(row.get("v23"), dict) else {}
+            legacy = row.get("legacy") if isinstance(row.get("legacy"), dict) else {}
+            tier = str(v23.get("tier") or "").upper()
+            rk = str(row.get("route_key") or "").strip()
+            if tier not in {"S", "J"} or not rk:
+                continue
+            if str(legacy.get("legacy_queue") or "").lower() == "actionable":
+                keepalive_only_rows[rk] = row
+            else:
+                current_sj.setdefault(rk, row)
+
+        written = 0
+        for rk, row in keepalive_only_rows.items():
+            if rk in current_sj:
+                continue
+            existing = self._v23_snapshot_waves.get(rk)
+            if existing is None:
+                continue
+            v23 = row.get("v23") if isinstance(row.get("v23"), dict) else {}
+            open_sp = _safe_float(v23.get("open_spread_pct"))
+            prev_peak = _safe_float(existing.get("peak_open_spread_pct"))
+            existing["last_seen_ms"] = ts
+            existing["active"] = True
+            existing["exited_at_ms"] = None
+            if open_sp is not None:
+                existing["peak_open_spread_pct"] = max(prev_peak, open_sp) if prev_peak is not None else open_sp
+            existing["last_row"] = row
+            self._v23_snapshot_waves.move_to_end(rk)
+
+        for rk, row in current_sj.items():
+            v23 = row.get("v23") if isinstance(row.get("v23"), dict) else {}
+            tier = str(v23.get("tier") or "").upper()
+            sym = str(row.get("symbol") or "").strip().upper()
+            open_sp = _safe_float(v23.get("open_spread_pct"))
+            v_star = float(_safe_float(v23.get("v_star"), 0.0) or 0.0)
+            score = round(max(0.0, v_star * 25.0), 2)
+            family = str(v23.get("sub_track") or "V23_SHADOW")
+            h_star = str(v23.get("h_star") or "1h")
+            group_key = f"v23:{rk}"
+            sig_id = f"v23:{rk}"
+            existing = self._v23_snapshot_waves.get(rk)
+
+            if existing is None or (ts - int(existing.get("last_seen_ms") or 0)) > V23_SNAPSHOT_DEBOUNCE_MS:
+                wave_id = f"v23:{rk}:{ts}"
+                peak = open_sp
+                feat = self._build_v23_snapshot_features(row, peak_open_spread_pct=peak, entered_at_ms=ts)
+                try:
+                    await feedback_store.write_snapshot_sync(
+                        event="ENTER",
+                        group_key=group_key,
+                        wave_id=wave_id,
+                        signal_id=sig_id,
+                        symbol=sym,
+                        tier=tier,
+                        family=family,
+                        h_star=h_star,
+                        v_star=v_star,
+                        score=score,
+                        primary_route_key=rk,
+                        features=feat,
+                        params_hash=self.params_hash,
+                        register_outcome=True,
+                        ts_ms=ts,
+                    )
+                    written += 1
+                except Exception:  # noqa: BLE001 - 单条快照失败不阻塞主循环，下拍重试
+                    _logger.warning("huice_v23_shadow write ENTER snapshot failed rk=%s", rk, exc_info=True)
+                    continue
+                self._v23_snapshot_waves[rk] = {
+                    "wave_id": wave_id,
+                    "group_key": group_key,
+                    "signal_id": sig_id,
+                    "symbol": sym,
+                    "tier": tier,
+                    "family": family,
+                    "h_star": h_star,
+                    "v_star": v_star,
+                    "score": score,
+                    "entered_at_ms": ts,
+                    "last_seen_ms": ts,
+                    "peak_open_spread_pct": peak,
+                    "active": True,
+                    "exited_at_ms": None,
+                    "last_close_write_ms": 0,
+                    "last_row": row,
+                }
+                self._v23_snapshot_waves.move_to_end(rk)
+                self._evict_v23_snapshot_waves()
+            else:
+                prev_tier = str(existing.get("tier") or "")
+                prev_peak = _safe_float(existing.get("peak_open_spread_pct"))
+                if open_sp is not None:
+                    peak = max(prev_peak, open_sp) if prev_peak is not None else open_sp
+                else:
+                    peak = prev_peak
+                existing["last_seen_ms"] = ts
+                existing["peak_open_spread_pct"] = peak
+                existing["active"] = True
+                existing["exited_at_ms"] = None
+                existing["v_star"] = v_star
+                existing["score"] = score
+                existing["family"] = family
+                existing["h_star"] = h_star
+                existing["last_row"] = row
+                self._v23_snapshot_waves.move_to_end(rk)
+                if tier != prev_tier:
+                    feat = self._build_v23_snapshot_features(
+                        row,
+                        peak_open_spread_pct=peak,
+                        entered_at_ms=int(existing["entered_at_ms"]),
+                    )
+                    try:
+                        await feedback_store.write_snapshot_sync(
+                            event="TIER_CHANGE",
+                            group_key=group_key,
+                            wave_id=str(existing["wave_id"]),
+                            signal_id=sig_id,
+                            symbol=sym,
+                            tier=tier,
+                            family=family,
+                            h_star=h_star,
+                            v_star=v_star,
+                            score=score,
+                            primary_route_key=rk,
+                            features=feat,
+                            params_hash=self.params_hash,
+                            register_outcome=False,
+                            ts_ms=ts,
+                        )
+                        existing["tier"] = tier
+                        written += 1
+                    except Exception:  # noqa: BLE001
+                        _logger.warning("huice_v23_shadow write TIER_CHANGE snapshot failed rk=%s", rk, exc_info=True)
+
+        # 离队留档（60s 防抖冷却避免高频闪断写爆 SQLite；超过 20m 且已非活跃的波次回收内存）
+        stale_keys: list[str] = []
+        for rk, w in list(self._v23_snapshot_waves.items()):
+            if rk in current_sj or rk in keepalive_only_rows:
+                continue
+            if w.get("active"):
+                w["active"] = False
+                w["exited_at_ms"] = ts
+                last_cw = int(w.get("last_close_write_ms") or 0)
+                if (ts - last_cw) >= V23_SNAPSHOT_CLOSE_COOLDOWN_MS:
+                    feat = self._build_v23_snapshot_features(
+                        w.get("last_row") or {},
+                        peak_open_spread_pct=_safe_float(w.get("peak_open_spread_pct")),
+                        entered_at_ms=int(w.get("entered_at_ms") or ts),
+                        close_reason="v23_only_exit",
+                    )
+                    try:
+                        await feedback_store.write_snapshot_sync(
+                            event="CLOSE",
+                            group_key=str(w["group_key"]),
+                            wave_id=str(w["wave_id"]),
+                            signal_id=str(w["signal_id"]),
+                            symbol=str(w["symbol"]),
+                            tier="DROPPED",
+                            family=str(w.get("family") or "V23_SHADOW"),
+                            h_star=str(w.get("h_star") or "1h"),
+                            v_star=float(w.get("v_star") or 0.0),
+                            score=float(w.get("score") or 0.0),
+                            primary_route_key=rk,
+                            features=feat,
+                            params_hash=self.params_hash,
+                            register_outcome=False,
+                            ts_ms=ts,
+                        )
+                        w["last_close_write_ms"] = ts
+                        written += 1
+                    except Exception:  # noqa: BLE001
+                        _logger.warning("huice_v23_shadow write CLOSE snapshot failed rk=%s", rk, exc_info=True)
+            elif (ts - int(w.get("last_seen_ms") or 0)) > (V23_SNAPSHOT_DEBOUNCE_MS * 2):
+                stale_keys.append(rk)
+        for rk in stale_keys:
+            self._v23_snapshot_waves.pop(rk, None)
+        return written
 
     def lookup_route_eval(self, route_key: str) -> dict[str, Any] | None:
         if not route_key:

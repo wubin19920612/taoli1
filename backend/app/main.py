@@ -2137,6 +2137,10 @@ def create_app(
                                             ),
                                             now=now,
                                         )
+                                        await app.state.huice_v23_shadow.sync_actionable_snapshots(
+                                            app.state.semi_feedback_store,
+                                            now_ms=now_ms_tick,
+                                        )
                                     except asyncio.CancelledError:
                                         raise
                                     except Exception:

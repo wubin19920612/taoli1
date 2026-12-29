@@ -88,6 +88,47 @@ def test_all_nine_canonical_modules_selftest_and_bundle_hashes() -> None:
         assert card["stepClose"] == [], cid
 
 
+def test_bundle_loader_extract_syms_does_not_pollute_blacklist_with_venues() -> None:
+    bundle_loader.get_operational_pools.cache_clear()
+    pools = bundle_loader.get_operational_pools()
+    for non_asset_venue in (
+        "ASTER",
+        "BINANCE",
+        "BYBIT",
+        "OKX",
+        "GATE",
+        "BITGET",
+        "HYPERLIQUID",
+    ):
+        assert non_asset_venue not in pools.tier_d_blacklist, f"{non_asset_venue} 不应被误吸进 tier_d_blacklist"
+    # 实核 asset_operational_lists_v23.json 的 d4.fully_delisted_assets 自身存在真实 asset='LIGHTER'
+    # （hyperliquid 已下架的同名币，remaining_active_rows=0），故不在只读交付包中擅自删改
+    assert "LIGHTER" in pools.tier_d_blacklist
+    for real_blacklisted in ("ASTEROID", "PNUT", "IP", "BB", "STX"):
+        assert real_blacklisted in pools.tier_d_blacklist, f"真黑名单标的 {real_blacklisted} 丢失"
+    assert "ASTER" in pools.uta_carry_evergreen
+    assert "ASTER" in pools.bybit_perp_unlocked_bases
+    # 验证通用防御：命中币种主键不再向辅助列表递归，未命中主键的容器也排除 venue/exchange/source/tier/status
+    assert bundle_loader._extract_syms(
+        {
+            "asset": "ASTEROID",
+            "delisted_venues": ["aster"],
+            "crypto_venues": ["binance", "bybit"],
+            "tradfi_venues": ["okx", "lighter"],
+            "custom_extra": ["should_ignore"],
+        }
+    ) == {"ASTEROID"}
+    assert bundle_loader._extract_syms(
+        {
+            "items": [{"symbol": "FOO", "active_venues": ["gate"]}],
+            "source_exchanges": ["okx"],
+            "tier_list": ["should_ignore"],
+            "status_notes": ["should_ignore"],
+            "venue_map": {"a": ["lighter"]},
+        }
+    ) == {"FOO"}
+
+
 def test_config_safe_defaults_and_mmr_v23() -> None:
     cfg = Settings()
     assert cfg.huice_v23_strategy_mode == "shadow"

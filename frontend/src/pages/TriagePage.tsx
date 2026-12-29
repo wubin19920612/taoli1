@@ -6,11 +6,13 @@ import {
   CaretRightOutlined,
   CheckCircleOutlined,
   CheckOutlined,
+  ClockCircleOutlined,
   DownOutlined,
   ExclamationCircleOutlined,
   ExportOutlined,
   EyeInvisibleOutlined,
   EyeOutlined,
+  HistoryOutlined,
   LineChartOutlined,
   PlusOutlined,
   PushpinFilled,
@@ -97,12 +99,15 @@ import {
   type TriagePinnedRoutePayload,
   type TriageRejectReason,
   type TriageSignalItem,
+  type TriageSignalRoute,
+  type TriageSnapshotOccurrence,
   type TriageSoftDefect,
   type TriageSpotTransferVenue,
   type VenueAnchorEntry
 } from "../api/triage";
 import { QueueHoldingDock } from "../components/triage/QueueHoldingDock";
 import { TriageIndexImpactDrawer } from "../components/triage/TriageIndexImpactDrawer";
+import { TriageSnapshotReplayPanel } from "../components/triage/TriageSnapshotReplayPanel";
 import { matchesWithAliasGroups } from "../utils/symbolAliases";
 import {
   CUSTOM_MUTE_DURATION_PRESETS,
@@ -1170,6 +1175,9 @@ export function TriagePage() {
   hideLegacyOnlyRef.current = hideLegacyOnly;
   const [defaultExcludedExchanges, setDefaultExcludedExchanges] = useState<string[]>([]);
   const [mutesDrawerOpen, setMutesDrawerOpen] = useState(false);
+  const [snapshotDrawerOpen, setSnapshotDrawerOpen] = useState(false);
+  const [queueSnapshotView, setQueueSnapshotView] = useState(false);
+  const spreadChartAnchorRef = useRef<HTMLDivElement | null>(null);
   const [removingMuteKey, setRemovingMuteKey] = useState<string | null>(null);
   const [muteLoading, setMuteLoading] = useState<string | null>(null);
   const [quickExSymExchange, setQuickExSymExchange] = useState<string>("gate");
@@ -2158,7 +2166,7 @@ export function TriagePage() {
 
   // 可选详情页 10s 自动刷新（默认关闭；隐藏详情/纯队列小窗/页面隐藏零唤醒、失焦降频 30s；抽屉或改卡弹窗打开时自动暂停）
   useEffect(() => {
-    if (hideDetail || !dossierAutoRefresh || !activeQuery || drawerOpen || mutesDrawerOpen || sentinelDrawerOpen || inlineCardModalActive) return;
+    if (hideDetail || !dossierAutoRefresh || !activeQuery || drawerOpen || mutesDrawerOpen || sentinelDrawerOpen || snapshotDrawerOpen || inlineCardModalActive) return;
     const stop = startAdaptivePoll(
       () => {
         if (dossierInFlightRef.current) return;
@@ -2171,7 +2179,7 @@ export function TriagePage() {
     return () => {
       stop();
     };
-  }, [hideDetail, dossierAutoRefresh, activeQuery, drawerOpen, mutesDrawerOpen, sentinelDrawerOpen, inlineCardModalActive, hours, loadDossier]);
+  }, [hideDetail, dossierAutoRefresh, activeQuery, drawerOpen, mutesDrawerOpen, sentinelDrawerOpen, snapshotDrawerOpen, inlineCardModalActive, hours, loadDossier]);
 
   // P1-4：切换反手或同币多所路线时构造纯路由查询，显式清空 signal_id / draft_id / selectedDraft 防止被旧信号劫持
   const selectPureRoute = useCallback((target: TriageEquilibriumReverseTarget) => {
@@ -2412,26 +2420,7 @@ export function TriagePage() {
     };
   }, []);
 
-  const handleQuickCreateDraft = useCallback(async (sig: TriageSignalItem, alt?: TriageAltRoute) => {
-    const query: TriageDossierQuery = alt
-      ? {
-          symbol: alt.symbol || sig.symbol,
-          pair_type: alt.pair_type || sig.pair_type,
-          buy_exchange: alt.buy_exchange,
-          buy_market_type: String(alt.buy_market_type || "future"),
-          sell_exchange: alt.sell_exchange,
-          sell_market_type: String(alt.sell_market_type || "future"),
-          buy_raw_symbol: alt.buy_raw_symbol ?? null,
-          sell_raw_symbol: alt.sell_raw_symbol ?? null,
-          buy_hl_dex: alt.buy_hl_dex ?? null,
-          sell_hl_dex: alt.sell_hl_dex ?? null,
-          strategy_type: alt.strategy_type || sig.strategy_type,
-          trigger_mode: alt.trigger_mode ?? readStrMetric(sig.metrics, "trigger_mode")
-        }
-      : buildSignalDossierQuery(sig);
-    const loadingKey = alt
-      ? `alt:${sig.signal_id}:${alt.buy_exchange}:${alt.sell_exchange}:${alt.buy_raw_symbol ?? ""}:${alt.sell_hl_dex ?? ""}`
-      : `sig:${sig.signal_id}`;
+  const openQuickCreateForQuery = useCallback(async (query: TriageDossierQuery, loadingKey: string) => {
     const seq = ++quickDraftSeqRef.current;
     quickDraftAbortRef.current?.abort();
     const controller = new AbortController();
@@ -2452,6 +2441,78 @@ export function TriagePage() {
       }
     }
   }, []);
+
+  const handleQuickCreateDraft = useCallback(async (sig: TriageSignalItem, alt?: TriageAltRoute) => {
+    const query: TriageDossierQuery = alt
+      ? {
+          symbol: alt.symbol || sig.symbol,
+          pair_type: alt.pair_type || sig.pair_type,
+          buy_exchange: alt.buy_exchange,
+          buy_market_type: String(alt.buy_market_type || "future"),
+          sell_exchange: alt.sell_exchange,
+          sell_market_type: String(alt.sell_market_type || "future"),
+          buy_raw_symbol: alt.buy_raw_symbol ?? null,
+          sell_raw_symbol: alt.sell_raw_symbol ?? null,
+          buy_hl_dex: alt.buy_hl_dex ?? null,
+          sell_hl_dex: alt.sell_hl_dex ?? null,
+          strategy_type: alt.strategy_type || sig.strategy_type,
+          trigger_mode: alt.trigger_mode ?? readStrMetric(sig.metrics, "trigger_mode")
+        }
+      : buildSignalDossierQuery(sig);
+    const loadingKey = alt
+      ? `alt:${sig.signal_id}:${alt.buy_exchange}:${alt.sell_exchange}:${alt.buy_raw_symbol ?? ""}:${alt.sell_hl_dex ?? ""}`
+      : `sig:${sig.signal_id}`;
+    await openQuickCreateForQuery(query, loadingKey);
+  }, [openQuickCreateForQuery]);
+
+  const handleSnapshotJump = useCallback((route: TriageSignalRoute, scrollToChart: boolean) => {
+    const query: TriageDossierQuery = {
+      signal_id: null,
+      draft_id: null,
+      symbol: route.symbol,
+      pair_type: route.pair_type || "FF",
+      buy_exchange: route.buy_exchange,
+      buy_market_type: String(route.buy_market_type || "future"),
+      sell_exchange: route.sell_exchange,
+      sell_market_type: String(route.sell_market_type || "future"),
+      buy_raw_symbol: route.buy_raw_symbol ?? null,
+      sell_raw_symbol: route.sell_raw_symbol ?? null,
+      buy_hl_dex: route.buy_hl_dex ?? null,
+      sell_hl_dex: route.sell_hl_dex ?? null
+    };
+    if (queueOnlyMode) {
+      openFullTriageFromQueue(buildFullTriageUrlForQuery(query));
+      return;
+    }
+    setSnapshotDrawerOpen(false);
+    setDetailHidden(false);
+    setActiveQuery(query);
+    if (scrollToChart) {
+      window.setTimeout(() => {
+        spreadChartAnchorRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+      }, 280);
+    }
+  }, [queueOnlyMode]);
+
+  const handleSnapshotQuickCreate = useCallback((route: TriageSignalRoute, occ?: TriageSnapshotOccurrence) => {
+    // 快照跳转与建卡严格走纯路线（signal_id=null），避免经典波次 PRIMARY_SWITCH 覆写旧 signal_id 后劫持路线
+    const pureQuery: TriageDossierQuery = {
+      signal_id: null,
+      draft_id: null,
+      symbol: route.symbol,
+      pair_type: route.pair_type || "FF",
+      buy_exchange: route.buy_exchange,
+      buy_market_type: String(route.buy_market_type || "future"),
+      sell_exchange: route.sell_exchange,
+      sell_market_type: String(route.sell_market_type || "future"),
+      buy_raw_symbol: route.buy_raw_symbol ?? null,
+      sell_raw_symbol: route.sell_raw_symbol ?? null,
+      buy_hl_dex: route.buy_hl_dex ?? null,
+      sell_hl_dex: route.sell_hl_dex ?? null,
+      strategy_type: "SPREAD_REVERSION"
+    };
+    void openQuickCreateForQuery(pureQuery, `snap:${occ?.snapshot_id ?? route.symbol}`);
+  }, [openQuickCreateForQuery]);
 
   const selectDraft = (draft: AstroDraftRecord, opts?: { revealDetail?: boolean }) => {
     const next: TriageDossierQuery = { draft_id: draft.draft_id };
@@ -3969,6 +4030,13 @@ export function TriagePage() {
             变盘哨兵{activeSentinels.length > 0 ? ` (${activeSentinels.length})` : ""}
           </Button>
           <Button
+            icon={<HistoryOutlined />}
+            data-testid="topbar-snapshots-btn"
+            onClick={() => setSnapshotDrawerOpen(true)}
+          >
+            快照回溯
+          </Button>
+          <Button
             icon={<StopOutlined />}
             onClick={() => setMutesDrawerOpen(true)}
           >
@@ -3992,7 +4060,7 @@ export function TriagePage() {
                     onChange={setDossierAutoRefresh}
                   />
                   <Typography.Text style={{ fontSize: 12 }}>
-                    自动刷新 10s{dossierAutoRefresh && (drawerOpen || mutesDrawerOpen || sentinelDrawerOpen) ? "（暂停）" : ""}
+                    自动刷新 10s{dossierAutoRefresh && (drawerOpen || mutesDrawerOpen || sentinelDrawerOpen || snapshotDrawerOpen) ? "（暂停）" : ""}
                   </Typography.Text>
                 </Space>
               </Tooltip>
@@ -4092,6 +4160,17 @@ export function TriagePage() {
                 <>
                   <button
                     type="button"
+                    className={`triage-queue-tool-btn${queueSnapshotView ? " is-active" : ""}`}
+                    data-testid="triage-queue-snapshots-btn"
+                    aria-pressed={queueSnapshotView}
+                    aria-label="待判快照回溯"
+                    title="待判信号快照回溯与通知验真"
+                    onClick={() => setQueueSnapshotView((prev) => !prev)}
+                  >
+                    <ClockCircleOutlined />
+                  </button>
+                  <button
+                    type="button"
                     className="triage-queue-tool-btn"
                     title="刷新队列"
                     aria-label="刷新队列"
@@ -4136,6 +4215,18 @@ export function TriagePage() {
             </div>
           }
         >
+          {queueOnlyMode && queueSnapshotView ? (
+            <TriageSnapshotReplayPanel
+              active
+              compact
+              stealthMode={stealthMode}
+              onBack={() => setQueueSnapshotView(false)}
+              onInspectRoute={(route) => handleSnapshotJump(route, false)}
+              onOpenChart={(route) => handleSnapshotJump(route, true)}
+              onQuickCreate={(route, occ) => handleSnapshotQuickCreate(route, occ)}
+            />
+          ) : (
+          <>
           <Segmented
             block
             className="triage-queue-tabs"
@@ -5147,6 +5238,8 @@ export function TriagePage() {
               })
             )}
           </div>
+          </>
+          )}
         </Card>
 
         {/* 右侧：极简大白话 5 区块一屏研判工作区（隐藏详情或纯队列小窗时卸载并停止轮询） */}
@@ -5724,6 +5817,7 @@ export function TriagePage() {
 
               {/* 区块 3：左「溢价联动与历史价差」｜ 右「各交易所报价与指数对比 + 一键订阅指数成分」 */}
               <div className="triage-grid-2">
+                <div id="triage-spread-chart-anchor" ref={spreadChartAnchorRef} style={{ minWidth: 0 }}>
                 <TriageSpreadChart
                   history={dossier.spread_history}
                   premiumSeries60m={dossier.premium_series_60m}
@@ -5737,6 +5831,7 @@ export function TriagePage() {
                   onChangeHours={setHours}
                   routeKey={dossierRouteKey}
                 />
+                </div>
 
                 <Card
                   className="triage-block-card triage-anchor-card"
@@ -6544,6 +6639,21 @@ export function TriagePage() {
 
       {!queueOnlyMode ? (
         <>
+      <Drawer
+        title="待判信号快照回溯与通知验真"
+        open={snapshotDrawerOpen}
+        width={760}
+        onClose={() => setSnapshotDrawerOpen(false)}
+      >
+        <TriageSnapshotReplayPanel
+          active={snapshotDrawerOpen}
+          stealthMode={stealthMode}
+          onInspectRoute={(route) => handleSnapshotJump(route, false)}
+          onOpenChart={(route) => handleSnapshotJump(route, true)}
+          onQuickCreate={(route, occ) => handleSnapshotQuickCreate(route, occ)}
+        />
+      </Drawer>
+
       <Drawer
         title={`屏蔽与黑名单管理（共 ${mutes.length} 项）`}
         open={mutesDrawerOpen}

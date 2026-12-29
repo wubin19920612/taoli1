@@ -3987,3 +3987,509 @@
   background: #e7eeeb;
   color: #303836;
 }
+
+/* #T062 待判信号快照回溯与通知验真面板（自声明变量以兼容 AntD Drawer Portal；亮 / 暗 / 素色低调 + 360px 窄小窗零溢出） */
+.triage-snap-panel {
+  --triage-surface: #ffffff;
+  --triage-subtle: #f8fafc;
+  --triage-border: #e2e8f0;
+  --triage-text: #0f172a;
+  --triage-muted: #64748b;
+  --triage-accent: #0f766e;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  color: var(--triage-text);
+  font-size: 12px;
+}
+
+.taoli-theme-dark .triage-snap-panel {
+  --triage-surface: #111a2e;
+  --triage-subtle: #0d1526;
+  --triage-border: rgba(148, 163, 184, 0.22);
+  --triage-text: #f1f5f9;
+  --triage-muted: #94a3b8;
+  --triage-accent: #0f766e;
+}
+
+.app-shell-quiet .triage-snap-panel {
+  --triage-surface: #f7f8f7;
+  --triage-subtle: #eff2f0;
+  --triage-border: #d5dcda;
+  --triage-text: #303836;
+  --triage-muted: #66706d;
+  --triage-accent: #586b66;
+}
+
+.triage-snap-backbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--triage-border);
+}
+
+.triage-snap-back-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--triage-border);
+  background: var(--triage-subtle);
+  color: var(--triage-text);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.triage-snap-back-btn:hover {
+  border-color: var(--triage-accent);
+  color: var(--triage-accent);
+}
+
+.triage-snap-back-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--triage-text);
+}
+
+.triage-snap-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 8px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--triage-border);
+  min-width: 0;
+}
+
+.triage-snap-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.triage-snap-seg {
+  display: inline-flex;
+  border: 1px solid var(--triage-border);
+  border-radius: 6px;
+  overflow: hidden;
+  background: var(--triage-surface);
+}
+
+.triage-snap-seg-btn {
+  border: 0;
+  background: transparent;
+  color: var(--triage-muted);
+  padding: 3px 9px;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.triage-snap-seg-btn + .triage-snap-seg-btn {
+  border-left: 1px solid var(--triage-border);
+}
+
+.triage-snap-seg-btn.is-active {
+  background: var(--triage-accent);
+  color: #ffffff;
+}
+
+.triage-snap-panel.is-stealth .triage-snap-seg-btn.is-active {
+  background: var(--triage-text);
+  color: var(--triage-surface);
+}
+
+.triage-snap-win-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 6px;
+  border: 1px solid var(--triage-border);
+  background: var(--triage-surface);
+}
+
+.triage-snap-win-btn {
+  border: 0;
+  border-radius: 4px;
+  padding: 2px 6px;
+  font-size: 11px;
+  background: transparent;
+  color: var(--triage-muted);
+  cursor: pointer;
+}
+
+.triage-snap-win-btn.is-active {
+  background: var(--triage-subtle);
+  color: var(--triage-text);
+  font-weight: 600;
+}
+
+.triage-snap-refresh-btn {
+  border: 1px solid var(--triage-border);
+  border-radius: 6px;
+  background: var(--triage-surface);
+  color: var(--triage-muted);
+  padding: 2px 6px;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.triage-snap-summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+  color: var(--triage-muted);
+}
+
+.triage-snap-loading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 24px 0;
+  color: var(--triage-muted);
+}
+
+.triage-snap-body {
+  min-width: 0;
+}
+
+.triage-snap-group-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.triage-snap-card {
+  border: 1px solid var(--triage-border);
+  border-radius: 8px;
+  background: var(--triage-surface);
+  overflow: hidden;
+  min-width: 0;
+}
+
+.triage-snap-card-head {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  padding: 7px 9px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  text-align: left;
+  cursor: pointer;
+  color: var(--triage-text);
+}
+
+.triage-snap-card-head:hover {
+  background: var(--triage-subtle);
+}
+
+.triage-snap-card-left {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.triage-snap-card-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  font-size: 11.5px;
+}
+
+.triage-snap-sym {
+  font-weight: 700;
+  color: var(--triage-text);
+}
+
+.triage-snap-head-compare {
+  color: var(--triage-muted);
+}
+
+.triage-snap-caret {
+  color: var(--triage-muted);
+  font-size: 11px;
+}
+
+.triage-snap-card-detail {
+  border-top: 1px solid var(--triage-border);
+  min-width: 0;
+}
+
+.triage-snap-occ-list,
+.triage-snap-stream-list {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.triage-snap-stream-list {
+  border: 1px solid var(--triage-border);
+  border-radius: 8px;
+  background: var(--triage-surface);
+  overflow: hidden;
+}
+
+.triage-snap-occ-row,
+.triage-snap-stream-row {
+  padding: 6px 9px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 10px;
+  font-size: 11.5px;
+  min-width: 0;
+}
+
+.triage-snap-occ-row + .triage-snap-occ-row,
+.triage-snap-stream-row + .triage-snap-stream-row {
+  border-top: 1px solid var(--triage-border);
+}
+
+.triage-snap-stream-row {
+  cursor: pointer;
+}
+
+.triage-snap-stream-row:hover {
+  background: var(--triage-subtle);
+}
+
+.triage-snap-occ-left {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.triage-snap-occ-right {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.triage-snap-seq,
+.triage-snap-dur,
+.triage-snap-occ-kv,
+.triage-snap-peak {
+  color: var(--triage-muted);
+}
+
+.triage-snap-time {
+  color: var(--triage-text);
+}
+
+.triage-snap-live-strip {
+  padding: 6px 9px;
+  background: var(--triage-subtle);
+  border-top: 1px solid var(--triage-border);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.triage-snap-live-metrics {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+  color: var(--triage-muted);
+}
+
+.triage-snap-live-label {
+  font-weight: 600;
+  color: var(--triage-text);
+}
+
+.triage-snap-live-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.triage-snap-action-btn {
+  border: 1px solid var(--triage-border);
+  border-radius: 5px;
+  background: var(--triage-surface);
+  color: var(--triage-text);
+  padding: 2px 7px;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.triage-snap-action-btn:hover {
+  border-color: var(--triage-accent);
+  color: var(--triage-accent);
+}
+
+.triage-snap-action-btn.is-primary {
+  background: var(--triage-accent);
+  border-color: var(--triage-accent);
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.triage-snap-panel.is-stealth .triage-snap-action-btn.is-primary {
+  background: var(--triage-text);
+  border-color: var(--triage-text);
+  color: var(--triage-surface);
+}
+
+.triage-snap-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.triage-snap-badge.is-muted {
+  color: var(--triage-muted);
+  background: var(--triage-subtle);
+  border: 1px solid var(--triage-border);
+}
+
+.triage-snap-badge.is-ok {
+  color: #047857;
+  background: rgba(16, 185, 129, 0.13);
+  border: 1px solid rgba(16, 185, 129, 0.36);
+  font-weight: 600;
+}
+
+.taoli-theme-dark .triage-snap-badge.is-ok {
+  color: #34d399;
+}
+
+.triage-snap-badge.is-live {
+  color: #0f766e;
+  background: rgba(15, 118, 110, 0.12);
+  border: 1px solid rgba(15, 118, 110, 0.38);
+  font-weight: 600;
+}
+
+.taoli-theme-dark .triage-snap-badge.is-live {
+  color: #5eead4;
+}
+
+.triage-snap-badge.is-warn {
+  color: #b45309;
+  background: rgba(245, 158, 11, 0.13);
+  border: 1px solid rgba(245, 158, 11, 0.4);
+  font-weight: 600;
+}
+
+.taoli-theme-dark .triage-snap-badge.is-warn {
+  color: #fbbf24;
+}
+
+.triage-snap-badge.is-bad {
+  color: #b91c1c;
+  background: rgba(239, 68, 68, 0.11);
+  border: 1px solid rgba(239, 68, 68, 0.36);
+  font-weight: 600;
+}
+
+.taoli-theme-dark .triage-snap-badge.is-bad {
+  color: #f87171;
+}
+
+.triage-snap-panel.is-stealth .triage-snap-badge {
+  color: var(--triage-text);
+  background: var(--triage-subtle);
+  border-color: var(--triage-border);
+}
+
+.triage-snap-delta {
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.triage-snap-delta.is-ok-text,
+.is-ok-text {
+  color: #047857;
+}
+
+.taoli-theme-dark .triage-snap-delta.is-ok-text,
+.taoli-theme-dark .is-ok-text {
+  color: #34d399;
+}
+
+.triage-snap-delta.is-live-text {
+  color: #0f766e;
+}
+
+.taoli-theme-dark .triage-snap-delta.is-live-text {
+  color: #5eead4;
+}
+
+.triage-snap-delta.is-bad-text,
+.is-bad-text {
+  color: #b91c1c;
+}
+
+.taoli-theme-dark .triage-snap-delta.is-bad-text,
+.taoli-theme-dark .is-bad-text {
+  color: #f87171;
+}
+
+.triage-snap-delta.is-muted-text {
+  color: var(--triage-muted);
+}
+
+.triage-snap-panel.is-stealth .triage-snap-delta,
+.triage-snap-panel.is-stealth .is-ok-text,
+.triage-snap-panel.is-stealth .is-bad-text {
+  color: var(--triage-text);
+}
+
+.triage-snap-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--triage-border);
+  font-size: 11px;
+  color: var(--triage-muted);
+}
+
+.triage-snap-panel.is-compact .triage-snap-head-compare,
+.triage-snap-panel.is-compact .triage-snap-peak {
+  display: none;
+}
+
+.triage-snap-panel.is-compact .triage-snap-card-head {
+  padding: 6px 8px;
+}
+
+.triage-snap-panel.is-compact .triage-snap-occ-row,
+.triage-snap-panel.is-compact .triage-snap-stream-row {
+  padding: 6px 8px;
+}

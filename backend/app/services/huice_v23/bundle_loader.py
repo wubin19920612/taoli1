@@ -97,6 +97,14 @@ def get_v23_params_hash() -> str:
     return f"v23-{hashlib.sha256(raw).hexdigest()[:12]}"
 
 
+_SYM_PRIMARY_KEYS: tuple[str, ...] = ("canonical_asset", "asset", "symbol", "base", "ticker")
+_META_CONTAINER_SUBSTRINGS: tuple[str, ...] = (
+    "venue", "exchange", "source", "tier", "status",
+    "tag", "reason", "note", "evidence", "action",
+    "mode", "kind", "identity", "severity", "detail",
+)
+
+
 def _extract_syms(obj: Any) -> set[str]:
     out: set[str] = set()
     if isinstance(obj, str):
@@ -107,15 +115,21 @@ def _extract_syms(obj: Any) -> set[str]:
         for item in obj:
             out.update(_extract_syms(item))
     elif isinstance(obj, dict):
-        for k in ("canonical_asset", "asset", "symbol", "base", "ticker"):
+        matched_primary = False
+        for k in _SYM_PRIMARY_KEYS:
             v = obj.get(k)
             if isinstance(v, str) and v.strip():
                 out.add(v.strip().upper())
+                matched_primary = True
+        if matched_primary:
+            return out
         for k, v in obj.items():
-            if isinstance(v, (dict, list)) and k not in (
-                "venues", "exchanges", "tags", "risk_tags", "reasons", "notes", "evidence",
-            ):
-                out.update(_extract_syms(v))
+            if not isinstance(v, (dict, list)):
+                continue
+            kl = str(k).strip().lower()
+            if any(sub in kl for sub in _META_CONTAINER_SUBSTRINGS):
+                continue
+            out.update(_extract_syms(v))
     return out
 
 

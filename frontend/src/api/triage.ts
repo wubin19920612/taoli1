@@ -2074,3 +2074,113 @@ export function navigateToTriage(query: TriageDossierQuery): void {
   window.history.pushState({}, "", dest);
   window.dispatchEvent(new Event("taoli1:navigate"));
 }
+
+export type TriageSnapshotHours = 6 | 24 | 72;
+export type TriageSnapshotVerdict = "IN_QUEUE" | "EFFECTIVE" | "STILL_HIGH" | "FALSE_PULSE";
+export type TriageSnapshotSourceKind = "both" | "v23_only" | "legacy_only";
+
+export interface TriageSnapshotLiveQuote {
+  open_spread_pct: number | null;
+  close_spread_pct: number | null;
+  buy_premium_pct: number | null;
+  sell_premium_pct: number | null;
+  premium_diff_pct: number | null;
+  buy_funding_rate_pct: number | null;
+  sell_funding_rate_pct: number | null;
+  buy_funding_interval_hours: number | null;
+  sell_funding_interval_hours: number | null;
+  net_funding_hourly_pct: number | null;
+  in_queue: boolean;
+  stale: boolean;
+}
+
+export interface TriageSnapshotOccurrence {
+  id: string;
+  snapshot_id: number;
+  wave_id: string;
+  signal_id: string | null;
+  symbol: string;
+  pair_type: string;
+  route_key: string;
+  route_label: string;
+  route: TriageSignalRoute;
+  first_seen_ms: number;
+  last_seen_ms: number;
+  exited_at_ms: number | null;
+  duration_s: number;
+  in_queue: boolean;
+  tier: "S" | "J" | string;
+  source_kind: TriageSnapshotSourceKind | string;
+  source_label: string;
+  sub_track?: string | null;
+  sub_track_badge?: string | null;
+  entry_open_spread_pct: number | null;
+  peak_open_spread_pct: number | null;
+  entry_cost_pct: number | null;
+  entry_carry_8h_pct: number | null;
+  now_open_spread_pct: number | null;
+  now_close_spread_pct: number | null;
+  now_premium_diff_pct: number | null;
+  now_net_funding_hourly_pct: number | null;
+  now_stale: boolean;
+  funding_realized_pct: number;
+  settled_n: number;
+  est_pnl_now_pct: number | null;
+  mfe_pct: number | null;
+  mae_pct: number | null;
+  verdict: TriageSnapshotVerdict | string;
+  verdict_label: string;
+  close_reason: string | null;
+  group_seq: number;
+}
+
+export interface TriageSnapshotGroup {
+  symbol: string;
+  primary_route_key: string;
+  route_label: string;
+  route: TriageSignalRoute;
+  occurrence_count: number;
+  latest_ts_ms: number;
+  in_queue: boolean;
+  verdict: TriageSnapshotVerdict | string;
+  verdict_label: string;
+  latest_open_spread_pct: number | null;
+  now_open_spread_pct: number | null;
+  now_close_spread_pct: number | null;
+  spread_delta_pct: number | null;
+  now: TriageSnapshotLiveQuote;
+  occurrences: TriageSnapshotOccurrence[];
+}
+
+export interface TriageSnapshotsSummary {
+  symbol_count: number;
+  occurrence_count: number;
+  in_queue_count: number;
+  effective_count: number;
+  still_high_count: number;
+  false_pulse_count: number;
+  evaluated_count: number;
+  effective_rate_pct: number;
+}
+
+export interface TriageSnapshotsResponse {
+  generated_at_ms: number;
+  hours: TriageSnapshotHours | number;
+  limit: number;
+  truncated: boolean;
+  summary: TriageSnapshotsSummary;
+  groups: TriageSnapshotGroup[];
+  occurrences: TriageSnapshotOccurrence[];
+}
+
+export function getTriageSnapshots(
+  hours: TriageSnapshotHours = 24,
+  limit = 120,
+  signal?: AbortSignal
+): Promise<TriageSnapshotsResponse> {
+  return requestJson<TriageSnapshotsResponse>("/triage/snapshots", {
+    params: { hours, limit },
+    signal,
+    timeoutMs: 12_000
+  });
+}
