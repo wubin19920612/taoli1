@@ -78,8 +78,27 @@ def _funding_arb_settings_for_leverage(leverage: int) -> FundingArbitrageSetting
     return FundingArbitrageSettings(leverage=safe_lev)
 
 
+DISPLAY_STALE_GRACE_SECONDS = 180.0
+
+
 def _ensure_utc(dt: datetime) -> datetime:
     return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+
+
+def _market_display_age_seconds(market: MarketSnapshot, now: datetime) -> float:
+    """展示选路新鲜度：已叠加非估算实时 book_timestamp 时参考 min(book_age, upstream_age)。
+
+    严禁用于 Safe Close 等交易写风控门禁；风控与 stale 标记仍以底表 _market_age_seconds 为准。
+    """
+    upstream_age = _market_age_seconds(market, now)
+    if (
+        market.book_timestamp is not None
+        and not market.is_estimated
+        and market.quote_kind == "book"
+    ):
+        book_age = max(0.0, (now - _ensure_utc(market.book_timestamp)).total_seconds())
+        return min(upstream_age, book_age)
+    return upstream_age
 
 
 def _fx_factors_for_overlay(row: MarketSnapshot, current_now: datetime) -> tuple[float, float] | None:
@@ -155,8 +174,11 @@ def apply_live_bbo_overlay(
     """
     try:
         current_now = _ensure_utc(now)
-        if stale_after is not None and _market_age_seconds(row, current_now) > stale_after:
-            return row
+        # 允许底表处于安全宽限期内且实时 BBO 鲜活时继续叠加盘口，严禁篡改底层 timestamp/upstream_timestamp
+        if stale_after is not None:
+            overlay_grace_max = max(stale_after * 4.0, DISPLAY_STALE_GRACE_SECONDS)
+            if _market_age_seconds(row, current_now) > overlay_grace_max:
+                return row
 
         exchange = (row.exchange or "").strip().lower()
         row_is_estimated = bool(
@@ -290,6 +312,9 @@ def apply_live_bbo_overlay(
                 else None
             )
             overlay_fetched = _ensure_utc(quote.fetched_at)
+            overlay_ts = overlay_upstream or overlay_fetched
+            if stale_after is not None and max(0.0, (current_now - overlay_ts).total_seconds()) > stale_after:
+                return row
             if not row_is_estimated:
                 if baseline_book_ts is not None and overlay_upstream is not None:
                     # 双方同为交易所时钟（Binance Future 优先比较 book_timestamp）
@@ -1082,16 +1107,35 @@ def project_web_astro_card(
     error = "" if legs else "无法从卡片名称识别两腿标的"
     missing_fields: list[str] = []
 
+    grace_limit = max(stale_after, DISPLAY_STALE_GRACE_SECONDS)
     for leg in legs:
-        candidates = [(row, _market_age_seconds(row, current_now)) for row in lookup(leg)]
-        selected = next(((row, age) for row, age in candidates if age <= stale_after), None)
-        markets.append(selected[0] if selected else None)
-        fallback_markets.append(candidates[0][0] if candidates else None)
-        ages.append(selected[1] if selected else min((age for _, age in candidates), default=None))
-        if not selected and not error:
-            venue = EXCHANGE_LABELS.get(leg.exchange, leg.exchange)
-            mtype = "现货" if leg.market_type == MarketType.SPOT else "永续"
-            error = f"未找到 {venue} {mtype}实时行情"
+        candidates = [
+            (row, _market_age_seconds(row, current_now), _market_display_age_seconds(row, current_now))
+            for row in lookup(leg)
+        ]
+        selected = next(
+            ((row, strict_age, disp_age) for row, strict_age, disp_age in candidates if disp_age <= stale_after),
+            None,
+        )
+        fb_best = min(candidates, key=lambda item: item[1], default=None)
+        if selected is not None:
+            markets.append(selected[0])
+            fallback_markets.append(fb_best[0] if fb_best else selected[0])
+            # 始终保留底表真实 strict_age，确保 Safe Close 等风控门禁严拒底层陈旧行
+            ages.append(selected[1])
+        elif fb_best is not None and fb_best[1] <= grace_limit:
+            # 对齐 #T037 展示宽限窗（<=180s）：继续投影价差与资金费率，ages 保留 >stale_after 使 stale=True
+            markets.append(fb_best[0])
+            fallback_markets.append(fb_best[0])
+            ages.append(fb_best[1])
+        else:
+            markets.append(None)
+            fallback_markets.append(fb_best[0] if fb_best else None)
+            ages.append(fb_best[1] if fb_best else None)
+            if not error:
+                venue = EXCHANGE_LABELS.get(leg.exchange, leg.exchange)
+                mtype = "现货" if leg.market_type == MarketType.SPOT else "永续"
+                error = f"未找到 {venue} {mtype}实时行情"
 
     a, b = (markets[0], markets[1]) if len(markets) == 2 else (None, None)
     fb_a, fb_b = (fallback_markets[0], fallback_markets[1]) if len(fallback_markets) == 2 else (None, None)
@@ -1430,8 +1474,8 @@ def project_web_astro_card(
         route_variant=route_variant,
         symbol_a=legs[0].symbol if legs else None,
         symbol_b=legs[1].symbol if len(legs) >= 2 else None,
-        raw_symbol_a=a.raw_symbol if a else None,
-        raw_symbol_b=b.raw_symbol if b else None,
+        raw_symbol_a=a.raw_symbol if a else (fb_a.raw_symbol if fb_a else None),
+        raw_symbol_b=b.raw_symbol if b else (fb_b.raw_symbol if fb_b else None),
         dex_a=_card_leg_dex(legs[0], a, fb_a) if legs else None,
         dex_b=_card_leg_dex(legs[1], b, fb_b) if len(legs) >= 2 else None,
         status=enabled,

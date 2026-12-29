@@ -1,3 +1,6 @@
+import asyncio
+from time import monotonic
+
 from app.exchanges.base import (
     ExchangeAdapter,
     compact_usdt_symbol,
@@ -11,6 +14,10 @@ from app.exchanges.base import (
 from app.models.market import MarketSnapshot, MarketType
 from app.models.orderbook import OrderBookSnapshot
 from app.services.exchange_open_gate import ContractOpenRule, parse_binance_open_rule
+
+BINANCE_EXCHANGE_INFO_TTL_SECONDS = 300.0
+BINANCE_FUNDING_INFO_TTL_SECONDS = 60.0
+BINANCE_24H_VOLUME_TTL_SECONDS = 30.0
 
 
 class _ContractMultipliers(dict[str, float]):
@@ -32,14 +39,27 @@ class BinanceAdapter(ExchangeAdapter):
         self._include_usdc_perps = include_usdc_perps
         self._open_rules: dict[tuple[str, str], ContractOpenRule] = {}
         self._last_known_funding_meta: dict[str, tuple[int | None, float | None, float | None]] = {}
+        # 低频全市场元数据 TTL 缓存（纳入 cache_census），防并发惊群且异常保留旧缓存
+        self._contract_multipliers_cache: _ContractMultipliers | None = None
+        self._contract_multipliers_cached_at: float = 0.0
+        self._contract_multipliers_lock = asyncio.Lock()
+        self._funding_info_cache: dict[str, tuple[int | None, float | None, float | None]] | None = None
+        self._funding_info_cached_at: float = 0.0
+        self._funding_info_lock = asyncio.Lock()
+        self._volume_24h_cache: dict[str, float] | None = None
+        self._volume_24h_cached_at: float = 0.0
+        self._volume_24h_lock = asyncio.Lock()
 
     async def fetch_spot_tickers(self) -> list[MarketSnapshot]:
         data = await self.get_json(f"{self.spot_base_url}/api/v3/ticker/bookTicker")
         return self._parse_book_tickers(data, MarketType.SPOT)
 
     async def fetch_future_tickers(self) -> list[MarketSnapshot]:
-        book = await self.get_json(f"{self.futures_base_url}/fapi/v1/ticker/bookTicker")
-        premium = await self.get_json(f"{self.futures_base_url}/fapi/v1/premiumIndex")
+        # 并发拉取高频盘口与溢价/资费接口，低频元数据走 TTL 缓存
+        book, premium = await asyncio.gather(
+            self.get_json(f"{self.futures_base_url}/fapi/v1/ticker/bookTicker"),
+            self.get_json(f"{self.futures_base_url}/fapi/v1/premiumIndex"),
+        )
         if type(self)._fetch_funding_intervals is BinanceAdapter._fetch_funding_intervals:
             funding_info = await self._fetch_funding_info()
             interval_by_symbol = {sym: info[0] for sym, info in funding_info.items() if info[0] is not None}
@@ -107,51 +127,80 @@ class BinanceAdapter(ExchangeAdapter):
         return enriched
 
     async def _fetch_contract_multipliers(self) -> dict[str, float]:
-        try:
-            payload = await self.get_json(f"{self.futures_base_url}/fapi/v1/exchangeInfo")
-        except Exception:  # noqa: BLE001 - metadata failure must not hide a usable book.
-            return {}
-        rows = payload.get("symbols", []) if isinstance(payload, dict) else []
-        multipliers = _ContractMultipliers()
-        open_rules: dict[tuple[str, str], ContractOpenRule] = {}
-        now_ms = int(utc_now().timestamp() * 1000)
-        for item in rows if isinstance(rows, list) else []:
-            if not isinstance(item, dict) or not item.get("symbol"):
-                continue
-            contract_type = item.get("contractType")
-            if not contract_type:
-                continue
-            symbol = str(item["symbol"])
-            rule = parse_binance_open_rule(item, market_type=MarketType.FUTURE, now_ms=now_ms)
-            if rule.raw_symbol:
-                open_rules[(MarketType.FUTURE.value, rule.raw_symbol)] = rule
-            if item.get("status") != "TRADING":
-                if contract_type == "TRADIFI_PERPETUAL":
-                    multipliers.inactive_tradfi_symbols.add(symbol)
-                continue
-            multipliers[symbol] = 1.0
-            underlying = item.get("underlyingType")
-            if contract_type == "TRADIFI_PERPETUAL" and isinstance(underlying, str) and underlying.strip():
-                multipliers.tradfi_underlying_types[symbol] = underlying.strip().upper()
-        if open_rules:
-            self._open_rules = open_rules
-        return multipliers
+        cached = self._contract_multipliers_cache
+        if cached is not None and (monotonic() - self._contract_multipliers_cached_at) < BINANCE_EXCHANGE_INFO_TTL_SECONDS:
+            return cached
+        async with self._contract_multipliers_lock:
+            cached = self._contract_multipliers_cache
+            if cached is not None and (monotonic() - self._contract_multipliers_cached_at) < BINANCE_EXCHANGE_INFO_TTL_SECONDS:
+                return cached
+            try:
+                payload = await self.get_json(f"{self.futures_base_url}/fapi/v1/exchangeInfo")
+            except Exception:  # noqa: BLE001 - metadata failure must not hide a usable book.
+                return cached if cached is not None else {}
+            rows = payload.get("symbols", []) if isinstance(payload, dict) else []
+            multipliers = _ContractMultipliers()
+            open_rules: dict[tuple[str, str], ContractOpenRule] = {}
+            now_ms = int(utc_now().timestamp() * 1000)
+            for item in rows if isinstance(rows, list) else []:
+                if not isinstance(item, dict) or not item.get("symbol"):
+                    continue
+                contract_type = item.get("contractType")
+                if not contract_type:
+                    continue
+                symbol = str(item["symbol"])
+                rule = parse_binance_open_rule(item, market_type=MarketType.FUTURE, now_ms=now_ms)
+                if rule.raw_symbol:
+                    open_rules[(MarketType.FUTURE.value, rule.raw_symbol)] = rule
+                if item.get("status") != "TRADING":
+                    if contract_type == "TRADIFI_PERPETUAL":
+                        multipliers.inactive_tradfi_symbols.add(symbol)
+                    continue
+                multipliers[symbol] = 1.0
+                underlying = item.get("underlyingType")
+                if contract_type == "TRADIFI_PERPETUAL" and isinstance(underlying, str) and underlying.strip():
+                    multipliers.tradfi_underlying_types[symbol] = underlying.strip().upper()
+            has_parsed_entries = bool(
+                multipliers or multipliers.inactive_tradfi_symbols or open_rules
+            )
+            if not has_parsed_entries:
+                return cached if cached is not None else multipliers
+            if open_rules:
+                self._open_rules = open_rules
+            self._contract_multipliers_cache = multipliers
+            self._contract_multipliers_cached_at = monotonic()
+            return multipliers
 
     async def fetch_trading_schedule(self) -> dict:
         return await self.get_json(f"{self.futures_base_url}/fapi/v1/tradingSchedule")
 
     async def _fetch_future_24h_volumes(self) -> dict[str, float]:
-        try:
-            rows = await self.get_json(f"{self.futures_base_url}/fapi/v1/ticker/24hr")
-        except Exception:  # noqa: BLE001 - volume is supplementary market metadata.
-            return {}
-        volumes: dict[str, float] = {}
-        for item in rows if isinstance(rows, list) else []:
-            symbol = item.get("symbol")
-            volume = parse_float(item.get("quoteVolume"))
-            if symbol and volume is not None:
-                volumes[symbol] = volume
-        return volumes
+        cached = self._volume_24h_cache
+        if cached is not None and (monotonic() - self._volume_24h_cached_at) < BINANCE_24H_VOLUME_TTL_SECONDS:
+            return cached
+        async with self._volume_24h_lock:
+            cached = self._volume_24h_cache
+            if cached is not None and (monotonic() - self._volume_24h_cached_at) < BINANCE_24H_VOLUME_TTL_SECONDS:
+                return cached
+            try:
+                rows = await self.get_json(f"{self.futures_base_url}/fapi/v1/ticker/24hr")
+            except Exception:  # noqa: BLE001 - volume is supplementary market metadata.
+                return cached if cached is not None else {}
+            if not isinstance(rows, list):
+                return cached if cached is not None else {}
+            volumes: dict[str, float] = {}
+            for item in rows:
+                if not isinstance(item, dict):
+                    continue
+                symbol = item.get("symbol")
+                volume = parse_float(item.get("quoteVolume"))
+                if symbol and volume is not None:
+                    volumes[symbol] = volume
+            if not volumes:
+                return cached if cached is not None else {}
+            self._volume_24h_cache = volumes
+            self._volume_24h_cached_at = monotonic()
+            return volumes
 
     async def fetch_order_book(
         self,
@@ -183,30 +232,43 @@ class BinanceAdapter(ExchangeAdapter):
         )
 
     async def _fetch_funding_info(self) -> dict[str, tuple[int | None, float | None, float | None]]:
-        try:
-            rows = await self.get_json(f"{self.futures_base_url}/fapi/v1/fundingInfo")
-        except Exception:  # noqa: BLE001 - funding metadata is supplementary.
-            return {}
-        result: dict[str, tuple[int | None, float | None, float | None]] = {}
-        for item in rows if isinstance(rows, list) else []:
-            if not isinstance(item, dict):
-                continue
-            symbol = item.get("symbol")
-            if not symbol:
-                continue
-            interval = parse_float(item.get("fundingIntervalHours"))
-            interval_hours = int(interval) if interval is not None and interval > 0 else None
-            raw_cap = parse_float(item.get("adjustedFundingRateCap"))
-            raw_floor = parse_float(item.get("adjustedFundingRateFloor"))
-            cap_pct = raw_cap * 100 if raw_cap is not None else None
-            floor_pct = raw_floor * 100 if raw_floor is not None else None
-            if cap_pct is not None and floor_pct is None:
-                floor_pct = -abs(cap_pct)
-            elif floor_pct is not None and cap_pct is None:
-                cap_pct = abs(floor_pct)
-            if interval_hours is not None or cap_pct is not None or floor_pct is not None:
-                result[str(symbol)] = (interval_hours, cap_pct, floor_pct)
-        return result
+        cached = self._funding_info_cache
+        if cached is not None and (monotonic() - self._funding_info_cached_at) < BINANCE_FUNDING_INFO_TTL_SECONDS:
+            return cached
+        async with self._funding_info_lock:
+            cached = self._funding_info_cache
+            if cached is not None and (monotonic() - self._funding_info_cached_at) < BINANCE_FUNDING_INFO_TTL_SECONDS:
+                return cached
+            try:
+                rows = await self.get_json(f"{self.futures_base_url}/fapi/v1/fundingInfo")
+            except Exception:  # noqa: BLE001 - funding metadata is supplementary.
+                return cached if cached is not None else {}
+            if not isinstance(rows, list):
+                return cached if cached is not None else {}
+            result: dict[str, tuple[int | None, float | None, float | None]] = {}
+            for item in rows:
+                if not isinstance(item, dict):
+                    continue
+                symbol = item.get("symbol")
+                if not symbol:
+                    continue
+                interval = parse_float(item.get("fundingIntervalHours"))
+                interval_hours = int(interval) if interval is not None and interval > 0 else None
+                raw_cap = parse_float(item.get("adjustedFundingRateCap"))
+                raw_floor = parse_float(item.get("adjustedFundingRateFloor"))
+                cap_pct = raw_cap * 100 if raw_cap is not None else None
+                floor_pct = raw_floor * 100 if raw_floor is not None else None
+                if cap_pct is not None and floor_pct is None:
+                    floor_pct = -abs(cap_pct)
+                elif floor_pct is not None and cap_pct is None:
+                    cap_pct = abs(floor_pct)
+                if interval_hours is not None or cap_pct is not None or floor_pct is not None:
+                    result[str(symbol)] = (interval_hours, cap_pct, floor_pct)
+            if not result:
+                return cached if cached is not None else {}
+            self._funding_info_cache = result
+            self._funding_info_cached_at = monotonic()
+            return result
 
     async def _fetch_funding_intervals(self) -> dict[str, int]:
         info = await self._fetch_funding_info()

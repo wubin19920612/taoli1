@@ -660,8 +660,27 @@ def test_layer2_overlay_binance_future_book_timestamp_and_okx_10x_alias():
     assert overlaid_okx.bid_size == pytest.approx(5.0)
     assert overlaid_okx.ask_size == pytest.approx(6.0)
 
-    # 3. 底层已超 stale_after（>120s 断流）的快照绝不被 BBO 洗白成非 stale
-    dead_row = bn_row.model_copy(update={"timestamp": now - timedelta(seconds=150), "upstream_timestamp": now - timedelta(seconds=150)})
+    # 3. 宽限窗内（150s <= max(120*4, 180)）允许叠加鲜活 BBO，但绝不篡改底层 timestamp/upstream_timestamp
+    grace_row = bn_row.model_copy(
+        update={
+            "timestamp": now - timedelta(seconds=150),
+            "upstream_timestamp": now - timedelta(seconds=150),
+            "book_timestamp": now - timedelta(seconds=150),
+        }
+    )
+    overlaid_grace = apply_live_bbo_overlay(grace_row, app_state=state, now=now, stale_after=120.0)
+    assert (overlaid_grace.bid, overlaid_grace.ask) == (103.0, 103.2)
+    assert overlaid_grace.upstream_timestamp == now - timedelta(seconds=150)
+    assert overlaid_grace.timestamp == now - timedelta(seconds=150)
+
+    # 4. 超出宽限窗（500s > max(120*4, 180)=480s）的快照绝不再叠加
+    dead_row = bn_row.model_copy(
+        update={
+            "timestamp": now - timedelta(seconds=500),
+            "upstream_timestamp": now - timedelta(seconds=500),
+            "book_timestamp": now - timedelta(seconds=500),
+        }
+    )
     assert apply_live_bbo_overlay(dead_row, app_state=state, now=now, stale_after=120.0) is dead_row
 
 

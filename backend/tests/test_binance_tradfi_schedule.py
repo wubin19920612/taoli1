@@ -326,14 +326,17 @@ async def test_binance_metadata_single_request_and_legacy_hook(monkeypatch, clie
             raise OSError("exchangeInfo unavailable")
         return responses[key]
 
-    get.reset_mock(side_effect=True)
-    get.side_effect = get_without_exchange_info
-    without_info = await adapter.fetch_future_tickers()
+    # 无旧缓存时，exchangeInfo 失败仍不得隐藏可用盘口
+    cold_adapter = BinanceAdapter(client)
+    cold_get = AsyncMock(side_effect=get_without_exchange_info)
+    monkeypatch.setattr(cold_adapter, "get_json", cold_get)
+    without_info = await cold_adapter.fetch_future_tickers()
     assert [(r.raw_symbol, r.contract_size_multiplier, r.tradfi_underlying_type) for r in without_info] == [
         (s, None, None) for s, *_ in contracts
     ]
-    get.assert_awaited_with(prefix + "exchangeInfo")
+    cold_get.assert_awaited_with(prefix + "exchangeInfo")
 
+    # 覆盖 _fetch_contract_multipliers；因前面 fixture 的 fundingInfo 与 ticker/24hr 为空数组，冷启动不锁空缓存，故重拉 4 个接口
     monkeypatch.setattr(
         adapter, "_fetch_contract_multipliers", AsyncMock(return_value={"BTCUSDT": 2.0})
     )
@@ -343,7 +346,14 @@ async def test_binance_metadata_single_request_and_legacy_hook(monkeypatch, clie
         r.tradfi_underlying_type is None for r in legacy
     )
     assert [r.raw_symbol for r in legacy] == [s for s, *_ in contracts]
-    assert get.await_count == 4
+    assert sorted(call.args[0] for call in get.await_args_list) == sorted(
+        [
+            prefix + "ticker/bookTicker",
+            prefix + "premiumIndex",
+            prefix + "fundingInfo",
+            prefix + "ticker/24hr",
+        ]
+    )
     get.side_effect = None
     get.return_value = payload(session(0, 86400, "REGULAR"))
     assert await adapter.fetch_trading_schedule() is get.return_value
