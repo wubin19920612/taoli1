@@ -126,9 +126,9 @@ export class ApiError extends Error {
 }
 
 const PROXY_ERROR_MESSAGES: Partial<Record<number, string>> = {
-  502: "服务重启中或暂不可达（HTTP 502），几秒后将自动恢复",
-  503: "服务重启中或暂不可达（HTTP 503），几秒后将自动恢复",
-  504: "网关响应超时（HTTP 504），请稍候或点击重试"
+  502: "后端服务暂时不可用，可能正在重启，请稍后重试。",
+  503: "服务正在启动或暂时不可用，请稍后重试。",
+  504: "后端服务响应超时，请稍后重试。"
 };
 
 function looksLikeHtmlError(text: string): boolean {

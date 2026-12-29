@@ -69,11 +69,11 @@ describe("API client fetchJson 204/205 empty-body handling", () => {
 
     await expect(getFeatures()).rejects.toMatchObject({
       status: 502,
-      message: "服务重启中或暂不可达（HTTP 502），几秒后将自动恢复"
+      message: "后端服务暂时不可用，可能正在重启，请稍后重试。"
     });
     await expect(getFeatures()).rejects.toMatchObject({
       status: 504,
-      message: "网关响应超时（HTTP 504），请稍候或点击重试"
+      message: "后端服务响应超时，请稍后重试。"
     });
     await expect(getFeatures()).rejects.toSatisfy((err: unknown) => {
       const apiErr = err as ApiError;

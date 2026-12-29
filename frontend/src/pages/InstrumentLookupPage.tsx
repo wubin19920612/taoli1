@@ -1599,7 +1599,6 @@ export function InstrumentLookupPage() {
     const changesInstrument = !background && selection.symbol !== "" &&
       (normalized !== selection.symbol || assetId !== selection.assetId);
     const preserveSameSymbol = background || (selection.symbol === normalized && assetId === selection.assetId);
-    const inferredBase = normalized.replace(/USDT$/, "");
 
     setSwitchingInstrument(changesInstrument);
     if (changesInstrument) {
@@ -1617,24 +1616,16 @@ export function InstrumentLookupPage() {
     background ? setRefreshing(true) : setLoading(true);
     if (!background) setError("");
 
-    // 主查询、trade-status/watches、market-cap、1m 统计并行齐发，互不阻塞「查询」按钮解锁。
+    // T=0 先发主查询（保持首请求顺序契约），并在同一 tick 并行齐发 trade-status/watches；
+    // statistics 与 market-cap 在主查询返回确认非歧义后立即并发启动（绝不等待 trade-status，绝不锁「查询」按钮）。
+    const lookupPromise = lookupInstrument(normalized, undefined, assetId, lookupController.signal);
     const parallelTradeStarted = !background || preserveSameSymbol;
     if (parallelTradeStarted) {
       void loadTradeStatus(normalized, preserveSameSymbol);
     }
-    if (!background) {
-      void loadStatistics(normalized, assetId, {
-        preserveExisting: preserveSameSymbol,
-        retryCount: 0,
-        allowCanonicalRedirect: true
-      });
-      if (inferredBase) {
-        void loadMarketCap(inferredBase, undefined, preserveSameSymbol);
-      }
-    }
 
     try {
-      const next = await lookupInstrument(normalized, undefined, assetId, lookupController.signal);
+      const next = await lookupPromise;
       if (!mountedRef.current || lookupController.signal.aborted || requestId !== requestIdRef.current) return;
       setSwitchingInstrument(false);
       // 必须记录服务端规范标的，避免别名查询后二次点击「查询」误判切换标的清空预览与子状态。
@@ -1698,16 +1689,14 @@ export function InstrumentLookupPage() {
           marketCapLoadedBaseRef.current = "";
           setMarketCapState(null);
         } else if (!background) {
-          // 别名首轮请求已带 allowCanonicalRedirect=true，在途或已收敛至 next.symbol 时不再 abort 双发或闪白。
-          if (next.symbol !== normalized && statsLoadedSymbolRef.current !== next.symbol && !statsInFlightRef.current) {
-            void loadStatistics(next.symbol, assetId, {
-              preserveExisting: true,
-              retryCount: 0,
-              allowCanonicalRedirect: false
-            });
-          }
-          if (next.base && next.base !== inferredBase) {
-            void loadMarketCap(next.base, undefined, false);
+          // 确认非歧义且有市场后立即并发发起 1m 统计与市值，与在途 trade-status 互不阻塞。
+          void loadStatistics(next.symbol, assetId, {
+            preserveExisting: preserveSameSymbol || next.symbol === statsLoadedSymbolRef.current,
+            retryCount: 0,
+            allowCanonicalRedirect: false
+          });
+          if (next.base) {
+            void loadMarketCap(next.base, undefined, preserveSameSymbol || next.base === marketCapLoadedBaseRef.current);
           }
         } else {
           // 冷启动曾遇 market_count === 0 后由 10s 自动刷新恢复有行情时，立即补拉统计与市值。

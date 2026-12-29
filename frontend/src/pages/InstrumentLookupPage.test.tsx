@@ -679,10 +679,10 @@ describe("InstrumentLookupPage triage jump", () => {
     expect(await screen.findByText(/\+2\.340%/)).toBeTruthy();
     expect(statsSpy).toHaveBeenCalledTimes(1);
 
-    // 切换至会报错的新标的时，主查询失败应立即 abort 抢跑子请求并展示错误。
+    // 切换至会报错的新标的时，主查询失败应立即 abort 抢跑的 trade-status 子请求并展示错误。
     const abortedSignals: boolean[] = [];
-    vi.spyOn(clientApi, "lookupInstrument").mockRejectedValueOnce(new Error("服务重启中或暂不可达（HTTP 502）"));
-    statsSpy.mockImplementation((_sym, _aid, signal) => {
+    vi.spyOn(clientApi, "lookupInstrument").mockRejectedValueOnce(new Error("后端服务暂时不可用，可能正在重启，请稍后重试。"));
+    vi.spyOn(clientApi, "getTradeAvailability").mockImplementation((_sym, signal) => {
       return new Promise((_resolve, reject) => {
         signal?.addEventListener("abort", () => {
           abortedSignals.push(true);
@@ -692,7 +692,7 @@ describe("InstrumentLookupPage triage jump", () => {
     });
     fireEvent.change(screen.getByLabelText("查询标的"), { target: { value: "BADCOIN" } });
     fireEvent.click(screen.getByText("查询").closest("button") as HTMLButtonElement);
-    expect(await screen.findByText(/服务重启中或暂不可达（HTTP 502）/)).toBeTruthy();
+    expect(await screen.findByText(/后端服务暂时不可用/)).toBeTruthy();
     await waitFor(() => {
       expect(abortedSignals.length).toBeGreaterThanOrEqual(1);
     });
