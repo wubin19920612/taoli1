@@ -50,6 +50,7 @@ async def create_watch(
         market_type=payload.market_type,
         raw_symbol=raw_symbol,
         dex=dex,
+        use_cache=False,
     )
     market = next(
         (

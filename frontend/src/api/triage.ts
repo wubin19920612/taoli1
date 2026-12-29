@@ -1534,12 +1534,31 @@ function buildApiUrl(path: string, params?: Record<string, string | number | boo
   return url.toString();
 }
 
+function formatUnstructuredError(raw: string, status: number): string {
+  if (status === 502 || status === 503) {
+    return `服务重启中或暂不可达（HTTP ${status}），几秒后将自动恢复`;
+  }
+  if (status === 504) {
+    return "网关响应超时（HTTP 504），请稍候或点击重试";
+  }
+  const looksLikeHtml =
+    raw.startsWith("<") || /<(?:!doctype\s+)?html(?:\s|>)|<head(?:\s|>)|<body(?:\s|>)/i.test(raw);
+  if (looksLikeHtml) {
+    return `服务端返回异常响应（HTTP ${status}），请稍后重试`;
+  }
+  const compact = raw.replace(/\s+/g, " ").trim();
+  return compact.length > 160 ? `${compact.slice(0, 159)}…` : compact;
+}
+
 function parseStructuredError(text: string, status: number): TriageApiError {
   if (status === 401) {
     return new TriageApiError("登录已失效，请重新登录。", 401);
   }
   const raw = text.trim();
   if (!raw) {
+    if (status === 502 || status === 503 || status === 504) {
+      return new TriageApiError(formatUnstructuredError("", status), status);
+    }
     return new TriageApiError(`请求失败（HTTP ${status}）`, status);
   }
   try {
@@ -1575,9 +1594,9 @@ function parseStructuredError(text: string, status: number): TriageApiError {
       return new TriageApiError(JSON.stringify(d), status, d);
     }
   } catch {
-    // 非 JSON 错误文本原样展示
+    // 非 JSON 响应交由下方清洗与截断处理
   }
-  return new TriageApiError(raw, status);
+  return new TriageApiError(formatUnstructuredError(raw, status), status);
 }
 
 export const DEFAULT_TRIAGE_DOSSIER_TIMEOUT_MS = 12_000;

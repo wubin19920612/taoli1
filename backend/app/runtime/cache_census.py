@@ -260,6 +260,8 @@ SERVICE_PATHS = (
     "instrument_market_cap_service._market_cache", "instrument_market_cap_service._locks",
     "instrument_statistics_service._cache", "instrument_statistics_service._pending",
     "instrument_statistics_service._coverage", "trade_availability_service._cache",
+    "trade_availability_service._status_cache",
+    "trade_availability_service._status_in_flight",
     "trade_availability_service._auth_backoff_until",
     "market_validation.registry.bindings", "market_identity_catalog.status",
     "market_validation.books", "market_validation.reviews", "market_validation.failures",

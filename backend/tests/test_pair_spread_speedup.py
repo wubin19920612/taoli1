@@ -262,7 +262,7 @@ async def test_shared_metadata_and_okx_limit_300_across_service_instances(
             return httpx.Response(200, json={"bidPrice": "99.9", "askPrice": "100.1", "time": int(now.timestamp() * 1000)})
         if path in ("/fapi/v1/ticker/24hr", "/fapi/v1/openInterest", "/futures/data/globalLongShortAccountRatio"):
             return httpx.Response(200, json={})
-        if path == "/api/v5/market/history-candles":
+        if path in ("/api/v5/market/candles", "/api/v5/market/history-candles"):
             q = parse_qs(urlparse(str(request.url)).query)
             okx_limits.extend(q.get("limit", []))
             ts_ms = int((now - timedelta(minutes=1)).timestamp() * 1000)
@@ -305,10 +305,11 @@ async def test_shared_metadata_and_okx_limit_300_across_service_instances(
         assert hl2.mark_price == pytest.approx(52.5)
         assert counts["hl:perpDexs"] == 1
 
-        # OKX history-candles uses limit=300.
+        # OKX near-24h 1m uses /api/v5/market/candles with limit=300.
         klines = await s1._fetch_okx_klines("BTCUSDT", now - timedelta(minutes=2), now, 1)
         assert len(klines) == 1
         assert okx_limits and set(okx_limits) == {"300"}
+        assert counts["/api/v5/market/candles"] >= 1
 
 
 @pytest.mark.asyncio
@@ -525,3 +526,111 @@ async def test_mobile_summary_and_card_history_fallback_for_implicit_hyperliquid
                 1,
             )
         assert malformed_exc.value.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_okx_recent_1m_uses_candles_with_history_fallback_and_old_window_uses_history(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.services import okx_history
+
+    now = datetime(2026, 12, 29, 8, 0, tzinfo=UTC)
+    monkeypatch.setattr(pair_spread_query_module, "utc_now", lambda: now)
+    fast_limiter = okx_history.OkxHistoryLimiter(interval_seconds=0.0)
+    monkeypatch.setattr(okx_history, "get_okx_candles_limiter", lambda: fast_limiter)
+    monkeypatch.setattr(okx_history, "get_okx_history_limiter", lambda: fast_limiter)
+
+    paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        after_param = request.url.params.get("after")
+        if after_param is None:
+            return httpx.Response(200, json={"code": "0", "data": []})
+        after_ms = int(after_param)
+        if request.url.path == "/api/v5/market/candles":
+            # 模拟 candles 仅覆盖最近 100 分钟，更早的回落 history-candles。
+            cutoff_ms = int((now - timedelta(minutes=100)).timestamp() * 1000)
+            if after_ms <= cutoff_ms:
+                return httpx.Response(200, json={"code": "0", "data": []})
+            rows = [
+                [str(int((now - timedelta(minutes=m)).timestamp() * 1000)), "100", "100", "100", "100", "1", "1", "100", "1"]
+                for m in range(1, 101)
+                if int((now - timedelta(minutes=m)).timestamp() * 1000) < after_ms
+            ]
+            return httpx.Response(200, json={"code": "0", "data": rows})
+        start_ms = int((now - timedelta(minutes=120)).timestamp() * 1000)
+        rows = [
+            [str(int((now - timedelta(minutes=m)).timestamp() * 1000)), "99", "99", "99", "99", "1", "1", "99", "1"]
+            for m in range(101, 121)
+            if start_ms <= int((now - timedelta(minutes=m)).timestamp() * 1000) < after_ms
+        ]
+        return httpx.Response(200, json={"code": "0", "data": rows})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        svc = PairSpreadQueryService(client)
+        pts = await svc._fetch_okx_klines("BTCUSDT", now - timedelta(minutes=120), now, 1)
+        assert len(pts) == 120
+        assert "/api/v5/market/candles" in paths
+        assert "/api/v5/market/history-candles" in paths
+
+        paths.clear()
+        old_end = now - timedelta(days=3)
+        await svc._fetch_okx_klines("BTCUSDT", old_end - timedelta(minutes=60), old_end, 1)
+        assert paths and set(paths) == {"/api/v5/market/history-candles"}
+
+
+@pytest.mark.asyncio
+async def test_lighter_24h_1m_fetches_chunks_concurrently_and_preserves_partial_on_error() -> None:
+    now = datetime(2026, 12, 29, 8, 0, tzinfo=UTC)
+    start = now - timedelta(hours=24)
+    active = 0
+    max_active = 0
+    fail_first = False
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal active, max_active
+        if request.url.path.endswith("/orderBookDetails"):
+            return httpx.Response(200, json={
+                "code": 200,
+                "order_book_details": [{"symbol": "BTC", "status": "active", "market_id": 1}],
+            })
+        active += 1
+        max_active = max(max_active, active)
+        try:
+            await asyncio.sleep(0.03)
+            s_ts = int(request.url.params["start_timestamp"])
+            e_ts = int(request.url.params["end_timestamp"])
+            if fail_first and s_ts == int(start.timestamp()):
+                return httpx.Response(500, json={"error": "boom"})
+            return httpx.Response(200, json={
+                "code": 200,
+                "c": [{"t": t * 1000, "c": 100.0, "V": 10.0} for t in range(s_ts, e_ts + 1, 60)],
+            })
+        finally:
+            active -= 1
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        svc = PairSpreadQueryService(client)
+        pts = await svc._fetch_lighter_klines("BTCUSDT", start, now - timedelta(minutes=1), 1)
+        assert len(pts) == 1440
+        assert max_active == 3
+
+        fail_first = True
+        with pytest.raises(PartialKlineHistoryError) as caught:
+            await svc._fetch_lighter_klines("BTCUSDT", start, now - timedelta(minutes=1), 1)
+        assert len(caught.value.points) == 940
+        assert caught.value.covered_end == now - timedelta(minutes=1) + timedelta(milliseconds=1)
+
+
+def test_okx_candles_limiter_is_independent_and_faster_than_history() -> None:
+    from app.services import okx_history
+
+    async def _check():
+        c_lim = okx_history.get_okx_candles_limiter()
+        h_lim = okx_history.get_okx_history_limiter()
+        assert c_lim is not h_lim
+        assert c_lim.interval_seconds == pytest.approx(0.08)
+        assert h_lim.interval_seconds == pytest.approx(0.25)
+
+    asyncio.run(_check())

@@ -433,4 +433,269 @@ describe("InstrumentLookupPage triage jump", () => {
       );
     });
   });
+
+  it("launches lookup/trade-status/watches/statistics in parallel and unlocks query button before trade-status resolves", async () => {
+    window.history.replaceState({}, "", "/?page=instruments&symbol=OPENAIUSDT");
+    const callOrder: string[] = [];
+    let resolveTrade!: (val: Awaited<ReturnType<typeof clientApi.getTradeAvailability>>) => void;
+    let resolveStats!: (val: Awaited<ReturnType<typeof clientApi.getInstrumentStatistics>>) => void;
+
+    const spread = makeSpread({
+      id: "ff:binance:future:OPENAIUSDT->bybit:future:OPENAIUSDT",
+      buy_raw_symbol: "OPENAIUSDT",
+      sell_raw_symbol: "OPENAIUSDT"
+    });
+    vi.spyOn(clientApi, "lookupInstrument").mockImplementation(async () => {
+      callOrder.push("lookup");
+      return {
+        ...makeLookupResult([spread]),
+        query: "OPENAIUSDT",
+        symbol: "OPENAIUSDT",
+        base: "OPENAI"
+      };
+    });
+    vi.spyOn(clientApi, "getTradeAvailability").mockImplementation(() => {
+      callOrder.push("trade-status");
+      return new Promise((resolve) => { resolveTrade = resolve; });
+    });
+    vi.spyOn(clientApi, "listTradeAvailabilityWatches").mockImplementation(async () => {
+      callOrder.push("watches");
+      return [];
+    });
+    vi.spyOn(clientApi, "getInstrumentStatistics").mockImplementation(() => {
+      callOrder.push("statistics");
+      return new Promise((resolve) => { resolveStats = resolve; });
+    });
+    vi.spyOn(triageApi, "listTriageMutes").mockResolvedValue({
+      items: [],
+      muted_exchanges: [],
+      total: 0,
+      permanent_count: 0
+    });
+
+    const { unmount } = render(<InstrumentLookupPage />);
+
+    // 表格与 URL 立即可用，查询按钮在 trade-status 仍未返回时已解除 loading 禁用
+    expect(await screen.findByTestId(`instrument-spread-triage-${spread.id}`)).toBeTruthy();
+    expect(callOrder).toEqual(expect.arrayContaining(["lookup", "trade-status", "watches", "statistics"]));
+    const queryBtn = screen.getByText("查询").closest("button") as HTMLButtonElement;
+    expect(queryBtn).toBeTruthy();
+    expect(queryBtn.disabled).toBe(false);
+    expect(queryBtn.className).not.toContain("ant-btn-loading");
+
+    // 释放挂起请求与卸载验证零警告
+    resolveTrade({
+      query: "OPENAIUSDT",
+      observed_at: new Date().toISOString(),
+      source: "test",
+      markets: [],
+      index_compositions: [],
+      coverage: [],
+      errors: {},
+      limitations: []
+    });
+    resolveStats({
+      symbol: "OPENAIUSDT",
+      observed_at: new Date().toISOString(),
+      markets: {},
+      spreads: {},
+      pending_count: 0,
+      pending_markets: []
+    });
+    unmount();
+  });
+
+  it("progressively displays ready 1m spreads and polls pending_count > 0 until complete (stopping on unmount)", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      window.history.replaceState({}, "", "/?page=instruments&symbol=OPENAIUSDT");
+      const fastSpread = makeSpread({
+        id: "ff:binance:future:OPENAIUSDT->bybit:future:OPENAIUSDT",
+        buy_raw_symbol: "OPENAIUSDT",
+        sell_raw_symbol: "OPENAIUSDT"
+      });
+      const slowSpread = makeSpread({
+        id: "ff:binance:future:OPENAIUSDT->okx:future:OPENAI-USDT-SWAP",
+        sell_exchange: "okx",
+        buy_raw_symbol: "OPENAIUSDT",
+        sell_raw_symbol: "OPENAI-USDT-SWAP"
+      });
+      vi.spyOn(clientApi, "lookupInstrument").mockResolvedValue({
+        ...makeLookupResult([fastSpread, slowSpread]),
+        query: "OPENAIUSDT",
+        symbol: "OPENAIUSDT",
+        base: "OPENAI"
+      });
+      vi.spyOn(clientApi, "getTradeAvailability").mockResolvedValue({
+        query: "OPENAIUSDT",
+        observed_at: new Date().toISOString(),
+        source: "test",
+        markets: [],
+        index_compositions: [],
+        coverage: [],
+        errors: {},
+        limitations: []
+      });
+      vi.spyOn(clientApi, "listTradeAvailabilityWatches").mockResolvedValue([]);
+      vi.spyOn(triageApi, "listTriageMutes").mockResolvedValue({
+        items: [],
+        muted_exchanges: [],
+        total: 0,
+        permanent_count: 0
+      });
+
+      const statsSpy = vi.spyOn(clientApi, "getInstrumentStatistics")
+        .mockResolvedValueOnce({
+          symbol: "OPENAIUSDT",
+          observed_at: new Date().toISOString(),
+          markets: {},
+          pending_count: 1,
+          pending_markets: ["okx:future:OPENAI-USDT-SWAP"],
+          spreads: {
+            [fastSpread.id]: {
+              max_spread_pct: 3.45,
+              max_at: "2026-12-29T08:00:00Z",
+              min_spread_pct: -0.25,
+              min_at: "2026-12-29T01:00:00Z",
+              point_count: 1440,
+              first_seen_at: "2026-12-28T08:01:00Z",
+              last_seen_at: "2026-12-29T08:00:00Z",
+              complete: true,
+              is_estimated: true,
+              source: "aligned_1m_close",
+              error: null
+            }
+          }
+        })
+        .mockResolvedValueOnce({
+          symbol: "OPENAIUSDT",
+          observed_at: new Date().toISOString(),
+          markets: {},
+          pending_count: 0,
+          pending_markets: [],
+          spreads: {
+            [fastSpread.id]: {
+              max_spread_pct: 3.45,
+              max_at: "2026-12-29T08:00:00Z",
+              min_spread_pct: -0.25,
+              min_at: "2026-12-29T01:00:00Z",
+              point_count: 1440,
+              first_seen_at: "2026-12-28T08:01:00Z",
+              last_seen_at: "2026-12-29T08:00:00Z",
+              complete: true,
+              is_estimated: true,
+              source: "aligned_1m_close",
+              error: null
+            },
+            [slowSpread.id]: {
+              max_spread_pct: 5.12,
+              max_at: "2026-12-29T07:50:00Z",
+              min_spread_pct: -0.1,
+              min_at: "2026-12-29T02:00:00Z",
+              point_count: 1439,
+              first_seen_at: "2026-12-28T08:01:00Z",
+              last_seen_at: "2026-12-29T08:00:00Z",
+              complete: false,
+              is_estimated: true,
+              source: "aligned_1m_close",
+              error: null
+            }
+          }
+        });
+
+      render(<InstrumentLookupPage />);
+
+      // 首轮先出已完成行 +3.450%，慢所行仍处于「加载中」
+      expect(await screen.findByText(/\+3\.450%/)).toBeTruthy();
+      expect(screen.getAllByText("加载中").length).toBeGreaterThan(0);
+      expect(statsSpy).toHaveBeenCalledTimes(1);
+
+      // 1.5s 后静默补齐慢所 +5.120%，且 pending_count=0 后停止轮询
+      await vi.advanceTimersByTimeAsync(1_600);
+      expect(await screen.findByText(/\+5\.120%/)).toBeTruthy();
+      expect(statsSpy).toHaveBeenCalledTimes(2);
+
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(statsSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("handles alias redirect without double-fetching statistics and aborts child requests on lookup error", async () => {
+    window.history.replaceState({}, "", "/?page=instrument&symbol=OAI");
+    const spread = makeSpread({
+      id: "ff:binance:future:OPENAIUSDT->bybit:future:OPENAIUSDT",
+      buy_raw_symbol: "OPENAIUSDT",
+      sell_raw_symbol: "OPENAIUSDT"
+    });
+    vi.spyOn(clientApi, "lookupInstrument").mockResolvedValue({
+      ...makeLookupResult([spread]),
+      query: "OAIUSDT",
+      symbol: "OPENAIUSDT",
+      base: "OPENAI"
+    });
+    vi.spyOn(clientApi, "getTradeAvailability").mockResolvedValue({
+      query: "OPENAIUSDT",
+      observed_at: new Date().toISOString(),
+      source: "test",
+      markets: [],
+      index_compositions: [],
+      coverage: [],
+      errors: {},
+      limitations: []
+    });
+    vi.spyOn(clientApi, "listTradeAvailabilityWatches").mockResolvedValue([]);
+    vi.spyOn(triageApi, "listTriageMutes").mockResolvedValue({
+      items: [],
+      muted_exchanges: [],
+      total: 0,
+      permanent_count: 0
+    });
+    const statsSpy = vi.spyOn(clientApi, "getInstrumentStatistics").mockResolvedValue({
+      symbol: "OPENAIUSDT",
+      observed_at: new Date().toISOString(),
+      markets: {},
+      pending_count: 0,
+      pending_markets: [],
+      spreads: {
+        [spread.id]: {
+          max_spread_pct: 2.34,
+          max_at: "2026-12-29T08:00:00Z",
+          min_spread_pct: -0.5,
+          min_at: "2026-12-29T01:00:00Z",
+          point_count: 1440,
+          first_seen_at: "2026-12-28T08:01:00Z",
+          last_seen_at: "2026-12-29T08:00:00Z",
+          complete: true,
+          is_estimated: true,
+          source: "aligned_1m_close",
+          error: null
+        }
+      }
+    });
+
+    const { unmount } = render(<InstrumentLookupPage />);
+    expect(await screen.findByText(/\+2\.340%/)).toBeTruthy();
+    expect(statsSpy).toHaveBeenCalledTimes(1);
+
+    // 切换至会报错的新标的时，主查询失败应立即 abort 抢跑子请求并展示错误。
+    const abortedSignals: boolean[] = [];
+    vi.spyOn(clientApi, "lookupInstrument").mockRejectedValueOnce(new Error("服务重启中或暂不可达（HTTP 502）"));
+    statsSpy.mockImplementation((_sym, _aid, signal) => {
+      return new Promise((_resolve, reject) => {
+        signal?.addEventListener("abort", () => {
+          abortedSignals.push(true);
+          reject(new DOMException("Aborted", "AbortError"));
+        });
+      });
+    });
+    fireEvent.change(screen.getByLabelText("查询标的"), { target: { value: "BADCOIN" } });
+    fireEvent.click(screen.getByText("查询").closest("button") as HTMLButtonElement);
+    expect(await screen.findByText(/服务重启中或暂不可达（HTTP 502）/)).toBeTruthy();
+    await waitFor(() => {
+      expect(abortedSignals.length).toBeGreaterThanOrEqual(1);
+    });
+    unmount();
+  });
 });

@@ -417,3 +417,160 @@ async def test_runtime_error_read_only_reproduction(
     else:
         assert saved[0].last_error is None
         assert records == []
+
+
+async def test_fetch_status_parallelizes_diagnose_and_index_composition(cache_factory, clock):
+    """使用同步栅栏证明 _diagnose_market 与 _index_composition_for_snapshot 真并发（串行必超时死锁）。"""
+    diag_entered = asyncio.Event()
+    idx_entered = asyncio.Event()
+    snapshot = MarketSnapshot(
+        symbol="BTCUSDT", base="BTC", exchange="binance", market_type=MarketType.FUTURE,
+        raw_symbol="BTCUSDT", bid=100, ask=101, index_price=None, timestamp=clock.now(UTC),
+    )
+    service, _ = cache_factory()
+    service.store.set_all_markets([snapshot])
+
+    async def fake_diagnose(mkt):
+        diag_entered.set()
+        await asyncio.wait_for(idx_entered.wait(), timeout=1.0)
+        return (
+            module.MarketTradeAvailability(
+                exchange="binance", market_type=MarketType.FUTURE, symbol="BTCUSDT",
+                raw_symbol="BTCUSDT", coverage_tier="core", observed_at=clock.now(UTC),
+                market_data_updated_at=mkt.timestamp, orderbook_updated_at=mkt.timestamp,
+                orderbook_source="test", public_status_code="TRADING", public_status_source="test",
+                index_price=100.8,
+                buy_open=module.TradeActionStatus(state=module.TradeAvailabilityState.AVAILABLE, reason_code="OK", reason="ok", scope=module.TradeEvidenceScope.PUBLIC_MARKET),
+                sell_open=module.TradeActionStatus(state=module.TradeAvailabilityState.AVAILABLE, reason_code="OK", reason="ok", scope=module.TradeEvidenceScope.PUBLIC_MARKET),
+                buy_reduce_only=module.TradeActionStatus(state=module.TradeAvailabilityState.AVAILABLE, reason_code="OK", reason="ok", scope=module.TradeEvidenceScope.PUBLIC_MARKET),
+                sell_reduce_only=module.TradeActionStatus(state=module.TradeAvailabilityState.AVAILABLE, reason_code="OK", reason="ok", scope=module.TradeEvidenceScope.PUBLIC_MARKET),
+            ),
+            None,
+        )
+
+    async def fake_fetch_component(mkt):
+        idx_entered.set()
+        await asyncio.wait_for(diag_entered.wait(), timeout=1.0)
+        return SimpleNamespace(
+            index_price=None,
+            observed_at=clock.now(UTC),
+            components=[SimpleNamespace(source="binance", symbol="BTCUSDT", weight=1.0, price=100.8)],
+        )
+
+    service._diagnose_market = fake_diagnose
+    service.index_component_providers = {
+        "binance": SimpleNamespace(fetch_market_component=fake_fetch_component)
+    }
+    res = await service.fetch_status("BTCUSDT")
+    assert len(res.markets) == 1
+    assert len(res.index_compositions) == 1
+    assert res.index_compositions[0].status == "available"
+    assert res.index_compositions[0].index_price == pytest.approx(100.8)
+
+
+async def test_fetch_status_short_timeouts_isolate_slow_market_and_index(cache_factory, clock):
+    fast = MarketSnapshot(
+        symbol="BTCUSDT", base="BTC", exchange="binance", market_type=MarketType.FUTURE,
+        raw_symbol="BTCUSDT", bid=100, ask=101, timestamp=clock.now(UTC),
+    )
+    slow = MarketSnapshot(
+        symbol="BTCUSDT", base="BTC", exchange="gate", market_type=MarketType.FUTURE,
+        raw_symbol="BTC_USDT", bid=100, ask=101, timestamp=clock.now(UTC),
+    )
+    service, _ = cache_factory(per_market_timeout_seconds=0.05, per_index_timeout_seconds=0.05)
+    service.store.set_all_markets([fast, slow])
+
+    async def fake_diagnose(mkt):
+        if mkt.exchange == "gate":
+            await asyncio.sleep(0.5)
+        return (
+            module.MarketTradeAvailability(
+                exchange=mkt.exchange, market_type=MarketType.FUTURE, symbol="BTCUSDT",
+                raw_symbol=mkt.raw_symbol, coverage_tier="core", observed_at=clock.now(UTC),
+                market_data_updated_at=mkt.timestamp, orderbook_updated_at=mkt.timestamp,
+                orderbook_source="test", public_status_code="TRADING", public_status_source="test",
+                buy_open=module.TradeActionStatus(state=module.TradeAvailabilityState.AVAILABLE, reason_code="OK", reason="ok", scope=module.TradeEvidenceScope.PUBLIC_MARKET),
+                sell_open=module.TradeActionStatus(state=module.TradeAvailabilityState.AVAILABLE, reason_code="OK", reason="ok", scope=module.TradeEvidenceScope.PUBLIC_MARKET),
+                buy_reduce_only=module.TradeActionStatus(state=module.TradeAvailabilityState.AVAILABLE, reason_code="OK", reason="ok", scope=module.TradeEvidenceScope.PUBLIC_MARKET),
+                sell_reduce_only=module.TradeActionStatus(state=module.TradeAvailabilityState.AVAILABLE, reason_code="OK", reason="ok", scope=module.TradeEvidenceScope.PUBLIC_MARKET),
+            ),
+            None,
+        )
+
+    async def slow_index(mkt):
+        await asyncio.sleep(0.5)
+        return None
+
+    service._diagnose_market = fake_diagnose
+    service.index_component_providers = {
+        "binance": SimpleNamespace(fetch_market_component=slow_index)
+    }
+    res = await service.fetch_status("BTCUSDT")
+    assert [m.exchange for m in res.markets] == ["binance"]
+    assert "gate:future:BTC_USDT" in res.errors
+    assert "TimeoutError" in res.errors["gate:future:BTC_USDT"]
+    assert res.index_compositions[0].status == "error"
+    assert "超时" in res.index_compositions[0].note
+
+
+async def test_fetch_status_60s_cache_single_flight_and_error_skip(cache_factory, clock):
+    calls = 0
+    fail_once = False
+    snapshot = MarketSnapshot(
+        symbol="BTCUSDT", base="BTC", exchange="binance", market_type=MarketType.FUTURE,
+        raw_symbol="BTCUSDT", bid=100, ask=101, timestamp=clock.now(UTC),
+    )
+    service, _ = cache_factory(status_cache_seconds=60.0)
+    service.store.set_all_markets([snapshot])
+
+    async def fake_diagnose(mkt):
+        nonlocal calls
+        calls += 1
+        await asyncio.sleep(0.01)
+        if fail_once:
+            raise RuntimeError("transient upstream")
+        return (
+            module.MarketTradeAvailability(
+                exchange="binance", market_type=MarketType.FUTURE, symbol="BTCUSDT",
+                raw_symbol="BTCUSDT", coverage_tier="core", observed_at=clock.now(UTC),
+                market_data_updated_at=mkt.timestamp, orderbook_updated_at=mkt.timestamp,
+                orderbook_source="test", public_status_code="TRADING", public_status_source="test",
+                buy_open=module.TradeActionStatus(state=module.TradeAvailabilityState.AVAILABLE, reason_code="OK", reason="ok", scope=module.TradeEvidenceScope.PUBLIC_MARKET),
+                sell_open=module.TradeActionStatus(state=module.TradeAvailabilityState.AVAILABLE, reason_code="OK", reason="ok", scope=module.TradeEvidenceScope.PUBLIC_MARKET),
+                buy_reduce_only=module.TradeActionStatus(state=module.TradeAvailabilityState.AVAILABLE, reason_code="OK", reason="ok", scope=module.TradeEvidenceScope.PUBLIC_MARKET),
+                sell_reduce_only=module.TradeActionStatus(state=module.TradeAvailabilityState.AVAILABLE, reason_code="OK", reason="ok", scope=module.TradeEvidenceScope.PUBLIC_MARKET),
+            ),
+            None,
+        )
+
+    service._diagnose_market = fake_diagnose
+    # 并发单飞仅请求 1 次
+    r1, r2 = await asyncio.gather(service.fetch_status("BTCUSDT"), service.fetch_status("BTCUSDT"))
+    assert calls == 1
+    assert r1 is r2
+    # 59.9s 内命中缓存
+    clock.advance(59.9)
+    assert await service.fetch_status("BTCUSDT") is r1
+    assert calls == 1
+    # use_cache=False 绕过缓存
+    await service.fetch_status("BTCUSDT", use_cache=False)
+    assert calls == 2
+    # 超过 60s 过期重拉；瞬态错误不写入缓存
+    clock.advance(1.0)
+    fail_once = True
+    err_res = await service.fetch_status("BTCUSDT")
+    assert err_res.errors
+    assert calls == 3
+    fail_once = False
+    ok_res = await service.fetch_status("BTCUSDT")
+    assert not ok_res.errors
+    assert calls == 4
+    # 跨调用方 query 大小写/简写归一化：缓存命中时必须返回调用方原始 query，防止前端严格匹配丢失诊断。
+    btc_short = await service.fetch_status("btc")
+    assert btc_short.query == "btc"
+    assert calls == 4
+    # 冷启动空 markets=[] 不得写入 60s 缓存。
+    empty_svc, _ = cache_factory(status_cache_seconds=60.0)
+    empty_res = await empty_svc.fetch_status("EMPTYUSDT")
+    assert empty_res.markets == []
+    assert len(empty_svc._status_cache) == 0

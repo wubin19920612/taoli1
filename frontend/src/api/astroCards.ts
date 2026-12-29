@@ -748,10 +748,16 @@ async function parseJsonOrThrow<T>(response: Response): Promise<T> {
     }
   }
   if (!response.ok) {
+    const gatewayFallback =
+      response.status === 502 || response.status === 503
+        ? `服务重启中或暂不可达（HTTP ${response.status}），几秒后将自动恢复`
+        : response.status === 504
+          ? "网关响应超时（HTTP 504），请稍候或点击重试"
+          : `请求失败（HTTP ${response.status}）`;
     const detail =
       (typeof data?.detail === "string" && data.detail) ||
       (typeof data?.message === "string" && data.message) ||
-      `请求失败（HTTP ${response.status}）`;
+      gatewayFallback;
     const code = typeof data?.code === "string" ? data.code : "";
     const opId = typeof data?.op_id === "string" ? data.op_id : null;
     const conflictCard =

@@ -161,6 +161,8 @@ class InstrumentStatisticsResult(BaseModel):
     observed_at: datetime
     markets: dict[str, InstrumentPriceChangeStats] = Field(default_factory=dict)
     spreads: dict[str, InstrumentSpread24hStats] = Field(default_factory=dict)
+    pending_count: int = Field(default=0, ge=0)
+    pending_markets: list[str] = Field(default_factory=list)
 
 
 class InstrumentMarketCapCandidate(BaseModel):

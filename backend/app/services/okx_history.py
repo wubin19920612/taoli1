@@ -6,6 +6,7 @@ import time
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
+from urllib.parse import urlsplit
 from weakref import WeakKeyDictionary
 
 import httpx
@@ -44,6 +45,7 @@ class OkxHistoryLimiter:
 # All service instances in the production event loop share one budget. The
 # limiter does not retain the loop, so closed test/reload loops can be collected.
 _limiters: WeakKeyDictionary[asyncio.AbstractEventLoop, OkxHistoryLimiter] = WeakKeyDictionary()
+_candles_limiters: WeakKeyDictionary[asyncio.AbstractEventLoop, OkxHistoryLimiter] = WeakKeyDictionary()
 
 
 def get_okx_history_limiter() -> OkxHistoryLimiter:
@@ -51,6 +53,15 @@ def get_okx_history_limiter() -> OkxHistoryLimiter:
     if loop not in _limiters:
         _limiters[loop] = OkxHistoryLimiter()
     return _limiters[loop]
+
+
+def get_okx_candles_limiter() -> OkxHistoryLimiter:
+    loop = asyncio.get_running_loop()
+    if loop not in _candles_limiters:
+        # OKX /api/v5/market/candles 官方限速 40 次/2s/IP（20 次/s）；
+        # 0.08s 间隔（约 12.5 次/s）兼顾近 24h 5 页并发提速与防 429 余量。
+        _candles_limiters[loop] = OkxHistoryLimiter(interval_seconds=0.08)
+    return _candles_limiters[loop]
 
 
 def retry_after_seconds(value: str | None) -> float:
@@ -80,7 +91,11 @@ async def get_okx_history_json(client: httpx.AsyncClient, url: str) -> dict:
 
 
 async def _request(client: httpx.AsyncClient, url: str) -> dict:
-    limiter = get_okx_history_limiter()
+    # /api/v5/market/candles 与 /history-candles 限速独立，按路径选择限速器。
+    if urlsplit(url).path == "/api/v5/market/candles":
+        limiter = get_okx_candles_limiter()
+    else:
+        limiter = get_okx_history_limiter()
     for attempt in range(3):
         await limiter.acquire()
         try:

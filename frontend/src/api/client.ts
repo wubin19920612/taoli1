@@ -126,13 +126,13 @@ export class ApiError extends Error {
 }
 
 const PROXY_ERROR_MESSAGES: Partial<Record<number, string>> = {
-  502: "后端服务暂时不可用，可能正在重启，请稍后重试。",
-  503: "服务正在启动或暂时不可用，请稍后重试。",
-  504: "后端服务响应超时，请稍后重试。"
+  502: "服务重启中或暂不可达（HTTP 502），几秒后将自动恢复",
+  503: "服务重启中或暂不可达（HTTP 503），几秒后将自动恢复",
+  504: "网关响应超时（HTTP 504），请稍候或点击重试"
 };
 
 function looksLikeHtmlError(text: string): boolean {
-  return /<(?:!doctype\s+)?html(?:\s|>)|<head(?:\s|>)|<body(?:\s|>)/i.test(text);
+  return text.startsWith("<") || /<(?:!doctype\s+)?html(?:\s|>)|<head(?:\s|>)|<body(?:\s|>)/i.test(text);
 }
 
 function extractErrorMessage(text: string, status: number): string {
@@ -149,14 +149,14 @@ function extractErrorMessage(text: string, status: number): string {
   } catch {
     // Non-JSON responses are handled below.
   }
-  const isStandardProxyText = /^(?:502\s+)?bad gateway$/i.test(normalized)
-    || /^(?:503\s+)?service unavailable$/i.test(normalized)
-    || /^(?:504\s+)?gateway time-?out$/i.test(normalized);
-  if (looksLikeHtmlError(normalized) || isStandardProxyText) {
-    return PROXY_ERROR_MESSAGES[status]
-      ?? `服务返回了无法显示的错误页面（HTTP ${status}），请稍后重试。`;
+  if (status === 502 || status === 503 || status === 504) {
+    return PROXY_ERROR_MESSAGES[status]!;
   }
-  return normalized;
+  if (looksLikeHtmlError(normalized)) {
+    return `服务端返回异常响应（HTTP ${status}），请稍后重试`;
+  }
+  const compact = normalized.replace(/\s+/g, " ").trim();
+  return compact.length > 160 ? `${compact.slice(0, 159)}…` : compact;
 }
 
 export function isAuthenticationError(error: unknown): error is ApiError {
@@ -219,22 +219,35 @@ export function listMarkets(filters: MarketFilters = {}): Promise<MarketSnapshot
   });
 }
 
-export function lookupInstrument(symbol: string, hyperliquidDex?: string, assetId?: string): Promise<InstrumentLookupResult> {
+export function lookupInstrument(
+  symbol: string,
+  hyperliquidDex?: string,
+  assetId?: string,
+  signal?: AbortSignal
+): Promise<InstrumentLookupResult> {
   const params = new URLSearchParams();
   if (hyperliquidDex) params.set("dex", hyperliquidDex);
   if (assetId) params.set("asset_id", assetId);
   const query = params.size ? `?${params.toString()}` : "";
-  return fetchJson<InstrumentLookupResult>(`/instruments/${encodeURIComponent(symbol)}${query}`);
+  return fetchJson<InstrumentLookupResult>(`/instruments/${encodeURIComponent(symbol)}${query}`, { signal });
 }
 
-export function getInstrumentMarketCap(base: string, coinId?: string): Promise<InstrumentMarketCapResult> {
+export function getInstrumentMarketCap(
+  base: string,
+  coinId?: string,
+  signal?: AbortSignal
+): Promise<InstrumentMarketCapResult> {
   const query = coinId ? `?${new URLSearchParams({ coin_id: coinId }).toString()}` : "";
-  return fetchJson<InstrumentMarketCapResult>(`/instrument-market-cap/${encodeURIComponent(base)}${query}`);
+  return fetchJson<InstrumentMarketCapResult>(`/instrument-market-cap/${encodeURIComponent(base)}${query}`, { signal });
 }
 
-export function getInstrumentStatistics(symbol: string, assetId?: string): Promise<InstrumentStatisticsResult> {
+export function getInstrumentStatistics(
+  symbol: string,
+  assetId?: string,
+  signal?: AbortSignal
+): Promise<InstrumentStatisticsResult> {
   const query = assetId ? `?${new URLSearchParams({ asset_id: assetId })}` : "";
-  return fetchJson<InstrumentStatisticsResult>(`/instruments/${encodeURIComponent(symbol)}/statistics${query}`);
+  return fetchJson<InstrumentStatisticsResult>(`/instruments/${encodeURIComponent(symbol)}/statistics${query}`, { signal });
 }
 
 export async function getHyperliquidTradeStatus(
@@ -281,16 +294,21 @@ export function deleteHyperliquidTradeStatusWatch(watchId: string): Promise<{ st
   );
 }
 
-export async function getTradeAvailability(symbol: string): Promise<TradeAvailabilityResult> {
-  const value = await fetchJson<unknown>(`/trade-status/${encodeURIComponent(symbol)}`);
+export async function getTradeAvailability(
+  symbol: string,
+  signal?: AbortSignal
+): Promise<TradeAvailabilityResult> {
+  const value = await fetchJson<unknown>(`/trade-status/${encodeURIComponent(symbol)}`, { signal });
   if (!value || typeof value !== "object" || !Array.isArray((value as TradeAvailabilityResult).markets)) {
     throw new Error("全交易所交易可用性响应格式无效");
   }
   return value as TradeAvailabilityResult;
 }
 
-export async function listTradeAvailabilityWatches(): Promise<TradeAvailabilityWatch[]> {
-  const value = await fetchJson<unknown>("/trade-status/watches/list");
+export async function listTradeAvailabilityWatches(
+  signal?: AbortSignal
+): Promise<TradeAvailabilityWatch[]> {
+  const value = await fetchJson<unknown>("/trade-status/watches/list", { signal });
   if (!Array.isArray(value)) throw new Error("交易可用性恢复监控响应格式无效");
   return value as TradeAvailabilityWatch[];
 }

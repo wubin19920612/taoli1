@@ -34,13 +34,15 @@ def test_nginx_gzip_whitelist_includes_only_astro_cards_list_endpoint():
     assert match is not None
     pattern = re.compile(match.group(1))
 
-    # 正向：允许 /api/astro/cards、/api/astro/drafts、/api/triage/{signals,snapshots}、/api/mobile/triage/{signals,snapshots} 列表端点与既有行情端点
+    # 正向：允许 /api/astro/cards、/api/astro/drafts、/api/triage/{signals,snapshots}、/api/mobile/triage/{signals,snapshots}、/api/trade-status/{symbol} 列表/只读端点与既有行情端点
     assert pattern.fullmatch("/api/astro/cards")
     assert pattern.fullmatch("/api/astro/drafts")
     assert pattern.fullmatch("/api/triage/signals")
     assert pattern.fullmatch("/api/mobile/triage/signals")
     assert pattern.fullmatch("/api/triage/snapshots")
     assert pattern.fullmatch("/api/mobile/triage/snapshots")
+    assert pattern.fullmatch("/api/trade-status/OPENAIUSDT")
+    assert pattern.fullmatch("/api/trade-status/BTCUSDT")
     assert pattern.fullmatch("/api/opportunities")
     assert pattern.fullmatch("/api/markets")
     assert pattern.fullmatch("/api/health")
@@ -71,6 +73,10 @@ def test_nginx_gzip_whitelist_includes_only_astro_cards_list_endpoint():
         "/api/mobile/triage/signals/sig-1",
         "/api/mobile/triage/snapshots/",
         "/api/mobile/triage/snapshots/123",
+        "/api/trade-status/",
+        "/api/trade-status/watches",
+        "/api/trade-status/watches/list",
+        "/api/trade-status/watches/w-1",
     ):
         assert pattern.fullmatch(forbidden) is None, f"意外匹配控制路径: {forbidden}"
 

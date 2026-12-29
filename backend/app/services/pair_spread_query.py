@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta, timezone
 from itertools import pairwise
 from math import ceil, isfinite
@@ -85,6 +87,32 @@ from app.services.realtime_series_cache import RealtimeSeriesBudget, RealtimeSer
 MINUTE_MS = 60_000
 KLINE_CHUNK_CONCURRENCY = 4
 OKX_HISTORY_CANDLES_LIMIT = 300
+_partial_kline_sink: ContextVar[
+    Callable[[list[PairSpreadKlinePoint], datetime, datetime], None] | None
+] = ContextVar("_partial_kline_sink", default=None)
+
+
+@contextmanager
+def bind_partial_kline_sink(
+    sink: Callable[[list[PairSpreadKlinePoint], datetime, datetime], None],
+):
+    token = _partial_kline_sink.set(sink)
+    try:
+        yield
+    finally:
+        _partial_kline_sink.reset(token)
+
+
+def _report_partial_klines(
+    points: list[PairSpreadKlinePoint],
+    covered_start: datetime,
+    covered_end: datetime,
+) -> None:
+    if not points or covered_start >= covered_end:
+        return
+    sink = _partial_kline_sink.get()
+    if sink is not None:
+        sink(points, covered_start, covered_end)
 BINANCE_CONTRACT_CACHE_TTL_SECONDS = 600.0
 BINANCE_FUNDING_CACHE_TTL_SECONDS = 300.0
 HYPERLIQUID_DEX_CACHE_TTL_SECONDS = 900.0
@@ -2690,7 +2718,10 @@ class PairSpreadQueryService:
 
     async def _get_json(self, url: str) -> Any:
         endpoint = urlsplit(url)
-        if endpoint.hostname == "www.okx.com" and endpoint.path == "/api/v5/market/history-candles":
+        if endpoint.hostname == "www.okx.com" and endpoint.path in {
+            "/api/v5/market/history-candles",
+            "/api/v5/market/candles",
+        }:
             return await get_okx_history_json(self.client, url)
         last_error: Exception | None = None
         for attempt in range(2):
@@ -2871,19 +2902,63 @@ class PairSpreadQueryService:
         self,
         chunks: list[tuple[int, int]],
         fetch_chunk: Callable[[int, int], Awaitable[list[PairSpreadKlinePoint]]],
+        *,
+        chunk_to_range: Callable[[int, int], tuple[datetime, datetime]] | None = None,
     ) -> list[PairSpreadKlinePoint]:
         if not chunks:
             return []
         if len(chunks) == 1:
-            return _dedupe_sorted(await fetch_chunk(*chunks[0]))
+            points = _dedupe_sorted(await fetch_chunk(*chunks[0]))
+            if chunk_to_range is not None and points:
+                c_start, c_end = chunk_to_range(*chunks[0])
+                _report_partial_klines(points, c_start, c_end)
+            return points
         semaphore = asyncio.Semaphore(KLINE_CHUNK_CONCURRENCY)
 
         async def _run(chunk_start: int, chunk_end: int) -> list[PairSpreadKlinePoint]:
             async with semaphore:
-                return await fetch_chunk(chunk_start, chunk_end)
+                points = await fetch_chunk(chunk_start, chunk_end)
+                if chunk_to_range is not None and points:
+                    c_start, c_end = chunk_to_range(chunk_start, chunk_end)
+                    _report_partial_klines(points, c_start, c_end)
+                return points
 
-        nested = await asyncio.gather(*(_run(a, b) for a, b in chunks))
-        return _dedupe_sorted([point for sublist in nested for point in sublist])
+        nested = await asyncio.gather(
+            *(_run(a, b) for a, b in chunks),
+            return_exceptions=True,
+        )
+        first_error: BaseException | None = None
+        collected: list[PairSpreadKlinePoint] = []
+        succeeded_indices: list[int] = []
+        for idx, item in enumerate(nested):
+            if isinstance(item, BaseException):
+                if isinstance(item, asyncio.CancelledError):
+                    raise item
+                if first_error is None:
+                    first_error = item
+            else:
+                collected.extend(item)
+                if item:
+                    succeeded_indices.append(idx)
+        if first_error is not None:
+            merged = _dedupe_sorted(collected)
+            if merged and chunk_to_range is not None and succeeded_indices:
+                # 取最新一段连续成功的切片区间作为 covered_start..covered_end，避免谎报空洞已覆盖。
+                succeeded_set = set(succeeded_indices)
+                end_idx = succeeded_indices[-1]
+                start_idx = end_idx
+                while start_idx - 1 in succeeded_set:
+                    start_idx -= 1
+                covered_start, _ = chunk_to_range(*chunks[start_idx])
+                _, covered_end = chunk_to_range(*chunks[end_idx])
+                raise PartialKlineHistoryError(
+                    str(first_error) or type(first_error).__name__,
+                    merged,
+                    covered_start,
+                    covered_end,
+                ) from first_error
+            raise first_error
+        return _dedupe_sorted(collected)
 
     @staticmethod
     def _build_ms_chunks(start_ms: int, end_ms: int, span_ms: int) -> list[tuple[int, int]]:
@@ -2934,7 +3009,14 @@ class PairSpreadQueryService:
                 sub_cursor = next_cursor
             return chunk_points
 
-        return await self._gather_kline_chunks(chunks, _fetch_chunk)
+        return await self._gather_kline_chunks(
+            chunks,
+            _fetch_chunk,
+            chunk_to_range=lambda a, b: (
+                datetime.fromtimestamp(a / 1000, UTC),
+                datetime.fromtimestamp((b + 1) / 1000, UTC),
+            ),
+        )
 
     async def _fetch_binance_spot_klines(
         self,
@@ -2973,7 +3055,14 @@ class PairSpreadQueryService:
                 sub_cursor = next_cursor
             return chunk_points
 
-        return await self._gather_kline_chunks(chunks, _fetch_chunk)
+        return await self._gather_kline_chunks(
+            chunks,
+            _fetch_chunk,
+            chunk_to_range=lambda a, b: (
+                datetime.fromtimestamp(a / 1000, UTC),
+                datetime.fromtimestamp((b + 1) / 1000, UTC),
+            ),
+        )
 
     async def _fetch_binance_alpha_spot_klines(
         self,
@@ -3046,11 +3135,25 @@ class PairSpreadQueryService:
         interval_minutes: int,
     ) -> list[PairSpreadKlinePoint]:
         start_ms = _to_ms(start)
-        cursor = _to_ms(end)
+        end_ms = _to_ms(end)
+        cursor = end_ms
+        now_utc = utc_now()
+        # 近 24h 的 1m K 线优先走限速更宽的 /api/v5/market/candles（单页 300 根）；
+        # 超出保留边界或历史更远窗口自动回落至 /api/v5/market/history-candles。
+        using_recent = (
+            interval_minutes == 1
+            and (now_utc - start) <= timedelta(hours=25)
+            and end >= now_utc - timedelta(hours=24)
+        )
+        switched_to_history = False
         points: list[PairSpreadKlinePoint] = []
         while cursor > start_ms:
+            prev_cursor = cursor
+            endpoint_path = (
+                "/api/v5/market/candles" if using_recent else "/api/v5/market/history-candles"
+            )
             url = (
-                "https://www.okx.com/api/v5/market/history-candles"
+                f"https://www.okx.com{endpoint_path}"
                 f"?instId={inst_id}&bar={_okx_interval(interval_minutes)}"
                 f"&after={cursor}&limit={OKX_HISTORY_CANDLES_LIMIT}"
             )
@@ -3066,12 +3169,28 @@ class PairSpreadQueryService:
             parsed = [_parse_array_kline(row, 0, 4, 7, 6) for row in rows if isinstance(row, list)]
             parsed = [point for point in parsed if point is not None]
             if not parsed:
+                if using_recent and not switched_to_history:
+                    using_recent = False
+                    switched_to_history = True
+                    continue
                 break
-            points.extend(point for point in parsed if start <= point.bucket_at <= end)
+            page_points = [point for point in parsed if start <= point.bucket_at <= end]
+            points.extend(page_points)
             oldest = min(_to_ms(point.bucket_at) for point in parsed)
+            if page_points:
+                page_upper = (
+                    end + timedelta(milliseconds=1)
+                    if prev_cursor == end_ms
+                    else datetime.fromtimestamp(prev_cursor / 1000, UTC)
+                )
+                page_lower = max(start, min(p.bucket_at for p in page_points))
+                _report_partial_klines(page_points, page_lower, page_upper)
             if oldest >= cursor:
                 break
             cursor = oldest
+            if using_recent and not switched_to_history and len(rows) < OKX_HISTORY_CANDLES_LIMIT and cursor > start_ms:
+                using_recent = False
+                switched_to_history = True
         return _dedupe_sorted(points)
 
     async def _fetch_okx_klines_forward(
@@ -3147,7 +3266,14 @@ class PairSpreadQueryService:
                 sub_cursor = next_cursor
             return chunk_points
 
-        return await self._gather_kline_chunks(chunks, _fetch_chunk)
+        return await self._gather_kline_chunks(
+            chunks,
+            _fetch_chunk,
+            chunk_to_range=lambda a, b: (
+                datetime.fromtimestamp(a / 1000, UTC),
+                datetime.fromtimestamp((b + 1) / 1000, UTC),
+            ),
+        )
 
     async def _fetch_bybit_spot_klines(
         self,
@@ -3184,7 +3310,14 @@ class PairSpreadQueryService:
                 sub_cursor = next_cursor
             return chunk_points
 
-        return await self._gather_kline_chunks(chunks, _fetch_chunk)
+        return await self._gather_kline_chunks(
+            chunks,
+            _fetch_chunk,
+            chunk_to_range=lambda a, b: (
+                datetime.fromtimestamp(a / 1000, UTC),
+                datetime.fromtimestamp((b + 1) / 1000, UTC),
+            ),
+        )
 
     async def _fetch_gate_klines(
         self,
@@ -3226,7 +3359,14 @@ class PairSpreadQueryService:
                 sub_cursor = next_cursor
             return chunk_points
 
-        return await self._gather_kline_chunks(chunks, _fetch_chunk)
+        return await self._gather_kline_chunks(
+            chunks,
+            _fetch_chunk,
+            chunk_to_range=lambda a, b: (
+                max(start, datetime.fromtimestamp(a, UTC)),
+                min(end + timedelta(milliseconds=1), datetime.fromtimestamp(b + interval_seconds, UTC)),
+            ),
+        )
 
     async def _fetch_gate_spot_klines(
         self,
@@ -3268,7 +3408,14 @@ class PairSpreadQueryService:
                 sub_cursor = next_cursor
             return chunk_points
 
-        return await self._gather_kline_chunks(chunks, _fetch_chunk)
+        return await self._gather_kline_chunks(
+            chunks,
+            _fetch_chunk,
+            chunk_to_range=lambda a, b: (
+                max(start, datetime.fromtimestamp(a, UTC)),
+                min(end + timedelta(milliseconds=1), datetime.fromtimestamp(b + interval_seconds, UTC)),
+            ),
+        )
 
     async def _fetch_bitget_klines(
         self,
@@ -3306,7 +3453,14 @@ class PairSpreadQueryService:
                 sub_cursor = next_cursor
             return chunk_points
 
-        return await self._gather_kline_chunks(chunks, _fetch_chunk)
+        return await self._gather_kline_chunks(
+            chunks,
+            _fetch_chunk,
+            chunk_to_range=lambda a, b: (
+                datetime.fromtimestamp(a / 1000, UTC),
+                datetime.fromtimestamp((b + 1) / 1000, UTC),
+            ),
+        )
 
     async def _fetch_bitget_spot_klines(
         self,
@@ -3344,7 +3498,14 @@ class PairSpreadQueryService:
                 sub_cursor = next_cursor
             return chunk_points
 
-        return await self._gather_kline_chunks(chunks, _fetch_chunk)
+        return await self._gather_kline_chunks(
+            chunks,
+            _fetch_chunk,
+            chunk_to_range=lambda a, b: (
+                datetime.fromtimestamp(a / 1000, UTC),
+                datetime.fromtimestamp((b + 1) / 1000, UTC),
+            ),
+        )
 
     async def _arcus_market(self, symbol: str) -> dict[str, Any]:
         async with self._arcus_markets_lock:
@@ -3517,25 +3678,38 @@ class PairSpreadQueryService:
             symbol, market_type, exchange=profile.exchange
         ))["market_id"]
         interval_seconds = interval_minutes * 60
+        chunks: list[tuple[int, int]] = []
         cursor = int(start.timestamp())
         end_seconds = int(end.timestamp())
-        points: list[PairSpreadKlinePoint] = []
         while cursor <= end_seconds:
             chunk_end = min(end_seconds, cursor + 499 * interval_seconds)
+            chunks.append((cursor, chunk_end))
+            cursor = chunk_end + interval_seconds
+
+        async def _fetch_chunk(chunk_start: int, chunk_end: int) -> list[PairSpreadKlinePoint]:
             payload = await self._get_json(
                 f"{profile.api_url}/candles?market_id={market_id}&resolution={resolution}"
-                f"&start_timestamp={cursor}&end_timestamp={chunk_end}&count_back=0"
+                f"&start_timestamp={chunk_start}&end_timestamp={chunk_end}&count_back=0"
             )
             if not isinstance(payload, dict) or payload.get("code") != 200:
                 raise RuntimeError("invalid Lighter candles response")
+            chunk_points: list[PairSpreadKlinePoint] = []
             for row in payload.get("c", []):
                 if not isinstance(row, dict):
                     continue
                 point = _parse_dict_kline(row, ("t",), ("c",), quote_volume_keys=("V",), base_volume_keys=("v",))
                 if point is not None and start <= point.bucket_at <= end:
-                    points.append(point)
-            cursor = chunk_end + interval_seconds
-        return _dedupe_sorted(points)
+                    chunk_points.append(point)
+            return chunk_points
+
+        return await self._gather_kline_chunks(
+            chunks,
+            _fetch_chunk,
+            chunk_to_range=lambda a, b: (
+                max(start, datetime.fromtimestamp(a, UTC)),
+                min(end + timedelta(milliseconds=1), datetime.fromtimestamp(b + interval_seconds, UTC)),
+            ),
+        )
 
     async def _fetch_lighter_current(
         self,

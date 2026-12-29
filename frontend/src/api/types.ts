@@ -280,6 +280,8 @@ export interface InstrumentStatisticsResult {
   observed_at: string;
   markets: Record<string, InstrumentPriceChangeStats>;
   spreads: Record<string, InstrumentSpread24hStats>;
+  pending_count?: number;
+  pending_markets?: string[];
 }
 
 export interface InstrumentMarketCapResult {

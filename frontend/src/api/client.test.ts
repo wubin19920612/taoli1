@@ -53,4 +53,35 @@ describe("API client fetchJson 204/205 empty-body handling", () => {
 
     await expect(getFeatures()).resolves.toEqual({ live_exec: true });
   });
+
+  it("cleans 502 HTML + MSIE padding, 504 text, and truncates long unstructured errors", async () => {
+    const html502 = "<html><head><title>502</title></head><body>nginx<!-- a padding to disable MSIE --></body></html>";
+    vi.mocked(sessionFetch)
+      .mockResolvedValueOnce(new Response(html502, { status: 502 }))
+      .mockResolvedValueOnce(new Response("Gateway Time-out", { status: 504 }))
+      .mockResolvedValueOnce(new Response("X".repeat(220), { status: 500 }))
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ detail: "服务尚未就绪" }), {
+          status: 503,
+          headers: { "Content-Type": "application/json" }
+        })
+      );
+
+    await expect(getFeatures()).rejects.toMatchObject({
+      status: 502,
+      message: "服务重启中或暂不可达（HTTP 502），几秒后将自动恢复"
+    });
+    await expect(getFeatures()).rejects.toMatchObject({
+      status: 504,
+      message: "网关响应超时（HTTP 504），请稍候或点击重试"
+    });
+    await expect(getFeatures()).rejects.toSatisfy((err: unknown) => {
+      const apiErr = err as ApiError;
+      return apiErr instanceof ApiError && apiErr.message.length === 160 && apiErr.message.endsWith("…");
+    });
+    await expect(getFeatures()).rejects.toMatchObject({
+      status: 503,
+      message: "服务尚未就绪"
+    });
+  });
 });

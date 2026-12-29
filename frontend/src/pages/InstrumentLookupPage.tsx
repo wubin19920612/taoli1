@@ -110,6 +110,8 @@ const MAX_SAVED_SYMBOLS = 30;
 const AUTO_REFRESH_MS = 10_000;
 const MARKET_CAP_REFRESH_MS = 300_000;
 const STATISTICS_REFRESH_MS = 120_000;
+const STATS_PENDING_RETRY_MS = 1_500;
+const STATS_PENDING_MAX_RETRIES = 6;
 
 type MarketDensity = "compact" | "full";
 
@@ -479,11 +481,13 @@ function diagnosticFreshness(market: MarketTradeAvailability, quote: InstrumentM
   const observed = Date.parse(market.observed_at);
   const quoteTime = quote ? Date.parse(quote.upstream_timestamp ?? quote.timestamp) : NaN;
   const cutoff = (quote?.stale_after_seconds ?? 30) * 1000;
+  // 与后端 trade-status 60s 只读结果缓存对齐，避免缓存命中窗内误闪橙色「已过期」。
+  const diagCutoff = Math.max(cutoff, 65_000);
   if (!Number.isFinite(observed)) return "诊断时间未知";
-  if (Date.now() - observed > cutoff) return "诊断已过期";
-  if (Number.isFinite(quoteTime) && quoteTime - observed > cutoff) return "诊断旧于行情";
-  if (!market.orderbook_updated_at || !Number.isFinite(Date.parse(market.orderbook_updated_at)) || Date.now() - Date.parse(market.orderbook_updated_at) > cutoff) return "盘口过期或缺失";
-  if (!Number.isFinite(Date.parse(market.market_data_updated_at)) || Date.now() - Date.parse(market.market_data_updated_at) > cutoff) return "诊断行情已过期";
+  if (Date.now() - observed > diagCutoff) return "诊断已过期";
+  if (Number.isFinite(quoteTime) && quoteTime - observed > diagCutoff) return "诊断旧于行情";
+  if (!market.orderbook_updated_at || !Number.isFinite(Date.parse(market.orderbook_updated_at)) || Date.now() - Date.parse(market.orderbook_updated_at) > diagCutoff) return "盘口过期或缺失";
+  if (!Number.isFinite(Date.parse(market.market_data_updated_at)) || Date.now() - Date.parse(market.market_data_updated_at) > diagCutoff) return "诊断行情已过期";
   return null;
 }
 
@@ -1377,10 +1381,45 @@ export function InstrumentLookupPage() {
   const { setResult: setAstroSubmitResult } = submission;
   const [astroSubmitError, setAstroSubmitError] = useState("");
   const requestIdRef = useRef(0);
+  const tradeSeqRef = useRef(0);
+  const statsSeqRef = useRef(0);
   const marketCapRequestIdRef = useRef(0);
+  const lookupAbortRef = useRef<AbortController | null>(null);
+  const tradeAbortRef = useRef<AbortController | null>(null);
+  const statsAbortRef = useRef<AbortController | null>(null);
+  const marketCapAbortRef = useRef<AbortController | null>(null);
+  const statsPendingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const statsLoadedSymbolRef = useRef("");
+  const statsInFlightRef = useRef(false);
+  const marketCapLoadedBaseRef = useRef("");
+  const marketCapInFlightRef = useRef(false);
+  const mountedRef = useRef(true);
   const autoRefreshPendingRef = useRef(false);
   const astroPreviewRequestIdRef = useRef(0);
   const astroSubmitRequestIdRef = useRef(0);
+
+  const clearStatsPendingTimer = useCallback(() => {
+    if (statsPendingTimerRef.current !== null) {
+      clearTimeout(statsPendingTimerRef.current);
+      statsPendingTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      clearStatsPendingTimer();
+      lookupAbortRef.current?.abort();
+      tradeAbortRef.current?.abort();
+      statsAbortRef.current?.abort();
+      marketCapAbortRef.current?.abort();
+    };
+  }, [clearStatsPendingTimer]);
+
+  const isAbortError = (exc: unknown, signal?: AbortSignal): boolean =>
+    Boolean(signal?.aborted) || (exc instanceof DOMException && exc.name === "AbortError")
+    || (exc instanceof Error && exc.name === "AbortError");
 
   const resetAstroPreview = useCallback(() => {
     astroPreviewRequestIdRef.current += 1;
@@ -1399,6 +1438,156 @@ export function InstrumentLookupPage() {
     astroSizingForm.resetFields();
   }, [astroSizingForm, setAstroSubmitResult]);
 
+  const loadMarketCap = useCallback(async (base: string, coinId?: string, background = false) => {
+    marketCapAbortRef.current?.abort();
+    const controller = new AbortController();
+    marketCapAbortRef.current = controller;
+    const requestId = ++marketCapRequestIdRef.current;
+    marketCapInFlightRef.current = true;
+    setMarketCapState((current) => ({
+      base,
+      loading: true,
+      value: current?.base === base && current.value
+        ? background ? current.value : {
+          ...current.value,
+          status: "ambiguous",
+          selected_id: coinId ?? null,
+          market_cap_usd: null,
+          updated_at: null
+        }
+        : null
+    }));
+    try {
+      const value = await getInstrumentMarketCap(base, coinId, controller.signal);
+      if (mountedRef.current && requestId === marketCapRequestIdRef.current) {
+        marketCapInFlightRef.current = false;
+        marketCapLoadedBaseRef.current = base;
+        setMarketCapState({ base, loading: false, value });
+      }
+    } catch (exc) {
+      if (isAbortError(exc, controller.signal)) return;
+      if (mountedRef.current && requestId === marketCapRequestIdRef.current) {
+        marketCapInFlightRef.current = false;
+        setMarketCapState((current) => ({
+          base,
+          loading: false,
+          value: current?.base === base && current.value ? {
+            ...current.value, status: "source_error", market_cap_usd: null, updated_at: null
+          } : null
+        }));
+      }
+    }
+  }, []);
+
+  const loadTradeStatus = useCallback(async (symbol: string, preserveExisting: boolean) => {
+    tradeAbortRef.current?.abort();
+    const controller = new AbortController();
+    tradeAbortRef.current = controller;
+    const seq = ++tradeSeqRef.current;
+    if (!preserveExisting) {
+      setTradeStatus((current) => current?.query === symbol ? current : null);
+      setTradeStatusError((current) => current?.symbol === symbol ? current : null);
+    }
+    setDiagnosticsLoading(true);
+    try {
+      const [statusResult, watchesResult] = await Promise.allSettled([
+        getTradeAvailability(symbol, controller.signal),
+        listTradeAvailabilityWatches(controller.signal)
+      ]);
+      if (!mountedRef.current || controller.signal.aborted || seq !== tradeSeqRef.current) return;
+      if (statusResult.status === "fulfilled") {
+        setTradeStatus(statusResult.value);
+        setTradeStatusError(null);
+      } else if (!isAbortError(statusResult.reason, controller.signal)) {
+        setTradeStatusError({
+          symbol,
+          message: statusResult.reason instanceof Error
+            ? statusResult.reason.message
+            : String(statusResult.reason)
+        });
+      }
+      if (watchesResult.status === "fulfilled") {
+        setTradeWatches(watchesResult.value);
+      }
+    } finally {
+      if (mountedRef.current && seq === tradeSeqRef.current) {
+        setDiagnosticsLoading(false);
+      }
+    }
+  }, []);
+
+  const loadStatistics = useCallback(async (
+    symbol: string,
+    assetId: string | undefined,
+    options: { preserveExisting?: boolean; retryCount?: number; allowCanonicalRedirect?: boolean } = {}
+  ) => {
+    const { preserveExisting = false, retryCount = 0, allowCanonicalRedirect = false } = options;
+    clearStatsPendingTimer();
+    statsAbortRef.current?.abort();
+    const controller = new AbortController();
+    statsAbortRef.current = controller;
+    const seq = ++statsSeqRef.current;
+    statsInFlightRef.current = true;
+    setStatisticsState((current) => ({
+      symbol,
+      loading: true,
+      error: "",
+      value: preserveExisting && current?.symbol === symbol ? current.value : null
+    }));
+    try {
+      const value = await getInstrumentStatistics(symbol, assetId, controller.signal);
+      if (!mountedRef.current || controller.signal.aborted || seq !== statsSeqRef.current) return;
+      if (!allowCanonicalRedirect && value.symbol !== symbol) {
+        throw new Error("历史统计标的不匹配，未混用其他标的数据");
+      }
+      const resolvedSymbol = value.symbol;
+      const pendingCount = Number(value.pending_count ?? 0);
+      const shouldRetry = pendingCount > 0 && retryCount < STATS_PENDING_MAX_RETRIES;
+      statsLoadedSymbolRef.current = resolvedSymbol;
+      statsInFlightRef.current = shouldRetry;
+      setStatisticsState({
+        symbol: resolvedSymbol,
+        loading: shouldRetry,
+        value,
+        error: ""
+      });
+      if (shouldRetry) {
+        statsPendingTimerRef.current = setTimeout(() => {
+          statsPendingTimerRef.current = null;
+          if (!mountedRef.current || seq !== statsSeqRef.current) return;
+          void loadStatistics(resolvedSymbol, assetId, {
+            preserveExisting: true,
+            retryCount: retryCount + 1,
+            allowCanonicalRedirect: false
+          });
+        }, STATS_PENDING_RETRY_MS);
+      }
+    } catch (exc) {
+      if (isAbortError(exc, controller.signal)) return;
+      if (!mountedRef.current || seq !== statsSeqRef.current) return;
+      statsInFlightRef.current = false;
+      const status = typeof exc === "object" && exc !== null && "status" in exc
+        ? (exc as { status?: unknown }).status
+        : undefined;
+      if (status === 409) {
+        setStatisticsState({
+          symbol,
+          loading: false,
+          value: null,
+          error: "请先选择底层资产，再查看历史统计"
+        });
+        return;
+      }
+      const messageText = exc instanceof Error ? exc.message : String(exc);
+      setStatisticsState((current) => ({
+        symbol,
+        loading: false,
+        value: preserveExisting && current?.symbol === symbol ? current.value : null,
+        error: messageText
+      }));
+    }
+  }, [clearStatsPendingTimer]);
+
   const runLookup = useCallback(async (value: string, background = false, assetOverride?: string | null) => {
     const normalized = normalizeSymbol(value);
     if (!normalized) {
@@ -1409,6 +1598,9 @@ export function InstrumentLookupPage() {
     const assetId = assetOverride === null ? undefined : assetOverride ?? (selection.symbol === normalized ? selection.assetId : undefined);
     const changesInstrument = !background && selection.symbol !== "" &&
       (normalized !== selection.symbol || assetId !== selection.assetId);
+    const preserveSameSymbol = background || (selection.symbol === normalized && assetId === selection.assetId);
+    const inferredBase = normalized.replace(/USDT$/, "");
+
     setSwitchingInstrument(changesInstrument);
     if (changesInstrument) {
       resetAstroPreview();
@@ -1416,43 +1608,40 @@ export function InstrumentLookupPage() {
       setOpenVenuePillKey(null);
       setShowScaleAnomalies(false);
     }
+
+    lookupAbortRef.current?.abort();
+    const lookupController = new AbortController();
+    lookupAbortRef.current = lookupController;
     const requestId = requestIdRef.current + 1;
     requestIdRef.current = requestId;
     background ? setRefreshing(true) : setLoading(true);
     if (!background) setError("");
+
+    // 主查询、trade-status/watches、market-cap、1m 统计并行齐发，互不阻塞「查询」按钮解锁。
+    const parallelTradeStarted = !background || preserveSameSymbol;
+    if (parallelTradeStarted) {
+      void loadTradeStatus(normalized, preserveSameSymbol);
+    }
+    if (!background) {
+      void loadStatistics(normalized, assetId, {
+        preserveExisting: preserveSameSymbol,
+        retryCount: 0,
+        allowCanonicalRedirect: true
+      });
+      if (inferredBase) {
+        void loadMarketCap(inferredBase, undefined, preserveSameSymbol);
+      }
+    }
+
     try {
-      const next = await lookupInstrument(normalized, undefined, assetId);
-      if (requestId !== requestIdRef.current) return;
+      const next = await lookupInstrument(normalized, undefined, assetId, lookupController.signal);
+      if (!mountedRef.current || lookupController.signal.aborted || requestId !== requestIdRef.current) return;
       setSwitchingInstrument(false);
-      assetSelectionRef.current = { symbol: normalized, assetId };
+      // 必须记录服务端规范标的，避免别名查询后二次点击「查询」误判切换标的清空预览与子状态。
+      assetSelectionRef.current = { symbol: next.symbol, assetId };
       setSelectedAsset(assetId ?? "");
       setResult(next);
-      setTradeStatus((current) => current?.query === next.symbol ? current : null);
-      setTradeStatusError((current) => current?.symbol === next.symbol ? current : null);
-      setDiagnosticsLoading(next.market_count > 0);
-      if (next.market_count > 0) {
-        const [statusResult, watchesResult] = await Promise.allSettled([
-          getTradeAvailability(next.symbol),
-          listTradeAvailabilityWatches()
-        ]);
-        if (requestId !== requestIdRef.current) return;
-        if (statusResult.status === "fulfilled") {
-          setTradeStatus(statusResult.value);
-          setTradeStatusError(null);
-        } else {
-          setTradeStatusError({
-            symbol: next.symbol,
-            message: statusResult.reason instanceof Error ? statusResult.reason.message : String(statusResult.reason)
-          });
-        }
-        if (watchesResult.status === "fulfilled") setTradeWatches(watchesResult.value);
-      } else {
-        setTradeStatus(null);
-        setTradeStatusError(null);
-      }
-      // Background refreshes must never rewrite the user's in-progress input.
-      // The input may already contain a different symbol that they are about to
-      // submit, while the previous symbol's quote request is still finishing.
+      // 主表格渲染并立即解禁「查询」按钮，不再 await trade-status / watches。
       if (!background) setQuery(next.symbol);
       setActiveSymbol(next.symbol);
       if (!background) {
@@ -1466,17 +1655,101 @@ export function InstrumentLookupPage() {
       const url = new URL(window.location.href);
       url.searchParams.set("symbol", next.symbol);
       window.history.replaceState({}, "", `${url.pathname}${url.search}${url.hash}`);
-    } catch (exc) {
-      if (requestId === requestIdRef.current) setError(exc instanceof Error ? exc.message : String(exc));
-    } finally {
-      if (requestId === requestIdRef.current) {
+      setLoading(false);
+      setRefreshing(false);
+
+      if (next.market_count === 0) {
+        tradeSeqRef.current += 1;
+        tradeAbortRef.current?.abort();
+        setTradeStatus(null);
+        setTradeStatusError(null);
         setDiagnosticsLoading(false);
+        clearStatsPendingTimer();
+        statsSeqRef.current += 1;
+        statsAbortRef.current?.abort();
+        statsInFlightRef.current = false;
+        statsLoadedSymbolRef.current = "";
+        setStatisticsState(null);
+        marketCapRequestIdRef.current += 1;
+        marketCapAbortRef.current?.abort();
+        marketCapInFlightRef.current = false;
+        marketCapLoadedBaseRef.current = "";
+        setMarketCapState(null);
+      } else {
+        // 若用户输入的是别名导致规范标的改变，立即取消别名请求并按规范标的补拉。
+        if (!parallelTradeStarted || next.symbol !== normalized) {
+          void loadTradeStatus(next.symbol, next.symbol === normalized && preserveSameSymbol);
+        }
+        if (next.identity_ambiguous && !assetId) {
+          clearStatsPendingTimer();
+          statsSeqRef.current += 1;
+          statsAbortRef.current?.abort();
+          statsInFlightRef.current = false;
+          statsLoadedSymbolRef.current = "";
+          setStatisticsState({
+            symbol: next.symbol,
+            loading: false,
+            value: null,
+            error: "请先选择底层资产，再查看历史统计"
+          });
+          marketCapRequestIdRef.current += 1;
+          marketCapAbortRef.current?.abort();
+          marketCapInFlightRef.current = false;
+          marketCapLoadedBaseRef.current = "";
+          setMarketCapState(null);
+        } else if (!background) {
+          // 别名首轮请求已带 allowCanonicalRedirect=true，在途或已收敛至 next.symbol 时不再 abort 双发或闪白。
+          if (next.symbol !== normalized && statsLoadedSymbolRef.current !== next.symbol && !statsInFlightRef.current) {
+            void loadStatistics(next.symbol, assetId, {
+              preserveExisting: true,
+              retryCount: 0,
+              allowCanonicalRedirect: false
+            });
+          }
+          if (next.base && next.base !== inferredBase) {
+            void loadMarketCap(next.base, undefined, false);
+          }
+        } else {
+          // 冷启动曾遇 market_count === 0 后由 10s 自动刷新恢复有行情时，立即补拉统计与市值。
+          if (statsLoadedSymbolRef.current !== next.symbol && !statsInFlightRef.current) {
+            void loadStatistics(next.symbol, assetId, {
+              preserveExisting: true,
+              retryCount: 0,
+              allowCanonicalRedirect: false
+            });
+          }
+          if (next.base && marketCapLoadedBaseRef.current !== next.base && !marketCapInFlightRef.current) {
+            void loadMarketCap(next.base, undefined, true);
+          }
+        }
+      }
+    } catch (exc) {
+      if (isAbortError(exc, lookupController.signal)) return;
+      if (mountedRef.current && requestId === requestIdRef.current) {
+        if (parallelTradeStarted) {
+          tradeSeqRef.current += 1;
+          tradeAbortRef.current?.abort();
+          setDiagnosticsLoading(false);
+        }
+        if (!background) {
+          clearStatsPendingTimer();
+          statsSeqRef.current += 1;
+          statsAbortRef.current?.abort();
+          statsInFlightRef.current = false;
+          marketCapRequestIdRef.current += 1;
+          marketCapAbortRef.current?.abort();
+          marketCapInFlightRef.current = false;
+        }
+        setError(exc instanceof Error ? exc.message : String(exc));
+      }
+    } finally {
+      if (mountedRef.current && requestId === requestIdRef.current) {
         setSwitchingInstrument(false);
         setLoading(false);
         setRefreshing(false);
       }
     }
-  }, [resetAstroPreview]);
+  }, [clearStatsPendingTimer, loadMarketCap, loadStatistics, loadTradeStatus, resetAstroPreview]);
 
   useEffect(() => {
     void runLookup(startingSymbol);
@@ -1500,80 +1773,24 @@ export function InstrumentLookupPage() {
     void refreshTriageMutes();
   }, [refreshTriageMutes]);
 
-  const loadMarketCap = useCallback(async (base: string, coinId?: string, background = false) => {
-    const requestId = ++marketCapRequestIdRef.current;
-    setMarketCapState((current) => ({
-      base,
-      loading: true,
-      value: current?.base === base && current.value
-        ? background ? current.value : {
-          ...current.value,
-          status: "ambiguous",
-          selected_id: coinId ?? null,
-          market_cap_usd: null,
-          updated_at: null
-        }
-        : null
-    }));
-    try {
-      const value = await getInstrumentMarketCap(base, coinId);
-      if (requestId === marketCapRequestIdRef.current) setMarketCapState({ base, loading: false, value });
-    } catch {
-      if (requestId === marketCapRequestIdRef.current) setMarketCapState((current) => ({
-        base,
-        loading: false,
-        value: current?.base === base && current.value ? {
-          ...current.value, status: "source_error", market_cap_usd: null, updated_at: null
-        } : null
-      }));
-    }
-  }, []);
-
-  useEffect(() => {
-    if (result?.base && result.market_count > 0 && !result.identity_ambiguous) void loadMarketCap(result.base);
-  }, [loadMarketCap, result?.base, result?.market_count, result?.identity_ambiguous]);
-
   const statisticsSymbol = result?.market_count ? result.symbol : "";
-  const statisticsMarketIds = result?.markets?.map((market) => market.market_id).join("|") ?? "";
   useEffect(() => {
-    if (!statisticsSymbol) return;
-    if (result?.identity_ambiguous && !selectedAsset) {
-      setStatisticsState({ symbol: statisticsSymbol, loading: false, value: null, error: "请先选择底层资产，再查看历史统计" });
-      return;
-    }
-    let active = true;
-    let pending = false;
-    const refresh = async () => {
-      if (pending || document.visibilityState === "hidden") return;
-      pending = true;
-      setStatisticsState((current) => ({
-        symbol: statisticsSymbol, loading: true, error: "",
-        value: current?.symbol === statisticsSymbol ? current.value : null
-      }));
-      try {
-        const value = await getInstrumentStatistics(statisticsSymbol, selectedAsset || undefined);
-        if (value.symbol !== statisticsSymbol) throw new Error("历史统计标的不匹配，未混用其他标的数据");
-        if (active) setStatisticsState({ symbol: statisticsSymbol, loading: false, value, error: "" });
-      } catch (exc) {
-        if (active) setStatisticsState({
-          symbol: statisticsSymbol, loading: false, value: null,
-          error: exc instanceof Error ? exc.message : String(exc)
-        });
-      } finally {
-        pending = false;
-      }
-    };
-    void refresh();
-    const stopTimer = autoRefresh
-      ? startAdaptivePoll(() => void refresh(), {
-        activeMs: STATISTICS_REFRESH_MS,
-        blurredMs: Math.min(180_000, STATISTICS_REFRESH_MS * 4),
-        focusCatchupMinAgeMs: STATISTICS_REFRESH_MS,
-        refreshOnVisible: true,
-      })
-      : undefined;
-    return () => { active = false; stopTimer?.(); };
-  }, [statisticsSymbol, statisticsMarketIds, autoRefresh, selectedAsset, result?.identity_ambiguous]);
+    if (!statisticsSymbol || !autoRefresh) return undefined;
+    if (result?.identity_ambiguous && !selectedAsset) return undefined;
+    return startAdaptivePoll(() => {
+      if (document.visibilityState === "hidden") return;
+      void loadStatistics(statisticsSymbol, selectedAsset || undefined, {
+        preserveExisting: true,
+        retryCount: 0,
+        allowCanonicalRedirect: false
+      });
+    }, {
+      activeMs: STATISTICS_REFRESH_MS,
+      blurredMs: Math.min(180_000, STATISTICS_REFRESH_MS * 4),
+      focusCatchupMinAgeMs: STATISTICS_REFRESH_MS,
+      refreshOnVisible: true,
+    });
+  }, [statisticsSymbol, autoRefresh, selectedAsset, result?.identity_ambiguous, loadStatistics]);
   const statistics = statisticsState?.symbol === result?.symbol ? statisticsState?.value : null;
   const statisticsLoading = statisticsState?.symbol === result?.symbol && statisticsState?.loading;
   const statisticsError = statisticsState?.symbol === result?.symbol ? statisticsState?.error ?? "" : "";

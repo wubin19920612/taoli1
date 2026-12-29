@@ -512,6 +512,10 @@ class TradeAvailabilityService:
         *,
         max_entries: int = 128,
         retention_seconds: float = 120,
+        status_cache_seconds: float = 60.0,
+        status_cache_max_entries: int = 128,
+        per_market_timeout_seconds: float = 4.5,
+        per_index_timeout_seconds: float = 4.5,
         account_connection_service: Any | None = None,
     ) -> None:
         self.store = store
@@ -537,9 +541,26 @@ class TradeAvailabilityService:
         self._cache_retention_seconds = retention_seconds
         self._cache_lock = asyncio.Lock()
         self._in_flight: dict[str, asyncio.Task[Any]] = {}
+        self._status_cache: OrderedDict[
+            tuple[str, str | None, str | None, str | None, str | None],
+            tuple[datetime, TradeAvailabilityResult],
+        ] = OrderedDict()
+        self._status_cache_seconds = status_cache_seconds
+        self._status_cache_max_entries = status_cache_max_entries
+        self._status_in_flight: dict[
+            tuple[str, str | None, str | None, str | None, str | None],
+            asyncio.Task[TradeAvailabilityResult],
+        ] = {}
+        self._per_market_timeout_seconds = per_market_timeout_seconds
+        self._per_index_timeout_seconds = per_index_timeout_seconds
         self._auth_backoff_until: dict[tuple[str, str], float] = {}
 
     async def aclose(self) -> None:
+        pending_status = list(self._status_in_flight.values())
+        for task in pending_status:
+            task.cancel()
+        if pending_status:
+            await asyncio.gather(*pending_status, return_exceptions=True)
         if self._owns_client and not self._client.is_closed:
             await self._client.aclose()
         # Shared adapters may already be closed by MarketCollector.close() during shutdown.
@@ -664,19 +685,28 @@ class TradeAvailabilityService:
             ],
         }
 
-    async def fetch_status(
+    def _prune_status_cache(self, now: datetime) -> None:
+        ttl = timedelta(seconds=self._status_cache_seconds)
+        expired = [
+            key
+            for key, (stored_at, _) in self._status_cache.items()
+            if now - stored_at >= ttl or stored_at > now
+        ]
+        for key in expired:
+            del self._status_cache[key]
+        while self._status_cache and len(self._status_cache) > self._status_cache_max_entries:
+            self._status_cache.popitem(last=False)
+
+    async def _compute_status(
         self,
         symbol: str,
         *,
-        exchange: str | None = None,
-        market_type: MarketType | None = None,
-        raw_symbol: str | None = None,
-        dex: str | None = None,
+        normalized: str,
+        selected_exchange: str | None,
+        market_type: MarketType | None,
+        selected_raw: str | None,
+        selected_dex: str | None,
     ) -> TradeAvailabilityResult:
-        normalized = normalize_pair_spread_symbol(symbol)
-        selected_exchange = exchange.strip().lower() if exchange else None
-        selected_raw = raw_symbol.strip().upper() if raw_symbol else None
-        selected_dex = dex.strip().lower() if dex and dex.strip() else None
         candidates = self._matching_markets(
             normalized,
             exchange=selected_exchange,
@@ -684,28 +714,49 @@ class TradeAvailabilityService:
             raw_symbol=selected_raw,
             dex=selected_dex,
         )
-        results = await asyncio.gather(
-            *(self._diagnose_market(market) for market in candidates),
+        future_candidates = [
+            snapshot for snapshot in candidates if snapshot.market_type == MarketType.FUTURE
+        ]
+
+        async def _guarded_diagnose(
+            snapshot: MarketSnapshot,
+        ) -> tuple[MarketTradeAvailability, str | None]:
+            return await asyncio.wait_for(
+                self._diagnose_market(snapshot),
+                timeout=self._per_market_timeout_seconds,
+            )
+
+        # 诊断与指数成分仅依赖 snapshot 基础字段，单轮并发消除第二段整批串行等待。
+        all_results = await asyncio.gather(
+            *(_guarded_diagnose(market) for market in candidates),
+            *(self._index_composition_for_snapshot(market) for market in future_candidates),
             return_exceptions=True,
         )
+        diag_results = all_results[: len(candidates)]
+        comp_results = all_results[len(candidates) :]
+
         markets: list[MarketTradeAvailability] = []
-        market_snapshots: dict[tuple[str, MarketType, str, str], MarketSnapshot] = {}
+        market_by_identity: dict[tuple[str, MarketType, str, str], MarketTradeAvailability] = {}
         errors: dict[str, str] = {}
-        for snapshot, result in zip(candidates, results, strict=True):
+        for snapshot, result in zip(candidates, diag_results, strict=True):
             key = self._market_key(snapshot)
-            if isinstance(result, BaseException):
+            if isinstance(result, TimeoutError):
+                errors[key] = (
+                    f"TimeoutError: 单市场诊断超时（>{self._per_market_timeout_seconds:.1f}s）"
+                )
+            elif isinstance(result, BaseException):
                 errors[key] = f"{result.__class__.__name__}: {result}"
             else:
                 market, market_error = result
                 markets.append(market)
-                market_snapshots[
+                market_by_identity[
                     (
                         market.exchange,
                         market.market_type,
                         market.raw_symbol.upper(),
                         market.dex or "",
                     )
-                ] = snapshot
+                ] = market
                 if market_error:
                     errors[key] = market_error
         order = {name: index for index, name in enumerate(EXCHANGE_ORDER)}
@@ -717,23 +768,55 @@ class TradeAvailabilityService:
                 item.raw_symbol,
             )
         )
-        future_markets = [market for market in markets if market.market_type == MarketType.FUTURE]
-        index_compositions = await asyncio.gather(
-            *(
-                self._index_composition(
-                    market_snapshots[
-                        (
-                            market.exchange,
-                            market.market_type,
-                            market.raw_symbol.upper(),
-                            market.dex or "",
-                        )
-                    ],
-                    market,
-                )
-                for market in future_markets
+
+        comp_by_identity: dict[tuple[str, MarketType, str, str], ContractIndexComposition] = {}
+        for snapshot, comp_result in zip(future_candidates, comp_results, strict=True):
+            identity = (
+                snapshot.exchange.lower(),
+                snapshot.market_type,
+                snapshot.raw_symbol.upper(),
+                self._dex(snapshot) or "",
             )
-        )
+            if isinstance(comp_result, BaseException):
+                comp_by_identity[identity] = ContractIndexComposition(
+                    exchange=snapshot.exchange.lower(),
+                    market_type=snapshot.market_type,
+                    symbol=snapshot.symbol,
+                    raw_symbol=snapshot.raw_symbol,
+                    dex=self._dex(snapshot),
+                    status="error",
+                    source=INDEX_SOURCE_LABELS.get(
+                        snapshot.exchange.lower(), f"{snapshot.exchange.lower()} 官方指数接口"
+                    ),
+                    index_price=snapshot.index_price,
+                    observed_at=snapshot.timestamp,
+                    note="官方指数成分接口本次查询失败，未使用其他行情推测成分",
+                    error=f"{comp_result.__class__.__name__}: {comp_result}",
+                )
+            else:
+                comp_by_identity[identity] = comp_result
+
+        index_compositions: list[ContractIndexComposition] = []
+        for market in markets:
+            if market.market_type != MarketType.FUTURE:
+                continue
+            identity = (
+                market.exchange,
+                market.market_type,
+                market.raw_symbol.upper(),
+                market.dex or "",
+            )
+            comp = comp_by_identity.get(identity)
+            if comp is None:
+                continue
+            if comp.index_price is None and market.index_price is not None and (
+                comp.status != "not_returned"
+                or comp.exchange in {"aster", "lighter", "rh-lighter", "arcus"}
+                or self.index_component_providers.get(comp.exchange) is not None
+            ):
+                comp = comp.model_copy(update={"index_price": market.index_price})
+            index_compositions.append(comp)
+
         observed_at = max((item.observed_at for item in markets), default=datetime.now(UTC))
         return TradeAvailabilityResult(
             query=symbol,
@@ -750,12 +833,97 @@ class TradeAvailabilityService:
             ],
         )
 
+    async def fetch_status(
+        self,
+        symbol: str,
+        *,
+        exchange: str | None = None,
+        market_type: MarketType | None = None,
+        raw_symbol: str | None = None,
+        dex: str | None = None,
+        use_cache: bool = True,
+    ) -> TradeAvailabilityResult:
+        normalized = normalize_pair_spread_symbol(symbol)
+        selected_exchange = exchange.strip().lower() if exchange else None
+        selected_raw = raw_symbol.strip().upper() if raw_symbol else None
+        selected_dex = dex.strip().lower() if dex and dex.strip() else None
+        if not use_cache or self._status_cache_seconds <= 0 or self._status_cache_max_entries <= 0:
+            return await self._compute_status(
+                symbol,
+                normalized=normalized,
+                selected_exchange=selected_exchange,
+                market_type=market_type,
+                selected_raw=selected_raw,
+                selected_dex=selected_dex,
+            )
+        cache_key = (
+            normalized,
+            selected_exchange,
+            market_type.value if market_type is not None else None,
+            selected_raw,
+            selected_dex,
+        )
+        now = datetime.now(UTC)
+        cached = self._status_cache.get(cache_key)
+        if cached is not None and timedelta(0) <= now - cached[0] < timedelta(
+            seconds=self._status_cache_seconds
+        ):
+            self._status_cache.move_to_end(cache_key)
+            hit = cached[1]
+            return hit.model_copy(update={"query": symbol}) if hit.query != symbol else hit
+        task = self._status_in_flight.get(cache_key)
+        if task is None or task.done():
+            async def _run() -> TradeAvailabilityResult:
+                try:
+                    value = await self._compute_status(
+                        symbol,
+                        normalized=normalized,
+                        selected_exchange=selected_exchange,
+                        market_type=market_type,
+                        selected_raw=selected_raw,
+                        selected_dex=selected_dex,
+                    )
+                    # 仅缓存非空且无错误/指数报错的完整结果，避免冷启动空盘或瞬态超时被冻结 60s。
+                    if value.markets and not value.errors and not any(
+                        comp.status == "error" for comp in value.index_compositions
+                    ):
+                        stored_at = datetime.now(UTC)
+                        self._status_cache[cache_key] = (stored_at, value)
+                        self._status_cache.move_to_end(cache_key)
+                        self._prune_status_cache(stored_at)
+                    return value
+                finally:
+                    if self._status_in_flight.get(cache_key) is asyncio.current_task():
+                        self._status_in_flight.pop(cache_key, None)
+
+            task = asyncio.create_task(_run())
+            task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+            self._status_in_flight[cache_key] = task
+        result = await asyncio.shield(task)
+        return result.model_copy(update={"query": symbol}) if result.query != symbol else result
+
     async def _index_composition(
         self,
         snapshot: MarketSnapshot,
         market: MarketTradeAvailability,
     ) -> ContractIndexComposition:
-        exchange = market.exchange
+        return await self._index_composition_for_snapshot(
+            snapshot,
+            index_price=market.index_price,
+            observed_at=market.market_data_updated_at,
+        )
+
+    async def _index_composition_for_snapshot(
+        self,
+        snapshot: MarketSnapshot,
+        *,
+        index_price: float | None = None,
+        observed_at: datetime | None = None,
+    ) -> ContractIndexComposition:
+        exchange = snapshot.exchange.lower()
+        dex = self._dex(snapshot)
+        fallback_index = index_price if index_price is not None else snapshot.index_price
+        fallback_time = observed_at or snapshot.timestamp
         source = INDEX_SOURCE_LABELS.get(exchange, f"{exchange} 官方指数接口")
         provider = self.index_component_providers.get(exchange)
         if provider is None:
@@ -770,43 +938,60 @@ class TradeAvailabilityService:
             }
             return ContractIndexComposition(
                 exchange=exchange,
-                market_type=market.market_type,
-                symbol=market.symbol,
-                raw_symbol=market.raw_symbol,
-                dex=market.dex,
+                market_type=snapshot.market_type,
+                symbol=snapshot.symbol,
+                raw_symbol=snapshot.raw_symbol,
+                dex=dex,
                 status="not_returned",
                 source=source,
-                index_price=market.index_price if exchange in {"aster", "lighter", "rh-lighter", "arcus"} else None,
-                observed_at=market.market_data_updated_at,
+                index_price=fallback_index if exchange in {"aster", "lighter", "rh-lighter", "arcus"} else None,
+                observed_at=fallback_time,
                 note=notes.get(exchange, "官方公开接口未返回指数成分、价格和权重"),
             )
         try:
-            component_snapshot = await provider.fetch_market_component(snapshot)
+            component_snapshot = await asyncio.wait_for(
+                provider.fetch_market_component(snapshot),
+                timeout=self._per_index_timeout_seconds,
+            )
+        except TimeoutError:
+            return ContractIndexComposition(
+                exchange=exchange,
+                market_type=snapshot.market_type,
+                symbol=snapshot.symbol,
+                raw_symbol=snapshot.raw_symbol,
+                dex=dex,
+                status="error",
+                source=source,
+                index_price=fallback_index,
+                observed_at=fallback_time,
+                note="官方指数成分接口本次查询超时，未使用其他行情推测成分",
+                error=f"TimeoutError: 指数成分查询超时（>{self._per_index_timeout_seconds:.1f}s）",
+            )
         except Exception as exc:  # noqa: BLE001 - index data must not drop trade diagnostics.
             return ContractIndexComposition(
                 exchange=exchange,
-                market_type=market.market_type,
-                symbol=market.symbol,
-                raw_symbol=market.raw_symbol,
-                dex=market.dex,
+                market_type=snapshot.market_type,
+                symbol=snapshot.symbol,
+                raw_symbol=snapshot.raw_symbol,
+                dex=dex,
                 status="error",
                 source=source,
-                index_price=market.index_price,
-                observed_at=market.market_data_updated_at,
+                index_price=fallback_index,
+                observed_at=fallback_time,
                 note="官方指数成分接口本次查询失败，未使用其他行情推测成分",
                 error=f"{exc.__class__.__name__}: {exc}",
             )
         if component_snapshot is None or not component_snapshot.components:
             return ContractIndexComposition(
                 exchange=exchange,
-                market_type=market.market_type,
-                symbol=market.symbol,
-                raw_symbol=market.raw_symbol,
-                dex=market.dex,
+                market_type=snapshot.market_type,
+                symbol=snapshot.symbol,
+                raw_symbol=snapshot.raw_symbol,
+                dex=dex,
                 status="not_returned",
                 source=source,
-                index_price=market.index_price,
-                observed_at=market.market_data_updated_at,
+                index_price=fallback_index,
+                observed_at=fallback_time,
                 note="官方指数成分接口未返回成分列表，未使用其他行情推测成分",
             )
         components = [
@@ -822,13 +1007,13 @@ class TradeAvailabilityService:
         weights = [item.weight for item in components]
         return ContractIndexComposition(
             exchange=exchange,
-            market_type=market.market_type,
-            symbol=market.symbol,
-            raw_symbol=market.raw_symbol,
-            dex=market.dex,
+            market_type=snapshot.market_type,
+            symbol=snapshot.symbol,
+            raw_symbol=snapshot.raw_symbol,
+            dex=dex,
             status="available",
             source=source,
-            index_price=component_snapshot.index_price or market.index_price,
+            index_price=component_snapshot.index_price or fallback_index,
             observed_at=component_snapshot.observed_at,
             weight_total=(
                 sum(weight for weight in weights if weight is not None)
@@ -2687,6 +2872,7 @@ class TradeAvailabilityMonitor:
                     market_type=watch.market_type,
                     raw_symbol=watch.raw_symbol,
                     dex=watch.dex,
+                    use_cache=False,
                 )
                 market = next(
                     (
