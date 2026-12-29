@@ -53,7 +53,7 @@ export type ChartDataOptions = {
 };
 
 export const isFiniteNumber = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
-export const MAX_CHART_HOURS = 720;
+export const MAX_CHART_HOURS = 2160;
 
 export function fundingSourceLabel(source: NetFundingSource): string {
   if (source === "minute_record") return "分钟记录";

@@ -1,4 +1,11 @@
 import { AstroCardCreateModal, previewFuturesType, useAstroSubmitResult, type AstroSizingFormValues, type FuturesPreviewSelection } from "../components/astroCard/AstroCardCreateModal";
+import {
+  assignCompareColors,
+  buildCompareItemId,
+  encodeCompareConfigToSearchParams,
+  normalizeLegDex,
+} from "../components/pairCompare/math";
+import { MAX_COMPARE_ITEMS, type CompareItem } from "../components/pairCompare/types";
 import { getArbMvpStatus } from "../api/client";
 import { startAdaptivePoll } from "../utils/pageVisibility";
 import {
@@ -1357,6 +1364,7 @@ export function InstrumentLookupPage() {
   const [spreadExchangeSearch, setSpreadExchangeSearch] = useState("");
   const [spreadSort, setSpreadSort] = useState<SpreadSort>({ key: "executable_spread_pct", order: "descend" });
   const [spreadOrderLock, setSpreadOrderLock] = useState<SpreadOrderLock | null>(null);
+  const [selectedCompareKeys, setSelectedCompareKeys] = useState<string[]>([]);
   const [triageMutes, setTriageMutes] = useState<TriageMuteItem[]>([]);
   const [defaultExcludedExchanges, setDefaultExcludedExchanges] = useState<string[]>([]);
   const [showMutedSpreads, setShowMutedSpreads] = useState(false);
@@ -2344,6 +2352,72 @@ export function InstrumentLookupPage() {
     } catch {
       message.error("移除失败，请检查浏览器存储权限");
     }
+  };
+
+  useEffect(() => {
+    setSelectedCompareKeys([]);
+  }, [result?.symbol]);
+
+  const openSelectedCompare = () => {
+    if (!result || selectedCompareKeys.length < 2) return;
+    const keySet = new Set(selectedCompareKeys);
+    const chosen: CompareItem[] = [];
+    for (const spread of orderedInstrumentSpreads) {
+      const k = spreadGroupKey(spread);
+      if (!keySet.has(k) || spread.quoteUnavailable) continue;
+      const fallbackBuy = instrumentMarket(result, spread.buy_exchange, spread.buy_market_type);
+      const fallbackSell = instrumentMarket(result, spread.sell_exchange, spread.sell_market_type);
+      const buyRaw = spread.buy_raw_symbol || fallbackBuy?.raw_symbol || result.symbol;
+      const sellRaw = spread.sell_raw_symbol || fallbackSell?.raw_symbol || result.symbol;
+      const leg1 = {
+        exchange: spread.buy_exchange,
+        market_type: spread.buy_market_type,
+        symbol: pairSpreadSymbol(spread.buy_exchange, buyRaw, result.symbol),
+        dex: spread.buy_dex ?? (fallbackBuy ? marketDex(fallbackBuy) : null) ?? undefined,
+      };
+      const leg2 = {
+        exchange: spread.sell_exchange,
+        market_type: spread.sell_market_type,
+        symbol: pairSpreadSymbol(spread.sell_exchange, sellRaw, result.symbol),
+        dex: spread.sell_dex ?? (fallbackSell ? marketDex(fallbackSell) : null) ?? undefined,
+      };
+      const cleanLeg1 = { ...leg1, dex: normalizeLegDex(leg1) };
+      const cleanLeg2 = { ...leg2, dex: normalizeLegDex(leg2) };
+      const id = buildCompareItemId(cleanLeg1, cleanLeg2, 1);
+      if (chosen.some((it) => it.id === id)) continue;
+      chosen.push({
+        id,
+        leg1: cleanLeg1,
+        leg2: cleanLeg2,
+        leg2_multiplier: 1,
+        leg1_raw_symbol: buyRaw,
+        leg2_raw_symbol: sellRaw,
+        leg1_price_multiplier: spread.buy_price_multiplier ?? fallbackBuy?.symbol_alias_price_multiplier ?? 1,
+        leg2_price_multiplier: spread.sell_price_multiplier ?? fallbackSell?.symbol_alias_price_multiplier ?? 1,
+        leg1_contract_size_multiplier: spread.buy_contract_size_multiplier ?? fallbackBuy?.contract_size_multiplier ?? undefined,
+        leg2_contract_size_multiplier: spread.sell_contract_size_multiplier ?? fallbackSell?.contract_size_multiplier ?? undefined,
+        reversed: false,
+        visible: true,
+        color: "",
+      });
+      if (chosen.length >= MAX_COMPARE_ITEMS) break;
+    }
+    if (chosen.length < 2) {
+      message.warning("请至少选择 2 条有效差价路线进行对比");
+      return;
+    }
+    const url = new URL(window.location.href);
+    url.search = "";
+    encodeCompareConfigToSearchParams(url.searchParams, {
+      items: assignCompareColors(chosen),
+      hours: 24,
+      intervalSeconds: 60,
+      layout: "overlay",
+      scale: "abs",
+      showDiffAB: false,
+    });
+    window.history.pushState({}, "", `${url.pathname}${url.search}${url.hash}`);
+    window.dispatchEvent(new Event("taoli1:navigate"));
   };
 
   const openPairSpread = (spread: InstrumentSpreadComparison) => {
@@ -3381,10 +3455,58 @@ export function InstrumentLookupPage() {
               </Button>
             </div>
           </div>
+          {selectedCompareKeys.length > 0 ? (
+            <div
+              data-testid="instrument-compare-bar"
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 8,
+                padding: "6px 10px",
+                marginBottom: 8,
+                borderRadius: 8,
+                border: "1px solid rgba(37, 99, 235, 0.35)",
+                background: "rgba(37, 99, 235, 0.08)",
+                fontSize: 12,
+              }}
+            >
+              <span>
+                已勾选 {selectedCompareKeys.length} / {MAX_COMPARE_ITEMS} 条差价路线
+                {selectedCompareKeys.length < 2 ? "（再选至少 1 条即可对比）" : ""}
+              </span>
+              <Space size={6}>
+                <Button size="small" onClick={() => setSelectedCompareKeys([])}>清空</Button>
+                <Button
+                  size="small"
+                  type="primary"
+                  data-testid="instrument-compare-jump-btn"
+                  disabled={selectedCompareKeys.length < 2}
+                  onClick={openSelectedCompare}
+                >
+                  对比已选 ({selectedCompareKeys.length}) →
+                </Button>
+              </Space>
+            </div>
+          ) : null}
           <Table<InstrumentSpreadRow>
             className="instrument-spread-table"
             tableLayout="fixed"
             rowKey={spreadGroupKey}
+            rowSelection={{
+              selectedRowKeys: selectedCompareKeys,
+              columnWidth: 34,
+              onChange: (keys) => {
+                setSelectedCompareKeys(keys.slice(0, MAX_COMPARE_ITEMS).map(String));
+              },
+              getCheckboxProps: (spread) => {
+                const key = spreadGroupKey(spread);
+                const checked = selectedCompareKeys.includes(key);
+                return {
+                  disabled: Boolean(spread.quoteUnavailable) || (!checked && selectedCompareKeys.length >= MAX_COMPARE_ITEMS),
+                };
+              },
+            }}
             rowClassName={(spread) => {
               const classes: string[] = [];
               if (spreadMuteMatchById.get(spread.id)) classes.push("instrument-spread-row-muted");

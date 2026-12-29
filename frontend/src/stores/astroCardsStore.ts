@@ -515,6 +515,7 @@ class AstroCardsStore {
   private stopPoll: (() => void) | null = null;
   private pollModeExplicit = false;
   private inflight: Promise<void> | null = null;
+  private inflightFresh = false;
   private nextAllowedAtMs = 0;
   private switchMutationSeq = 0;
 
@@ -577,10 +578,15 @@ class AstroCardsStore {
     return this.listeners.size > 0;
   }
 
-  refresh = async (options?: { silent?: boolean; force?: boolean; afterInflight?: boolean }): Promise<void> => {
+  refresh = async (options?: {
+    silent?: boolean;
+    force?: boolean;
+    afterInflight?: boolean;
+    fresh?: boolean;
+  }): Promise<void> => {
     if (this.inflight) {
-      if (options?.afterInflight) {
-        // 强刷（如实盘复检后）：等在途旧轮询落地后再补发一次新拉取，防旧快照倒盖（P2-2）
+      if (options?.afterInflight || (options?.fresh && !this.inflightFresh)) {
+        // 强刷（如实盘复检后或手动点击「刷新」穿透 SWR）：等在途普通 SWR 轮询落定后再补发一次 fresh 拉取。
         await this.inflight.catch(() => undefined);
       } else {
         return this.inflight;
@@ -598,7 +604,9 @@ class AstroCardsStore {
       this.emit({ loading: isInitial, refreshing: !isInitial, error: null });
     }
     const seqAtStart = this.switchMutationSeq;
-    this.inflight = fetchWebAstroCards()
+    const isFresh = Boolean(options?.fresh);
+    this.inflightFresh = isFresh;
+    this.inflight = fetchWebAstroCards(isFresh ? { fresh: true } : undefined)
       .then((res) => {
         this.nextAllowedAtMs = 0;
         const incomingSwitch =
@@ -649,6 +657,7 @@ class AstroCardsStore {
       })
       .finally(() => {
         this.inflight = null;
+        this.inflightFresh = false;
       });
     return this.inflight;
   };

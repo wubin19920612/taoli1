@@ -217,6 +217,7 @@ describe("QueueHoldingDock (#T051)", () => {
     render(<QueueHoldingDock stealthMode={false} onOpenDestination={onOpenDestination} />);
 
     expect(await screen.findByText(/持仓 \(3\)/)).toBeTruthy();
+    expect(mockedFetch).toHaveBeenCalledWith({ state: "holding" });
     expect(screen.getByText(/总 2\.5k U/)).toBeTruthy();
     expect(screen.getByText(/1 告警/)).toBeTruthy();
     expect(screen.getByText(/1 近清仓/)).toBeTruthy();

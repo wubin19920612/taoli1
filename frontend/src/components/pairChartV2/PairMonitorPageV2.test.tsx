@@ -65,7 +65,7 @@ describe("PairMonitorPage v2 integration", () => {
     second.unmount();
   });
 
-  it("reuses query and swap callbacks, preserving identity and interval while limiting history requests to 30 days", async () => {
+  it("reuses query and swap callbacks, preserving identity and interval while limiting history requests to 90 days", async () => {
     render(<PairMonitorPage />);
     await waitFor(() => expect(screen.getByRole("button", { name: "再加载 1 天" }).hasAttribute("disabled")).toBe(false));
     const original = latestQuery().searchParams;
@@ -74,15 +74,15 @@ describe("PairMonitorPage v2 integration", () => {
     for (const key of ["leg1_exchange", "leg2_exchange", "leg1_symbol", "leg2_symbol", "interval_seconds"]) {
       expect(latestQuery().searchParams.get(key)).toBe(original.get(key));
     }
-    await waitFor(() => expect(screen.getByRole("button", { name: "加载至 30 天" }).className).not.toContain("loading"));
-    fireEvent.click(screen.getByRole("button", { name: "加载至 30 天" }));
-    await waitFor(() => expect(latestQuery().searchParams.get("hours")).toBe("720"));
+    await waitFor(() => expect(screen.getByRole("button", { name: "加载至 90 天" }).className).not.toContain("loading"));
+    fireEvent.click(screen.getByRole("button", { name: "加载至 90 天" }));
+    await waitFor(() => expect(latestQuery().searchParams.get("hours")).toBe("2160"));
     await waitFor(() => expect(screen.getByRole("button", { name: "再加载 1 天" }).className).not.toContain("loading"));
     const queries = requests.filter((r) => r.pathname.endsWith("/pair-spread/query")).length;
     expect(screen.getByRole("button", { name: "再加载 1 天" }).hasAttribute("disabled")).toBe(true);
-    expect(screen.getByRole("button", { name: "加载至 30 天" }).hasAttribute("disabled")).toBe(true);
+    expect(screen.getByRole("button", { name: "加载至 90 天" }).hasAttribute("disabled")).toBe(true);
     fireEvent.click(screen.getByRole("button", { name: "再加载 1 天" }));
-    fireEvent.click(screen.getByRole("button", { name: "加载至 30 天" }));
+    fireEvent.click(screen.getByRole("button", { name: "加载至 90 天" }));
     expect(requests.filter((r) => r.pathname.endsWith("/pair-spread/query"))).toHaveLength(queries);
     expect(latestQuery().searchParams.get("interval_seconds")).toBe("60");
     await waitFor(() => expect(screen.getByRole("button", { name: "⇆ 切换" }).hasAttribute("disabled")).toBe(false));
@@ -90,20 +90,20 @@ describe("PairMonitorPage v2 integration", () => {
     await waitFor(() => expect(latestQuery().searchParams.get("leg1_exchange")).toBe("bitget"));
     expect(latestQuery().searchParams.get("leg2_exchange")).toBe("binance");
     for (const request of requests.filter((r) => r.pathname.endsWith("/pair-spread/query"))) {
-      expect(Number(request.searchParams.get("hours"))).toBeLessThanOrEqual(720);
+      expect(Number(request.searchParams.get("hours"))).toBeLessThanOrEqual(2160);
     }
   });
 
-  it("requests only the remaining hours when one more day would exceed 30 days", async () => {
-    window.history.replaceState({}, "", window.location.href.replace("hours=4", "hours=712"));
+  it("requests only the remaining hours when one more day would exceed 90 days", async () => {
+    window.history.replaceState({}, "", window.location.href.replace("hours=4", "hours=2152"));
     render(<PairMonitorPage />);
     await waitFor(() => expect(screen.getByRole("button", { name: "再加载 1 天" }).hasAttribute("disabled")).toBe(false));
     fireEvent.click(screen.getByRole("button", { name: "再加载 1 天" }));
-    await waitFor(() => expect(latestQuery().searchParams.get("hours")).toBe("720"));
+    await waitFor(() => expect(latestQuery().searchParams.get("hours")).toBe("2160"));
     expect(latestQuery().searchParams.get("interval_seconds")).toBe("3600");
     await waitFor(() => expect(screen.getByRole("button", { name: "再加载 1 天" }).hasAttribute("disabled")).toBe(true));
     for (const request of requests.filter((r) => r.pathname.endsWith("/pair-spread/query"))) {
-      expect(Number(request.searchParams.get("hours"))).toBeLessThanOrEqual(720);
+      expect(Number(request.searchParams.get("hours"))).toBeLessThanOrEqual(2160);
     }
   });
 
@@ -190,12 +190,18 @@ describe("PairMonitorPage v2 integration", () => {
     expect(latestQuery().searchParams.get("interval_seconds")).toBe("3600");
     expect((screen.getByRole("spinbutton", { name: "查询小时" }) as HTMLInputElement).value).toBe("168");
 
-    // 30d 快捷范围 (#T046)
+    // 30d & 90d 快捷范围 (#T046 / #T067)
     await waitFor(() => expect(screen.getByTestId("chart-range-30d").hasAttribute("disabled")).toBe(false));
     fireEvent.click(screen.getByTestId("chart-range-30d"));
     await waitFor(() => expect(latestQuery().searchParams.get("hours")).toBe("720"));
     expect(latestQuery().searchParams.get("interval_seconds")).toBe("3600");
     expect((screen.getByRole("spinbutton", { name: "查询小时" }) as HTMLInputElement).value).toBe("720");
+
+    await waitFor(() => expect(screen.getByTestId("chart-range-90d").hasAttribute("disabled")).toBe(false));
+    fireEvent.click(screen.getByTestId("chart-range-90d"));
+    await waitFor(() => expect(latestQuery().searchParams.get("hours")).toBe("2160"));
+    expect(latestQuery().searchParams.get("interval_seconds")).toBe("14400");
+    expect((screen.getByRole("spinbutton", { name: "查询小时" }) as HTMLInputElement).value).toBe("2160");
   });
 
   it("shows shortfall tag in context row for truncated history, hides it on full window, and fills V1 left funding edge without hatch (#T044/#T045)", async () => {

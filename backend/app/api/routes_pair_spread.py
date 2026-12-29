@@ -15,6 +15,7 @@ from app.models.pair_spread import (
     SUPPORTED_PAIR_SPREAD_EXCHANGES,
     SUPPORTED_SYMBOL_SPREAD_EXCHANGES,
     HyperliquidDexMarket,
+    PairSpreadCompareGroup,
     PairSpreadDiagnosticResult,
     PairSpreadFundingHistoryResult,
     PairSpreadFundingRecordRequest,
@@ -27,6 +28,10 @@ from app.models.pair_spread import (
     SymbolSpreadQueryResult,
 )
 from app.models.settings import AlertMessageTemplateSettings, FeeSettings
+from app.services.pair_spread_compare_groups import (
+    PairSpreadCompareGroupBusyError,
+    PairSpreadCompareGroupRepository,
+)
 from app.services.pair_spread_diagnostics import build_pair_spread_diagnostic
 from app.services.pair_spread_funding_recorder import PairSpreadFundingRecorder
 from app.services.pair_spread_presets import PairSpreadPresetBusyError, PairSpreadPresetRepository
@@ -52,6 +57,13 @@ def _preset_repo(request: Request) -> PairSpreadPresetRepository:
     repo = getattr(request.app.state, "pair_spread_preset_repo", None)
     if repo is None:
         raise HTTPException(status_code=503, detail="Pair spread preset repository is not ready")
+    return repo
+
+
+def _compare_group_repo(request: Request) -> PairSpreadCompareGroupRepository:
+    repo = getattr(request.app.state, "pair_spread_compare_group_repo", None)
+    if repo is None:
+        raise HTTPException(status_code=503, detail="Pair spread compare group repository is not ready")
     return repo
 
 
@@ -233,6 +245,41 @@ async def delete_pair_spread_preset(
     return {"ok": True}
 
 
+@router.get("/compare-groups", response_model=list[PairSpreadCompareGroup])
+async def list_pair_spread_compare_groups(request: Request) -> list[PairSpreadCompareGroup]:
+    return await _compare_group_repo(request).list()
+
+
+@router.put("/compare-groups/{group_id}", response_model=PairSpreadCompareGroup)
+async def upsert_pair_spread_compare_group(
+    group_id: str,
+    group: PairSpreadCompareGroup,
+    request: Request,
+) -> PairSpreadCompareGroup:
+    if group_id != group.id:
+        raise HTTPException(status_code=422, detail="Compare group id does not match request path")
+    try:
+        return await _compare_group_repo(request).upsert(group)
+    except PairSpreadCompareGroupBusyError as exc:
+        raise HTTPException(
+            status_code=503, detail="数据库繁忙，对比组尚未保存，请稍后重试", headers={"Retry-After": "1"}
+        ) from exc
+
+
+@router.delete("/compare-groups/{group_id}")
+async def delete_pair_spread_compare_group(
+    group_id: str,
+    request: Request,
+) -> dict[str, bool]:
+    try:
+        await _compare_group_repo(request).delete(group_id)
+    except PairSpreadCompareGroupBusyError as exc:
+        raise HTTPException(
+            status_code=503, detail="数据库繁忙，对比组尚未删除，请稍后重试", headers={"Retry-After": "1"}
+        ) from exc
+    return {"ok": True}
+
+
 @router.get("/hyperliquid-markets", response_model=list[HyperliquidDexMarket])
 async def list_hyperliquid_markets(request: Request) -> list[HyperliquidDexMarket]:
     factory = getattr(request.app.state, "pair_spread_query_service_factory", None) or PairSpreadQueryService
@@ -357,15 +404,19 @@ async def stop_pair_spread_funding_record(
     return _display_funding_status(status, leg1_alias=leg1_alias, leg2_alias=leg2_alias)
 
 
-def _supports_include_open_interest(query_fn: object) -> bool:
+def _supports_query_kwarg(query_fn: object, name: str) -> bool:
     try:
-        param = inspect.signature(query_fn).parameters.get("include_open_interest")  # type: ignore[arg-type]
+        param = inspect.signature(query_fn).parameters.get(name)  # type: ignore[arg-type]
     except (TypeError, ValueError):
         return False
     return param is not None and param.kind in (
         inspect.Parameter.POSITIONAL_OR_KEYWORD,
         inspect.Parameter.KEYWORD_ONLY,
     )
+
+
+def _supports_include_open_interest(query_fn: object) -> bool:
+    return _supports_query_kwarg(query_fn, "include_open_interest")
 
 
 def _diagnostic_historical_interval_seconds(requested: int) -> int:
@@ -602,6 +653,8 @@ async def query_pair_spread(
     include_current: bool = Query(default=True),
     include_series: bool = Query(default=True),
     include_open_interest: bool | None = Query(default=None),
+    include_funding: bool = Query(default=True),
+    include_hourly_volume: bool = Query(default=True),
 ) -> PairSpreadQueryResult:
     if interval_seconds is None and interval_minutes not in PAIR_SPREAD_INTERVAL_OPTIONS:
         allowed = ", ".join(str(value) for value in PAIR_SPREAD_INTERVAL_OPTIONS)
@@ -648,6 +701,10 @@ async def query_pair_spread(
         )
         if not effective_include_oi and _supports_include_open_interest(service.query):
             query_kwargs["include_open_interest"] = False
+        if not include_funding and _supports_query_kwarg(service.query, "include_funding"):
+            query_kwargs["include_funding"] = False
+        if not include_hourly_volume and _supports_query_kwarg(service.query, "include_hourly_volume"):
+            query_kwargs["include_hourly_volume"] = False
         result = await service.query(
             leg1,
             leg2,

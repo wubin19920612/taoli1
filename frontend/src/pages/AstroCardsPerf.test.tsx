@@ -317,12 +317,19 @@ describe("AstroCards 65-card Performance & P0 Regression Gates", () => {
     const tMountMs = performance.now() - tMount0;
 
     const gridEl = screen.getByTestId("astro-cards-grid");
-    const domNodes = gridEl.querySelectorAll("*").length;
     const antDropdownTriggers = gridEl.querySelectorAll(".ant-dropdown-trigger").length;
     const antTooltipOpeners = gridEl.querySelectorAll(".ant-tooltip-open").length;
-    expect(renderSpy).toHaveBeenCalledTimes(65);
+    // #T070: 首帧仅渐进挂载前 30 张卡，绝不同步创建全部 65 张 DOM
+    expect(renderSpy).toHaveBeenCalledTimes(30);
     expect(antDropdownTriggers).toBe(0);
     expect(antTooltipOpeners).toBe(0);
+
+    // 推进 rAF 完成其余 35 张分批挂载（不触发后续 1s 倒计时）
+    await act(async () => {
+      vi.advanceTimersByTime(50);
+    });
+    expect(renderSpy).toHaveBeenCalledTimes(65);
+    const domNodes = gridEl.querySelectorAll("*").length;
 
     // 1. 1s 倒计时仅更新叶子节点文本，整网格 AstroCardItem 重渲染 = 0 次
     renderSpy.mockClear();
@@ -485,7 +492,12 @@ describe("AstroCards 65-card Performance & P0 Regression Gates", () => {
     await act(async () => {
       fireEvent.click(detailMenuItem);
     });
+    // #T070: AstroCardDetailDrawer 已改 React.lazy，等待懒加载块落定后再校验实时倒计时
     await act(async () => {
+      await vi.dynamicImportSettled();
+    });
+    await act(async () => {
+      await Promise.resolve();
       await Promise.resolve();
     });
 

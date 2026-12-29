@@ -57,6 +57,7 @@ import type {
   InstrumentStatisticsResult,
   OpportunityHistoryStats,
   OpportunityHistoryStatsQuery,
+  PairSpreadCompareGroup,
   PairSpreadDiagnosticResult,
   PairSpreadFundingHistoryResult,
   PairSpreadQueryResult,
@@ -787,9 +788,12 @@ export async function queryPairSpread(query: {
   end_at?: string;
   include_current?: boolean;
   include_series?: boolean;
-}): Promise<PairSpreadQueryResult> {
+  include_open_interest?: boolean;
+  include_funding?: boolean;
+  include_hourly_volume?: boolean;
+}, signal?: AbortSignal): Promise<PairSpreadQueryResult> {
   const url = buildUrl("/pair-spread/query", query);
-  return sessionFetch(url).then(async (response) => {
+  return sessionFetch(url, { signal }).then(async (response) => {
     if (!response.ok) {
       const text = await response.text();
       throw new Error(extractErrorMessage(text, response.status));
@@ -831,6 +835,26 @@ export async function upsertPairSpreadPreset(
 
 export async function deletePairSpreadPreset(id: string): Promise<void> {
   await fetchJson(`/pair-spread/presets/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+}
+
+export async function listPairSpreadCompareGroups(): Promise<PairSpreadCompareGroup[]> {
+  const value = await fetchJson<unknown>("/pair-spread/compare-groups");
+  return Array.isArray(value) ? (value as PairSpreadCompareGroup[]) : [];
+}
+
+export async function upsertPairSpreadCompareGroup(
+  group: PairSpreadCompareGroup
+): Promise<PairSpreadCompareGroup> {
+  return fetchJson<PairSpreadCompareGroup>(`/pair-spread/compare-groups/${encodeURIComponent(group.id)}`, {
+    method: "PUT",
+    body: JSON.stringify(group)
+  });
+}
+
+export async function deletePairSpreadCompareGroup(id: string): Promise<void> {
+  await fetchJson(`/pair-spread/compare-groups/${encodeURIComponent(id)}`, {
     method: "DELETE",
   });
 }

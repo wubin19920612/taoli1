@@ -597,11 +597,11 @@ export function PairChartV2({
       <Button size="small" disabled={!result || loading} onClick={onSwap}>⇆ 切换</Button>
       <QuoteAge label={compactLegLabel(result?.leg1, result?.leg2, "左腿")} age={result?.current?.leg1.age_ms} />
       <span>·</span><QuoteAge label={compactLegLabel(result?.leg2, result?.leg1, "右腿")} age={result?.current?.leg2.age_ms} />
-      <Tooltip title={atHistoryCap ? "已达 30 天快捷上限（超过 7 天后端会改为小时周期）" : undefined}>
+      <Tooltip title={atHistoryCap ? "已达 90 天快捷上限（超过 7 天后端会改为小时周期）" : undefined}>
         <span><Button size="small" loading={loading} disabled={!result || loading || atHistoryCap}
           onClick={() => onLoadHours(Math.min(MAX_CHART_HOURS, (result?.hours ?? 0) + 24))}>再加载 1 天</Button></span>
       </Tooltip>
-      <Button size="small" loading={loading} disabled={!result || loading || atHistoryCap} onClick={() => onLoadHours(MAX_CHART_HOURS)}>加载至 30 天</Button>
+      <Button size="small" loading={loading} disabled={!result || loading || atHistoryCap} onClick={() => onLoadHours(MAX_CHART_HOURS)}>加载至 90 天</Button>
       <Switch size="small" checked={rangeMode} onChange={setRangeMode} aria-label="区间" /><span>区间</span>
       <Button size="small" aria-label="清除" onClick={clear}>清除</Button>
       <Popover trigger="click" title="阈值设置" content={<div className="pair-v2-settings">

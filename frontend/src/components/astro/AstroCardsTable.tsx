@@ -46,6 +46,8 @@ import {
   isSpotSellLeg,
   liqLevelColor,
   premiumSourceLabel,
+  resolveAdlProxyNote,
+  resolveLiqNote,
   stateTagMeta,
   toUnknownAstroCard,
   toggleFieldLabel,
@@ -884,7 +886,7 @@ export const AstroCardsTable = memo(function AstroCardsTable({
                 </Tag>
               </Tooltip>
             ) : null}
-            <Tooltip title={`${card.risk.liq_note}${card.risk.theoretical_guide_note ? ` ｜ ${card.risk.theoretical_guide_note}` : ""}`}>
+            <Tooltip title={`${resolveLiqNote(card.risk)}${card.risk.theoretical_guide_note ? ` ｜ ${card.risk.theoretical_guide_note}` : ""}`}>
               <Space size={4} wrap>
                 {isLive ? (
                   <Tag color={liqColor ?? "blue"} style={{ margin: 0, fontSize: 10 }}>
@@ -944,7 +946,7 @@ export const AstroCardsTable = memo(function AstroCardsTable({
               </Space>
             </Tooltip>
             <Tooltip
-              title={`${card.risk.adl_proxy_note}${card.risk.adl_proxy_drivers.length ? ` 驱动：${card.risk.adl_proxy_drivers.join("、")}` : ""}`}
+              title={`${resolveAdlProxyNote(card.risk)}${card.risk.adl_proxy_drivers.length ? ` 驱动：${card.risk.adl_proxy_drivers.join("、")}` : ""}`}
             >
               <Space size={4}>
                 <Typography.Text type="secondary" style={{ fontSize: 11 }}>

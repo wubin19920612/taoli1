@@ -56,7 +56,9 @@ import {
   liqLevelColor,
   normalizeIntervalTransitionTone,
   premiumSourceLabel,
+  resolveAdlProxyNote,
   resolveDeleteActionState,
+  resolveLiqNote,
   stateTagMeta,
 } from "./AstroCardFormatters";
 import { SettlementCountdownSingle } from "./settlementClock";
@@ -1310,7 +1312,7 @@ export function AstroCardDetailDrawer({
                     </Typography.Text>
                   ) : null}
                   <Typography.Text type="secondary" style={{ fontSize: 11 }}>
-                    {card.risk.liq_note}
+                    {resolveLiqNote(card.risk)}
                   </Typography.Text>
                 </Space>
               );
@@ -1327,7 +1329,7 @@ export function AstroCardDetailDrawer({
                 ))}
               </Space>
               <Typography.Text type="secondary" style={{ fontSize: 11 }}>
-                {card.risk.adl_proxy_note}
+                {resolveAdlProxyNote(card.risk)}
               </Typography.Text>
             </Space>
           </Descriptions.Item>

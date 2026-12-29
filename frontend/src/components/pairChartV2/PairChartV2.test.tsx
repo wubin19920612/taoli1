@@ -73,29 +73,29 @@ describe("PairChartV2", () => {
     }
   });
 
-  it.each([697, 712, 719])("caps one more day at 720 hours from %s and explains disabled loading at the cap", async (hours) => {
+  it.each([2137, 2152, 2159])("caps one more day at 2160 hours from %s and explains disabled loading at the cap", async (hours) => {
     const p = props(); p.result.hours = hours;
     const { rerender } = render(<PairChartV2 {...p} />);
     fireEvent.click(screen.getByRole("button", { name: "再加载 1 天" }));
     expect(p.onLoadHours).toHaveBeenCalledTimes(1);
-    expect(p.onLoadHours).toHaveBeenCalledWith(720);
-    rerender(<PairChartV2 {...p} result={{ ...p.result, hours: 720 }} />);
+    expect(p.onLoadHours).toHaveBeenCalledWith(2160);
+    rerender(<PairChartV2 {...p} result={{ ...p.result, hours: 2160 }} />);
     const more = screen.getByRole("button", { name: "再加载 1 天" });
-    const thirtyDays = screen.getByRole("button", { name: "加载至 30 天" });
+    const ninetyDays = screen.getByRole("button", { name: "加载至 90 天" });
     expect(more.hasAttribute("disabled")).toBe(true);
-    expect(thirtyDays.hasAttribute("disabled")).toBe(true);
-    fireEvent.click(more); fireEvent.click(thirtyDays);
+    expect(ninetyDays.hasAttribute("disabled")).toBe(true);
+    fireEvent.click(more); fireEvent.click(ninetyDays);
     expect(p.onLoadHours).toHaveBeenCalledTimes(1);
     fireEvent.mouseEnter(more.parentElement!);
-    expect((await screen.findByRole("tooltip")).textContent).toBe("已达 30 天快捷上限（超过 7 天后端会改为小时周期）");
+    expect((await screen.findByRole("tooltip")).textContent).toBe("已达 90 天快捷上限（超过 7 天后端会改为小时周期）");
   });
 
   it("loads more, swaps, toggles series and manages empty/visible threshold lines", () => {
     const p = props(); render(<PairChartV2 {...p} />);
     const chart = chartMocks[0];
     fireEvent.click(screen.getByRole("button", { name: "再加载 1 天" }));
-    fireEvent.click(screen.getByRole("button", { name: "加载至 30 天" }));
-    expect(p.onLoadHours.mock.calls).toEqual([[28], [720]]);
+    fireEvent.click(screen.getByRole("button", { name: "加载至 90 天" }));
+    expect(p.onLoadHours.mock.calls).toEqual([[28], [2160]]);
     fireEvent.click(screen.getByRole("button", { name: "⇆ 切换" })); expect(p.onSwap).toHaveBeenCalledTimes(1);
     fireEvent.click(screen.getByRole("button", { name: "价格 A · Binance BTC" }));
     expect(chart.series[1].applyOptions).toHaveBeenLastCalledWith({ visible: false });

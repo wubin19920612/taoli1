@@ -23,6 +23,7 @@ import {
   Segmented,
   Select,
   Space,
+  Spin,
   Switch,
   Tag,
   Tooltip,
@@ -30,7 +31,7 @@ import {
   message,
   theme,
 } from "antd";
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, lazy, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import {
   AstroCardApiError,
@@ -49,20 +50,35 @@ import {
   fetchLiqRiskOverview,
   type LiqRiskOverviewResponse,
 } from "../api/liqRisk";
-import { AstroCardConfirmModal } from "../components/astro/AstroCardConfirmModal";
-import { AstroCardDetailDrawer } from "../components/astro/AstroCardDetailDrawer";
-import { AstroCardEditModal } from "../components/astro/AstroCardEditModal";
 import { cardTimeSortKey, formatCardDisplayTitle } from "../components/astro/AstroCardFormatters";
 import { buildAstroSymbolGroups } from "../components/astro/astroSymbolGroups";
-import { AstroCardOpsDrawer } from "../components/astro/AstroCardOpsDrawer";
-import { AstroTradeJournalDrawer } from "../components/astro/AstroTradeJournalDrawer";
-import { LiqRiskDrawer } from "../components/astro/LiqRiskDrawer";
 import {
   AstroCardsGrid,
   type GridColsMode,
   type GridDensityMode,
 } from "../components/astro/AstroCardsGrid";
-import { AstroCardsTable } from "../components/astro/AstroCardsTable";
+
+const AstroCardConfirmModal = lazy(() =>
+  import("../components/astro/AstroCardConfirmModal").then((m) => ({ default: m.AstroCardConfirmModal }))
+);
+const AstroCardDetailDrawer = lazy(() =>
+  import("../components/astro/AstroCardDetailDrawer").then((m) => ({ default: m.AstroCardDetailDrawer }))
+);
+const AstroCardEditModal = lazy(() =>
+  import("../components/astro/AstroCardEditModal").then((m) => ({ default: m.AstroCardEditModal }))
+);
+const AstroCardOpsDrawer = lazy(() =>
+  import("../components/astro/AstroCardOpsDrawer").then((m) => ({ default: m.AstroCardOpsDrawer }))
+);
+const AstroTradeJournalDrawer = lazy(() =>
+  import("../components/astro/AstroTradeJournalDrawer").then((m) => ({ default: m.AstroTradeJournalDrawer }))
+);
+const LiqRiskDrawer = lazy(() =>
+  import("../components/astro/LiqRiskDrawer").then((m) => ({ default: m.LiqRiskDrawer }))
+);
+const AstroCardsTable = lazy(() =>
+  import("../components/astro/AstroCardsTable").then((m) => ({ default: m.AstroCardsTable }))
+);
 import {
   astroCardsStore,
   useAstroCardsCacheAgeMs,
@@ -187,7 +203,7 @@ const AstroCacheAgeLabel = memo(function AstroCacheAgeLabel() {
   const cacheAgeMs = useAstroCardsCacheAgeMs();
   if (cacheAgeMs === null) return null;
   return (
-    <Tooltip title="Astro 卡片列表缓存（上游 10s 缓存保护）；盘口价差按当前刷新档位实时重算">
+    <Tooltip title="Astro 卡片列表缓存（10s 内直接命中；超 10s 秒返旧快照并后台静默刷新，点「刷新」可强制直取最新）">
       <Typography.Text type="secondary" style={{ fontSize: 12 }}>
         缓存 {Math.round(cacheAgeMs / 1000)}s
       </Typography.Text>
@@ -1226,7 +1242,7 @@ export function AstroCardsPage() {
               size="small"
               icon={<ReloadOutlined />}
               loading={snap.loading || snap.refreshing}
-              onClick={() => void astroCardsStore.refresh({ force: true })}
+              onClick={() => void astroCardsStore.refresh({ force: true, fresh: true })}
             >
               刷新
             </Button>
@@ -1569,147 +1585,169 @@ export function AstroCardsPage() {
               onOpenOps={handleOpenOps}
             />
           ) : (
-            <AstroCardsTable
-              cards={filteredCards}
-              loading={snap.loading}
-              switchStatus={sw}
-              highlightCardId={detailCardId}
-              fallbackTargetMsByCardId={snap.fallbackTargetMsByCardId}
-              externalBusy={deleteBusy || deletePreview !== null || safeCloseBusy || safeClosePreview !== null}
-              onEditCard={handleTableEditCard}
-              onInspectCard={handleInspectCard}
-              onCardMutated={handleCardMutated}
-              onUnknownOp={handleCardUnknown}
-              onBusyChange={handleToggleBusyChange}
-            />
+            <Suspense
+              fallback={
+                <div style={{ padding: "36px 0", textAlign: "center" }}>
+                  <Spin size="small" />
+                </div>
+              }
+            >
+              <AstroCardsTable
+                cards={filteredCards}
+                loading={snap.loading}
+                switchStatus={sw}
+                highlightCardId={detailCardId}
+                fallbackTargetMsByCardId={snap.fallbackTargetMsByCardId}
+                externalBusy={deleteBusy || deletePreview !== null || safeCloseBusy || safeClosePreview !== null}
+                onEditCard={handleTableEditCard}
+                onInspectCard={handleInspectCard}
+                onCardMutated={handleCardMutated}
+                onUnknownOp={handleCardUnknown}
+                onBusyChange={handleToggleBusyChange}
+              />
+            </Suspense>
           )}
         </Space>
       </Card>
 
       {detailCard !== null ? (
-        <AstroCardDetailDrawer
-          open
-          card={detailCard}
-          initialTab={detailInitialTab}
-          fallbackTargetMs={
-            detailCard.id && detailCard.id in snap.fallbackTargetMsByCardId
-              ? snap.fallbackTargetMsByCardId[detailCard.id]
-              : null
-          }
-          switchStatus={sw}
-          deleteBusy={deleteBusy}
-          safeCloseBusy={safeCloseBusy}
-          hygienePauseBusy={hygienePauseBusy}
-          externalBusy={toggleBusy || deletePreview !== null || safeClosePreview !== null}
-          onClose={() => setDetailCardId(null)}
-          onEdit={(card) => openEditModal(card, null)}
-          onDelete={(card) => void handleRequestDelete(card)}
-          onSafeClose={(card) => void handleRequestSafeClose(card)}
-          onHygienePause={(card) => void handleHygienePause(card)}
-          onCardSynced={(card) => astroCardsStore.replaceCard(card)}
-          onCardDeleted={handleCardDeleted}
-        />
+        <Suspense fallback={null}>
+          <AstroCardDetailDrawer
+            open
+            card={detailCard}
+            initialTab={detailInitialTab}
+            fallbackTargetMs={
+              detailCard.id && detailCard.id in snap.fallbackTargetMsByCardId
+                ? snap.fallbackTargetMsByCardId[detailCard.id]
+                : null
+            }
+            switchStatus={sw}
+            deleteBusy={deleteBusy}
+            safeCloseBusy={safeCloseBusy}
+            hygienePauseBusy={hygienePauseBusy}
+            externalBusy={toggleBusy || deletePreview !== null || safeClosePreview !== null}
+            onClose={() => setDetailCardId(null)}
+            onEdit={(card) => openEditModal(card, null)}
+            onDelete={(card) => void handleRequestDelete(card)}
+            onSafeClose={(card) => void handleRequestSafeClose(card)}
+            onHygienePause={(card) => void handleHygienePause(card)}
+            onCardSynced={(card) => astroCardsStore.replaceCard(card)}
+            onCardDeleted={handleCardDeleted}
+          />
+        </Suspense>
       ) : null}
 
       {safeClosePreview !== null ? (
-        <AstroCardConfirmModal
-          open
-          preview={safeClosePreview}
-          onCancel={() => setSafeClosePreview(null)}
-          onPreviewReplaced={(nextPrev) => setSafeClosePreview(nextPrev)}
-          onCardSynced={(card) => astroCardsStore.replaceCard(card)}
-          onUnknownOp={handleCardUnknown}
-          onSuccess={(res) => {
-            if (res.card) {
-              astroCardsStore.replaceCard(res.card);
-            }
-            setSafeClosePreview(null);
-            if (res.warning) {
-              message.warning(res.warning, 6);
-            } else {
-              message.success("一键安全平仓已原子提交，卡片已切入仅清仓模式");
-            }
-            void astroCardsStore.refresh({ silent: true, force: true });
-          }}
-        />
+        <Suspense fallback={null}>
+          <AstroCardConfirmModal
+            open
+            preview={safeClosePreview}
+            onCancel={() => setSafeClosePreview(null)}
+            onPreviewReplaced={(nextPrev) => setSafeClosePreview(nextPrev)}
+            onCardSynced={(card) => astroCardsStore.replaceCard(card)}
+            onUnknownOp={handleCardUnknown}
+            onSuccess={(res) => {
+              if (res.card) {
+                astroCardsStore.replaceCard(res.card);
+              }
+              setSafeClosePreview(null);
+              if (res.warning) {
+                message.warning(res.warning, 6);
+              } else {
+                message.success("一键安全平仓已原子提交，卡片已切入仅清仓模式");
+              }
+              void astroCardsStore.refresh({ silent: true, force: true });
+            }}
+          />
+        </Suspense>
       ) : null}
 
       {deletePreview !== null ? (
-        <AstroCardConfirmModal
-          open
-          preview={deletePreview}
-          onCancel={() => setDeletePreview(null)}
-          onPreviewReplaced={(nextPrev) => setDeletePreview(nextPrev)}
-          onCardSynced={(card) => astroCardsStore.replaceCard(card)}
-          onDeleted={handleCardDeleted}
-          onUnknownOp={handleCardUnknown}
-          onAfterDeleteRejected={() => void astroCardsStore.refresh({ silent: true, force: true })}
-          onSuccess={(res) => {
-            const targetId = res.deleted_card_id || deletePreview?.card_id || "";
-            if (res.deleted && targetId) {
-              handleCardDeleted(targetId);
-            } else {
-              setDeletePreview(null);
-            }
-            if (res.warning) {
-              message.warning(res.warning, 6);
-            } else {
-              message.success("卡片已从 Astro 永久删除");
-            }
-          }}
-        />
+        <Suspense fallback={null}>
+          <AstroCardConfirmModal
+            open
+            preview={deletePreview}
+            onCancel={() => setDeletePreview(null)}
+            onPreviewReplaced={(nextPrev) => setDeletePreview(nextPrev)}
+            onCardSynced={(card) => astroCardsStore.replaceCard(card)}
+            onDeleted={handleCardDeleted}
+            onUnknownOp={handleCardUnknown}
+            onAfterDeleteRejected={() => void astroCardsStore.refresh({ silent: true, force: true })}
+            onSuccess={(res) => {
+              const targetId = res.deleted_card_id || deletePreview?.card_id || "";
+              if (res.deleted && targetId) {
+                handleCardDeleted(targetId);
+              } else {
+                setDeletePreview(null);
+              }
+              if (res.warning) {
+                message.warning(res.warning, 6);
+              } else {
+                message.success("卡片已从 Astro 永久删除");
+              }
+            }}
+          />
+        </Suspense>
       ) : null}
 
       {editCard !== null ? (
-        <AstroCardEditModal
-          open
-          card={editCard}
-          liveCard={liveEditCard}
-          switchStatus={sw}
-          initialPatch={editInitialPatch}
-          onCancel={() => {
-            setEditCard(null);
-            setEditInitialPatch(null);
-          }}
-          onCardSynced={(card) => astroCardsStore.replaceCard(card)}
-          onCommitted={(res: WebAstroCardCommitResponse) => {
-            if (res.card) astroCardsStore.replaceCard(res.card);
-            if (res.warning) {
-              message.warning(res.warning, 6);
-            } else {
-              message.success("卡片参数已原地更新生效");
-            }
-            setEditCard(null);
-            setEditInitialPatch(null);
-          }}
-        />
+        <Suspense fallback={null}>
+          <AstroCardEditModal
+            open
+            card={editCard}
+            liveCard={liveEditCard}
+            switchStatus={sw}
+            initialPatch={editInitialPatch}
+            onCancel={() => {
+              setEditCard(null);
+              setEditInitialPatch(null);
+            }}
+            onCardSynced={(card) => astroCardsStore.replaceCard(card)}
+            onCommitted={(res: WebAstroCardCommitResponse) => {
+              if (res.card) astroCardsStore.replaceCard(res.card);
+              if (res.warning) {
+                message.warning(res.warning, 6);
+              } else {
+                message.success("卡片参数已原地更新生效");
+              }
+              setEditCard(null);
+              setEditInitialPatch(null);
+            }}
+          />
+        </Suspense>
       ) : null}
 
       {opsOpen ? (
-        <AstroCardOpsDrawer
-          open
-          onClose={() => setOpsOpen(false)}
-          onCardSynced={(card) => astroCardsStore.replaceCard(card)}
-          onCardDeleted={handleCardDeleted}
-        />
+        <Suspense fallback={null}>
+          <AstroCardOpsDrawer
+            open
+            onClose={() => setOpsOpen(false)}
+            onCardSynced={(card) => astroCardsStore.replaceCard(card)}
+            onCardDeleted={handleCardDeleted}
+          />
+        </Suspense>
       ) : null}
 
       {journalOpen ? (
-        <AstroTradeJournalDrawer
-          open
-          onClose={() => setJournalOpen(false)}
-        />
+        <Suspense fallback={null}>
+          <AstroTradeJournalDrawer
+            open
+            onClose={() => setJournalOpen(false)}
+          />
+        </Suspense>
       ) : null}
 
       {liqDrawerOpen ? (
-        <LiqRiskDrawer
-          open
-          overview={liqOverview}
-          loading={liqLoading}
-          onClose={() => setLiqDrawerOpen(false)}
-          onRefresh={(force) => refreshLiqRisk(Boolean(force))}
-          onOverviewUpdated={(next) => setLiqOverview(next)}
-        />
+        <Suspense fallback={null}>
+          <LiqRiskDrawer
+            open
+            overview={liqOverview}
+            loading={liqLoading}
+            onClose={() => setLiqDrawerOpen(false)}
+            onRefresh={(force) => refreshLiqRisk(Boolean(force))}
+            onOverviewUpdated={(next) => setLiqOverview(next)}
+          />
+        </Suspense>
       ) : null}
 
       {enableSwitchModalOpen ? (

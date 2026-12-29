@@ -129,6 +129,8 @@ async def list_web_astro_cards(
     state: str | None = Query(default=None, max_length=32),
     pair_type: str | None = Query(default=None, alias="type", max_length=16),
     route: str | None = Query(default=None, max_length=16),
+    fresh: bool = Query(default=False),
+    session_hash: str = Depends(require_web_full_session),
 ):
     return await _service(request).list_cards(
         q=q,
@@ -136,6 +138,8 @@ async def list_web_astro_cards(
         state=state,
         pair_type=pair_type,
         route=route,
+        fresh=fresh,
+        session_hash=session_hash,
     )
 
 

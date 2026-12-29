@@ -29,16 +29,32 @@ import {
   Modal,
   Segmented,
   Select,
+  Space,
+  Spin,
   Switch,
   Table,
   Tabs,
   Tag,
   Tooltip,
-  Typography
+  Typography,
+  message
 } from "antd";
 import type { TabsProps } from "antd";
 import type { ColumnsType } from "antd/es/table";
-import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
+import {
+  assignCompareColors,
+  clampCompareHours,
+  decodeCompareConfigFromSearchParams,
+  encodeCompareConfigToSearchParams,
+  presetToCompareItem,
+} from "../components/pairCompare/math";
+import { MAX_COMPARE_ITEMS, type CompareItem, type CompareUrlConfig } from "../components/pairCompare/types";
+import "../components/pairCompare/pairCompare.css";
+
+const PairComparePanel = lazy(() =>
+  import("../components/pairCompare/PairComparePanel").then((m) => ({ default: m.PairComparePanel }))
+);
 import { formatPriceRatio, pairUsesRatio, priceRatio, ratioChartPoints } from "../utils/pairRatio";
 import { BUILTIN_HYPERLIQUID_ALIAS_GROUPS, normalizeAliasLookupToken, symbolEquivalentBases } from "../utils/symbolAliases";
 import dayjs from "dayjs";
@@ -278,7 +294,8 @@ const CHART_RANGE_PRESETS: ReadonlyArray<{ label: string; hours: number; interva
   { label: "24h", hours: 24, intervalSeconds: 300 },
   { label: "72h", hours: 72, intervalSeconds: 900 },
   { label: "7d", hours: 168, intervalSeconds: 3_600 },
-  { label: "30d", hours: 720, intervalSeconds: 3_600 }
+  { label: "30d", hours: 720, intervalSeconds: 3_600 },
+  { label: "90d", hours: 2160, intervalSeconds: 14_400 }
 ];
 
 const marketTypeOptions: Array<{ label: string; value: MarketType }> = [
@@ -5527,6 +5544,18 @@ export function PairMonitorPage() {
   const [dayCompareEndTime, setDayCompareEndTime] = useState(() => initialDayCompareSettings.endTime);
   const [diagnosticThresholdPct, setDiagnosticThresholdPct] = useState(loadDiagnosticThreshold);
   const [savedPresets, setSavedPresets] = useState<SavedPairSpreadPreset[]>(() => loadSavedPairPresets());
+  const [pageView, setPageView] = useState<"single" | "compare">(() => {
+    if (typeof window === "undefined") return "single";
+    return new URLSearchParams(window.location.search).get("view") === "compare" ? "compare" : "single";
+  });
+  const [compareConfig, setCompareConfig] = useState<CompareUrlConfig | null>(() => {
+    if (typeof window === "undefined") return null;
+    return decodeCompareConfigFromSearchParams(new URLSearchParams(window.location.search));
+  });
+  const [compareItems, setCompareItems] = useState<CompareItem[]>(() => {
+    if (typeof window === "undefined") return [];
+    return decodeCompareConfigFromSearchParams(new URLSearchParams(window.location.search))?.items ?? [];
+  });
   const [savedPresetSearch, setSavedPresetSearch] = useState("");
   const [savedPresetsExpanded, setSavedPresetsExpanded] = useState(() => {
     try {
@@ -6544,7 +6573,18 @@ export function PairMonitorPage() {
 
   useEffect(() => {
     const syncLocationSearch = () => {
-      setLocationSearch(window.location.search);
+      const search = window.location.search;
+      setLocationSearch(search);
+      const parsed = decodeCompareConfigFromSearchParams(new URLSearchParams(search));
+      if (parsed) {
+        setPageView("compare");
+        setCompareConfig(parsed);
+        if (parsed.items.length > 0) {
+          setCompareItems(parsed.items);
+        }
+      } else {
+        setPageView("single");
+      }
     };
     window.addEventListener("popstate", syncLocationSearch);
     window.addEventListener("taoli1:navigate", syncLocationSearch);
@@ -6554,7 +6594,127 @@ export function PairMonitorPage() {
     };
   }, []);
 
+  const handleSyncCompareUrl = useCallback((cfg: CompareUrlConfig) => {
+    setCompareConfig((prev) => {
+      if (
+        prev &&
+        prev.hours === cfg.hours &&
+        prev.intervalSeconds === cfg.intervalSeconds &&
+        prev.layout === cfg.layout &&
+        prev.scale === cfg.scale &&
+        prev.showDiffAB === cfg.showDiffAB &&
+        prev.items.length === cfg.items.length &&
+        prev.items.every((it, idx) => it.id === cfg.items[idx]?.id && it.reversed === cfg.items[idx]?.reversed)
+      ) {
+        return prev;
+      }
+      return cfg;
+    });
+    if (typeof window === "undefined") return;
+    const url = new URL(window.location.href);
+    const curPage = url.searchParams.get("page");
+    if (curPage && curPage !== "pair-monitor") return;
+    if (url.searchParams.get("view") !== "compare") return;
+    encodeCompareConfigToSearchParams(url.searchParams, cfg);
+    const nextHref = `${url.pathname}${url.search}${url.hash}`;
+    const curHref = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+    if (nextHref !== curHref) {
+      window.history.replaceState({}, "", nextHref);
+    }
+  }, []);
+
+  const handleSwitchPageView = useCallback((nextView: "single" | "compare") => {
+    setPageView(nextView);
+    if (typeof window === "undefined") return;
+    const url = new URL(window.location.href);
+    url.searchParams.set("page", "pair-monitor");
+    if (nextView === "compare") {
+      const cfg: CompareUrlConfig = {
+        items: compareItems,
+        hours: compareConfig?.hours ?? clampCompareHours(hours),
+        intervalSeconds: compareConfig?.intervalSeconds ?? intervalSeconds,
+        layout: compareConfig?.layout ?? "overlay",
+        scale: compareConfig?.scale ?? "abs",
+        showDiffAB: compareConfig?.showDiffAB ?? false,
+      };
+      encodeCompareConfigToSearchParams(url.searchParams, cfg);
+    } else {
+      url.searchParams.delete("view");
+      url.searchParams.delete("c_items");
+      url.searchParams.delete("c_layout");
+      url.searchParams.delete("c_scale");
+      url.searchParams.delete("c_diff");
+    }
+    window.history.replaceState({}, "", `${url.pathname}${url.search}${url.hash}`);
+  }, [compareConfig, compareItems, hours, intervalSeconds]);
+
+  const handleAddPresetToCompare = useCallback((preset: SavedPairSpreadPreset) => {
+    const candidate = presetToCompareItem(preset, 0);
+    if (!candidate) {
+      message.warning("该预设暂不支持加入多对对比");
+      return;
+    }
+    setCompareItems((prev) => {
+      if (prev.some((it) => it.id === candidate.id)) {
+        message.info("该交易对已在多对对比列表中");
+        return prev;
+      }
+      if (prev.length >= MAX_COMPARE_ITEMS) {
+        message.warning(`最多同时对比 ${MAX_COMPARE_ITEMS} 条交易对`);
+        return prev;
+      }
+      const next = assignCompareColors([...prev, candidate]);
+      message.success(`已加入多对对比（${next.length}/${MAX_COMPARE_ITEMS}）`);
+      return next;
+    });
+  }, []);
+
+  const handleOpenSingleFromCompare = useCallback((item: CompareItem) => {
+    const left = item.reversed ? item.leg2 : item.leg1;
+    const right = item.reversed ? item.leg1 : item.leg2;
+    const nextMult = item.reversed && item.leg2_multiplier !== 1
+      ? Number((1 / item.leg2_multiplier).toPrecision(8))
+      : item.leg2_multiplier;
+    const values: PairSpreadFormValues = normalizePairForm({
+      leg1_exchange: left.exchange,
+      leg1_market_type: left.market_type,
+      leg1_dex: left.dex ?? "",
+      leg1_symbol: left.symbol,
+      leg2_exchange: right.exchange,
+      leg2_market_type: right.market_type,
+      leg2_dex: right.dex ?? "",
+      leg2_symbol: right.symbol,
+      leg2_multiplier: nextMult,
+    });
+    const nextHours = clampHours(compareConfig?.hours ?? hours);
+    const nextInterval = clampIntervalSeconds(compareConfig?.intervalSeconds ?? intervalSeconds);
+    setPageView("single");
+    if (typeof window !== "undefined") {
+      const url = new URL(window.location.href);
+      url.searchParams.delete("view");
+      url.searchParams.delete("c_items");
+      url.searchParams.delete("c_layout");
+      url.searchParams.delete("c_scale");
+      url.searchParams.delete("c_diff");
+      window.history.replaceState({}, "", `${url.pathname}${url.search}${url.hash}`);
+    }
+    form.setFieldsValue(values);
+    setPairSymbolMode(pairSymbolModeFromValues(values));
+    setHours(nextHours);
+    setIntervalSeconds(nextInterval);
+    setCustomInterval(intervalSelectValue(nextInterval) === CUSTOM_INTERVAL_VALUE);
+    void runQueryRef.current({
+      values,
+      symbolMode: pairSymbolModeFromValues(values),
+      hours: nextHours,
+      intervalSeconds: nextInterval,
+    });
+  }, [compareConfig, form, hours, intervalSeconds]);
+
   useEffect(() => {
+    if (new URLSearchParams(window.location.search).get("view") === "compare") {
+      return;
+    }
     const urlQuery = pairQueryFromUrl();
     const currentPage = new URLSearchParams(window.location.search).get("page");
     const cachedQuery =
@@ -6604,7 +6764,7 @@ export function PairMonitorPage() {
   }, [form, locationSearch]);
 
   useEffect(() => {
-    if (!autoRefresh || !result) {
+    if (!autoRefresh || !result || pageView === "compare") {
       return undefined;
     }
     const activeMs = clampIntervalSeconds(resultIntervalSeconds(result)) * 1000;
@@ -6864,6 +7024,46 @@ export function PairMonitorPage() {
 
   return (
     <div className="page pair-monitor-page pair-terminal-page">
+      <div className="pair-compare-mode-switch-bar">
+        <Space size={8} wrap>
+          <Segmented<"single" | "compare">
+            size="small"
+            aria-label="价差查询视图"
+            value={pageView}
+            onChange={(val) => handleSwitchPageView(val)}
+            options={[
+              { label: "单对详查", value: "single" },
+              {
+                label: compareItems.length > 0 ? `多对对比 (${compareItems.length})` : "多对对比",
+                value: "compare",
+              },
+            ]}
+          />
+          {pageView === "compare" ? (
+            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+              支持 2–6 条同屏对比 · 叠加 / 分格联动 / 独立 A−B 副图 · 最高 90d
+            </Typography.Text>
+          ) : null}
+        </Space>
+      </div>
+      {pageView === "compare" ? (
+        <Suspense fallback={<div style={{ padding: 36, textAlign: "center" }}><Spin /></div>}>
+          <PairComparePanel
+            items={compareItems}
+            onItemsChange={setCompareItems}
+            savedPresets={savedPresets}
+            hyperliquidMarkets={hyperliquidMarkets}
+            initialHours={compareConfig?.hours ?? 24}
+            initialIntervalSeconds={compareConfig?.intervalSeconds}
+            initialLayout={compareConfig?.layout ?? "overlay"}
+            initialScale={compareConfig?.scale ?? "abs"}
+            initialShowDiffAB={compareConfig?.showDiffAB ?? false}
+            onSyncUrlConfig={handleSyncCompareUrl}
+            onOpenSinglePair={handleOpenSingleFromCompare}
+          />
+        </Suspense>
+      ) : (
+      <>
       {error ? <Alert type="error" message={error} showIcon /> : null}
       {presetSyncError ? <Alert
         type="warning"
@@ -7186,6 +7386,19 @@ export function PairMonitorPage() {
                         }}
                       >
                         <SavedPairPresetContent preset={preset} />
+                        <button
+                          type="button"
+                          className="pair-saved-compare-btn"
+                          title="加入多对对比"
+                          aria-label={`将 ${preset.leg1_symbol} ${preset.leg1_exchange}/${preset.leg2_exchange} 加入多对对比`}
+                          onClick={(event) => {
+                            event.preventDefault();
+                            event.stopPropagation();
+                            handleAddPresetToCompare(preset);
+                          }}
+                        >
+                          +对比
+                        </button>
                       </Tag>
                     ))}
                   </div>
@@ -7782,6 +7995,8 @@ export function PairMonitorPage() {
 
         ) }
       ]} />
+      </>
+      )}
     </div>
   );
 }

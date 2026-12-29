@@ -184,14 +184,34 @@ class AstroSdkClient:
         return deepcopy(pairs)
 
     async def list_pairs_cached_readonly(
-        self, max_age_seconds: float = 10.0
+        self,
+        max_age_seconds: float = 10.0,
+        *,
+        stale_while_revalidate_seconds: float | None = None,
     ) -> tuple[Mapping[str, Any], ...]:
-        """高频只读热路径专用：返回深度不可变快照视图，缓存命中 O(1) 零 deepcopy。"""
+        """高频只读热路径专用：返回深度不可变快照视图，缓存命中 O(1) 零 deepcopy。
+
+        当传入 stale_while_revalidate_seconds > max_age_seconds 时，处于
+        [max_age_seconds, stale_while_revalidate_seconds) 窗口且已有只读快照时立即返回旧快照，
+        同时后台单飞静默刷新；冷启动、超窗口或未开启 SWR 时同步等待刷新完成。
+        写路径与预览/对账/删卡/安全平仓严禁调用此方法或开启 SWR。
+        """
         async with self._pairs_lock:
+            now = monotonic()
+            age = now - self._pairs_cached_at
+            if self._pairs_readonly_cache is not None and age < max_age_seconds:
+                return self._pairs_readonly_cache
             if (
-                self._pairs_readonly_cache is not None
-                and monotonic() - self._pairs_cached_at < max_age_seconds
+                stale_while_revalidate_seconds is not None
+                and stale_while_revalidate_seconds > max_age_seconds
+                and self._pairs_readonly_cache is not None
+                and age < stale_while_revalidate_seconds
             ):
+                if self._pairs_inflight is None:
+                    self._pairs_inflight = asyncio.create_task(self._refresh_pairs_cache())
+                    self._pairs_inflight.add_done_callback(
+                        lambda task: None if task.cancelled() else task.exception()
+                    )
                 return self._pairs_readonly_cache
             if self._pairs_inflight is None:
                 self._pairs_inflight = asyncio.create_task(self._refresh_pairs_cache())

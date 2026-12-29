@@ -946,6 +946,36 @@ export interface PairSpreadPreset {
   savedAt: string;
 }
 
+export interface PairSpreadCompareItemPayload {
+  id: string;
+  leg1: PairSpreadLegQuery;
+  leg2: PairSpreadLegQuery;
+  leg2_multiplier: number;
+  leg1_raw_symbol?: string | null;
+  leg2_raw_symbol?: string | null;
+  leg1_price_multiplier?: number;
+  leg2_price_multiplier?: number;
+  leg1_contract_size_multiplier?: number | null;
+  leg2_contract_size_multiplier?: number | null;
+  reversed: boolean;
+  label?: string | null;
+}
+
+export type PairCompareLayout = "overlay" | "grid";
+export type PairCompareScale = "abs" | "delta" | "demean";
+
+export interface PairSpreadCompareGroup {
+  id: string;
+  name: string;
+  items: PairSpreadCompareItemPayload[];
+  hours: number;
+  intervalSeconds: number;
+  layout: PairCompareLayout;
+  scale: PairCompareScale;
+  showDiffAB: boolean;
+  savedAt: string;
+}
+
 export interface FloatingWatchSettings {
   symbols: string[];
   pair_ids: string[];

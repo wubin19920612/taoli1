@@ -6,6 +6,7 @@ import {
   formatCardDisplayTitle,
   formatFundingIntervalLabel,
   formatStepTiersTooltip,
+  resolveLiqNote,
 } from "../astro/AstroCardFormatters";
 import { startAdaptivePoll } from "../../utils/pageVisibility";
 import "./QueueHoldingDock.css";
@@ -256,7 +257,7 @@ function buildHoldingRowMeta(card: WebAstroCard): HoldingRowMeta {
     `仓位 ${notionalText}`,
   ];
   if (g?.primary_reason) tipParts.push(`保镖：${g.primary_reason}`);
-  if (card.risk?.liq_note) tipParts.push(`强平：${card.risk.liq_note}`);
+  if (card.risk) tipParts.push(`强平：${resolveLiqNote(card.risk)}`);
   if (card.risk?.spot_exit_limit_brief) tipParts.push(`限价：${card.risk.spot_exit_limit_brief}`);
   if (stepOpenTip) tipParts.push(stepOpenTip);
   if (stepCloseTip) tipParts.push(stepCloseTip);
@@ -315,7 +316,7 @@ export function QueueHoldingDock({ stealthMode, onOpenDestination }: QueueHoldin
     if (inFlightRef.current) return;
     inFlightRef.current = true;
     try {
-      const resp = await fetchWebAstroCards();
+      const resp = await fetchWebAstroCards({ state: "holding" });
       if (!mountedRef.current) return;
       setCards(Array.isArray(resp.cards) ? resp.cards : []);
       setLoadedOnce(true);

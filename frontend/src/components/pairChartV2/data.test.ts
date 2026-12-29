@@ -574,7 +574,7 @@ describe("v2 chart data", () => {
   });
 
   it("formats compactLegLabel cleanly for regular pairs, HL sub-DEX legs, and aliased symbols (#T044)", () => {
-    expect(MAX_CHART_HOURS).toBe(720);
+    expect(MAX_CHART_HOURS).toBe(2160);
     const gateOpenAi = { exchange: "gate", market_type: "future" as const, symbol: "OPENAIUSDT" };
     const hlXyzOpenAi = { exchange: "hyperliquid", market_type: "future" as const, dex: "xyz", symbol: "OPENAIUSDT" };
     const hlIoOai = { exchange: "hyperliquid", market_type: "future" as const, dex: "io", symbol: "OAIUSDT" };

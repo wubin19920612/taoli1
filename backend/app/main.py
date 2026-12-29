@@ -203,6 +203,7 @@ from app.services.opportunity_trade_availability import (
 )
 from app.services.pair_spread_cache import PairSpreadSharedCache
 from app.services.pair_spread_funding_recorder import PairSpreadFundingRecorder, PairSpreadFundingRepository
+from app.services.pair_spread_compare_groups import PairSpreadCompareGroupRepository
 from app.services.pair_spread_presets import PairSpreadPresetRepository
 from app.services.pair_spread_query import PAIR_SPREAD_TIMEOUT, PairSpreadQueryService
 from app.services.phone_price_alerts import PhonePriceAlertEngine, build_phone_price_alert_message
@@ -1742,6 +1743,11 @@ def create_app(
             db if db_path == ":memory:" else await connect_database(db_path, cache_size_kib=1024)
         )
         app.state.pair_spread_preset_repo = PairSpreadPresetRepository(preset_db)
+        # 共享同一连接级锁，避免预设与对比组并发读写 preset_db（或 :memory: db）时事务交错丢写。
+        app.state.pair_spread_compare_group_repo = PairSpreadCompareGroupRepository(
+            preset_db,
+            write_lock=app.state.pair_spread_preset_repo._write_lock,
+        )
         app.state.index_component_auto_watch = IndexComponentAutoWatchService(
             app.state.index_component_repo,
             app.state.settings_repo,
@@ -2510,6 +2516,7 @@ def create_app(
     app.state.premium_index_query_service_factory = None
     app.state.pair_spread_funding_recorder = None
     app.state.pair_spread_preset_repo = None
+    app.state.pair_spread_compare_group_repo = None
     app.state.index_component_auto_watch = None
     app.state.hyperliquid_trade_status_watch_repo = None
     app.state.hyperliquid_trade_status_monitor = None

@@ -1502,7 +1502,7 @@ describe("InstrumentLookupPage", () => {
     current = { ...lookupResult, spreads: [added, { ...main, executable_spread_pct: -1 }, subDex] };
     await userEvent.click(screen.getByRole("button", { name: "立即刷新" }));
     await waitFor(() => expect(rowRoutes()).toEqual(["bn → hl", "bn → hl", "bn → okx"]));
-    const rawMarkets = Array.from(section.querySelectorAll("tbody tr.ant-table-row")).map((row) => row.querySelectorAll("td")[3].textContent);
+    const rawMarkets = Array.from(section.querySelectorAll("tbody tr.ant-table-row")).map((row) => row.querySelectorAll("td")[4].textContent);
     expect(rawMarkets[0]).toContain("DEX main · BTC");
     expect(rawMarkets[1]).toContain("DEX io · io:BTC");
     await userEvent.click(within(section).getByRole("button", { name: "解除固定" }));
@@ -1685,14 +1685,14 @@ describe("InstrumentLookupPage", () => {
     await userEvent.click(buyHeader);
     const table = buyHeader.closest("table");
     const buyMarkets = Array.from(table?.querySelectorAll("tbody tr.ant-table-row") ?? []).map(
-      (row) => row.querySelectorAll("td")[1]?.querySelector(".ant-space")?.textContent
+      (row) => row.querySelectorAll("td")[2]?.querySelector(".ant-space")?.textContent
     );
     expect(buyMarkets).toEqual(["Binance现货", "Binance现货", "OKX永续合约"]);
 
     const sellHeader = screen.getByRole("columnheader", { name: /卖出市场/ });
     await userEvent.click(sellHeader);
     const sellMarkets = Array.from(table?.querySelectorAll("tbody tr.ant-table-row") ?? []).map(
-      (row) => row.querySelectorAll("td")[3]?.querySelector(".ant-space")?.textContent
+      (row) => row.querySelectorAll("td")[4]?.querySelector(".ant-space")?.textContent
     );
     expect(sellMarkets).toEqual(["Binance永续合约", "Binance永续合约", "OKX永续合约"]);
   });

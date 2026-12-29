@@ -13,7 +13,7 @@ import {
 import { Button, Dropdown, Empty, Popconfirm, Spin, Switch, Tag, message, theme } from "antd";
 import type { MenuProps } from "antd";
 import type { CSSProperties } from "react";
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, lazy, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import {
   AstroCardApiError,
@@ -31,7 +31,9 @@ import {
   type WebAstroGuardianBadge,
   type WebAstroSwitchStatus,
 } from "../../api/astroCards";
-import { AstroCardConfirmModal } from "./AstroCardConfirmModal";
+const AstroCardConfirmModal = lazy(() =>
+  import("./AstroCardConfirmModal").then((m) => ({ default: m.AstroCardConfirmModal }))
+);
 import {
   adlLevelMeta,
   buildPairMonitorUrlForCard,
@@ -63,6 +65,7 @@ import {
   isSpotSellLeg,
   premiumSourceLabel,
   resolveDeleteActionState,
+  resolveLiqNote,
   toUnknownAstroCard,
   toggleFieldLabel,
 } from "./AstroCardFormatters";
@@ -1472,7 +1475,7 @@ export const AstroCardItem = memo(function AstroCardItem({
               )}
             </span>
             <span
-              title={`${card.risk.liq_note}${card.risk.theoretical_guide_note ? ` ｜ ${card.risk.theoretical_guide_note}` : ""} ｜ ADL代理（市场级）：${adlMeta.label}${card.risk.adl_proxy_score !== null ? ` (${card.risk.adl_proxy_score})` : ""}${card.risk.adl_proxy_drivers.length ? ` · ${card.risk.adl_proxy_drivers.join(" / ")}` : ""}`}
+              title={`${resolveLiqNote(card.risk)}${card.risk.theoretical_guide_note ? ` ｜ ${card.risk.theoretical_guide_note}` : ""} ｜ ADL代理（市场级）：${adlMeta.label}${card.risk.adl_proxy_score !== null ? ` (${card.risk.adl_proxy_score})` : ""}${card.risk.adl_proxy_drivers.length ? ` · ${card.risk.adl_proxy_drivers.join(" / ")}` : ""}`}
               style={{ display: "inline-flex", alignItems: "center", gap: 3, whiteSpace: "nowrap", flexShrink: 0 }}
             >
               {hasWorstLiqFallback ? <span className="astro-adl-dot" style={{ background: adlColor }} /> : null}
@@ -1826,6 +1829,51 @@ export const AstroCardsGrid = memo(function AstroCardsGrid({
     };
   }, [cards, pinnedIds]);
 
+  // #T070: >36 张卡时首帧仅挂载前 30 张（含全部置顶卡），其余按 rAF 分批补齐避免一次性堵塞主线程
+  const PROGRESSIVE_THRESHOLD = 36;
+  const INITIAL_MOUNT_BATCH = 30;
+  const MOUNT_BATCH_STEP = 36;
+  const [mountedCount, setMountedCount] = useState<number>(() =>
+    cards.length > PROGRESSIVE_THRESHOLD ? INITIAL_MOUNT_BATCH : cards.length
+  );
+
+  useEffect(() => {
+    if (cards.length <= PROGRESSIVE_THRESHOLD) {
+      setMountedCount((prev) => (prev === cards.length ? prev : cards.length));
+      return;
+    }
+    if (mountedCount >= cards.length) {
+      return;
+    }
+    const minStart = Math.max(INITIAL_MOUNT_BATCH, pinnedCards.length);
+    if (mountedCount < minStart) {
+      setMountedCount(Math.min(cards.length, minStart));
+      return;
+    }
+    if (typeof window === "undefined" || typeof window.requestAnimationFrame !== "function") {
+      setMountedCount(cards.length);
+      return;
+    }
+    const rafId = window.requestAnimationFrame(() => {
+      setMountedCount((prev) => Math.min(cards.length, Math.max(prev, minStart) + MOUNT_BATCH_STEP));
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [cards.length, mountedCount, pinnedCards.length]);
+
+  const effectiveLimit =
+    cards.length > PROGRESSIVE_THRESHOLD
+      ? Math.max(INITIAL_MOUNT_BATCH, Math.min(cards.length, mountedCount))
+      : cards.length;
+  const visibleUnpinnedCards = useMemo(() => {
+    const remaining = Math.max(0, effectiveLimit - pinnedCards.length);
+    return remaining >= unpinnedCards.length ? unpinnedCards : unpinnedCards.slice(0, remaining);
+  }, [effectiveLimit, pinnedCards.length, unpinnedCards]);
+  const visibleFlatCards = useMemo(() => {
+    if (effectiveLimit >= cards.length) return cards;
+    if (pinnedCards.length === 0) return cards.slice(0, effectiveLimit);
+    return [...pinnedCards, ...visibleUnpinnedCards];
+  }, [cards, effectiveLimit, pinnedCards, visibleUnpinnedCards]);
+
   const anyBusy = busyKey !== null || togglePreview !== null || externalBusy;
   const hasDeleteHandler = Boolean(onRequestDeleteCard);
 
@@ -1903,47 +1951,49 @@ export const AstroCardsGrid = memo(function AstroCardsGrid({
               <div className="astro-cards-section-header astro-cards-section-header--rest" data-testid="astro-section-rest">
                 <span>全部卡片 ({unpinnedCards.length})</span>
               </div>
-              <div className="astro-cards-grid-section">{unpinnedCards.map(renderCardElement)}</div>
+              <div className="astro-cards-grid-section">{visibleUnpinnedCards.map(renderCardElement)}</div>
             </>
           ) : (
-            <div className="astro-cards-grid-section">{cards.map(renderCardElement)}</div>
+            <div className="astro-cards-grid-section">{visibleFlatCards.map(renderCardElement)}</div>
           )}
         </div>
       </Spin>
 
       {togglePreview !== null ? (
-        <AstroCardConfirmModal
-          open
-          preview={togglePreview}
-          toggle={togglePayload}
-          onCancel={() => {
-            setTogglePreview(null);
-            setTogglePayload(undefined);
-            setToggleSourceCard(null);
-          }}
-          onPreviewReplaced={(nextPrev) => setTogglePreview(nextPrev)}
-          onCardSynced={(synced) => onCardMutated(synced, { previousCard: toggleSourceCard ?? undefined })}
-          onUnknownOp={(cid, opId) => {
-            const base = togglePreview?.card ?? toggleSourceCard;
-            if (base) {
-              onCardMutated(toUnknownAstroCard(base, opId), { previousCard: toggleSourceCard ?? undefined });
-            }
-            onUnknownOp?.(cid, opId);
-          }}
-          onSuccess={(res) => {
-            if (res.warning) {
-              message.warning(res.warning, 6);
-            } else {
-              message.success("卡片开关已原地更新");
-            }
-            if (res.card) {
-              onCardMutated(res.card, { previousCard: toggleSourceCard ?? undefined, warning: res.warning });
-            }
-            setTogglePreview(null);
-            setTogglePayload(undefined);
-            setToggleSourceCard(null);
-          }}
-        />
+        <Suspense fallback={null}>
+          <AstroCardConfirmModal
+            open
+            preview={togglePreview}
+            toggle={togglePayload}
+            onCancel={() => {
+              setTogglePreview(null);
+              setTogglePayload(undefined);
+              setToggleSourceCard(null);
+            }}
+            onPreviewReplaced={(nextPrev) => setTogglePreview(nextPrev)}
+            onCardSynced={(synced) => onCardMutated(synced, { previousCard: toggleSourceCard ?? undefined })}
+            onUnknownOp={(cid, opId) => {
+              const base = togglePreview?.card ?? toggleSourceCard;
+              if (base) {
+                onCardMutated(toUnknownAstroCard(base, opId), { previousCard: toggleSourceCard ?? undefined });
+              }
+              onUnknownOp?.(cid, opId);
+            }}
+            onSuccess={(res) => {
+              if (res.warning) {
+                message.warning(res.warning, 6);
+              } else {
+                message.success("卡片开关已原地更新");
+              }
+              if (res.card) {
+                onCardMutated(res.card, { previousCard: toggleSourceCard ?? undefined, warning: res.warning });
+              }
+              setTogglePreview(null);
+              setTogglePayload(undefined);
+              setToggleSourceCard(null);
+            }}
+          />
+        </Suspense>
       ) : null}
     </>
   );

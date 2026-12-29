@@ -16,6 +16,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 import hashlib
 import hmac
+import inspect
 import json
 import logging
 import math
@@ -102,6 +103,19 @@ OP_MAX_ROWS = 10_000
 MAX_RATE_SESSIONS = 128
 RECHECK_TIMEOUT_SECONDS = 2.0
 READ_CACHE_TTL_SECONDS = 5.0
+ASTRO_CARDS_LIST_MAX_AGE_SECONDS = 10.0
+ASTRO_CARDS_LIST_SWR_SECONDS = 180.0
+
+
+def _accepts_kwarg(fn: object, name: str) -> bool:
+    try:
+        param = inspect.signature(fn).parameters.get(name)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return False
+    return param is not None and param.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    )
 
 
 class WebAstroConflictError(Exception):
@@ -1262,10 +1276,11 @@ class WebAstroCardService:
             if rk:
                 rk_counts[rk] = rk_counts.get(rk, 0) + 1
 
-        for idx, card in enumerate(cards):
+        for card in cards:
             cid = (card.id or "").strip()
             if not cid:
                 continue
+            pair_idx = card.upstream_order if card.upstream_order is not None else -1
             seen_entry = self._seen_times.get(cid)
             first_seen_ms = seen_entry[0] if seen_entry is not None else None
             is_bootstrap = seen_entry[1] if seen_entry is not None else 1
@@ -1273,7 +1288,7 @@ class WebAstroCardService:
             created_ms = draft_created.get(cid)
             claimed_created = created_ms is not None
             if created_ms is None and is_bootstrap == 0 and first_seen_ms is not None:
-                rk = rk_by_idx[idx] if idx < len(rk_by_idx) else ""
+                rk = rk_by_idx[pair_idx] if 0 <= pair_idx < len(rk_by_idx) else ""
                 if rk and rk_counts.get(rk, 0) == 1:
                     attempt_ms = await self._lookup_attempt_created_ms(cid, rk, first_seen_ms)
                     if attempt_ms is not None:
@@ -1299,12 +1314,14 @@ class WebAstroCardService:
             card.last_touch_kind = last_touch_kind  # type: ignore[assignment]
 
         # 单调后缀包络仅作用于 created_at_ms（严禁混入 last_touched_at_ms 防 idx=4 改参污染 idx=0..3 老卡）
-        env_created = 0
-        for idx in range(len(cards) - 1, -1, -1):
-            c_ms = cards[idx].created_at_ms or 0
-            if c_ms > env_created:
-                env_created = c_ms
-            cards[idx].sort_created_key_ms = env_created if env_created > 0 else None
+        # 仅在全量顺序投影时计算，避免持仓剪枝子集误算包络。
+        if len(cards) == len(pairs):
+            env_created = 0
+            for idx in range(len(cards) - 1, -1, -1):
+                c_ms = cards[idx].created_at_ms or 0
+                if c_ms > env_created:
+                    env_created = c_ms
+                cards[idx].sort_created_key_ms = env_created if env_created > 0 else None
 
     async def list_cards(
         self,
@@ -1314,6 +1331,8 @@ class WebAstroCardService:
         state: str | None = None,
         pair_type: str | None = None,
         route: str | None = None,
+        fresh: bool = False,
+        session_hash: str | None = None,
     ) -> WebAstroCardsListResponse:
         resp, _, _ = await self.list_cards_with_versions(
             q=q,
@@ -1321,6 +1340,8 @@ class WebAstroCardService:
             state=state,
             pair_type=pair_type,
             route=route,
+            fresh=fresh,
+            session_hash=session_hash,
         )
         return resp
 
@@ -1332,12 +1353,32 @@ class WebAstroCardService:
         state: str | None = None,
         pair_type: str | None = None,
         route: str | None = None,
+        fresh: bool = False,
+        session_hash: str | None = None,
     ) -> tuple[WebAstroCardsListResponse, dict[str, str], dict[str, dict[str, float | None]]]:
         """同源快照投影卡片列表并计算 card_id -> params_version 与未 4 位截断条件值，避免 TOCTOU 撕裂与 409 误报。"""
         client = self._astro_client()
+        if fresh:
+            # 列表强制刷新同样施加会话限频与非 L0 令牌桶门禁，保护 L0 刹车预留通道不被耗尽。
+            if not self._rate_limiter.admit(
+                f"fresh_list:{session_hash or 'anon'}", limit=6, window_seconds=60.0
+            ):
+                raise HTTPException(429, "卡片列表强制刷新过于频繁，请稍后再试（上限 6 次/分钟）")
+            if not self._sdk_bucket.acquire(1, is_l0=False):
+                raise HTTPException(429, "Astro 接口配额繁忙，请稍后再试")
         try:
             readonly_fn = getattr(client, "list_pairs_cached_readonly", None)
-            pairs = await (readonly_fn() if callable(readonly_fn) else client.list_pairs_cached())
+            if callable(readonly_fn):
+                ro_kwargs: dict[str, Any] = {}
+                if fresh and _accepts_kwarg(readonly_fn, "max_age_seconds"):
+                    ro_kwargs["max_age_seconds"] = 0.0
+                if not fresh and _accepts_kwarg(readonly_fn, "stale_while_revalidate_seconds"):
+                    ro_kwargs["stale_while_revalidate_seconds"] = ASTRO_CARDS_LIST_SWR_SECONDS
+                pairs = await readonly_fn(**ro_kwargs)
+            elif fresh and _accepts_kwarg(client.list_pairs_cached, "max_age_seconds"):
+                pairs = await client.list_pairs_cached(max_age_seconds=0.0)
+            else:
+                pairs = await client.list_pairs_cached()
         except AstroClientError:
             raise HTTPException(502, "获取 Astro 卡片列表失败（上游不可用或超时）") from None
         cache_age_ms = compute_pairs_cache_age_ms(client)
@@ -1354,10 +1395,16 @@ class WebAstroCardService:
         unresolved = await self._unresolved_ops_by_card(use_cache=True)
         pf_mem, trading_schedule, fee_settings, liq_risk_monitor, iv_tracker, symbol_index = self._projection_deps()
 
+        state_norm = (state or "").strip().lower()
+        prune_holding_only = state_norm == "holding"
+        total_count = len(pairs)
+
         versions_all: dict[str, str] = {}
         exact_all: dict[str, dict[str, float | None]] = {}
         cards: list[WebAstroCard] = []
         for idx, pair in enumerate(pairs):
+            if prune_holding_only and not pair_holding_and_imbalance(pair)[0]:
+                continue
             raw_id = pair.get("id")
             card_id_str = str(raw_id) if raw_id is not None and str(raw_id).strip() else ""
             if card_id_str:
@@ -1366,27 +1413,26 @@ class WebAstroCardService:
                     "open_condition_pct": mobile_condition(pair, "openPosition"),
                     "close_condition_pct": mobile_condition(pair, "closePosition"),
                 }
-            cards.append(
-                self._attach_open_gate(
-                    pair,
-                    project_web_astro_card(
-                        pair,
-                        lookup,
-                        now=now,
-                        stale_after=stale_after,
-                        est_mmr_pct=est_mmr,
-                        cache_age_ms=cache_age_ms,
-                        unresolved_op_id=unresolved.get(str(raw_id or "")),
-                        upstream_order=idx,
-                        premium_funding_memory=pf_mem,
-                        trading_schedule=trading_schedule,
-                        fee_settings=fee_settings,
-                        liq_risk_monitor=liq_risk_monitor,
-                        interval_transition_tracker=iv_tracker,
-                        symbol_index=symbol_index,
-                    ),
-                )
+            projected = project_web_astro_card(
+                pair,
+                lookup,
+                now=now,
+                stale_after=stale_after,
+                est_mmr_pct=est_mmr,
+                cache_age_ms=cache_age_ms,
+                unresolved_op_id=unresolved.get(str(raw_id or "")),
+                upstream_order=idx,
+                premium_funding_memory=pf_mem,
+                trading_schedule=trading_schedule,
+                fee_settings=fee_settings,
+                liq_risk_monitor=liq_risk_monitor,
+                interval_transition_tracker=iv_tracker,
+                symbol_index=symbol_index,
             )
+            # 列表响应剥离 220 卡重复静态免责文案，由前端常量兜底；单卡详情接口保持原值。
+            projected.risk.liq_note = ""
+            projected.risk.adl_proxy_note = ""
+            cards.append(self._attach_open_gate(pair, projected))
         # O(1) 纯内存挂保镖轻量胶囊（零 I/O）
         guardian = getattr(self.state, "position_guardian", None)
         if guardian is not None:
@@ -1395,14 +1441,14 @@ class WebAstroCardService:
                 if card.id:
                     card.guardian = get_badge(card.id)
         await self._attach_card_timestamps(pairs, cards, int(now.timestamp() * 1000))
-        self._touch_live_bbo_sources(cards, replace=True)
-        self._pin_interval_transition_targets(cards)
-        total_count = len(cards)
+        # 持仓子集轮询绝不能驱逐其他活跃卡片的 BBO/HL pin 与 1h/2h 切频置顶席位。
+        self._touch_live_bbo_sources(cards, replace=not prune_holding_only)
+        if not prune_holding_only:
+            self._pin_interval_transition_targets(cards)
 
         # 轻过滤
         q_norm = (q or "").strip().lower()
         ex_norm = (exchange or "").strip().lower()
-        state_norm = (state or "").strip().lower()
         type_norm = (pair_type or "").strip().upper()
         route_norm = (route or "").strip().lower()
 

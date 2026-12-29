@@ -33,6 +33,10 @@ PAIR_SPREAD_MIN_INTERVAL_SECONDS = 5
 PAIR_SPREAD_MAX_INTERVAL_SECONDS = 86_400
 PAIR_SPREAD_FUNDING_RECORD_INTERVAL_SECONDS = 60
 MAX_PAIR_SPREAD_PRESETS = 24
+MAX_PAIR_SPREAD_COMPARE_GROUPS = 24
+MIN_PAIR_SPREAD_COMPARE_ITEMS = 2
+MAX_PAIR_SPREAD_COMPARE_ITEMS = 6
+MAX_PAIR_SPREAD_COMPARE_HOURS = 2160
 HYPERLIQUID_MAIN_DEX = "main"
 
 
@@ -312,6 +316,65 @@ class PairSpreadPreset(BaseModel):
 
 class PairSpreadPresetMergeRequest(BaseModel):
     presets: list[PairSpreadPreset] = Field(max_length=MAX_PAIR_SPREAD_PRESETS)
+
+
+class PairSpreadCompareItem(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    id: str = Field(min_length=1, max_length=512)
+    leg1: PairSpreadLegQuery
+    leg2: PairSpreadLegQuery
+    leg2_multiplier: float = Field(default=1.0, gt=0)
+    leg1_raw_symbol: str | None = Field(default=None, max_length=128)
+    leg2_raw_symbol: str | None = Field(default=None, max_length=128)
+    leg1_price_multiplier: float = Field(default=1.0, gt=0)
+    leg2_price_multiplier: float = Field(default=1.0, gt=0)
+    leg1_contract_size_multiplier: float | None = Field(default=None, gt=0)
+    leg2_contract_size_multiplier: float | None = Field(default=None, gt=0)
+    reversed: bool = False
+    label: str | None = Field(default=None, max_length=120)
+
+    @field_validator("leg1_raw_symbol", "leg2_raw_symbol", "label", mode="before")
+    @classmethod
+    def normalize_optional_text(cls, value: object) -> object:
+        if not isinstance(value, str):
+            return value
+        cleaned = value.strip()
+        return cleaned or None
+
+
+class PairSpreadCompareGroup(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    id: str = Field(min_length=1, max_length=64)
+    name: str = Field(min_length=1, max_length=60)
+    items: list[PairSpreadCompareItem] = Field(
+        min_length=MIN_PAIR_SPREAD_COMPARE_ITEMS,
+        max_length=MAX_PAIR_SPREAD_COMPARE_ITEMS,
+    )
+    hours: int = Field(default=24, ge=PAIR_SPREAD_MIN_HOURS, le=MAX_PAIR_SPREAD_COMPARE_HOURS)
+    interval_seconds: int = Field(
+        default=60,
+        alias="intervalSeconds",
+        ge=PAIR_SPREAD_MIN_INTERVAL_SECONDS,
+        le=PAIR_SPREAD_MAX_INTERVAL_SECONDS,
+    )
+    layout: Literal["overlay", "grid"] = "overlay"
+    scale: Literal["abs", "delta", "demean"] = "abs"
+    show_diff_ab: bool = Field(default=False, alias="showDiffAB")
+    saved_at: datetime = Field(alias="savedAt")
+
+    @field_validator("id", "name", mode="before")
+    @classmethod
+    def strip_required_text(cls, value: object) -> object:
+        return value.strip() if isinstance(value, str) else value
+
+    @field_validator("saved_at")
+    @classmethod
+    def normalize_compare_saved_at(cls, value: datetime) -> datetime:
+        if value.tzinfo is None:
+            return value.replace(tzinfo=UTC)
+        return value.astimezone(UTC)
 
 
 class PairSpreadCurrentLeg(BaseModel):

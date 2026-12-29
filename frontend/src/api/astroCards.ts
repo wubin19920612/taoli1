@@ -786,6 +786,7 @@ export async function fetchWebAstroCards(params?: {
   state?: string;
   type?: string;
   route?: string;
+  fresh?: boolean;
 }): Promise<WebAstroCardsListResponse> {
   const sp = new URLSearchParams();
   if (params?.q) sp.set("q", params.q);
@@ -793,6 +794,7 @@ export async function fetchWebAstroCards(params?: {
   if (params?.state) sp.set("state", params.state);
   if (params?.type) sp.set("type", params.type);
   if (params?.route) sp.set("route", params.route);
+  if (params?.fresh) sp.set("fresh", "true");
   const qs = sp.toString();
   const res = await sessionFetch(`${API_BASE}${qs ? `?${qs}` : ""}`);
   return parseJsonOrThrow<WebAstroCardsListResponse>(res);

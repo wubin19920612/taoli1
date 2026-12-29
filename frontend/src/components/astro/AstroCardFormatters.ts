@@ -7,9 +7,28 @@ import type {
   LiqLevel,
   PremiumSource,
   WebAstroCard,
+  WebAstroCardRiskMetrics,
   WebAstroIntervalTransition,
   WebAstroSwitchStatus,
 } from "../../api/astroCards";
+
+const DEFAULT_LIVE_LIQ_NOTE =
+  "已接入交易所实盘强平价与整户 MMR；全仓共享腿受同账户全部仓位联动影响，GC 双情景为线性下界（未含阶梯跳档）。";
+const DEFAULT_ADL_PROXY_NOTE =
+  "市场级被减仓风险启发式（代入卡面杠杆），非交易所账户实际 ADL 队列档位。";
+
+export function resolveLiqNote(risk: Pick<WebAstroCardRiskMetrics, "liq_note" | "data_source" | "mmr_assumption_pct">): string {
+  const raw = (risk.liq_note || "").trim();
+  if (raw) return raw;
+  if (risk.data_source === "live") return DEFAULT_LIVE_LIQ_NOTE;
+  const mmr = Number.isFinite(risk.mmr_assumption_pct) ? risk.mmr_assumption_pct.toFixed(2) : "1.00";
+  return `按单腿逐仓理论估算（假设 MMR≈${mmr}%，不含资金费累计与阶梯 MMR）；全仓或 gc-* 跨所账户受同账户其他仓位盈亏共享影响，真实强平价可能更高或更低，请以交易所实盘为准。`;
+}
+
+export function resolveAdlProxyNote(risk: Pick<WebAstroCardRiskMetrics, "adl_proxy_note">): string {
+  const raw = (risk.adl_proxy_note || "").trim();
+  return raw || DEFAULT_ADL_PROXY_NOTE;
+}
 
 export function formatPct(val: number | null | undefined, digits = 2, signed = false): string {
   if (val === null || val === undefined || !Number.isFinite(val)) return "—";
@@ -532,7 +551,7 @@ function normalizeExchangeForPairSpread(rawEx: string | null | undefined): strin
   return PAIR_SPREAD_EXCHANGE_ALIASES[cleaned] ?? cleaned;
 }
 
-function isPairSpreadLegSupported(exchange: string, marketType: "spot" | "future"): boolean {
+export function isPairSpreadLegSupported(exchange: string, marketType: "spot" | "future"): boolean {
   if (!SUPPORTED_PAIR_SPREAD_EXCHANGES.has(exchange)) return false;
   if (exchange === "binance_alpha" && marketType !== "spot") return false;
   if (exchange === "arcus" && marketType !== "future") return false;
@@ -540,7 +559,7 @@ function isPairSpreadLegSupported(exchange: string, marketType: "spot" | "future
   return true;
 }
 
-function splitLegSymbolAndDex(
+export function splitLegSymbolAndDex(
   exchange: string,
   marketType: "spot" | "future",
   rawSymbol: string | null | undefined,

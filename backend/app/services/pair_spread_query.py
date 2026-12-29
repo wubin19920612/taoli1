@@ -528,7 +528,7 @@ def _display_time(value: datetime) -> str:
 
 
 def _query_window_hours(hours: int) -> list[int]:
-    candidates = [hours, 720, 168, 72, 24, 12, 6, 3, 1]
+    candidates = [hours, 2160, 720, 168, 72, 24, 12, 6, 3, 1]
     return list(dict.fromkeys(candidate for candidate in candidates if 0 < candidate <= hours))
 
 
@@ -1411,6 +1411,8 @@ class PairSpreadQueryService:
         include_current: bool = True,
         include_series: bool = True,
         include_open_interest: bool = True,
+        include_funding: bool = True,
+        include_hourly_volume: bool = True,
     ) -> PairSpreadQueryResult:
         if leg2_multiplier <= 0:
             raise PairSpreadQueryError("leg2_multiplier must be positive")
@@ -1489,7 +1491,7 @@ class PairSpreadQueryService:
         ]
         parallel_current = include_current and self._can_parallelize_current_with_klines()
         if parallel_current:
-            if include_series:
+            if include_series and include_funding:
                 # 历史费率起点前移 12h 仅用于提取窗口前置锚点，funding_history 仍严格限定在窗口内。
                 gathered_first = await asyncio.gather(
                     *first_kline_coros,
@@ -1609,7 +1611,7 @@ class PairSpreadQueryService:
             if not parallel_current:
                 funding_start = points[0].bucket_at
                 funding_end = points[-1].bucket_at
-                if include_series:
+                if include_series and include_funding:
                     current_leg1, current_leg2, funding1, funding2 = await asyncio.gather(
                         self._fetch_current_with_warning(leg1, cur1_warnings),
                         self._fetch_current_with_warning(leg2, cur2_warnings),
@@ -1627,7 +1629,7 @@ class PairSpreadQueryService:
                     )
             _extend_unique(warnings, cur1_warnings)
             _extend_unique(warnings, cur2_warnings)
-            if include_series:
+            if include_series and include_funding:
                 _extend_unique(warnings, fund1_warnings)
                 _extend_unique(warnings, fund2_warnings)
                 funding_start = points[0].bucket_at
@@ -1687,13 +1689,17 @@ class PairSpreadQueryService:
             leg2_multiplier=leg2_multiplier,
             interval_seconds=resolved_interval_seconds,
         )
-        realtime_funding = _realtime_funding_points_from_current(
-            cache_key,
-            current,
-            observed_at=observed_at,
-            interval_seconds=resolved_interval_seconds,
-            hours=hours,
-            warnings=warnings,
+        realtime_funding = (
+            _realtime_funding_points_from_current(
+                cache_key,
+                current,
+                observed_at=observed_at,
+                interval_seconds=resolved_interval_seconds,
+                hours=hours,
+                warnings=warnings,
+            )
+            if include_series and include_funding
+            else []
         )
         if include_open_interest:
             oi_warnings: list[str] = []
@@ -1770,7 +1776,7 @@ class PairSpreadQueryService:
             points=points if include_series else [],
             hourly_volume=(
                 build_pair_hourly_volume_points(leg1_klines, leg2_klines)
-                if include_series
+                if include_series and include_hourly_volume
                 else []
             ),
             open_interest=open_interest if include_series else [],
@@ -1779,11 +1785,11 @@ class PairSpreadQueryService:
             open_interest_leg2_source=open_interest_sources[2],
             funding_history=(
                 sorted(funding1 + funding2, key=lambda item: item.funding_time)
-                if include_series
+                if include_series and include_funding
                 else []
             ),
-            funding_anchors=funding_anchors if include_series else [],
-            realtime_funding=realtime_funding if include_series else [],
+            funding_anchors=funding_anchors if include_series and include_funding else [],
+            realtime_funding=realtime_funding if include_series and include_funding else [],
             warnings=warnings,
         )
 
