@@ -22,6 +22,7 @@ def test_rollback_calls_stay_in_isolated_connection_modules():
         "db/database.py",  # Recovery releases only a failed read snapshot.
         "db/market_identity_repository.py",
         "services/pair_spread_presets.py",
+        "services/pair_spread_compare_groups.py",  # Shares dedicated preset_db + _write_lock with pair_spread_presets.
         "services/astro_card_attempts.py",
         "services/astro_drafts.py",  # Dedicated drafts_db connection, never the shared business writer.
     }
@@ -133,9 +134,12 @@ async def test_sqlite_pragmas_and_bounded_auxiliary_page_caches(tmp_path):
             app.state.mobile_price_watch.repo.db,
             app.state.market_identity_repo.db,
             app.state.pair_spread_preset_repo.db,
+            app.state.pair_spread_compare_group_repo.db,
             app.state.astro_draft_store._db,
             app.state.semi_signal_repo.db,
         ]
+        assert app.state.pair_spread_compare_group_repo.db is app.state.pair_spread_preset_repo.db
+        assert app.state.pair_spread_compare_group_repo._lock is app.state.pair_spread_preset_repo._write_lock
         for aux_db in aux_connections:
             assert aux_db is not app.state.db
             assert await _pragma_int(aux_db, "synchronous") == 1
