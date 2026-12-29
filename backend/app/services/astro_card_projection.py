@@ -79,10 +79,39 @@ def _funding_arb_settings_for_leverage(leverage: int) -> FundingArbitrageSetting
 
 
 DISPLAY_STALE_GRACE_SECONDS = 180.0
+WS_BOOK_UPSTREAM_MAX_AGE_SECONDS = 120.0
 
 
 def _ensure_utc(dt: datetime) -> datetime:
     return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+
+
+def _timestamp_age_seconds(ts: datetime, now_dt: datetime) -> float:
+    return max(0.0, (now_dt - _ensure_utc(ts)).total_seconds())
+
+
+def is_market_display_fresh(
+    market: MarketSnapshot,
+    now_dt: datetime,
+    stale_after: float,
+    *,
+    max_ws_upstream_age: float = WS_BOOK_UPSTREAM_MAX_AGE_SECONDS,
+) -> tuple[bool, float]:
+    """展示新鲜度判定（与 routes_triage 同源，严禁用于 Safe Close 等交易写风控门禁）。
+
+    - 核查采集/本地到达时间 received_age <= stale_after（确保连接与采集存活）；
+    - 对增量 WS 盘口流（quote_kind == "book" 且存在 upstream_timestamp），放宽
+      upstream_age <= max(stale_after, 120.0)，消除清淡盘口 31s-120s 死亡闪烁窗。
+    """
+    received_age = _timestamp_age_seconds(market.timestamp, now_dt)
+    if received_age > stale_after:
+        return False, received_age
+    if market.upstream_timestamp is not None:
+        upstream_age = _timestamp_age_seconds(market.upstream_timestamp, now_dt)
+        limit = max(stale_after, max_ws_upstream_age) if market.quote_kind == "book" else stale_after
+        if upstream_age > limit:
+            return False, upstream_age
+    return True, received_age
 
 
 def _market_display_age_seconds(market: MarketSnapshot, now: datetime) -> float:
@@ -261,6 +290,11 @@ def apply_live_bbo_overlay(
             if row.market_type != MarketType.FUTURE or not row.raw_symbol:
                 return row
             hl_stream = getattr(app_state, "hyperliquid_bbo_stream", None)
+            if hl_stream is not None and getattr(hl_stream, "_connected", None) is False:
+                if row.quote_kind == "book" and "WS bbo" in (row.data_source or ""):
+                    # WS 断连期间仅降级副本的 quote_kind 以立刻终止增量 WS 保活，不篡改底表时间戳
+                    return row.model_copy(update={"quote_kind": "reference"})
+                return row
             get_fresh = getattr(hl_stream, "get_fresh", None)
             if not callable(get_fresh):
                 return row
@@ -269,8 +303,10 @@ def apply_live_bbo_overlay(
                 return row
             raw_bid, raw_bid_size, raw_ask, raw_ask_size, exchange_time_ms, _ = bbo
             quote_time = datetime.fromtimestamp(exchange_time_ms / 1000.0, tz=UTC)
-            if stale_after is not None and max(0.0, (current_now - quote_time).total_seconds()) > stale_after:
-                return row
+            if stale_after is not None:
+                hl_ws_limit = max(stale_after, WS_BOOK_UPSTREAM_MAX_AGE_SECONDS)
+                if max(0.0, (current_now - quote_time).total_seconds()) > hl_ws_limit:
+                    return row
             if not row_is_estimated:
                 compare_base = baseline_book_ts or baseline_local_ts
                 if quote_time <= compare_base:
@@ -1104,34 +1140,50 @@ def project_web_astro_card(
     markets: list[MarketSnapshot | None] = []
     fallback_markets: list[MarketSnapshot | None] = []
     ages: list[float | None] = []
+    display_ages: list[float | None] = []
     error = "" if legs else "无法从卡片名称识别两腿标的"
     missing_fields: list[str] = []
 
     grace_limit = max(stale_after, DISPLAY_STALE_GRACE_SECONDS)
     for leg in legs:
-        candidates = [
-            (row, _market_age_seconds(row, current_now), _market_display_age_seconds(row, current_now))
-            for row in lookup(leg)
-        ]
-        selected = next(
-            ((row, strict_age, disp_age) for row, strict_age, disp_age in candidates if disp_age <= stale_after),
+        candidates = []
+        for row in lookup(leg):
+            strict_age = _market_age_seconds(row, current_now)
+            disp_age = _market_display_age_seconds(row, current_now)
+            ws_fresh, ws_disp_age = is_market_display_fresh(row, current_now, stale_after)
+            candidates.append((row, strict_age, disp_age, ws_fresh, ws_disp_age))
+        selected_ws = next(
+            (item for item in candidates if item[3]),
+            None,
+        )
+        selected_overlay = None if selected_ws is not None else next(
+            (item for item in candidates if item[2] <= stale_after),
             None,
         )
         fb_best = min(candidates, key=lambda item: item[1], default=None)
-        if selected is not None:
-            markets.append(selected[0])
-            fallback_markets.append(fb_best[0] if fb_best else selected[0])
-            # 始终保留底表真实 strict_age，确保 Safe Close 等风控门禁严拒底层陈旧行
-            ages.append(selected[1])
+        if selected_ws is not None:
+            markets.append(selected_ws[0])
+            fallback_markets.append(fb_best[0] if fb_best else selected_ws[0])
+            # 严格风控：ages 始终保留底表真实 strict_age（Safe Close >15s 硬拒不变）；展示 stale 认增量 WS 到达新鲜度
+            ages.append(selected_ws[1])
+            display_ages.append(selected_ws[4])
+        elif selected_overlay is not None:
+            markets.append(selected_overlay[0])
+            fallback_markets.append(fb_best[0] if fb_best else selected_overlay[0])
+            # Layer 2 续命仍保底表 strict_age 使 stale=True，不放松 #T057 契约与 Safe Close 门禁
+            ages.append(selected_overlay[1])
+            display_ages.append(selected_overlay[1])
         elif fb_best is not None and fb_best[1] <= grace_limit:
             # 对齐 #T037 展示宽限窗（<=180s）：继续投影价差与资金费率，ages 保留 >stale_after 使 stale=True
             markets.append(fb_best[0])
             fallback_markets.append(fb_best[0])
             ages.append(fb_best[1])
+            display_ages.append(fb_best[1])
         else:
             markets.append(None)
             fallback_markets.append(fb_best[0] if fb_best else None)
             ages.append(fb_best[1] if fb_best else None)
+            display_ages.append(fb_best[1] if fb_best else None)
             if not error:
                 venue = EXCHANGE_LABELS.get(leg.exchange, leg.exchange)
                 mtype = "现货" if leg.market_type == MarketType.SPOT else "永续"
@@ -1420,7 +1472,8 @@ def project_web_astro_card(
         )
 
     snapshot_age_s = max(ages) if ages and None not in ages else None
-    stale = bool(error) or (snapshot_age_s is not None and snapshot_age_s > stale_after)
+    display_age_s = max(display_ages) if display_ages and None not in display_ages else None
+    stale = bool(error) or (display_age_s is not None and display_age_s > stale_after)
 
     dex_a_val = _card_leg_dex(legs[0], a, fb_a) if legs else None
     dex_b_val = _card_leg_dex(legs[1], b, fb_b) if len(legs) >= 2 else None

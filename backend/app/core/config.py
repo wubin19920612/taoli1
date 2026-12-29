@@ -48,7 +48,7 @@ class Settings:
     eqn_news_poll_seconds: float = 10.0
     hl_bbo_enabled: bool = True
     hl_bbo_max_age_seconds: float = 10.0
-    hl_bbo_max_coins: int = 450
+    hl_bbo_max_coins: int = 800
     gate_bbo_enabled: bool = False
     gate_batch_quotes_executable: bool = False
     gate_bbo_min_volume_usd: float = 5_000_000
@@ -514,7 +514,7 @@ def get_settings() -> Settings:
         eqn_news_poll_seconds=float(os.getenv("EQN_NEWS_POLL_SECONDS", "10")),
         hl_bbo_enabled=bool_env("HL_BBO_ENABLED", True),
         hl_bbo_max_age_seconds=float(os.getenv("HL_BBO_MAX_AGE_SECONDS", "10")),
-        hl_bbo_max_coins=int(os.getenv("HL_BBO_MAX_COINS", "450")),
+        hl_bbo_max_coins=int(os.getenv("HL_BBO_MAX_COINS", "800")),
         gate_bbo_enabled=gate_bool_env("GATE_BBO_ENABLED"),
         gate_batch_quotes_executable=gate_bool_env("GATE_BATCH_QUOTES_EXECUTABLE"),
         gate_bbo_min_volume_usd=float(os.getenv("GATE_BBO_MIN_VOLUME_USD", "5000000")),

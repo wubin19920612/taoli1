@@ -36,9 +36,12 @@ from app.models.settings import (
 )
 from app.services.arb_sentinel import ArbSentinelService
 from app.services.astro_card_projection import (
+    WS_BOOK_UPSTREAM_MAX_AGE_SECONDS,
     _funding_bounds,
     _premium_metric_with_denoise,
+    _timestamp_age_seconds,
     apply_live_bbo_overlay,
+    is_market_display_fresh as _is_market_display_fresh,
 )
 from app.services.delisting_context import DELISTING_FLAG_CODE, DelistingContextIndex
 from app.services.dividend_context import (
@@ -753,36 +756,37 @@ def _lookup_live_leg_market(
 
 
 OFFLINE_PIN_STALE_GRACE_SECONDS = 180.0
-WS_BOOK_UPSTREAM_MAX_AGE_SECONDS = 120.0
 
 
-def _timestamp_age_seconds(ts: datetime, now_dt: datetime) -> float:
-    observed = ts.replace(tzinfo=UTC) if ts.tzinfo is None else ts
-    return max(0.0, (now_dt - observed).total_seconds())
-
-
-def _is_market_display_fresh(
-    market: MarketSnapshot,
-    now_dt: datetime,
-    stale_after: float,
-    *,
-    max_ws_upstream_age: float = WS_BOOK_UPSTREAM_MAX_AGE_SECONDS,
-) -> tuple[bool, float]:
-    """队列/固定卡展示新鲜度判定（严禁用于交易风控门禁）。
-
-    - 核查采集到达时间 received_age <= stale_after（确保连接与采集存活）；
-    - 对增量 WS 盘口流（quote_kind == "book" 且存在 upstream_timestamp），放宽
-      upstream_age <= max(stale_after, 120.0)，消除清淡盘口 30s-120s 死亡闪烁窗。
-    """
-    received_age = _timestamp_age_seconds(market.timestamp, now_dt)
-    if received_age > stale_after:
-        return False, received_age
-    if market.upstream_timestamp is not None:
-        upstream_age = _timestamp_age_seconds(market.upstream_timestamp, now_dt)
-        limit = max(stale_after, max_ws_upstream_age) if market.quote_kind == "book" else stale_after
-        if upstream_age > limit:
-            return False, upstream_age
-    return True, received_age
+def _sync_hl_bbo_pins_from_routes(app_state: Any, pinned_routes: list[TriagePinnedRoute]) -> None:
+    """非阻塞将队列固定卡中的 Hyperliquid 永续标的置顶至 WS 订阅池与 HIP-3 优先刷新集。"""
+    hl_stream = getattr(app_state, "hyperliquid_bbo_stream", None)
+    pin_fn = getattr(hl_stream, "pin_coins", None)
+    if not callable(pin_fn):
+        return
+    coins: list[str] = []
+    seen: set[str] = set()
+    for pin in pinned_routes:
+        legs = (
+            (pin.buy_exchange, pin.buy_market_type, pin.buy_raw_symbol, pin.buy_hl_dex),
+            (pin.sell_exchange, pin.sell_market_type, pin.sell_raw_symbol, pin.sell_hl_dex),
+        )
+        for ex, mtype, raw_sym, hl_dex in legs:
+            norm_ex = (ex or "").strip().lower().removeprefix("gc-")
+            if norm_ex not in ("hyperliquid", "hl", "hyper") or mtype != "future":
+                continue
+            coin = (raw_sym or "").strip()
+            if not coin:
+                base = (pin.symbol or "").strip().upper().removesuffix("USDT")
+                dex = (hl_dex or "").strip().lower()
+                coin = f"{dex}:{base}" if (base and dex and dex != "main") else base
+            if coin and not coin.startswith("@") and "/" not in coin and coin not in seen:
+                seen.add(coin)
+                coins.append(coin)
+    try:
+        pin_fn(coins, replace=True, source="triage")
+    except Exception:  # noqa: BLE001 - 置顶同步异常绝不拖挂队列主链路
+        _logger.debug("Hyperliquid BBO pin_coins (triage) failed", exc_info=False)
 
 
 def _apply_leg_display_metrics(
@@ -1150,6 +1154,7 @@ async def list_triage_signals(
             _logger.warning("读取固定交易对列表降级", exc_info=True)
             pinned_routes = []
     pinned_by_key = {p.route_key: p for p in pinned_routes}
+    _sync_hl_bbo_pins_from_routes(request.app.state, pinned_routes)
 
     if delisting is not None and ann_repo is not None:
         try:
@@ -2116,6 +2121,9 @@ async def toggle_triage_pinned_route(
             status_code=422,
             detail=f"固定交易对参数校验失败（最多 {MAX_TRIAGE_PINNED_ROUTES} 条）",
         ) from exc
+
+    if changed:
+        _sync_hl_bbo_pins_from_routes(request.app.state, saved_routes)
 
     return {
         "ok": True,

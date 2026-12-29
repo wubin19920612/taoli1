@@ -1581,7 +1581,7 @@ function parseStructuredError(text: string, status: number): TriageApiError {
 }
 
 export const DEFAULT_TRIAGE_DOSSIER_TIMEOUT_MS = 12_000;
-export const DEFAULT_TRIAGE_LIST_TIMEOUT_MS = 10_000;
+export const DEFAULT_TRIAGE_LIST_TIMEOUT_MS = 15_000;
 
 async function requestJson<T>(
   path: string,

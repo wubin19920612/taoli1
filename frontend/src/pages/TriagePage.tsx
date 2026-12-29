@@ -1210,6 +1210,11 @@ export function TriagePage() {
   const signalsSeqRef = useRef(0);
   const signalsAbortRef = useRef<AbortController | null>(null);
   const signalsInFlightSinceRef = useRef(0);
+  const signalsConsecutiveFailRef = useRef(0);
+  const hasQueueSnapshotRef = useRef(false);
+  const lastDraftsFetchedAtRef = useRef(0);
+  const queueTabRef = useRef(queueTab);
+  queueTabRef.current = queueTab;
   const dossierSeqRef = useRef(0);
   const dossierAbortRef = useRef<AbortController | null>(null);
   const dossierInFlightRef = useRef(false);
@@ -1233,12 +1238,12 @@ export function TriagePage() {
   }, [dossier?.generated_at_ms]);
 
   const loadSignals = useCallback(
-    async (opts: { silent?: boolean; skipMutes?: boolean; skipIfInFlight?: boolean } = {}) => {
-      // 定时静默轮询若上一批队列请求在 10s 内仍在途，跳过本拍避免每 5s 反复中止自身导致左侧快照停滞
+    async (opts: { silent?: boolean; skipMutes?: boolean; skipIfInFlight?: boolean; forceDrafts?: boolean } = {}) => {
+      // 定时静默轮询若上一批队列请求在 18s 内（高于 15s 请求超时）仍在途，跳过本拍避免边界撞车中止自身
       if (
         opts.skipIfInFlight &&
         signalsInFlightSinceRef.current > 0 &&
-        Date.now() - signalsInFlightSinceRef.current < 10_000
+        Date.now() - signalsInFlightSinceRef.current < 18_000
       ) {
         return;
       }
@@ -1249,9 +1254,18 @@ export function TriagePage() {
     signalsInFlightSinceRef.current = Date.now();
     if (!opts.silent) setSignalsLoading(true);
     try {
+      const shouldSkipDrafts =
+        queueOnlyMode &&
+        Boolean(opts.silent) &&
+        !opts.forceDrafts &&
+        queueTabRef.current !== "drafts" &&
+        lastDraftsFetchedAtRef.current > 0 &&
+        Date.now() - lastDraftsFetchedAtRef.current < 30_000;
       const [sigResp, draftsResp, mutesResp] = await Promise.all([
         listTriageSignals({ active_only: true, include_watch: true, limit: 60 }, controller.signal),
-        listAstroDrafts(50, controller.signal, { redirectOnUnauthorized: false }).catch(() => null),
+        shouldSkipDrafts
+          ? Promise.resolve(null)
+          : listAstroDrafts(50, controller.signal, { redirectOnUnauthorized: false }).catch(() => null),
         opts.skipMutes || (queueOnlyMode && opts.silent) ? Promise.resolve(null) : listTriageMutes(controller.signal).catch(() => null)
       ]);
       if (seq !== signalsSeqRef.current) return;
@@ -1286,7 +1300,9 @@ export function TriagePage() {
       if (Array.isArray(sigResp.alias_groups)) {
         setAliasGroups(sigResp.alias_groups);
       }
+      const syncedNowMs = Date.now();
       if (draftsResp !== null) {
+        lastDraftsFetchedAtRef.current = syncedNowMs;
         setRecentDrafts(draftsResp);
       }
       if (mutesResp && Array.isArray(mutesResp.items)) {
@@ -1295,7 +1311,8 @@ export function TriagePage() {
           setDefaultExcludedExchanges(mutesResp.default_excluded_exchanges);
         }
       }
-      const syncedNowMs = Date.now();
+      signalsConsecutiveFailRef.current = 0;
+      hasQueueSnapshotRef.current = true;
       setQueueNowMs(syncedNowMs);
       setQueueLastUpdatedMs(syncedNowMs);
       setSignalsError(null);
@@ -1465,7 +1482,14 @@ export function TriagePage() {
       }
     } catch (err) {
       if (controller.signal.aborted || seq !== signalsSeqRef.current) return;
-      setSignalsError(err instanceof Error ? err.message : String(err));
+      signalsConsecutiveFailRef.current += 1;
+      const shouldSuppress =
+        Boolean(opts.silent) &&
+        hasQueueSnapshotRef.current &&
+        signalsConsecutiveFailRef.current < 2;
+      if (!shouldSuppress) {
+        setSignalsError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
       if (seq === signalsSeqRef.current) {
         signalsInFlightSinceRef.current = 0;
@@ -3985,7 +4009,19 @@ export function TriagePage() {
       </header>
       ) : null}
 
-      {signalsError ? <Alert type="warning" showIcon message={`信号队列刷新异常：${signalsError}`} /> : null}
+      {signalsError ? (
+        <Alert
+          className="triage-signals-error-alert"
+          type="warning"
+          showIcon
+          message={`信号队列刷新异常：${signalsError}`}
+          action={
+            <Button size="small" onClick={() => void loadSignals()}>
+              重试
+            </Button>
+          }
+        />
+      ) : null}
 
       <div className={`triage-layout${hideDetail ? " is-detail-hidden" : ""}`}>
         {/* 左侧：活跃机会队列 / 观察池 / 近期草案 */}
@@ -6960,7 +6996,7 @@ export function TriagePage() {
         onConfirmed={(result: AstroDraftConfirmResponse) => {
           const cid = result.card_id ?? result.draft.expected_card_id ?? null;
           if (cid) setLastConfirmedCardId(cid);
-          void loadSignals({ silent: true });
+          void loadSignals({ silent: true, forceDrafts: true });
           if (!queueOnlyMode && activeQuery) {
             void loadDossier(activeQuery, { forceRefresh: true });
           }

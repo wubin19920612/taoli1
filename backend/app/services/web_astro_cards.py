@@ -666,7 +666,7 @@ class WebAstroCardService:
         return str(row["id"]) if row is not None else None
 
     def _touch_live_bbo_sources(self, cards: list[WebAstroCard], *, replace: bool) -> None:
-        """非阻塞通知 Gate WS 白名单与 Layer 2 CEX BBO 服务，任何异常静默隔离。"""
+        """非阻塞通知 Gate/HL WS 白名单与 Layer 2 CEX BBO 服务，任何异常静默隔离。"""
         try:
             gate_pins, cex_targets = extract_live_bbo_targets(cards)
         except Exception:  # noqa: BLE001
@@ -678,6 +678,38 @@ class WebAstroCardService:
                 pin_fn(gate_pins, replace=replace)
             except Exception:  # noqa: BLE001
                 logger.debug("Gate BBO pin_subscriptions failed", exc_info=False)
+        hl_stream = getattr(self.state, "hyperliquid_bbo_stream", None)
+        hl_pin_fn = getattr(hl_stream, "pin_coins", None)
+        if callable(hl_pin_fn):
+            try:
+                ordered = sorted(
+                    enumerate(cards),
+                    key=lambda item: (
+                        not item[1].holding,
+                        item[1].state != "running",
+                        item[1].state == "paused",
+                        item[1].upstream_order if item[1].upstream_order is not None else item[0],
+                        item[0],
+                    ),
+                )
+                hl_pins: list[str] = []
+                hl_seen: set[str] = set()
+                for _, card in ordered:
+                    ctype = (card.type or "FF").strip().upper()
+                    for ex, is_spot, raw_sym in (
+                        (card.buy_ex, ctype[0:1] == "S", card.raw_symbol_a),
+                        (card.sell_ex, ctype[1:2] == "S", card.raw_symbol_b),
+                    ):
+                        norm_ex = (ex or "").strip().lower().removeprefix("gc-")
+                        if norm_ex not in ("hyperliquid", "hl", "hyper") or is_spot:
+                            continue
+                        cleaned = (raw_sym or "").strip()
+                        if cleaned and not cleaned.startswith("@") and "/" not in cleaned and cleaned not in hl_seen:
+                            hl_seen.add(cleaned)
+                            hl_pins.append(cleaned)
+                hl_pin_fn(hl_pins, replace=replace, source="astro")
+            except Exception:  # noqa: BLE001
+                logger.debug("Hyperliquid BBO pin_coins (astro) failed", exc_info=False)
         live_bbo = getattr(self.state, "astro_card_live_bbo", None)
         touch_fn = getattr(live_bbo, "touch", None)
         if callable(touch_fn):

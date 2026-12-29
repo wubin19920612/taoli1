@@ -104,6 +104,26 @@
   border-radius: 0;
 }
 
+.triage-signals-error-alert {
+  padding: 6px 10px;
+  gap: 8px;
+}
+
+.triage-signals-error-alert .ant-alert-content {
+  min-width: 0;
+}
+
+.triage-signals-error-alert .ant-alert-message {
+  font-size: 12px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.triage-signals-error-alert .ant-alert-action {
+  margin-inline-start: 6px;
+  flex: 0 0 auto;
+}
+
 .triage-page.is-queue-only .triage-layout {
   flex: 1 1 auto;
   min-height: 0;

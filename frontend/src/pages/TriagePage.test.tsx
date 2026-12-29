@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   TriageApiError,
@@ -24,6 +24,7 @@ import {
   type ArbSentinelRadarStatus,
   type AstroDraftRecord,
   type TriageDossierResponse,
+  type TriageSignalItem,
   type TriageSignalsResponse
 } from "../api/triage";
 import {
@@ -5734,5 +5735,106 @@ describe("TriagePage & AstroDraftDrawer (Phase 2)", () => {
     });
     localStorage.removeItem("taoli1:triage-stealth-mode.v1");
     window.history.pushState({}, "", "/");
+  });
+
+  it("swallows 1st silent queue timeout, alerts with Retry on 2nd consecutive failure, resets on success/Retry, alerts immediately on empty screen, and skips drafts within 30s in queueOnlyMode (#T060)", async () => {
+    const baseSignal: TriageSignalItem = {
+      signal_id: "sig-t060-1",
+      signal_key: "SPREAD_REVERSION:OPENAI:FF:gate:future:hyperliquid:future:io",
+      route_key: "OPENAI:FF:gate:future:hyperliquid:future:io",
+      strategy_type: "SPREAD_REVERSION",
+      symbol: "OPENAIUSDT",
+      pair_type: "FF",
+      route: {
+        symbol: "OPENAIUSDT",
+        pair_type: "FF",
+        buy_exchange: "gate",
+        buy_market_type: "future",
+        buy_raw_symbol: "OPENAI_USDT",
+        sell_exchange: "hyperliquid",
+        sell_market_type: "future",
+        sell_raw_symbol: "io:OAI",
+        sell_hl_dex: "io"
+      },
+      metrics: { open_spread_pct: 2.1, close_spread_pct: 2.3 },
+      red_flags: [],
+      score: 70,
+      expires_at_ms: Date.now() + 60_000,
+      created_at_ms: Date.now()
+    };
+    const okResp: TriageSignalsResponse = {
+      actionable: [baseSignal],
+      watch: [],
+      pinned: [],
+      event_intel_health: { configured: true, available: true, stale: false, age_seconds: 1 },
+      generated_at_ms: Date.now()
+    };
+
+    // 1) 首屏空数据超时：立即弹带「重试」按钮的 Alert，点击重试成功即消失
+    window.history.replaceState({}, "", "/?page=triage&mode=queue");
+    vi.mocked(listTriageSignals)
+      .mockReset()
+      .mockRejectedValueOnce(new TriageApiError("请求超时（>15s），服务端或网络较慢，请点击重试", 504))
+      .mockResolvedValue(okResp);
+    vi.mocked(listAstroDrafts).mockReset().mockResolvedValue([]);
+
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const { unmount } = render(<TriagePage />);
+      expect(await screen.findByText(/信号队列刷新异常：请求超时（>15s）/)).toBeTruthy();
+      const firstRetryBtn = screen.getByRole("button", { name: /重\s*试/ });
+      fireEvent.click(firstRetryBtn);
+      await waitFor(() => expect(screen.queryByText(/信号队列刷新异常/)).toBeNull());
+      expect(await screen.findByText("OPENAI")).toBeTruthy();
+      const initialDraftCalls = vi.mocked(listAstroDrafts).mock.calls.length;
+      // 首屏非静默失败 + 手动点击「重试」非静默拉取，共调用 2 次
+      expect(initialDraftCalls).toBe(2);
+
+      // 2) 已有数据后第 1 次静默轮询超时：静默吞掉不弹 Alert，且 30s 内不重复拉 listAstroDrafts
+      vi.mocked(listTriageSignals).mockRejectedValueOnce(
+        new TriageApiError("请求超时（>15s），服务端或网络较慢，请点击重试", 504)
+      );
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3_100);
+      });
+      expect(screen.queryByText(/信号队列刷新异常/)).toBeNull();
+      expect(vi.mocked(listAstroDrafts).mock.calls.length).toBe(initialDraftCalls);
+
+      // 3) 连续第 2 次静默轮询超时：弹出带「重试」按钮的 Alert
+      vi.mocked(listTriageSignals).mockRejectedValueOnce(
+        new TriageApiError("请求超时（>15s），服务端或网络较慢，请点击重试", 504)
+      );
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3_100);
+      });
+      expect(screen.getByText(/信号队列刷新异常：请求超时（>15s）/)).toBeTruthy();
+      expect(screen.getByRole("button", { name: /重\s*试/ })).toBeTruthy();
+
+      // 4) 后续静默轮询成功：自动清零计数并隐藏 Alert；此后单次超时再次被静默吞掉
+      vi.mocked(listTriageSignals).mockResolvedValueOnce(okResp);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3_100);
+      });
+      expect(screen.queryByText(/信号队列刷新异常/)).toBeNull();
+
+      vi.mocked(listTriageSignals).mockRejectedValueOnce(
+        new TriageApiError("请求超时（>15s），服务端或网络较慢，请点击重试", 504)
+      );
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3_100);
+      });
+      expect(screen.queryByText(/信号队列刷新异常/)).toBeNull();
+
+      // 5) 超过 30s 后再次静默轮询：恢复拉取一次 listAstroDrafts(50)
+      vi.mocked(listTriageSignals).mockResolvedValue(okResp);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(21_000);
+      });
+      expect(vi.mocked(listAstroDrafts).mock.calls.length).toBeGreaterThan(initialDraftCalls);
+      unmount();
+    } finally {
+      vi.useRealTimers();
+      window.history.replaceState({}, "", "/");
+    }
   });
 });

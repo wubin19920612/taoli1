@@ -36,9 +36,16 @@ class HyperliquidBboStream:
     # the connection itself is live; the per-quote cap bounds silently lost streams.
     quote_max_age_seconds = 120.0
 
-    def __init__(self, *, max_coins: int = 450, max_age_seconds: float = 10.0):
+    _PIN_SOURCES = ("astro", "triage", "default")
+    _MAX_CANDIDATES = 2000
+
+    def __init__(self, *, max_coins: int = 800, max_age_seconds: float = 10.0, max_pinned_coins: int = 128):
         self.max_coins = max_coins
         self.max_age_seconds = max_age_seconds
+        self.max_pinned_coins = max(1, int(max_pinned_coins))
+        self._all_candidates: set[str] = set()
+        self._pinned_by_source: dict[str, list[str]] = {}
+        self._pinned_coins: set[str] = set()
         self._coins: set[str] = set()
         self._quotes: dict[str, BboQuote] = {}
         self._changed = asyncio.Event()
@@ -50,14 +57,19 @@ class HyperliquidBboStream:
         # Per-second buckets, not a timestamp per message; memory stays bounded.
         self._message_counts: deque[tuple[int, int]] = deque(maxlen=301)
 
-    def set_coins(self, coins: Iterable[str]) -> None:
-        candidates = {
-            coin for coin in coins
-            if isinstance(coin, str) and coin and not coin.startswith("@") and "/" not in coin
-        }
-        # Keep sent subscriptions first; metadata ordering must not churn a capped set.
+    @staticmethod
+    def _is_valid_coin(coin: object) -> bool:
+        return isinstance(coin, str) and bool(coin) and not coin.startswith("@") and "/" not in coin
+
+    def _reselect_coins(self) -> None:
+        # 持仓/固定卡置顶 > 已订阅防抖 > ASCII 稳定序，避免新上 HIP-3 合约把活跃持仓挤出上限
         selected = set(sorted(
-            candidates, key=lambda coin: (coin not in self._subscribed, coin),
+            self._all_candidates,
+            key=lambda coin: (
+                coin not in self._pinned_coins,
+                coin not in self._subscribed,
+                coin,
+            ),
         )[:self.max_coins])
         if selected == self._coins:
             return
@@ -65,6 +77,68 @@ class HyperliquidBboStream:
             self._quotes.pop(coin, None)
         self._coins = selected
         self._changed.set()
+
+    def set_coins(self, coins: Iterable[str]) -> None:
+        candidates = {coin for coin in coins if self._is_valid_coin(coin)}
+        if len(candidates) > self._MAX_CANDIDATES:
+            candidates = set(sorted(
+                candidates,
+                key=lambda coin: (
+                    coin not in self._pinned_coins,
+                    coin not in self._subscribed,
+                    coin,
+                ),
+            )[:self._MAX_CANDIDATES])
+        self._all_candidates = candidates
+        self._reselect_coins()
+
+    def pin_coins(
+        self,
+        coins: Iterable[str],
+        *,
+        replace: bool = True,
+        source: str = "default",
+    ) -> None:
+        """有界置顶白名单（按来源隔离，单源上限 max_pinned_coins），优先保留在架持仓/固定卡标的。"""
+        bucket = source if source in self._PIN_SOURCES else "default"
+        valid_new: list[str] = []
+        seen_new: set[str] = set()
+        for coin in coins:
+            if not self._is_valid_coin(coin) or coin in seen_new:
+                continue
+            seen_new.add(coin)
+            valid_new.append(coin)
+            if len(valid_new) >= self.max_pinned_coins:
+                break
+        if replace:
+            next_list = valid_new
+        else:
+            existing = [
+                coin for coin in self._pinned_by_source.get(bucket, ())
+                if coin not in seen_new
+            ]
+            keep_budget = max(0, self.max_pinned_coins - len(valid_new))
+            next_list = existing[-keep_budget:] + valid_new if keep_budget > 0 else valid_new
+        prev_list = self._pinned_by_source.get(bucket, [])
+        if next_list == prev_list:
+            return
+        if next_list:
+            self._pinned_by_source[bucket] = next_list
+        else:
+            self._pinned_by_source.pop(bucket, None)
+        self._pinned_coins = {
+            coin for vals in self._pinned_by_source.values() for coin in vals
+        }
+        if self._all_candidates:
+            self._reselect_coins()
+
+    def pinned_dexes(self) -> set[str]:
+        """返回置顶币种所属的 HIP-3 子 DEX（如 io / xyz），供适配器优先轮转。"""
+        return {
+            coin.split(":", 1)[0].strip().lower()
+            for coin in self._pinned_coins
+            if ":" in coin
+        }
 
     @staticmethod
     def _level(level: object) -> tuple[float | None, float | None]:

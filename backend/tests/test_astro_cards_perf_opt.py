@@ -34,13 +34,16 @@ def test_nginx_gzip_whitelist_includes_only_astro_cards_list_endpoint():
     assert match is not None
     pattern = re.compile(match.group(1))
 
-    # 正向：允许 /api/astro/cards 列表端点与既有行情端点
+    # 正向：允许 /api/astro/cards、/api/astro/drafts、/api/triage/signals、/api/mobile/triage/signals 列表端点与既有行情端点
     assert pattern.fullmatch("/api/astro/cards")
+    assert pattern.fullmatch("/api/astro/drafts")
+    assert pattern.fullmatch("/api/triage/signals")
+    assert pattern.fullmatch("/api/mobile/triage/signals")
     assert pattern.fullmatch("/api/opportunities")
     assert pattern.fullmatch("/api/markets")
     assert pattern.fullmatch("/api/health")
 
-    # 负向：严禁匹配任何控制、子路径、写接口或单卡详情端点
+    # 负向：严禁匹配任何控制、子路径、写接口或单卡/单草案详情端点
     for forbidden in (
         "/api/astro/cards/",
         "/api/astro/cards/switch",
@@ -50,8 +53,34 @@ def test_nginx_gzip_whitelist_includes_only_astro_cards_list_endpoint():
         "/api/astro/cards/card-1/preview",
         "/api/astro/cards/card-1/commit",
         "/api/astro/cards/ops/op-1/reconcile",
+        "/api/astro/drafts/",
+        "/api/astro/drafts/draft-1",
+        "/api/astro/drafts/clear-finished",
+        "/api/triage/mute",
+        "/api/triage/mutes",
+        "/api/triage/mutes/remove",
+        "/api/triage/signals/",
+        "/api/triage/signals/sig-1",
+        "/api/triage/pinned-routes",
+        "/api/mobile/triage/mute",
+        "/api/mobile/triage/signals/",
+        "/api/mobile/triage/signals/sig-1",
     ):
         assert pattern.fullmatch(forbidden) is None, f"意外匹配控制路径: {forbidden}"
+
+    # 仅 GET/HEAD 允许压缩；写方法（如 POST /api/astro/drafts）必须分流至 @api_no_gzip
+    block_match = re.search(
+        r"location\s+~\s+\^/api/.+?\$\s*\{(.*?)\n  \}",
+        conf,
+        re.DOTALL,
+    )
+    assert block_match is not None
+    assert "if ($request_method !~ ^(GET|HEAD)$)" in block_match.group(1)
+    assert "error_page 418 = @api_no_gzip;" in block_match.group(1)
+    no_gzip_match = re.search(r"location\s+@api_no_gzip\s*\{(.*?)\n  \}", conf, re.DOTALL)
+    assert no_gzip_match is not None
+    assert "gzip off;" in no_gzip_match.group(1)
+    assert "gzip on;" not in no_gzip_match.group(1)
 
 
 @pytest.mark.asyncio

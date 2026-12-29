@@ -29,6 +29,7 @@ HL_PERP_DEXS_REFRESH_SECONDS = 600.0
 HL_PREDICTED_FUNDINGS_REFRESH_SECONDS = 60.0
 HL_PREDICTED_FUNDINGS_STALE_MAX_AGE_SECONDS = 300.0
 HL_HIP3_MIN_REFRESH_SECONDS = 18.0
+HL_HIP3_PINNED_REFRESH_SECONDS = 15.0
 HL_HIP3_SECONDS_PER_ACTIVE_DEX = 3.0
 HL_HIP3_MAX_REFRESH_SECONDS = 24.0
 HL_HIP3_MAX_FETCH_PER_POLL = 3
@@ -78,7 +79,43 @@ class HyperliquidAdapter(ExchangeAdapter):
         self._dex_retry_after: dict[str, float] = {}
         self._hip3_cold_start_done: bool = False
         self._hip3_poll_cursor: int = 0
+        self._hip3_pinned_cursor: int = 0
+        self._pinned_dexes_by_source: dict[str, set[str]] = {}
+        self._pinned_dexes: set[str] = set()
         self._rate_limited_until: float = 0.0
+
+    def pin_dexes(
+        self,
+        dexes: Iterable[str],
+        *,
+        replace: bool = True,
+        source: str = "default",
+    ) -> None:
+        """登记持仓/固定卡所在的活跃 HIP-3 子 DEX，轮转时置前刷新（不增加单拍 REST 配额）。"""
+        bucket = source if source in ("astro", "triage", "default") else "default"
+        normalized = {
+            d.strip().lower()
+            for d in dexes
+            if isinstance(d, str) and d.strip() and d.strip().lower() != "main"
+        }
+        if replace:
+            if normalized:
+                self._pinned_dexes_by_source[bucket] = normalized
+            else:
+                self._pinned_dexes_by_source.pop(bucket, None)
+        elif normalized:
+            merged = self._pinned_dexes_by_source.get(bucket, set()) | normalized
+            self._pinned_dexes_by_source[bucket] = merged
+        self._pinned_dexes = set().union(*self._pinned_dexes_by_source.values()) if self._pinned_dexes_by_source else set()
+
+    def _effective_pinned_dexes(self) -> set[str]:
+        dexes = set(self._pinned_dexes)
+        if self.bbo_stream is not None:
+            get_pinned = getattr(self.bbo_stream, "pinned_dexes", None)
+            if callable(get_pinned):
+                dexes.update(get_pinned())
+        dexes.discard("main")
+        return dexes
 
     def _note_rate_limit(self, now_mono: float | None = None) -> None:
         now = monotonic() if now_mono is None else now_mono
@@ -194,7 +231,9 @@ class HyperliquidAdapter(ExchangeAdapter):
                 HL_HIP3_MAX_REFRESH_SECONDS,
                 max(HL_HIP3_MIN_REFRESH_SECONDS, active_dex_count * HL_HIP3_SECONDS_PER_ACTIVE_DEX),
             )
-            due_active: list[str] = []
+            pinned_dexes = self._effective_pinned_dexes()
+            due_pinned: list[str] = []
+            due_regular: list[str] = []
             due_inactive: list[str] = []
             if hip3_now >= self._rate_limited_until:
                 for dex_name in perp_dex_names:
@@ -207,9 +246,14 @@ class HyperliquidAdapter(ExchangeAdapter):
                             due_inactive.append(dex_name)
                         continue
                     cached = self._perp_dex_rows_by_dex.get(key)
-                    if cached is None or (hip3_now - cached[0]) >= active_ttl:
-                        due_active.append(dex_name)
+                    dex_ttl = min(active_ttl, HL_HIP3_PINNED_REFRESH_SECONDS) if key in pinned_dexes else active_ttl
+                    if cached is None or (hip3_now - cached[0]) >= dex_ttl:
+                        if key in pinned_dexes:
+                            due_pinned.append(dex_name)
+                        else:
+                            due_regular.append(dex_name)
 
+            due_active = due_pinned + due_regular
             if not self._hip3_cold_start_done:
                 to_fetch = due_active + due_inactive
                 self._hip3_cold_start_done = True
@@ -218,13 +262,25 @@ class HyperliquidAdapter(ExchangeAdapter):
                     HL_HIP3_MAX_FETCH_PER_POLL,
                     math.ceil(active_dex_count / 2) if active_dex_count > 0 else HL_HIP3_MAX_FETCH_PER_POLL,
                 )
-                if len(due_active) > max_active_per_poll:
-                    start = self._hip3_poll_cursor % len(due_active)
-                    rotated = due_active[start:] + due_active[:start]
-                    selected_active = rotated[:max_active_per_poll]
-                    self._hip3_poll_cursor = (start + len(selected_active)) % len(due_active)
+                # 活跃持仓/固定卡所属子 DEX 优先占用本拍预算（不增加单拍 REST 权重），剩余名额继续轮转普通子 DEX
+                if len(due_pinned) > max_active_per_poll:
+                    p_start = self._hip3_pinned_cursor % len(due_pinned)
+                    p_rotated = due_pinned[p_start:] + due_pinned[:p_start]
+                    selected_active = p_rotated[:max_active_per_poll]
+                    self._hip3_pinned_cursor = (p_start + len(selected_active)) % len(due_pinned)
                 else:
-                    selected_active = due_active
+                    remaining = max_active_per_poll - len(due_pinned)
+                    if len(due_regular) > remaining:
+                        if remaining > 0:
+                            start = self._hip3_poll_cursor % len(due_regular)
+                            rotated = due_regular[start:] + due_regular[:start]
+                            selected_regular = rotated[:remaining]
+                            self._hip3_poll_cursor = (start + len(selected_regular)) % len(due_regular)
+                        else:
+                            selected_regular = []
+                    else:
+                        selected_regular = due_regular
+                    selected_active = due_pinned + selected_regular
                 selected_inactive = due_inactive[:1]
                 to_fetch = selected_active + selected_inactive
 
