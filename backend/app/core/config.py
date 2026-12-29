@@ -121,6 +121,12 @@ class Settings:
     position_guardian_enabled: bool = True
     position_guardian_push_enabled: bool = False
     position_guardian_poll_seconds: float = 15.0
+    structural_ambush_enabled: bool = True
+    structural_ambush_hydrate_delay_seconds: float = 45.0
+    structural_ambush_poll_seconds: float = 60.0
+    structural_ambush_min_volume_crypto_usdt: float = 1_000_000.0
+    structural_ambush_min_volume_hip3_usdt: float = 500_000.0
+    structural_ambush_hip3_max_book_spread_pct: float = 0.35
     web_astro_max_leverage: int = 0
     web_astro_large_cap_usdt: float = 5000.0
     web_astro_est_mmr_pct: float = 2.5
@@ -606,6 +612,12 @@ def get_settings() -> Settings:
         position_guardian_enabled=bool_env("POSITION_GUARDIAN_ENABLED", True),
         position_guardian_push_enabled=bool_env("POSITION_GUARDIAN_PUSH_ENABLED", False),
         position_guardian_poll_seconds=float(os.getenv("POSITION_GUARDIAN_POLL_SECONDS", "15")),
+        structural_ambush_enabled=bool_env("STRUCTURAL_AMBUSH_ENABLED", True),
+        structural_ambush_hydrate_delay_seconds=float(os.getenv("STRUCTURAL_AMBUSH_HYDRATE_DELAY_SECONDS", "45")),
+        structural_ambush_poll_seconds=float(os.getenv("STRUCTURAL_AMBUSH_POLL_SECONDS", "60")),
+        structural_ambush_min_volume_crypto_usdt=float(os.getenv("STRUCTURAL_AMBUSH_MIN_VOLUME_CRYPTO_USDT", "1000000")),
+        structural_ambush_min_volume_hip3_usdt=float(os.getenv("STRUCTURAL_AMBUSH_MIN_VOLUME_HIP3_USDT", "500000")),
+        structural_ambush_hip3_max_book_spread_pct=float(os.getenv("STRUCTURAL_AMBUSH_HIP3_MAX_BOOK_SPREAD_PCT", "0.35")),
         web_astro_max_leverage=int(os.getenv("WEB_ASTRO_MAX_LEVERAGE", "0")),
         web_astro_large_cap_usdt=float(os.getenv("WEB_ASTRO_LARGE_CAP_USDT", "5000")),
         web_astro_est_mmr_pct=float(os.getenv("WEB_ASTRO_EST_MMR_PCT", "2.5")),

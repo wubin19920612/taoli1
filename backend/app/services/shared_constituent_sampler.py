@@ -320,6 +320,8 @@ class SharedConstituentSampler:
     async def resolve_legs_batch(
         self,
         requests: list[tuple[str, str, MarketType, str | None, str | None, MarketSnapshot | None]],
+        *,
+        max_fetches_override: int | None = None,
     ) -> list[LegConstituentProfile]:
         """批量解析持仓腿指数成分（每拍最多补拉 6 腿、并发 3、零 HL 请求、零写库）。
 
@@ -410,12 +412,17 @@ class SharedConstituentSampler:
                     )
                     continue
 
-            # 4) 待补拉队列（单拍上限 max_fetches_per_tick=6，同键去重）
+            # 4) 待补拉队列（单拍上限 max_fetches_per_tick=6，同键去重；max_fetches_override=0 时严格只读缓存零 REST）
+            max_fetches = (
+                self.max_fetches_per_tick
+                if max_fetches_override is None
+                else max(0, int(max_fetches_override))
+            )
             provider = providers.get(canon_ex)
-            if provider is not None and market is not None:
+            if max_fetches > 0 and provider is not None and market is not None:
                 if cache_key in pending_fetches:
                     pending_fetches[cache_key][2].append(idx)
-                elif len(pending_fetches) < self.max_fetches_per_tick:
+                elif len(pending_fetches) < max_fetches:
                     pending_fetches[cache_key] = (provider, market, [idx])
                 else:
                     # 超出单拍补拉配额：若仍有旧正缓存则按真实账龄透出，否则标 missing_or_stale

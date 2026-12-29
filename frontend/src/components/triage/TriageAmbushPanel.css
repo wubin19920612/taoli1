@@ -1,0 +1,429 @@
+/* #T068 结构埋伏池三态主题变量（覆盖 AntD Portal 挂载在 body 脱离 .triage-page 域的问题） */
+.triage-ambush-drawer-root,
+.triage-ambush-panel {
+  --triage-surface: #ffffff;
+  --triage-subtle: #f8fafc;
+  --triage-border: #e2e8f0;
+  --triage-text: #0f172a;
+  --triage-muted: #64748b;
+  --triage-accent: #0f766e;
+  --triage-active-bg: #ecfdf5;
+  --triage-active-border: #10b981;
+  --triage-plan-a-bg: rgba(16, 185, 129, 0.08);
+  --triage-plan-a-border: rgba(16, 185, 129, 0.34);
+  --triage-plan-b-bg: rgba(37, 99, 235, 0.08);
+  --triage-plan-b-border: rgba(37, 99, 235, 0.34);
+  --triage-crack-bg: rgba(245, 158, 11, 0.14);
+  --triage-crack-border: rgba(245, 158, 11, 0.42);
+  --triage-crack-text: #b45309;
+  --triage-danger-bg: rgba(239, 68, 68, 0.10);
+  --triage-danger-text: #dc2626;
+  --triage-success: #059669;
+  --triage-link: #2563eb;
+}
+
+.triage-ambush-drawer-root.app-shell-quiet,
+.app-shell-quiet .triage-ambush-panel,
+.triage-ambush-panel.is-stealth {
+  --triage-surface: #f7f8f7;
+  --triage-subtle: #eff2f0;
+  --triage-border: #d5dcda;
+  --triage-text: #303836;
+  --triage-muted: #66706d;
+  --triage-accent: #586b66;
+  --triage-active-bg: #e7eeeb;
+  --triage-active-border: #586b66;
+  --triage-plan-a-bg: #eef2f0;
+  --triage-plan-a-border: #b8c4c0;
+  --triage-plan-b-bg: #eef1f4;
+  --triage-plan-b-border: #b8c2cc;
+  --triage-crack-bg: #eef0ee;
+  --triage-crack-border: #c4ccc9;
+  --triage-crack-text: #4b5552;
+  --triage-danger-bg: #f3ecec;
+  --triage-danger-text: #8c4a4a;
+  --triage-success: #4a6b5f;
+  --triage-link: #485f77;
+}
+
+.triage-ambush-drawer-root.taoli-theme-dark,
+.taoli-theme-dark .triage-ambush-panel,
+.taoli-theme-dark .triage-ambush-panel.is-stealth {
+  --triage-surface: #111a2e;
+  --triage-subtle: #0d1526;
+  --triage-border: rgba(148, 163, 184, 0.18);
+  --triage-text: #f1f5f9;
+  --triage-muted: #94a3b8;
+  --triage-accent: #34d399;
+  --triage-active-bg: rgba(16, 185, 129, 0.14);
+  --triage-active-border: #10b981;
+  --triage-plan-a-bg: rgba(16, 185, 129, 0.11);
+  --triage-plan-a-border: rgba(52, 211, 153, 0.35);
+  --triage-plan-b-bg: rgba(59, 130, 246, 0.11);
+  --triage-plan-b-border: rgba(96, 165, 250, 0.35);
+  --triage-crack-bg: rgba(251, 191, 36, 0.14);
+  --triage-crack-border: rgba(251, 191, 36, 0.38);
+  --triage-crack-text: #fbbf24;
+  --triage-danger-bg: rgba(248, 113, 113, 0.14);
+  --triage-danger-text: #f87171;
+  --triage-success: #34d399;
+  --triage-link: #60a5fa;
+}
+
+.taoli-theme-dark .triage-ambush-panel.is-stealth {
+  --triage-plan-a-bg: rgba(148, 163, 184, 0.08);
+  --triage-plan-a-border: rgba(148, 163, 184, 0.24);
+  --triage-plan-b-bg: rgba(148, 163, 184, 0.08);
+  --triage-plan-b-border: rgba(148, 163, 184, 0.24);
+  --triage-crack-bg: rgba(148, 163, 184, 0.14);
+  --triage-crack-border: rgba(148, 163, 184, 0.28);
+  --triage-crack-text: #cbd5e1;
+}
+
+.triage-ambush-drawer-root.taoli-theme-dark .ant-drawer-content,
+.triage-ambush-drawer-root.taoli-theme-dark .ant-drawer-header,
+.triage-ambush-drawer-root.taoli-theme-dark .ant-drawer-body {
+  background: var(--triage-subtle);
+  color: var(--triage-text);
+  border-color: var(--triage-border);
+}
+
+.triage-ambush-drawer-root.app-shell-quiet .ant-drawer-content,
+.triage-ambush-drawer-root.app-shell-quiet .ant-drawer-header,
+.triage-ambush-drawer-root.app-shell-quiet .ant-drawer-body {
+  background: var(--triage-subtle);
+  color: var(--triage-text);
+  border-color: var(--triage-border);
+}
+
+.triage-ambush-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  color: var(--triage-text);
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: hidden;
+  box-sizing: border-box;
+}
+
+.triage-ambush-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.triage-ambush-pills {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.triage-ambush-pill {
+  appearance: none;
+  border: 1px solid var(--triage-border);
+  background: var(--triage-surface);
+  color: var(--triage-muted);
+  border-radius: 999px;
+  padding: 2px 9px;
+  font-size: 12px;
+  line-height: 1.5;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.triage-ambush-pill.is-active {
+  background: var(--triage-active-bg);
+  border-color: var(--triage-active-border);
+  color: var(--triage-accent);
+  font-weight: 600;
+}
+
+.triage-ambush-batch-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--triage-active-bg);
+  border: 1px solid var(--triage-active-border);
+  font-size: 12px;
+}
+
+.triage-ambush-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.triage-ambush-card {
+  background: var(--triage-surface);
+  border: 1px solid var(--triage-border);
+  border-radius: 10px;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.triage-ambush-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--triage-border);
+  min-width: 0;
+}
+
+.triage-ambush-card-title {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.triage-ambush-sym {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--triage-text);
+}
+
+.triage-ambush-crack-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--triage-crack-bg);
+  border: 1px solid var(--triage-crack-border);
+  color: var(--triage-crack-text);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.triage-ambush-softcap-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--triage-danger-bg);
+  color: var(--triage-danger-text);
+  border: 1px solid currentColor;
+}
+
+.triage-ambush-stage {
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--triage-active-bg);
+  color: var(--triage-success);
+}
+
+.triage-ambush-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.triage-ambush-mini-btn {
+  appearance: none;
+  border: 1px solid var(--triage-border);
+  background: var(--triage-subtle);
+  color: var(--triage-text);
+  border-radius: 6px;
+  padding: 2px 7px;
+  font-size: 11px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.triage-ambush-mini-btn:hover {
+  border-color: var(--triage-accent);
+  color: var(--triage-accent);
+}
+
+.triage-ambush-ruler-box {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11.5px;
+  color: var(--triage-muted);
+  min-width: 0;
+}
+
+.triage-ambush-ruler-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.triage-ambush-ruler-track {
+  position: relative;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--triage-subtle);
+  border: 1px solid var(--triage-border);
+}
+
+.triage-ambush-ruler-dot {
+  position: absolute;
+  top: -3px;
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  background: var(--triage-success);
+  border: 2px solid var(--triage-surface);
+  transform: translateX(-50%);
+}
+
+.triage-ambush-ruler-p90 {
+  position: absolute;
+  top: -2px;
+  width: 3px;
+  height: 10px;
+  border-radius: 2px;
+  background: var(--triage-link);
+  transform: translateX(-50%);
+}
+
+.triage-ambush-plans-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  min-width: 0;
+}
+
+.triage-ambush-panel.is-compact .triage-ambush-plans-grid {
+  grid-template-columns: 1fr;
+}
+
+@media (max-width: 639px) {
+  .triage-ambush-plans-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.triage-ambush-plan-box {
+  border-radius: 8px;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12px;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.triage-ambush-plan-box.is-plan-a {
+  background: var(--triage-plan-a-bg);
+  border: 1px solid var(--triage-plan-a-border);
+}
+
+.triage-ambush-plan-box.is-plan-b {
+  background: var(--triage-plan-b-bg);
+  border: 1px solid var(--triage-plan-b-border);
+}
+
+.triage-ambush-plan-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.triage-ambush-plan-dir {
+  font-weight: 600;
+  color: var(--triage-text);
+  word-break: break-word;
+}
+
+.triage-ambush-metrics-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--triage-muted);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.triage-ambush-tiers {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.triage-ambush-tier-pill {
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  background: var(--triage-surface);
+  border: 1px solid var(--triage-border);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.triage-ambush-warn-line {
+  padding: 4px 6px;
+  border-radius: 6px;
+  font-size: 11px;
+  background: var(--triage-danger-bg);
+  color: var(--triage-danger-text);
+  line-height: 1.4;
+  word-break: break-word;
+}
+
+.triage-ambush-mode-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+  font-size: 11px;
+}
+
+.triage-ambush-plan-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-top: auto;
+  padding-top: 4px;
+}
+
+.triage-ambush-mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.triage-ambush-back-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 2px 6px 6px 2px;
+  border-bottom: 1px solid var(--triage-border);
+  color: var(--triage-text);
+  font-size: 13px;
+}

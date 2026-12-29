@@ -1244,6 +1244,12 @@ class AstroDraftCreateRequest(BaseModel):
     plan_b64: str | None = None
 
 
+class AstroStepOpenTierInput(BaseModel):
+    label: Literal["T1", "T2", "T3"] | None = None
+    open_pct: float
+    weight_pct: float = Field(..., gt=0, le=100)
+
+
 class AstroDraftPreviewRequest(BaseModel):
     symbol: str = Field(..., min_length=1, max_length=40)
     pair_type: Literal["FF", "SF", "FR"] = "FR"
@@ -1269,6 +1275,7 @@ class AstroDraftPreviewRequest(BaseModel):
     rate_multiply: str | None = None
     signal_id: str | None = None
     deadline_ms: int | None = None
+    step_open_tiers: list[AstroStepOpenTierInput] | None = None
 
 
 class AstroDraftConfirmRequest(BaseModel):
@@ -1711,6 +1718,11 @@ async def preview_paused_draft(
         else None
     )
 
+    step_open_payload = (
+        [t.model_dump() for t in body.step_open_tiers]
+        if body.step_open_tiers
+        else None
+    )
     pair, errors = build_authoritative_paused_pair(
         pair_type=body.pair_type,
         pair_name=body.pair_name,
@@ -1733,6 +1745,7 @@ async def preview_paused_draft(
         rate_multiply=body.rate_multiply or "1",
         max_leverage=max_lev,
         hl_gc_supported=hl_gc_supported,
+        step_open=step_open_payload,
     )
     if pair is None:
         raise HTTPException(status_code=422, detail={"errors": list(errors)})
@@ -1805,6 +1818,7 @@ async def preview_paused_draft(
                 rate_multiply=effective_mult,
                 max_leverage=max_lev,
                 hl_gc_supported=hl_gc_supported,
+                step_open=step_open_payload,
             )
             if pair is None:
                 raise HTTPException(status_code=422, detail={"errors": list(errors)})
@@ -2186,6 +2200,11 @@ async def execute_confirm_paused_draft(
                     "leverage",
                 ):
                     merged[field_key] = authoritative_pair[field_key]
+                if "stepOpen" in authoritative_pair:
+                    merged["stepOpen"] = authoritative_pair["stepOpen"]
+                    merged["stepClose"] = []
+                else:
+                    merged["stepOpen"] = []
                 merged["status"] = False
                 merged["disableOpen"] = True
 

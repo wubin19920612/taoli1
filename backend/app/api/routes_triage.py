@@ -1392,6 +1392,8 @@ async def list_triage_signals(
         actionable = [_enrich_signal_dividend_flag(item, dividend, now_dt, store=store) for item in actionable]
         watch = [_enrich_signal_dividend_flag(item, dividend, now_dt, store=store) for item in watch]
 
+    ambush_svc = getattr(request.app.state, "structural_ambush_service", None)
+
     def _inject_queue_meta(item: dict) -> dict:
         sym_u = str(item.get("symbol") or "").strip().upper()
         route = item.get("route") if isinstance(item.get("route"), dict) else {}
@@ -1404,6 +1406,7 @@ async def list_triage_signals(
         p_hash = str(item.get("params_hash") or m.get("params_hash") or LEGACY_PARAMS_HASH)
         sub_track = item.get("sub_track") or m.get("sub_track") or m.get("trigger_mode") or item.get("strategy_type")
         sub_badge = item.get("sub_track_badge") or m.get("sub_track_badge")
+        cracks = ambush_svc.get_cracks_for_route(rk) if (ambush_svc is not None and rk) else None
         patched = {
             **item,
             "watched": is_watched,
@@ -1413,6 +1416,7 @@ async def list_triage_signals(
             "params_hash": p_hash,
             "sub_track": str(sub_track) if sub_track else None,
             "sub_track_badge": str(sub_badge) if sub_badge else None,
+            "structural_cracks": cracks,
         }
         if q_tier is not None and not patched.get("queue_tier"):
             patched["queue_tier"] = str(q_tier)
@@ -1502,6 +1506,12 @@ async def list_triage_signals(
                 )
             )
 
+    ambush_summary_count = (
+        ambush_svc.get_summary_count(risk_settings=cached_risk, now_dt=now_dt)
+        if ambush_svc is not None
+        else 0
+    )
+
     return {
         "generated_at_ms": now_ms,
         "event_intel_health": intel.health(now_ms=now_ms) if intel is not None else {"configured": False, "stale": False},
@@ -1517,7 +1527,41 @@ async def list_triage_signals(
             if shadow_svc is not None
             else None
         ),
+        "ambush_summary": {"count": ambush_summary_count},
     }
+
+
+@router.get("/ambush")
+async def get_triage_ambush(
+    request: Request,
+    filter: str = Query(default="all"),
+    limit: int = Query(default=60, ge=1, le=80),
+) -> dict:
+    """#T068 只读查询结构埋伏池（纯内存 O(80) + #T064 按剧本方向过滤，零 SQL）。"""
+    now_dt = datetime.now(UTC)
+    ambush_svc = getattr(request.app.state, "structural_ambush_service", None)
+    if ambush_svc is None:
+        return {
+            "items": [],
+            "summary": {"count": 0, "a_ready": 0, "b_ready": 0, "muted_hidden": 0},
+            "warming_up": True,
+            "generated_at_ms": int(now_dt.timestamp() * 1000),
+            "schema_version": 1,
+        }
+    settings_repo = getattr(request.app.state, "settings_repo", None)
+    cached_risk = getattr(settings_repo, "_cached_risk_settings", None)
+    if cached_risk is None and settings_repo is not None:
+        try:
+            cached_risk = await settings_repo.get_risk_settings()
+        except Exception:  # noqa: BLE001
+            cached_risk = None
+    board = ambush_svc.get_board(
+        filter_mode=filter,
+        limit=limit,
+        risk_settings=cached_risk,
+        now_dt=now_dt,
+    )
+    return board.model_dump(mode="json")
 
 
 @router.get("/huice-v23-shadow")

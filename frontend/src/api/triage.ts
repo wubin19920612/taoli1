@@ -108,6 +108,7 @@ export interface TriageSignalItem {
   pinned_at_ms?: number;
   pinned_source?: "actionable" | "watch" | "offline" | string;
   route_key?: string;
+  structural_cracks?: AmbushCrackView[] | null;
   engine_version?: "legacy" | "v2.3" | string;
   params_hash?: string | null;
   sub_track?: string | null;
@@ -294,6 +295,7 @@ export interface TriageSignalsResponse {
   alias_groups?: string[][];
   huice_v23_mode?: "off" | "shadow" | "active" | string;
   huice_v23_shadow?: HuiceV23ShadowComparison | null;
+  ambush_summary?: { count: number } | null;
 }
 
 export interface TriagePinnedRoutePayload {
@@ -1441,6 +1443,7 @@ export interface AstroDraftPreviewRequest {
   rate_multiply?: string | null;
   signal_id?: string | null;
   deadline_ms?: number | null;
+  step_open_tiers?: AmbushStepOpenTier[] | null;
 }
 
 export interface AstroDraftRecord {
@@ -2201,5 +2204,183 @@ export function getTriageSnapshots(
     params: { hours, limit },
     signal,
     timeoutMs: 12_000
+  });
+}
+
+// ======================================================================
+// #T068 结构埋伏池（A+B 双剧本 + 方向性溢价优势）
+// ======================================================================
+
+export type AmbushFilterMode = "all" | "flat" | "rising" | "volcano";
+
+export interface AmbushCrackView {
+  kind: "CAP_MISMATCH" | "INTERVAL_ASYMMETRY" | "MULTI_WAVE_VOLATILE" | string;
+  sub_kind: string;
+  score: number;
+  badge_text: string;
+}
+
+export interface AmbushLegView {
+  exchange: string;
+  hl_dex?: string | null;
+  raw_symbol: string;
+  interval_h?: number | null;
+  cap_pct?: number | null;
+  cap_h_pct?: number | null;
+  cap_source: "AUTHORITATIVE" | "LAST_KNOWN" | "HL_EMPIRICAL_SOFT_CAP" | "PROTOCOL_CEILING" | "MISSING" | string;
+  hl_soft_cap_pct?: number | null;
+  premium_pct?: number | null;
+  funding_h_pct?: number | null;
+  phase: string;
+  lock_kind?: "announced" | "empirical" | null;
+}
+
+export interface AmbushTierView {
+  label: "T1" | "T2" | "T3" | "A" | string;
+  open_pct: number;
+  close_pct: number;
+  close_basis: "live" | "censor_floor" | "full_quantile" | "plan_a" | string;
+  hit_ratio?: number | null;
+  ev_pct?: number | null;
+}
+
+export interface AmbushStepOpenTier {
+  label: "T1" | "T2" | "T3";
+  open_pct: number;
+  weight_pct: number;
+}
+
+export interface AmbushStepOpenPrefill {
+  tiers: AmbushStepOpenTier[];
+  close_pct: number;
+}
+
+export interface AmbushToxicView {
+  flag: boolean;
+  n: number;
+  mean_pnl_4h_pct?: number | null;
+  mean_mae_4h_pct?: number | null;
+  prefill_blocked: boolean;
+  alt_safe_route_hint?: string | null;
+}
+
+export interface AmbushInvalidationView {
+  state: "valid" | "invalidated" | string;
+  reasons: string[];
+}
+
+export interface AmbushDraftPrefill {
+  symbol: string;
+  pair_type: TriagePairType;
+  pair_name: string;
+  buy_exchange: string;
+  sell_exchange: string;
+  card_variant: TriageCardVariant;
+  open_spread_pct: number;
+  close_spread_pct: number;
+  max_trade_usdt: number;
+  min_notional: number;
+  max_notional: number;
+  leverage: number;
+  disable_close: boolean;
+  strategy_intent: TriageStrategyIntent;
+  buy_raw_symbol?: string | null;
+  sell_raw_symbol?: string | null;
+  buy_market_type?: "spot" | "future" | null;
+  sell_market_type?: "spot" | "future" | null;
+  buy_hl_dex?: string | null;
+  sell_hl_dex?: string | null;
+  regression_value?: string | null;
+  rate_multiply?: string | null;
+  max_leverage?: number;
+  hl_gc_supported?: boolean;
+}
+
+export interface AmbushPlanView {
+  route_key: string;
+  buy_token: string;
+  sell_token: string;
+  status:
+    | "READY"
+    | "WAIT_FLAT"
+    | "NEUTRAL_WAIT"
+    | "PRICED_IN"
+    | "COST_TOO_HIGH"
+    | "REGIME_CONFLICT"
+    | "TOXIC"
+    | "MUTED_DIRECTION"
+    | "INVALIDATED"
+    | string;
+  executable: boolean;
+  prem_edge_pct?: number | null;
+  rho?: number | null;
+  carry_h_pct?: number | null;
+  carry_gain_pct?: number | null;
+  score_prem: number;
+  negative_ticket?: boolean;
+  negative_ticket_warning?: string | null;
+  tiers: AmbushTierView[];
+  toxic: AmbushToxicView;
+  invalidation: AmbushInvalidationView;
+  draft_prefill?: AmbushDraftPrefill | null;
+  step_open_prefill?: AmbushStepOpenPrefill | null;
+  block_reason?: string | null;
+}
+
+export interface AmbushVolcanoView {
+  peak72_pct: number;
+  waves_72h: number;
+  rev_ratio: number;
+  alpha: number;
+  tau?: number | null;
+  sparkline_96: Array<number | null>;
+}
+
+export interface AmbushIndexView {
+  split_pct?: number | null;
+  prem_source: "native" | "median_anchor" | "unavailable" | string;
+}
+
+export interface AmbushPairItem {
+  pair_key: string;
+  symbol: string;
+  legs: { x: AmbushLegView; y: AmbushLegView };
+  cracks: AmbushCrackView[];
+  volcano: AmbushVolcanoView;
+  index: AmbushIndexView;
+  plan_a: AmbushPlanView;
+  plan_b: AmbushPlanView;
+  score: number;
+  current_spread_pct?: number | null;
+  stage: "flat" | "rising" | "volcano" | string;
+  data_degraded: boolean;
+  degraded_reasons: string[];
+  updated_at_ms: number;
+}
+
+export interface AmbushBoardSummary {
+  count: number;
+  a_ready: number;
+  b_ready: number;
+  muted_hidden: number;
+}
+
+export interface AmbushBoardResponse {
+  items: AmbushPairItem[];
+  summary: AmbushBoardSummary;
+  warming_up: boolean;
+  generated_at_ms: number;
+  schema_version: number;
+}
+
+export function getTriageAmbush(
+  filter: AmbushFilterMode = "all",
+  limit = 60,
+  signal?: AbortSignal
+): Promise<AmbushBoardResponse> {
+  return requestJson<AmbushBoardResponse>("/triage/ambush", {
+    params: { filter, limit },
+    signal,
+    timeoutMs: 10_000
   });
 }

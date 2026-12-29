@@ -38,13 +38,16 @@ from app.models.web_astro_cards import WebAstroCard
 from app.runtime.supervisor import beat
 from app.services.delisting_context import _expand_base_keys
 from app.services.guardian_rules import (
+    AmbushGuardianEvalInput,
     AnnouncementInput,
     DwVenueInput,
     EventIntelFlagInput,
     GuardianEvalInput,
     GuardianEvalOutput,
     canonical_venue,
+    evaluate_ambush_open_guardian,
     evaluate_position_guardian,
+    sanitize_ambush_text,
 )
 from app.services.huice_v23.m09_guardian_r6_r7_r8_and_feedback_loop import (
     AdverseDevRollingWindow,
@@ -90,7 +93,13 @@ SAFE_CLOSE_RESIDUAL_INTERVAL_SECONDS = 300.0
 SAFE_CLOSE_RESIDUAL_MAX_ALERTS = 3
 SAFE_CLOSE_HYGIENE_TTL_SECONDS = 1800.0
 
+AMBUSH_STATES_MAX_ENTRIES = 128
+AMBUSH_RED_COOLDOWN_SECONDS = 3600.0
+AMBUSH_YELLOW_COOLDOWN_SECONDS = 7200.0
+
 _GUARDIAN_TITLE_CARD_RE = re.compile(r"\[持仓保镖\]\s+([^\s｜|]+)")
+_AMBUSH_TITLE_CARD_RE = re.compile(r"\[埋伏卡预警\]\s+([^\s｜|]+)")
+_AMBUSH_TITLE_RULE_RE = re.compile(r"\[(A[1-4]_[A-Z_]+)\]")
 
 
 def _as_utc(dt: datetime | None) -> datetime | None:
@@ -161,6 +170,31 @@ class PrevAnchorState:
 
 
 @dataclass(slots=True)
+class AmbushCardAlertState:
+    """#T069 单张空仓运行埋伏卡的独立防抖、冷却与静默回收状态（与持仓状态 100% 隔离）。"""
+
+    card_id: str
+    card_name: str = ""
+    missing_streak: int = 0
+    a4_streak: int = 0
+    active_severity: str = ""  # "red" | "yellow" | ""
+    active_rule: str = ""
+    last_sent_by_key: dict[tuple[str, str], float] = field(default_factory=dict)
+    last_touched_mono: float = 0.0
+
+
+@dataclass(slots=True)
+class AmbushPrevAnchorState:
+    """#T069 空仓埋伏卡跨拍指数成分基线（用于 A3 单锚降幅 ≥30% 与新增归零源判定）。"""
+
+    active_weights_a: dict[str, float] | None = None
+    active_weights_b: dict[str, float] | None = None
+    zeroed_a: tuple[str, ...] = ()
+    zeroed_b: tuple[str, ...] = ()
+    last_touched_mono: float = 0.0
+
+
+@dataclass(slots=True)
 class ActiveSafeCloseRecord:
     """一键安全平仓提交后的平仓进度追踪与残仓/卫生提醒记录（slots=True）。"""
 
@@ -222,16 +256,19 @@ class PositionGuardianService:
         self._mono_fn = mono_fn or time.monotonic
         self._sleep_fn = sleep_fn or asyncio.sleep
 
-        # 以下 5 个容器全部显式登记于 app.runtime.cache_census:SERVICE_PATHS
+        # 以下 7 个容器全部显式登记于 app.runtime.cache_census:SERVICE_PATHS
         self._reports_by_card_id: dict[str, StoredGuardianReport] = {}
         self._alert_states: OrderedDict[str, GuardianCardAlertState] = OrderedDict()
         self._ann_by_base: dict[str, tuple[AnnouncementInput, ...]] = {}
         self._active_safe_closes: OrderedDict[str, ActiveSafeCloseRecord] = OrderedDict()
         self._prev_anchor_state: OrderedDict[str, PrevAnchorState] = OrderedDict()
+        self._ambush_alert_states: OrderedDict[str, AmbushCardAlertState] = OrderedDict()
+        self._ambush_prev_anchor_state: OrderedDict[str, AmbushPrevAnchorState] = OrderedDict()
 
         self._ann_last_refresh_mono: float = 0.0
         self._cooldowns_restored: bool = False
         self._last_tick_holding_count: int = 0
+        self._last_tick_ambush_count: int = 0
         self._wakeup_event = asyncio.Event()
 
     def notify_wakeup(self) -> None:
@@ -245,7 +282,11 @@ class PositionGuardianService:
         if not card_id:
             return None
         rep = self._reports_by_card_id.get(card_id)
-        return rep.badge if rep is not None else None
+        if rep is None:
+            return None
+        if rep.badge.watch_role == "ambush_open" and rep.badge.severity not in ("red", "yellow"):
+            return None
+        return rep.badge
 
     def get_dossier(self, card_id: str | None) -> WebAstroGuardianDossier | None:
         if not card_id:
@@ -336,7 +377,8 @@ class PositionGuardianService:
                 """
                 SELECT created_at, kind, level, title, card_name
                 FROM mobile_alert_events
-                WHERE created_at >= ? AND title LIKE '%[持仓保镖]%'
+                WHERE created_at >= ?
+                  AND (title LIKE '%[持仓保镖]%' OR title LIKE '%[埋伏卡预警]%')
                 ORDER BY created_at DESC
                 LIMIT 200
                 """,
@@ -356,14 +398,46 @@ class PositionGuardianService:
                 card_name = str(row["card_name"] or "").strip()
             except Exception:  # noqa: BLE001
                 continue
+            age_s = max(0.0, now_ts - created_at)
+            sent_mono = max(0.001, now_m - age_s)
+
+            if "[埋伏卡预警]" in title:
+                if not card_name:
+                    m_amb = _AMBUSH_TITLE_CARD_RE.search(title)
+                    if m_amb:
+                        card_name = m_amb.group(1).strip()
+                if not card_name:
+                    continue
+                seed_key = f"__restored__:{card_name}"
+                ast = self._ambush_alert_states.get(seed_key)
+                if ast is None:
+                    ast = AmbushCardAlertState(
+                        card_id=seed_key,
+                        card_name=card_name,
+                        last_touched_mono=now_m,
+                    )
+                    self._ambush_alert_states[seed_key] = ast
+                is_red_amb = (kind == "card_control" and level == "urgent") or ("🚨" in title)
+                sev_amb = "red" if is_red_amb else "yellow"
+                m_rule = _AMBUSH_TITLE_RULE_RE.search(title)
+                rule_amb = m_rule.group(1) if m_rule else ""
+                for rk in ((rule_amb, sev_amb), ("", sev_amb)):
+                    prev_t = ast.last_sent_by_key.get(rk, 0.0)
+                    if sent_mono > prev_t:
+                        ast.last_sent_by_key[rk] = sent_mono
+                if sev_amb == "red" or not ast.active_severity:
+                    ast.active_severity = sev_amb
+                    if rule_amb:
+                        ast.active_rule = rule_amb
+                restored += 1
+                continue
+
             if not card_name:
                 m = _GUARDIAN_TITLE_CARD_RE.search(title)
                 if m:
                     card_name = m.group(1).strip()
             if not card_name:
                 continue
-            age_s = max(0.0, now_ts - created_at)
-            sent_mono = max(0.001, now_m - age_s)
             seed_key = f"__restored__:{card_name}"
             st = self._alert_states.get(seed_key)
             if st is None:
@@ -429,8 +503,45 @@ class PositionGuardianService:
             self._prev_anchor_state.pop(k, None)
         while len(self._prev_anchor_state) > PREV_ANCHOR_STATE_MAX_ENTRIES:
             self._prev_anchor_state.popitem(last=False)
+        for k in [k for k, v in self._ambush_alert_states.items() if v.last_touched_mono < cutoff]:
+            self._ambush_alert_states.pop(k, None)
+        while len(self._ambush_alert_states) > AMBUSH_STATES_MAX_ENTRIES:
+            self._ambush_alert_states.popitem(last=False)
+        for k in [k for k, v in self._ambush_prev_anchor_state.items() if v.last_touched_mono < cutoff]:
+            self._ambush_prev_anchor_state.pop(k, None)
+        while len(self._ambush_prev_anchor_state) > AMBUSH_STATES_MAX_ENTRIES:
+            self._ambush_prev_anchor_state.popitem(last=False)
         while len(self._active_safe_closes) > ACTIVE_SAFE_CLOSES_MAX_ENTRIES:
             self._active_safe_closes.popitem(last=False)
+
+    def _get_or_create_ambush_state(
+        self,
+        card_id: str,
+        card_name: str,
+        now_m: float,
+    ) -> AmbushCardAlertState:
+        st = self._ambush_alert_states.get(card_id)
+        if st is None:
+            seed_key = f"__restored__:{card_name}"
+            seed = self._ambush_alert_states.pop(seed_key, None) if card_name else None
+            if seed is not None:
+                seed.card_id = card_id
+                seed.last_touched_mono = now_m
+                st = seed
+            else:
+                st = AmbushCardAlertState(
+                    card_id=card_id,
+                    card_name=card_name,
+                    last_touched_mono=now_m,
+                )
+            self._ambush_alert_states[card_id] = st
+        else:
+            st.card_name = card_name or st.card_name
+            st.last_touched_mono = now_m
+            self._ambush_alert_states.move_to_end(card_id)
+        while len(self._ambush_alert_states) > AMBUSH_STATES_MAX_ENTRIES:
+            self._ambush_alert_states.popitem(last=False)
+        return st
 
     # ------------------------------------------------------------------
     # 30s 时间窗只读公告索引（零自增 ID 水位线 / 零写库 / 释放游标）
@@ -1210,20 +1321,507 @@ class PositionGuardianService:
             now_ms=now_ms,
         )
 
-        if not holding_cards:
-            # 零持仓卡：仅保留平仓后卫生横幅，立即释放中间变量
-            self._reports_by_card_id = dict(hygiene_reports)
+        # #T069：卡片一旦进入 holding_ids，立即清除其空仓埋伏状态，确保持仓链路以空白状态接管
+        for hid in holding_ids:
+            self._ambush_alert_states.pop(hid, None)
+            self._ambush_prev_anchor_state.pop(hid, None)
+
+        new_reports: dict[str, StoredGuardianReport] = dict(hygiene_reports)
+        pending_pushes: list[_PendingGuardianPush] = list(sc_pushes)
+        ann_age_s: float | None = None
+
+        if holding_cards:
+            # 3. 30s 时间窗只读公告刷新 + 批量成分采样 + 按需充提刷新
+            ann_age_s = await self._refresh_announcements_if_due(now_dt, now_m)
+
+            # 构造批量成分请求（临时 MarketSnapshot 在 resolve_legs_batch 完成后立即 del）
+            leg_requests: list[tuple[str, str, MarketType, str | None, str | None, MarketSnapshot | None]] = []
+            for card in holding_cards:
+                pt = (card.type or "FF").strip().upper()
+                mt_a = MarketType.SPOT if pt in ("SF", "SS") else MarketType.FUTURE
+                mt_b = MarketType.SPOT if pt in ("FS", "SS") else MarketType.FUTURE
+                mkt_a = self._find_market_for_leg(
+                    exchange=card.buy_ex,
+                    market_type=mt_a,
+                    raw_symbol=card.raw_symbol_a,
+                    symbol=card.symbol_a,
+                    dex=card.dex_a,
+                )
+                mkt_b = self._find_market_for_leg(
+                    exchange=card.sell_ex,
+                    market_type=mt_b,
+                    raw_symbol=card.raw_symbol_b,
+                    symbol=card.symbol_b,
+                    dex=card.dex_b,
+                )
+                leg_requests.append((card.buy_ex, card.symbol_a or card.name, mt_a, card.dex_a, card.raw_symbol_a, mkt_a))
+                leg_requests.append((card.sell_ex, card.symbol_b or card.name, mt_b, card.dex_b, card.raw_symbol_b, mkt_b))
+
+            # 同步最新 index_component_provider / arb_sentinel_service 引用（lifespan 可能在启动后挂载）
+            if self.shared_constituent_sampler.index_component_provider is None:
+                self.shared_constituent_sampler.index_component_provider = getattr(
+                    self.state, "index_component_provider", None
+                )
+            if self.shared_constituent_sampler.arb_sentinel_service is None:
+                self.shared_constituent_sampler.arb_sentinel_service = getattr(
+                    self.state, "arb_sentinel_service", None
+                )
+
+            leg_profiles: list[LegConstituentProfile] = await self.shared_constituent_sampler.resolve_legs_batch(
+                leg_requests
+            )
+            del leg_requests
+
+            dw_by_base = await self._resolve_dw_for_cards(holding_cards, now_m)
+
+            liq_monitor = getattr(self.state, "position_liq_monitor", None)
+            liq_snap_fn = getattr(liq_monitor, "snapshot_for_card", None) if liq_monitor is not None else None
+
+            # 导入安全平仓资格校验纯函数（延迟导入避免循环依赖）
+            from app.services.astro_card_core import check_safe_close_eligibility
+
+            for idx, card in enumerate(holding_cards):
+                if not card.id:
+                    continue
+                prof_a = leg_profiles[2 * idx]
+                prof_b = leg_profiles[2 * idx + 1]
+                canon_a, _ = canonical_venue(card.buy_ex)
+                canon_b, _ = canonical_venue(card.sell_ex)
+                base_a, _ = extract_canonical_base_and_multiplier(card.raw_symbol_a or card.symbol_a or card.name)
+                base_b, _ = extract_canonical_base_and_multiplier(card.raw_symbol_b or card.symbol_b or card.name)
+
+                st = self._get_or_create_alert_state(card.id, card.name, now_m)
+                prev_anc = self._prev_anchor_state.get(card.id)
+
+                # 组装 DW（检测 deposit_just_resumed）
+                raw_dw_a = dw_by_base.get(base_a, {}).get(canon_a)
+                raw_dw_b = dw_by_base.get(base_b, {}).get(canon_b)
+                dw_a_inp: DwVenueInput | None = None
+                if raw_dw_a is not None:
+                    just_resumed_a = (
+                        st.prev_deposit_state_a == "disabled"
+                        and raw_dw_a.deposit_state in ("enabled", "partial")
+                    )
+                    dw_a_inp = DwVenueInput(
+                        exchange=raw_dw_a.exchange,
+                        query_status=raw_dw_a.query_status,
+                        deposit_state=raw_dw_a.deposit_state,
+                        withdraw_state=raw_dw_a.withdraw_state,
+                        deposit_just_resumed=just_resumed_a,
+                    )
+                    if raw_dw_a.query_status == "ok" and raw_dw_a.deposit_state != "unknown":
+                        st.prev_deposit_state_a = raw_dw_a.deposit_state
+
+                dw_b_inp: DwVenueInput | None = None
+                if raw_dw_b is not None:
+                    just_resumed_b = (
+                        st.prev_deposit_state_b == "disabled"
+                        and raw_dw_b.deposit_state in ("enabled", "partial")
+                    )
+                    dw_b_inp = DwVenueInput(
+                        exchange=raw_dw_b.exchange,
+                        query_status=raw_dw_b.query_status,
+                        deposit_state=raw_dw_b.deposit_state,
+                        withdraw_state=raw_dw_b.withdraw_state,
+                        deposit_just_resumed=just_resumed_b,
+                    )
+                    if raw_dw_b.query_status == "ok" and raw_dw_b.deposit_state != "unknown":
+                        st.prev_deposit_state_b = raw_dw_b.deposit_state
+
+                ei_cfg, ei_stale, ei_age, ei_flags = self._read_event_intel(
+                    card=card,
+                    base_a=base_a,
+                    base_b=base_b,
+                    canon_a=canon_a,
+                    canon_b=canon_b,
+                    now_ms=now_ms,
+                )
+
+                anns = self._lookup_announcements_for_card(base_a, base_b)
+
+                # 只读 LiqRisk 快照（回退 card.risk）
+                liq_level = card.risk.liq_level
+                worst_liq_dist = card.risk.worst_liq_dist_pct
+                spot_sev = card.risk.spot_exit_limit_severity
+                spot_brief = card.risk.spot_exit_limit_brief
+                if callable(liq_snap_fn):
+                    try:
+                        lsnap = liq_snap_fn(card.id)
+                        if lsnap is not None:
+                            if lsnap.liq_level != "unknown":
+                                liq_level = lsnap.liq_level
+                            if lsnap.worst_liq_dist_pct is not None:
+                                worst_liq_dist = lsnap.worst_liq_dist_pct
+                            if lsnap.spot_exit_limit_severity is not None:
+                                spot_sev = lsnap.spot_exit_limit_severity
+                                spot_brief = lsnap.spot_exit_limit_brief
+                    except Exception:  # noqa: BLE001
+                        pass
+
+                # 计算 real_open_spread（复用均价，回退 open_condition_pct 在规则引擎内处理）
+                real_open_spread: float | None = None
+                if card.avg_open_a is not None and card.avg_open_b is not None and card.avg_open_a > 0 and card.avg_open_b > 0:
+                    from app.services.mobile_summary import spread_pct as _spread_pct
+
+                    if card.ratio_mode and card.effective_ratio_scale:
+                        try:
+                            sc = float(card.effective_ratio_scale)
+                            if isfinite(sc) and sc > 0:
+                                real_open_spread = round(_spread_pct(card.avg_open_a, card.avg_open_b * sc), 4)
+                        except ValueError:
+                            real_open_spread = None
+                    else:
+                        real_open_spread = round(_spread_pct(card.avg_open_a, card.avg_open_b), 4)
+
+                rat = card.rationality
+                tr_a = card.interval_transition_a
+                tr_b = card.interval_transition_b
+                raw_pair = raw_pairs_by_id.get(card.id)
+                if raw_pair is not None:
+                    sc_ok, sc_code, sc_reason, _sc_imb = check_safe_close_eligibility(
+                        raw_pair,
+                        mark_price_a=card.mark_price_a,
+                        mark_price_b=card.mark_price_b,
+                    )
+                else:
+                    sc_ok, sc_code, sc_reason = False, "POSITION_DATA_UNVERIFIED", "原始卡片数据不可用"
+
+                sc_rec = self._active_safe_closes.get(card.id)
+                sc_status: SafeCloseTrackStatus = sc_rec.status if sc_rec is not None else "none"
+                sc_hygiene = sc_rec.hygiene_message if sc_rec is not None else ""
+
+                eval_inp = GuardianEvalInput(
+                    card_id=card.id,
+                    card_name=card.name,
+                    pair_type=card.type,
+                    ratio_mode=card.ratio_mode,
+                    buy_ex=card.buy_ex,
+                    sell_ex=card.sell_ex,
+                    symbol_a=card.symbol_a,
+                    symbol_b=card.symbol_b,
+                    raw_symbol_a=card.raw_symbol_a,
+                    raw_symbol_b=card.raw_symbol_b,
+                    dex_a=card.dex_a,
+                    dex_b=card.dex_b,
+                    status=card.status,
+                    disable_open=card.disable_open,
+                    disable_close=card.disable_close,
+                    holding=card.holding,
+                    qty_a=card.qty_a,
+                    qty_b=card.qty_b,
+                    avg_open_a=card.avg_open_a,
+                    avg_open_b=card.avg_open_b,
+                    leg_a_notional=(card.leg_a_mark_notional if card.leg_a_mark_notional is not None else card.leg_a_notional),
+                    leg_b_notional=(card.leg_b_mark_notional if card.leg_b_mark_notional is not None else card.leg_b_notional),
+                    close_spread_now=card.close_spread_now,
+                    real_open_spread=real_open_spread,
+                    open_condition_pct=card.open_condition_pct,
+                    close_condition_pct=card.close_condition_pct,
+                    book_width_pct=(rat.book_width_pct if rat is not None else None),
+                    stale=card.stale,
+                    snapshot_age_s=card.snapshot_age_s,
+                    projection_error=card.metric_error,
+                    funding_rate_a=card.funding_rate_a,
+                    funding_interval_h_a=float(card.funding_interval_h_a) if card.funding_interval_h_a else None,
+                    projected_funding_rate_a=(rat.projected_funding_rate_a if rat is not None else None),
+                    funding_rate_b=card.funding_rate_b,
+                    funding_interval_h_b=float(card.funding_interval_h_b) if card.funding_interval_h_b else None,
+                    projected_funding_rate_b=(rat.projected_funding_rate_b if rat is not None else None),
+                    interval_transition_a_phase=(tr_a.phase if tr_a is not None else None),
+                    interval_transition_a_target_h=(tr_a.target_interval_hours if tr_a is not None else None),
+                    interval_transition_a_within_8h=bool(rat.includes_interval_switch) if rat is not None else False,
+                    interval_transition_a_switch_at_ms=(tr_a.earliest_switch_at_ms if tr_a is not None else None),
+                    interval_transition_b_phase=(tr_b.phase if tr_b is not None else None),
+                    interval_transition_b_target_h=(tr_b.target_interval_hours if tr_b is not None else None),
+                    interval_transition_b_within_8h=bool(rat.includes_interval_switch) if rat is not None else False,
+                    interval_transition_b_switch_at_ms=(tr_b.earliest_switch_at_ms if tr_b is not None else None),
+                    leg_a_constituents=prof_a,
+                    leg_b_constituents=prof_b,
+                    dw_a=dw_a_inp,
+                    dw_b=dw_b_inp,
+                    dw_stale=(dw_a_inp is None and dw_b_inp is None),
+                    event_intel_configured=ei_cfg,
+                    event_intel_stale=ei_stale,
+                    event_intel_age_s=ei_age,
+                    event_intel_flags=ei_flags,
+                    announcements=anns,
+                    announcements_age_s=ann_age_s,
+                    liq_level=liq_level,
+                    worst_liq_dist_pct=worst_liq_dist,
+                    spot_exit_limit_severity=spot_sev,
+                    spot_exit_limit_brief=spot_brief,
+                    now=now_dt,
+                    imbalance_streak=st.imbalance_streak,
+                    anchor_restored_streak=(prev_anc.restored_streak if prev_anc is not None else 0),
+                    prev_close_spread=(prev_anc.prev_close_spread if prev_anc is not None else None),
+                    safe_close_max_buffer_pct=self.safe_close_max_buffer_pct,
+                    hard_event_always_red=True,
+                    safe_close_eligible=sc_ok,
+                    safe_close_block_code=sc_code,
+                    safe_close_block_reason=sc_reason,
+                    active_safe_close_status=sc_status,
+                    hygiene_message=sc_hygiene,
+                    **self._build_v23_eval_extras(card, st, real_open_spread, now_dt, now_m),
+                )
+
+                out = evaluate_position_guardian(eval_inp)
+                # 更新 Huice v2.3 m09 60m 有界逆向偏离环形窗与峰值小时净息
+                if out.accounting.adverse_dev_pct is not None:
+                    st.adverse_window.push(now_m, float(out.accounting.adverse_dev_pct))
+                if out.accounting.f24_pct is not None:
+                    hr_net = float(out.accounting.f24_pct) / 24.0
+                    if st.peak_hourly_net_fr_pct is None or hr_net > st.peak_hourly_net_fr_pct:
+                        st.peak_hourly_net_fr_pct = hr_net
+
+                # 更新锚定恢复跨拍状态
+                anc = self._prev_anchor_state.get(card.id)
+                if anc is None:
+                    anc = PrevAnchorState(last_touched_mono=now_m)
+                    self._prev_anchor_state[card.id] = anc
+                else:
+                    self._prev_anchor_state.move_to_end(card.id)
+                anc.last_touched_mono = now_m
+                if out.anchor_severed:
+                    anc.was_severed = True
+                    anc.restored_streak = 0
+                else:
+                    if anc.was_severed:
+                        anc.restored_streak += 1
+                        if anc.restored_streak >= 3:
+                            anc.was_severed = False
+                    else:
+                        anc.restored_streak = 0
+                anc.prev_close_spread = card.close_spread_now
+
+                if len(new_reports) < REPORTS_MAX_ENTRIES:
+                    new_reports[card.id] = StoredGuardianReport(
+                        card_id=card.id,
+                        card_name=card.name,
+                        badge=out.to_badge(),
+                        dossier=out.to_dossier(),
+                        evaluated_mono=now_m,
+                    )
+
+                push_msg = self._step_card_push_state(out, card, st, now_m)
+                if push_msg is not None:
+                    pending_pushes.append(push_msg)
+
+            del leg_profiles, dw_by_base
+
+        # 3. 持仓报告整字典原子替换 + 零延迟优先投递持仓推送（严格隔离埋伏链路，绝不阻塞或影响持仓保镖）
+        self._reports_by_card_id = new_reports
+        self._prune_bounded_states(now_m)
+        del holding_cards, raw_pairs_by_id, all_card_status_by_id, holding_by_id
+
+        await self._deliver_pushes(pending_pushes)
+
+        # 4. #T069 空仓运行中埋伏卡防接飞刀预警（独立后置异常隔离，失败绝不影响当拍持仓报告与推送）
+        try:
+            ambush_reports: dict[str, StoredGuardianReport] = {}
+            ambush_pushes = await self._run_ambush_open_phase(
+                web_svc=web_svc,
+                holding_ids=holding_ids,
+                new_reports=ambush_reports,
+                now_dt=now_dt,
+                now_m=now_m,
+                now_ms=now_ms,
+            )
+            if ambush_reports:
+                merged_reports = dict(self._reports_by_card_id)
+                for cid, rep in ambush_reports.items():
+                    if cid not in holding_ids and len(merged_reports) < REPORTS_MAX_ENTRIES:
+                        merged_reports[cid] = rep
+                self._reports_by_card_id = merged_reports
             self._prune_bounded_states(now_m)
-            del holding_cards, raw_pairs_by_id, all_card_status_by_id, holding_by_id
-            await self._deliver_pushes(sc_pushes)
-            return True
+            if ambush_pushes:
+                await self._deliver_pushes(ambush_pushes)
+        except Exception:  # noqa: BLE001
+            logger.exception("position-guardian ambush-open phase failed (holding phase unaffected)")
 
-        # 3. 30s 时间窗只读公告刷新 + 批量成分采样 + 按需充提刷新
-        ann_age_s = await self._refresh_announcements_if_due(now_dt, now_m)
+        return True
 
-        # 构造批量成分请求（临时 MarketSnapshot 在 resolve_legs_batch 完成后立即 del）
+    def _step_ambush_push_state(
+        self,
+        out: GuardianEvalOutput,
+        card: WebAstroCard,
+        st: AmbushCardAlertState,
+        now_m: float,
+    ) -> tuple[_PendingGuardianPush | None, bool]:
+        """#T069 空仓埋伏卡防飞刀推送状态机：返回 (push_or_none, report_confirmed)。"""
+        st.missing_streak = 0
+        has_a4 = any(ev.rule_code == "A4_FUNDING_BURN" and ev.severity in ("red", "yellow") for ev in out.evidences)
+        if has_a4:
+            st.a4_streak += 1
+        else:
+            st.a4_streak = 0
+
+        if out.severity not in ("red", "yellow") or not out.primary_rule:
+            # 空仓链路 incomplete 永不推送；恢复正常静默清活跃态，不推解除消息
+            st.active_severity = ""
+            st.active_rule = ""
+            return None, True
+
+        # A4 连续 2 拍确认（仅当主雷是 A4 且连续拍数 < 2 时等待第二拍确认）
+        if out.primary_rule == "A4_FUNDING_BURN" and st.a4_streak < 2:
+            return None, False
+
+        rule_code = out.primary_rule
+        sev = out.severity
+        dedup_k = (rule_code, sev)
+        cooldown_s = AMBUSH_RED_COOLDOWN_SECONDS if sev == "red" else AMBUSH_YELLOW_COOLDOWN_SECONDS
+        upgrading_to_red = (sev == "red" and st.active_severity == "yellow")
+
+        last_sent = max(
+            st.last_sent_by_key.get(dedup_k, 0.0),
+            st.last_sent_by_key.get(("", sev), 0.0),
+        )
+        elapsed = (now_m - last_sent) if last_sent > 0.0 else float("inf")
+        if not upgrading_to_red and elapsed < cooldown_s:
+            st.active_severity = sev
+            st.active_rule = rule_code
+            return None, True
+
+        open_str = (
+            f"{card.open_condition_pct:+.2f}%"
+            if card.open_condition_pct is not None and isfinite(card.open_condition_pct)
+            else "--"
+        )
+        reason_txt = sanitize_ambush_text(out.primary_reason or rule_code)
+        sym_tag = card.symbol_a or card.symbol_b or card.name
+
+        if sev == "red":
+            title = sanitize_ambush_text(f"🚨 [埋伏卡预警] {card.name} 空仓埋伏卡命中硬雷 [{rule_code}]")
+            kv_rows = [
+                ("卡片", f"{card.name} ({card.buy_ex}→{card.sell_ex} 空仓运行·开≥{open_str})"),
+                ("雷因", reason_txt),
+                ("风险", "脉冲触线将直接成交接飞刀"),
+                ("建议", "请打开 Astro 卡片页手动关闭开仓或暂停该卡（系统只读，不会自动修改卡片）"),
+            ]
+            kind = "card_control"
+            level = "urgent"
+        else:
+            title = sanitize_ambush_text(f"⚠️ [埋伏卡预警] {card.name} 空仓埋伏卡风险预警 [{rule_code}]")
+            kv_rows = [
+                ("卡片", f"{card.name} ({card.buy_ex}→{card.sell_ex} 空仓运行·开≥{open_str})"),
+                ("雷因", reason_txt),
+                ("建议", "请留意开仓条件，必要时打开 Astro 卡片页手动关闭开仓或暂停该卡（系统只读）"),
+            ]
+            kind = "price_watch"
+            level = "normal"
+
+        def _commit_ambush(
+            _st: AmbushCardAlertState = st,
+            _t: float = now_m,
+            _dk: tuple[str, str] = dedup_k,
+            _sev: str = sev,
+            _rc: str = rule_code,
+        ) -> None:
+            _st.active_severity = _sev
+            _st.active_rule = _rc
+            _st.last_sent_by_key[_dk] = _t
+            if len(_st.last_sent_by_key) > 16:
+                oldest = min(_st.last_sent_by_key, key=lambda k: _st.last_sent_by_key[k])
+                _st.last_sent_by_key.pop(oldest, None)
+
+        return (
+            _PendingGuardianPush(
+                card_id=out.card_id,
+                card_name=out.card_name,
+                symbol=sym_tag,
+                kind=kind,
+                level=level,
+                title=title,
+                kv_rows=kv_rows,
+                commit=_commit_ambush,
+            ),
+            True,
+        )
+
+    def _read_hip3_trade_state(self, exchange: str, raw_symbol: str | None, dex: str | None) -> str:
+        canon, _ = canonical_venue(exchange)
+        if canon != "hyperliquid":
+            return ""
+        hl_svc = getattr(self.state, "hyperliquid_trade_status_service", None)
+        if hl_svc is None:
+            return ""
+        cache = getattr(hl_svc, "_cache", None)
+        if not isinstance(cache, dict) or not raw_symbol:
+            return ""
+        raw_u = raw_symbol.strip().upper()
+        dex_l = (dex or ("main" if ":" not in raw_u else raw_u.split(":", 1)[0])).strip().lower()
+        for entry in cache.values():
+            val = entry[1] if isinstance(entry, tuple) and len(entry) >= 2 else entry
+            if not isinstance(val, dict):
+                continue
+            markets = val.get("markets")
+            if not isinstance(markets, list):
+                continue
+            for item in markets:
+                if not isinstance(item, dict):
+                    continue
+                if str(item.get("raw_symbol") or "").strip().upper() == raw_u or (
+                    str(item.get("dex") or "").strip().lower() == dex_l
+                    and str(item.get("symbol") or "").strip().upper() == raw_u.split(":", 1)[-1]
+                ):
+                    if item.get("is_delisted"):
+                        return "DELISTED"
+                    open_long = item.get("open_long")
+                    open_short = item.get("open_short")
+                    if (
+                        isinstance(open_long, dict)
+                        and open_long.get("state") == "blocked"
+                        and isinstance(open_short, dict)
+                        and open_short.get("state") == "blocked"
+                    ):
+                        return "CLOSE_ONLY"
+        return ""
+
+    async def _run_ambush_open_phase(
+        self,
+        *,
+        web_svc: Any,
+        holding_ids: set[str],
+        new_reports: dict[str, StoredGuardianReport],
+        now_dt: datetime,
+        now_m: float,
+        now_ms: int,
+    ) -> list[_PendingGuardianPush]:
+        proj_ambush_fn = getattr(web_svc, "project_ambush_open_cards_for_guardian", None)
+        if not callable(proj_ambush_fn):
+            self._last_tick_ambush_count = 0
+            return []
+
+        try:
+            ambush_cards, _ambush_raw = await proj_ambush_fn()
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("position_guardian ambush projection failed: %s", type(exc).__name__)
+            return []
+
+        # 防御性排除任何已进 holding_ids 的卡片
+        ambush_cards = [c for c in ambush_cards if c.id and c.id not in holding_ids and not c.holding]
+        self._last_tick_ambush_count = len(ambush_cards)
+        ambush_ids = {c.id for c in ambush_cards if c.id}
+
+        # 独立回收循环（镜像持仓回收，跳过 __restored__:，连续 2 拍不在 ambush_ids 静默 pop，不发解除推送）
+        for cid, ast in list(self._ambush_alert_states.items()):
+            if cid.startswith("__restored__:"):
+                continue
+            if cid not in ambush_ids:
+                ast.missing_streak += 1
+                if ast.missing_streak >= 2:
+                    self._ambush_alert_states.pop(cid, None)
+                    self._ambush_prev_anchor_state.pop(cid, None)
+
+        if not ambush_cards:
+            return []
+
+        # 确保公告索引已刷新（无持仓时也必须刷新）
+        await self._refresh_announcements_if_due(now_dt, now_m)
+
+        # 提取临时行情标量并构造批量成分请求（resolve 后立即释放 MarketSnapshot 引用）
         leg_requests: list[tuple[str, str, MarketType, str | None, str | None, MarketSnapshot | None]] = []
-        for card in holding_cards:
+        mkt_scalars: list[dict[str, Any]] = []
+        for card in ambush_cards:
             pt = (card.type or "FF").strip().upper()
             mt_a = MarketType.SPOT if pt in ("SF", "SS") else MarketType.FUTURE
             mt_b = MarketType.SPOT if pt in ("FS", "SS") else MarketType.FUTURE
@@ -1244,7 +1842,53 @@ class PositionGuardianService:
             leg_requests.append((card.buy_ex, card.symbol_a or card.name, mt_a, card.dex_a, card.raw_symbol_a, mkt_a))
             leg_requests.append((card.sell_ex, card.symbol_b or card.name, mt_b, card.dex_b, card.raw_symbol_b, mkt_b))
 
-        # 同步最新 index_component_provider / arb_sentinel_service 引用（lifespan 可能在启动后挂载）
+            def _tta_min(nxt_dt: datetime | None) -> float | None:
+                u = _as_utc(nxt_dt)
+                if u is None:
+                    return None
+                return max(0.0, (u - now_dt).total_seconds() / 60.0)
+
+            next_dt_a = getattr(mkt_a, "funding_next_time", None) or card.next_funding_at_a
+            next_dt_b = getattr(mkt_b, "funding_next_time", None) or card.next_funding_at_b
+            mkt_scalars.append(
+                {
+                    "mt_a": mt_a,
+                    "mt_b": mt_b,
+                    "funding_rate_a": card.funding_rate_a if card.funding_rate_a is not None else getattr(mkt_a, "funding_rate_pct", None),
+                    "funding_next_rate_a": getattr(mkt_a, "funding_next_rate_pct", None),
+                    "funding_interval_h_a": (
+                        float(card.funding_interval_h_a)
+                        if card.funding_interval_h_a
+                        else (
+                            float(mkt_a.funding_interval_hours)
+                            if (mkt_a is not None and mkt_a.funding_interval_hours)
+                            else None
+                        )
+                    ),
+                    "tta_a": _tta_min(next_dt_a),
+                    "funding_rate_b": card.funding_rate_b if card.funding_rate_b is not None else getattr(mkt_b, "funding_rate_pct", None),
+                    "funding_next_rate_b": getattr(mkt_b, "funding_next_rate_pct", None),
+                    "funding_interval_h_b": (
+                        float(card.funding_interval_h_b)
+                        if card.funding_interval_h_b
+                        else (
+                            float(mkt_b.funding_interval_hours)
+                            if (mkt_b is not None and mkt_b.funding_interval_hours)
+                            else None
+                        )
+                    ),
+                    "tta_b": _tta_min(next_dt_b),
+                    "index_price_a": getattr(mkt_a, "index_price", None),
+                    "index_price_b": getattr(mkt_b, "index_price", None),
+                    "mult_a": float(getattr(mkt_a, "symbol_alias_price_multiplier", 1.0) or 1.0),
+                    "mult_b": float(getattr(mkt_b, "symbol_alias_price_multiplier", 1.0) or 1.0),
+                    "prem_a": card.premium_pct_a if card.premium_pct_a is not None else getattr(mkt_a, "premium_index_pct", None),
+                    "prem_b": card.premium_pct_b if card.premium_pct_b is not None else getattr(mkt_b, "premium_index_pct", None),
+                    "ref_price": card.mark_price_a or getattr(mkt_a, "mark_price", None) or getattr(mkt_a, "bid", None),
+                }
+            )
+            del mkt_a, mkt_b
+
         if self.shared_constituent_sampler.index_component_provider is None:
             self.shared_constituent_sampler.index_component_provider = getattr(
                 self.state, "index_component_provider", None
@@ -1254,25 +1898,21 @@ class PositionGuardianService:
                 self.state, "arb_sentinel_service", None
             )
 
+        # 埋伏腿严格只读既有缓存/ArbSentinel（max_fetches_override=0），零新增外部 REST 采集权重
         leg_profiles: list[LegConstituentProfile] = await self.shared_constituent_sampler.resolve_legs_batch(
-            leg_requests
+            leg_requests,
+            max_fetches_override=0,
         )
         del leg_requests
 
-        dw_by_base = await self._resolve_dw_for_cards(holding_cards, now_m)
+        delist_ctx = getattr(self.state, "delisting_context", None)
+        div_ctx = getattr(self.state, "dividend_context", None)
+        pushes: list[_PendingGuardianPush] = []
 
-        liq_monitor = getattr(self.state, "position_liq_monitor", None)
-        liq_snap_fn = getattr(liq_monitor, "snapshot_for_card", None) if liq_monitor is not None else None
-
-        # 导入安全平仓资格校验纯函数（延迟导入避免循环依赖）
-        from app.services.astro_card_core import check_safe_close_eligibility
-
-        new_reports: dict[str, StoredGuardianReport] = dict(hygiene_reports)
-        pending_pushes: list[_PendingGuardianPush] = list(sc_pushes)
-
-        for idx, card in enumerate(holding_cards):
+        for idx, card in enumerate(ambush_cards):
             if not card.id:
                 continue
+            sc = mkt_scalars[idx]
             prof_a = leg_profiles[2 * idx]
             prof_b = leg_profiles[2 * idx + 1]
             canon_a, _ = canonical_venue(card.buy_ex)
@@ -1280,45 +1920,10 @@ class PositionGuardianService:
             base_a, _ = extract_canonical_base_and_multiplier(card.raw_symbol_a or card.symbol_a or card.name)
             base_b, _ = extract_canonical_base_and_multiplier(card.raw_symbol_b or card.symbol_b or card.name)
 
-            st = self._get_or_create_alert_state(card.id, card.name, now_m)
-            prev_anc = self._prev_anchor_state.get(card.id)
+            ast = self._get_or_create_ambush_state(card.id, card.name, now_m)
+            prev_anc = self._ambush_prev_anchor_state.get(card.id)
 
-            # 组装 DW（检测 deposit_just_resumed）
-            raw_dw_a = dw_by_base.get(base_a, {}).get(canon_a)
-            raw_dw_b = dw_by_base.get(base_b, {}).get(canon_b)
-            dw_a_inp: DwVenueInput | None = None
-            if raw_dw_a is not None:
-                just_resumed_a = (
-                    st.prev_deposit_state_a == "disabled"
-                    and raw_dw_a.deposit_state in ("enabled", "partial")
-                )
-                dw_a_inp = DwVenueInput(
-                    exchange=raw_dw_a.exchange,
-                    query_status=raw_dw_a.query_status,
-                    deposit_state=raw_dw_a.deposit_state,
-                    withdraw_state=raw_dw_a.withdraw_state,
-                    deposit_just_resumed=just_resumed_a,
-                )
-                if raw_dw_a.query_status == "ok" and raw_dw_a.deposit_state != "unknown":
-                    st.prev_deposit_state_a = raw_dw_a.deposit_state
-
-            dw_b_inp: DwVenueInput | None = None
-            if raw_dw_b is not None:
-                just_resumed_b = (
-                    st.prev_deposit_state_b == "disabled"
-                    and raw_dw_b.deposit_state in ("enabled", "partial")
-                )
-                dw_b_inp = DwVenueInput(
-                    exchange=raw_dw_b.exchange,
-                    query_status=raw_dw_b.query_status,
-                    deposit_state=raw_dw_b.deposit_state,
-                    withdraw_state=raw_dw_b.withdraw_state,
-                    deposit_just_resumed=just_resumed_b,
-                )
-                if raw_dw_b.query_status == "ok" and raw_dw_b.deposit_state != "unknown":
-                    st.prev_deposit_state_b = raw_dw_b.deposit_state
-
-            ei_cfg, ei_stale, ei_age, ei_flags = self._read_event_intel(
+            _, _, _, ei_flags = self._read_event_intel(
                 card=card,
                 base_a=base_a,
                 base_b=base_b,
@@ -1326,61 +1931,79 @@ class PositionGuardianService:
                 canon_b=canon_b,
                 now_ms=now_ms,
             )
-
             anns = self._lookup_announcements_for_card(base_a, base_b)
 
-            # 只读 LiqRisk 快照（回退 card.risk）
-            liq_level = card.risk.liq_level
-            worst_liq_dist = card.risk.worst_liq_dist_pct
-            spot_sev = card.risk.spot_exit_limit_severity
-            spot_brief = card.risk.spot_exit_limit_brief
-            if callable(liq_snap_fn):
+            # A1: delisting_context 路线命中
+            delist_on_route = False
+            delist_hours: float | None = None
+            delist_title = ""
+            delist_detail = ""
+            if delist_ctx is not None and hasattr(delist_ctx, "build_red_flag"):
                 try:
-                    lsnap = liq_snap_fn(card.id)
-                    if lsnap is not None:
-                        if lsnap.liq_level != "unknown":
-                            liq_level = lsnap.liq_level
-                        if lsnap.worst_liq_dist_pct is not None:
-                            worst_liq_dist = lsnap.worst_liq_dist_pct
-                        if lsnap.spot_exit_limit_severity is not None:
-                            spot_sev = lsnap.spot_exit_limit_severity
-                            spot_brief = lsnap.spot_exit_limit_brief
+                    dflag = delist_ctx.build_red_flag(
+                        card.symbol_a or card.name,
+                        buy_exchange=canon_a,
+                        buy_market_type=sc["mt_a"].value,
+                        sell_exchange=canon_b,
+                        sell_market_type=sc["mt_b"].value,
+                        buy_raw_symbol=card.raw_symbol_a,
+                        sell_raw_symbol=card.raw_symbol_b,
+                        now=now_dt,
+                        has_holding=False,
+                    )
+                    if isinstance(dflag, dict) and dflag.get("on_route_leg"):
+                        delist_on_route = True
+                        if dflag.get("hours_to_delist") is not None:
+                            delist_hours = float(dflag["hours_to_delist"])
+                        delist_title = str(dflag.get("title") or "")
+                        delist_detail = str(dflag.get("detail") or "")
                 except Exception:  # noqa: BLE001
                     pass
 
-            # 计算 real_open_spread（复用均价，回退 open_condition_pct 在规则引擎内处理）
-            real_open_spread: float | None = None
-            if card.avg_open_a is not None and card.avg_open_b is not None and card.avg_open_a > 0 and card.avg_open_b > 0:
-                from app.services.mobile_summary import spread_pct as _spread_pct
+            # A2: dividend_context.evaluate_route
+            div_triggered = False
+            div_code = ""
+            div_label = ""
+            div_summary = ""
+            div_asymmetric = False
+            div_est_yield: float | None = None
+            if div_ctx is not None and hasattr(div_ctx, "evaluate_route"):
+                try:
+                    dres = div_ctx.evaluate_route(
+                        card.symbol_a or card.name,
+                        buy_exchange=canon_a,
+                        buy_market_type=sc["mt_a"].value,
+                        buy_raw_symbol=card.raw_symbol_a,
+                        buy_hl_dex=card.dex_a,
+                        sell_exchange=canon_b,
+                        sell_market_type=sc["mt_b"].value,
+                        sell_raw_symbol=card.raw_symbol_b,
+                        sell_hl_dex=card.dex_b,
+                        buy_premium_pct=sc["prem_a"],
+                        sell_premium_pct=sc["prem_b"],
+                        buy_funding_rate_pct=sc["funding_rate_a"],
+                        sell_funding_rate_pct=sc["funding_rate_b"],
+                        buy_funding_interval_hours=sc["funding_interval_h_a"],
+                        sell_funding_interval_hours=sc["funding_interval_h_b"],
+                        open_spread_pct=card.open_spread_now,
+                        ref_price=sc["ref_price"],
+                        now=now_dt,
+                    )
+                    if getattr(dres, "triggered", False):
+                        div_triggered = True
+                        div_code = str(getattr(dres, "code", "") or "")
+                        div_label = str(getattr(dres, "label", "") or "")
+                        div_summary = str(getattr(dres, "summary", "") or "")
+                        leg_cmp = getattr(dres, "leg_comparison", None)
+                        if isinstance(leg_cmp, dict):
+                            div_asymmetric = bool(leg_cmp.get("asymmetric"))
+                        est_y = getattr(dres, "estimated_yield_pct", None)
+                        if est_y is not None and isfinite(float(est_y)):
+                            div_est_yield = float(est_y)
+                except Exception:  # noqa: BLE001
+                    pass
 
-                if card.ratio_mode and card.effective_ratio_scale:
-                    try:
-                        sc = float(card.effective_ratio_scale)
-                        if isfinite(sc) and sc > 0:
-                            real_open_spread = round(_spread_pct(card.avg_open_a, card.avg_open_b * sc), 4)
-                    except ValueError:
-                        real_open_spread = None
-                else:
-                    real_open_spread = round(_spread_pct(card.avg_open_a, card.avg_open_b), 4)
-
-            rat = card.rationality
-            tr_a = card.interval_transition_a
-            tr_b = card.interval_transition_b
-            raw_pair = raw_pairs_by_id.get(card.id)
-            if raw_pair is not None:
-                sc_ok, sc_code, sc_reason, _sc_imb = check_safe_close_eligibility(
-                    raw_pair,
-                    mark_price_a=card.mark_price_a,
-                    mark_price_b=card.mark_price_b,
-                )
-            else:
-                sc_ok, sc_code, sc_reason = False, "POSITION_DATA_UNVERIFIED", "原始卡片数据不可用"
-
-            sc_rec = self._active_safe_closes.get(card.id)
-            sc_status: SafeCloseTrackStatus = sc_rec.status if sc_rec is not None else "none"
-            sc_hygiene = sc_rec.hygiene_message if sc_rec is not None else ""
-
-            eval_inp = GuardianEvalInput(
+            eval_inp = AmbushGuardianEvalInput(
                 card_id=card.id,
                 card_name=card.name,
                 pair_type=card.type,
@@ -1396,94 +2019,83 @@ class PositionGuardianService:
                 status=card.status,
                 disable_open=card.disable_open,
                 disable_close=card.disable_close,
-                holding=card.holding,
-                qty_a=card.qty_a,
-                qty_b=card.qty_b,
-                avg_open_a=card.avg_open_a,
-                avg_open_b=card.avg_open_b,
-                leg_a_notional=(card.leg_a_mark_notional if card.leg_a_mark_notional is not None else card.leg_a_notional),
-                leg_b_notional=(card.leg_b_mark_notional if card.leg_b_mark_notional is not None else card.leg_b_notional),
-                close_spread_now=card.close_spread_now,
-                real_open_spread=real_open_spread,
                 open_condition_pct=card.open_condition_pct,
                 close_condition_pct=card.close_condition_pct,
-                book_width_pct=(rat.book_width_pct if rat is not None else None),
+                open_spread_now=card.open_spread_now,
+                close_spread_now=card.close_spread_now,
                 stale=card.stale,
                 snapshot_age_s=card.snapshot_age_s,
                 projection_error=card.metric_error,
-                funding_rate_a=card.funding_rate_a,
-                funding_interval_h_a=float(card.funding_interval_h_a) if card.funding_interval_h_a else None,
-                projected_funding_rate_a=(rat.projected_funding_rate_a if rat is not None else None),
-                funding_rate_b=card.funding_rate_b,
-                funding_interval_h_b=float(card.funding_interval_h_b) if card.funding_interval_h_b else None,
-                projected_funding_rate_b=(rat.projected_funding_rate_b if rat is not None else None),
-                interval_transition_a_phase=(tr_a.phase if tr_a is not None else None),
-                interval_transition_a_target_h=(tr_a.target_interval_hours if tr_a is not None else None),
-                interval_transition_a_within_8h=bool(rat.includes_interval_switch) if rat is not None else False,
-                interval_transition_a_switch_at_ms=(tr_a.earliest_switch_at_ms if tr_a is not None else None),
-                interval_transition_b_phase=(tr_b.phase if tr_b is not None else None),
-                interval_transition_b_target_h=(tr_b.target_interval_hours if tr_b is not None else None),
-                interval_transition_b_within_8h=bool(rat.includes_interval_switch) if rat is not None else False,
-                interval_transition_b_switch_at_ms=(tr_b.earliest_switch_at_ms if tr_b is not None else None),
+                funding_rate_a=sc["funding_rate_a"],
+                funding_next_rate_a=sc["funding_next_rate_a"],
+                funding_interval_h_a=sc["funding_interval_h_a"],
+                tta_minutes_a=sc["tta_a"],
+                funding_rate_b=sc["funding_rate_b"],
+                funding_next_rate_b=sc["funding_next_rate_b"],
+                funding_interval_h_b=sc["funding_interval_h_b"],
+                tta_minutes_b=sc["tta_b"],
+                index_price_a=sc["index_price_a"],
+                index_price_b=sc["index_price_b"],
+                price_multiplier_a=sc["mult_a"],
+                price_multiplier_b=sc["mult_b"],
                 leg_a_constituents=prof_a,
                 leg_b_constituents=prof_b,
-                dw_a=dw_a_inp,
-                dw_b=dw_b_inp,
-                dw_stale=(dw_a_inp is None and dw_b_inp is None),
-                event_intel_configured=ei_cfg,
-                event_intel_stale=ei_stale,
-                event_intel_age_s=ei_age,
+                prev_active_weights_a=(
+                    tuple(prev_anc.active_weights_a.items())
+                    if (prev_anc is not None and prev_anc.active_weights_a is not None)
+                    else None
+                ),
+                prev_active_weights_b=(
+                    tuple(prev_anc.active_weights_b.items())
+                    if (prev_anc is not None and prev_anc.active_weights_b is not None)
+                    else None
+                ),
+                prev_zeroed_a=(prev_anc.zeroed_a if prev_anc is not None else ()),
+                prev_zeroed_b=(prev_anc.zeroed_b if prev_anc is not None else ()),
+                delisting_on_route=delist_on_route,
+                delisting_hours=delist_hours,
+                delisting_title=delist_title,
+                delisting_detail=delist_detail,
+                hip3_trade_state_a=self._read_hip3_trade_state(card.buy_ex, card.raw_symbol_a, card.dex_a),
+                hip3_trade_state_b=self._read_hip3_trade_state(card.sell_ex, card.raw_symbol_b, card.dex_b),
                 event_intel_flags=ei_flags,
                 announcements=anns,
-                announcements_age_s=ann_age_s,
-                liq_level=liq_level,
-                worst_liq_dist_pct=worst_liq_dist,
-                spot_exit_limit_severity=spot_sev,
-                spot_exit_limit_brief=spot_brief,
+                dividend_triggered=div_triggered,
+                dividend_code=div_code,
+                dividend_label=div_label,
+                dividend_summary=div_summary,
+                dividend_asymmetric=div_asymmetric,
+                dividend_estimated_yield_pct=div_est_yield,
                 now=now_dt,
-                imbalance_streak=st.imbalance_streak,
-                anchor_restored_streak=(prev_anc.restored_streak if prev_anc is not None else 0),
-                prev_close_spread=(prev_anc.prev_close_spread if prev_anc is not None else None),
-                safe_close_max_buffer_pct=self.safe_close_max_buffer_pct,
-                hard_event_always_red=True,
-                safe_close_eligible=sc_ok,
-                safe_close_block_code=sc_code,
-                safe_close_block_reason=sc_reason,
-                active_safe_close_status=sc_status,
-                hygiene_message=sc_hygiene,
-                **self._build_v23_eval_extras(card, st, real_open_spread, now_dt, now_m),
             )
 
-            out = evaluate_position_guardian(eval_inp)
-            # 更新 Huice v2.3 m09 60m 有界逆向偏离环形窗与峰值小时净息
-            if out.accounting.adverse_dev_pct is not None:
-                st.adverse_window.push(now_m, float(out.accounting.adverse_dev_pct))
-            if out.accounting.f24_pct is not None:
-                hr_net = float(out.accounting.f24_pct) / 24.0
-                if st.peak_hourly_net_fr_pct is None or hr_net > st.peak_hourly_net_fr_pct:
-                    st.peak_hourly_net_fr_pct = hr_net
+            out = evaluate_ambush_open_guardian(eval_inp)
 
-            # 更新锚定恢复跨拍状态
-            anc = self._prev_anchor_state.get(card.id)
+            # 更新独立的 _ambush_prev_anchor_state（仅在 status=="ok" 时刷新基线）
+            anc = self._ambush_prev_anchor_state.get(card.id)
             if anc is None:
-                anc = PrevAnchorState(last_touched_mono=now_m)
-                self._prev_anchor_state[card.id] = anc
+                anc = AmbushPrevAnchorState(last_touched_mono=now_m)
+                self._ambush_prev_anchor_state[card.id] = anc
             else:
-                self._prev_anchor_state.move_to_end(card.id)
+                self._ambush_prev_anchor_state.move_to_end(card.id)
             anc.last_touched_mono = now_m
-            if out.anchor_severed:
-                anc.was_severed = True
-                anc.restored_streak = 0
-            else:
-                if anc.was_severed:
-                    anc.restored_streak += 1
-                    if anc.restored_streak >= 3:
-                        anc.was_severed = False
-                else:
-                    anc.restored_streak = 0
-            anc.prev_close_spread = card.close_spread_now
+            if prof_a is not None and prof_a.status == "ok":
+                anc.active_weights_a = prof_a.active_weights_dict()
+                anc.zeroed_a = tuple(prof_a.zeroed_sources)
+            if prof_b is not None and prof_b.status == "ok":
+                anc.active_weights_b = prof_b.active_weights_dict()
+                anc.zeroed_b = tuple(prof_b.zeroed_sources)
 
-            if len(new_reports) < REPORTS_MAX_ENTRIES:
+            push_msg, confirmed = self._step_ambush_push_state(out, card, ast, now_m)
+            if push_msg is not None:
+                pushes.append(push_msg)
+
+            if (
+                confirmed
+                and out.severity in ("red", "yellow")
+                and card.id not in new_reports
+                and len(new_reports) < REPORTS_MAX_ENTRIES
+            ):
                 new_reports[card.id] = StoredGuardianReport(
                     card_id=card.id,
                     card_name=card.name,
@@ -1492,17 +2104,8 @@ class PositionGuardianService:
                     evaluated_mono=now_m,
                 )
 
-            push_msg = self._step_card_push_state(out, card, st, now_m)
-            if push_msg is not None:
-                pending_pushes.append(push_msg)
-
-        # 整字典原子替换 + 显式释放中间引用
-        self._reports_by_card_id = new_reports
-        self._prune_bounded_states(now_m)
-        del holding_cards, raw_pairs_by_id, all_card_status_by_id, holding_by_id, leg_profiles, dw_by_base
-
-        await self._deliver_pushes(pending_pushes)
-        return True
+        del ambush_cards, leg_profiles, mkt_scalars
+        return pushes
 
     def _build_v23_eval_extras(
         self,
@@ -1607,7 +2210,7 @@ class PositionGuardianService:
 
             interval = (
                 self.active_poll_seconds
-                if (self._last_tick_holding_count > 0 or self._active_safe_closes)
+                if (self._last_tick_holding_count > 0 or self._last_tick_ambush_count > 0 or self._active_safe_closes)
                 else self.idle_poll_seconds
             )
             elapsed = self._mono_fn() - t0

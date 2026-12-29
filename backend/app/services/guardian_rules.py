@@ -25,6 +25,7 @@ from app.models.position_guardian import (
     GuardianSeverity,
     GuardianSourceHealth,
     GuardianVerdict,
+    GuardianWatchRole,
     SafeCloseTrackStatus,
     WebAstroGuardianBadge,
     WebAstroGuardianDossier,
@@ -299,8 +300,36 @@ class GuardianEvalOutput:
     pushable_verdict: GuardianVerdict
     hard_event_keys: tuple[str, ...]
     evaluated_at_ms: int
+    watch_role: GuardianWatchRole = "holding"
+    ambush_rule: str = ""
 
     def to_badge(self) -> WebAstroGuardianBadge:
+        if self.watch_role == "ambush_open":
+            if self.severity == "red":
+                ambush_label = "埋伏有雷·建议暂停开仓"
+            elif self.severity == "yellow":
+                ambush_label = "埋伏警戒·建议核查"
+            elif self.severity == "incomplete":
+                ambush_label = "埋伏数据待补"
+            else:
+                ambush_label = ""
+            return WebAstroGuardianBadge(
+                verdict=self.verdict,
+                severity=self.severity,
+                label=ambush_label,
+                primary_rule=self.primary_rule,
+                primary_reason=self.primary_reason,
+                bleed_24h_usdt=None,
+                f24_pct=None,
+                adverse_dev_pct=None,
+                data_degraded=self.data_degraded,
+                evidence_count=len(self.evidences),
+                post_close_hygiene=False,
+                hygiene_message="",
+                evaluated_at_ms=self.evaluated_at_ms,
+                watch_role="ambush_open",
+                ambush_rule=self.ambush_rule,
+            )
         label_map: dict[GuardianVerdict, str] = {
             "EXIT_NOW": "建议平仓",
             "WATCH_REDUCE": "警戒",
@@ -322,6 +351,8 @@ class GuardianEvalOutput:
             post_close_hygiene=(self.safe_close.active_safe_close_status == "completed_hygiene"),
             hygiene_message=self.safe_close.hygiene_message,
             evaluated_at_ms=self.evaluated_at_ms,
+            watch_role="holding",
+            ambush_rule="",
         )
 
     def to_dossier(self) -> WebAstroGuardianDossier:
@@ -346,6 +377,8 @@ class GuardianEvalOutput:
             source_health=list(self.source_health),
             safe_close=self.safe_close,
             evaluated_at_ms=self.evaluated_at_ms,
+            watch_role=self.watch_role,
+            ambush_rule=self.ambush_rule,
         )
 
 
@@ -2058,4 +2091,853 @@ def evaluate_position_guardian(inp: GuardianEvalInput) -> GuardianEvalOutput:
         pushable_verdict=pushable_verdict,
         hard_event_keys=tuple(sorted(hard_event_keys)),
         evaluated_at_ms=now_ms,
+    )
+
+
+# ======================================================================
+# #T069 空仓运行中埋伏卡防接飞刀预警（独立纯函数，绝不修改持仓评估路径）
+# ======================================================================
+
+_AMBUSH_RULE_PRIORITY: dict[str, int] = {
+    "A1_DELIST": 4,
+    "A3_ANCHOR": 3,
+    "A2_DIVIDEND": 2,
+    "A4_FUNDING_BURN": 1,
+}
+
+_AMBUSH_FORBIDDEN_WORDS_RE = re.compile(r"(?:Safe\s*Close|安全平仓|平仓)", re.IGNORECASE)
+
+
+def sanitize_ambush_text(text: str) -> str:
+    """确保空仓埋伏卡文案/雷因绝不泄露 Safe Close / 安全平仓 / 平仓字样。"""
+    if not text:
+        return ""
+    return _AMBUSH_FORBIDDEN_WORDS_RE.sub("暂停开仓", text).strip()
+
+
+@dataclass(frozen=True, slots=True)
+class AmbushGuardianEvalInput:
+    """单张空仓运行埋伏卡单拍防飞刀纯函数入参（全标量，零 MarketSnapshot 引用）。"""
+
+    card_id: str
+    card_name: str
+    pair_type: str
+    ratio_mode: bool
+    buy_ex: str
+    sell_ex: str
+    symbol_a: str | None
+    symbol_b: str | None
+    raw_symbol_a: str | None
+    raw_symbol_b: str | None
+    dex_a: str | None
+    dex_b: str | None
+    status: bool
+    disable_open: bool
+    disable_close: bool
+    open_condition_pct: float | None
+    close_condition_pct: float | None
+    open_spread_now: float | None = None
+    close_spread_now: float | None = None
+    stale: bool = False
+    snapshot_age_s: float | None = None
+    projection_error: str = ""
+
+    # 实测资金费率、下期预测费率、周期与距结算分钟数（严禁由溢价反推）
+    funding_rate_a: float | None = None
+    funding_next_rate_a: float | None = None
+    funding_interval_h_a: float | None = None
+    tta_minutes_a: float | None = None
+    funding_rate_b: float | None = None
+    funding_next_rate_b: float | None = None
+    funding_interval_h_b: float | None = None
+    tta_minutes_b: float | None = None
+
+    # 除倍率指数价（用于 A3 Δ_idx 校验）
+    index_price_a: float | None = None
+    index_price_b: float | None = None
+    price_multiplier_a: float = 1.0
+    price_multiplier_b: float = 1.0
+
+    # 双腿指数成分与上一拍埋伏锚定基线
+    leg_a_constituents: LegConstituentProfile | None = None
+    leg_b_constituents: LegConstituentProfile | None = None
+    prev_active_weights_a: tuple[tuple[str, float], ...] | None = None
+    prev_active_weights_b: tuple[tuple[str, float], ...] | None = None
+    prev_zeroed_a: tuple[str, ...] = ()
+    prev_zeroed_b: tuple[str, ...] = ()
+
+    # A1 下架 / HIP-3 停盘 / Event-Intel / 公告
+    delisting_on_route: bool = False
+    delisting_hours: float | None = None
+    delisting_title: str = ""
+    delisting_detail: str = ""
+    hip3_trade_state_a: str = ""
+    hip3_trade_state_b: str = ""
+    event_intel_flags: tuple[EventIntelFlagInput, ...] = ()
+    announcements: tuple[AnnouncementInput, ...] = ()
+
+    # A2 派息（来自 dividend_context.evaluate_route）
+    dividend_triggered: bool = False
+    dividend_code: str = ""  # DIVIDEND_WINDOW | DIVIDEND_PREPRICE_SUSPECT
+    dividend_label: str = ""
+    dividend_summary: str = ""
+    dividend_asymmetric: bool = False
+    dividend_estimated_yield_pct: float | None = None
+
+    now: datetime = field(default_factory=lambda: datetime.now(UTC))
+
+
+def _worst_adverse_rate(
+    *,
+    is_buy_leg: bool,
+    live_rate: float | None,
+    next_rate: float | None,
+) -> float | None:
+    """选取当期与下期预测费率中对本腿更逆风者：多腿(A)怕正费率取较大值，空腿(B)怕负费率取较小值。"""
+    vals = [
+        float(v)
+        for v in (live_rate, next_rate)
+        if v is not None and not isinstance(v, bool) and isfinite(float(v))
+    ]
+    if not vals:
+        return None
+    return max(vals) if is_buy_leg else min(vals)
+
+
+def _compute_ambush_delta_idx_pct(
+    *,
+    is_same_underlying: bool,
+    index_price_a: float | None,
+    index_price_b: float | None,
+    mult_a: float,
+    mult_b: float,
+    alias_mult_a: float,
+    alias_mult_b: float,
+) -> float | None:
+    if not is_same_underlying:
+        return None
+    if (
+        index_price_a is None
+        or index_price_b is None
+        or not (isfinite(index_price_a) and isfinite(index_price_b))
+        or index_price_a <= 0
+        or index_price_b <= 0
+    ):
+        return None
+    eff_ma = (mult_a if mult_a > 0 else 1.0) * (alias_mult_a if alias_mult_a > 0 else 1.0)
+    eff_mb = (mult_b if mult_b > 0 else 1.0) * (alias_mult_b if alias_mult_b > 0 else 1.0)
+    na = index_price_a / eff_ma
+    nb = index_price_b / eff_mb
+    mid = (na + nb) * 0.5
+    if mid <= 0:
+        return None
+    return round(abs(na - nb) / mid * 100.0, 4)
+
+
+def _detect_anchor_degradation(
+    *,
+    prof: LegConstituentProfile | None,
+    prev_weights_pairs: tuple[tuple[str, float], ...] | None,
+    prev_zeroed: tuple[str, ...],
+) -> tuple[bool, list[str]]:
+    """对比上一拍埋伏锚定基线，检测单锚权重降幅 ≥30 个百分点或新增显式归零源。"""
+    if prof is None or prof.status != "ok":
+        return False, []
+    reasons: list[str] = []
+    if prev_weights_pairs is not None:
+        prev_map = dict(prev_weights_pairs)
+        cur_map = prof.active_weights_dict()
+        for venue, old_w in prev_map.items():
+            new_w = cur_map.get(venue, 0.0)
+            drop = old_w - new_w
+            if drop >= 30.0:
+                reasons.append(f"{venue} 权重由 {old_w:.1f}% 降至 {new_w:.1f}%（降幅 {drop:.1f}%）")
+    if prof.zeroed_sources:
+        prev_z = set(prev_zeroed)
+        added_z = sorted(z for z in prof.zeroed_sources if z not in prev_z)
+        if added_z:
+            reasons.append(f"新增归零源 {', '.join(added_z)}")
+    return bool(reasons), reasons
+
+
+def evaluate_ambush_open_guardian(inp: AmbushGuardianEvalInput) -> GuardianEvalOutput:
+    """#T069 空仓运行埋伏卡防接飞刀纯函数：仅判 A1~A4 四类硬雷，其余归 NEUTRAL_HOLD。"""
+    now_u = _as_utc(inp.now) or datetime.now(UTC)
+    now_ms = int(now_u.timestamp() * 1000)
+
+    mt_a, mt_b = _leg_market_types(inp.pair_type)
+    canon_a, is_gc_a = canonical_venue(inp.buy_ex)
+    canon_b, is_gc_b = canonical_venue(inp.sell_ex)
+    base_a, mult_a = _extract_leg_base_and_mult(inp.raw_symbol_a, inp.symbol_a, inp.card_name)
+    base_b, mult_b = _extract_leg_base_and_mult(inp.raw_symbol_b, inp.symbol_b, inp.card_name)
+    is_same_underlying = (not inp.ratio_mode) and bool(base_a) and (base_a == base_b)
+    hip3_a = _is_hip3_or_equity_leg(inp.dex_a, inp.raw_symbol_a, inp.symbol_a)
+    hip3_b = _is_hip3_or_equity_leg(inp.dex_b, inp.raw_symbol_b, inp.symbol_b)
+
+    evidences: list[GuardianEvidenceItem] = []
+    source_health: list[GuardianSourceHealth] = []
+    degraded_reasons: list[str] = []
+
+    def _add_ev(ev: GuardianEvidenceItem) -> None:
+        evidences.append(
+            GuardianEvidenceItem(
+                rule_code=ev.rule_code,
+                category=ev.category,
+                severity=ev.severity,
+                title=sanitize_ambush_text(ev.title),
+                detail=sanitize_ambush_text(ev.detail),
+                source=ev.source,
+                hit_scope=ev.hit_scope,
+                match_quality=ev.match_quality,
+                venue=ev.venue,
+                observed_at=ev.observed_at,
+                event_time=ev.event_time,
+                url=ev.url,
+                dedup_key=ev.dedup_key,
+                pushable=ev.pushable,
+            )
+        )
+
+    # ------------------------------------------------------------------
+    # A1_DELIST：下架 / 停盘 / 通道冻结 / HIP-3 HALTED|CLOSE_ONLY
+    # ------------------------------------------------------------------
+    if inp.delisting_on_route:
+        is_red_a1 = (inp.delisting_hours is None) or (inp.delisting_hours <= 72.0)
+        hrs_txt = (
+            f"距下架 {inp.delisting_hours:.1f}h"
+            if inp.delisting_hours is not None
+            else "下架窗口已激活"
+        )
+        _add_ev(
+            GuardianEvidenceItem(
+                rule_code="A1_DELIST",
+                category="delisting",
+                severity="red" if is_red_a1 else "yellow",
+                title=inp.delisting_title or "目标腿命中下架公告",
+                detail=inp.delisting_detail or f"目标路线命中下架事件（{hrs_txt}）",
+                source="delisting_context",
+                hit_scope="BOTH_LEGS",
+                match_quality="EXACT_SYMBOL",
+                observed_at=now_u,
+                dedup_key=f"a1|delist_ctx|{inp.card_id}",
+            )
+        )
+
+    for leg_lbl, ex_canon, hl_state, scope_leg in (
+        ("买腿(A)", canon_a, (inp.hip3_trade_state_a or "").strip().upper(), "LONG_LEG"),
+        ("卖腿(B)", canon_b, (inp.hip3_trade_state_b or "").strip().upper(), "SHORT_LEG"),
+    ):
+        if hl_state in {"HALTED", "CLOSE_ONLY", "DELISTED"}:
+            _add_ev(
+                GuardianEvidenceItem(
+                    rule_code="A1_DELIST",
+                    category="hip3_halt",
+                    severity="red",
+                    title=f"{leg_lbl} HIP-3 处于 {hl_state} 状态",
+                    detail=f"{leg_lbl} {ex_canon} 已进入 {hl_state} 限制，触线成交将无法正常开对冲腿",
+                    source="hyperliquid_trade_status",
+                    hit_scope=scope_leg,
+                    match_quality="EXACT_SYMBOL",
+                    venue=ex_canon,
+                    observed_at=now_u,
+                    dedup_key=f"a1|hip3|{leg_lbl}|{hl_state}",
+                )
+            )
+
+    for flag in inp.event_intel_flags:
+        ev_base, _ = extract_canonical_base_and_multiplier(flag.asset or "")
+        matches_a = bool(ev_base) and (ev_base in _expand_base_keys(base_a))
+        matches_b = bool(ev_base) and (ev_base in _expand_base_keys(base_b))
+        if not matches_a and not matches_b:
+            matches_a = matches_b = not bool(ev_base)
+        scope = _resolve_hit_scope(
+            event_venue=flag.venue,
+            matches_a=matches_a,
+            matches_b=matches_b,
+            canon_a=canon_a,
+            canon_b=canon_b,
+            prof_a=inp.leg_a_constituents,
+            prof_b=inp.leg_b_constituents,
+        )
+        if flag.code in {"DELISTING", "TRADING_HALT", "CORRIDOR_SUSPENDED"}:
+            if scope in ("LONG_LEG", "SHORT_LEG", "BOTH_LEGS"):
+                is_red_ei = True
+                if flag.expires_at_ms is not None and flag.expires_at_ms > now_ms:
+                    if flag.code == "DELISTING" and (flag.expires_at_ms - now_ms) > 72 * 3600 * 1000 and flag.severity != "hard":
+                        is_red_ei = False
+                _add_ev(
+                    GuardianEvidenceItem(
+                        rule_code="A1_DELIST",
+                        category="event_intel",
+                        severity="red" if is_red_ei else "yellow",
+                        title=flag.title or f"Event-Intel {flag.code}",
+                        detail=flag.detail or f"{flag.venue or '目标所'} 命中 {flag.code}",
+                        source="event_intel",
+                        hit_scope=scope,
+                        match_quality="EXACT_SYMBOL",
+                        venue=canonical_exchange_name(flag.venue),
+                        observed_at=now_u,
+                        dedup_key=f"a1|ei|{flag.code}|{flag.venue}",
+                    )
+                )
+            elif scope == "ANCHOR_CONSTITUENT_VENUE" and flag.code == "DELISTING":
+                _add_ev(
+                    GuardianEvidenceItem(
+                        rule_code="A1_DELIST",
+                        category="event_intel",
+                        severity="yellow",
+                        title=flag.title or "主锚成分所下架提醒",
+                        detail=flag.detail or f"权重 ≥20% 主锚成分所 {flag.venue} 发布下架风险",
+                        source="event_intel",
+                        hit_scope=scope,
+                        match_quality="EXACT_SYMBOL",
+                        venue=canonical_exchange_name(flag.venue),
+                        observed_at=now_u,
+                        dedup_key=f"a1|ei_anc|{flag.venue}",
+                    )
+                )
+        elif flag.code == "HIP3_GUARDRAIL_HIT":
+            state_up = (flag.state or "").strip().upper()
+            if state_up in {"HALTED", "CLOSE_ONLY", "DELISTED", "HIT", "LOCKED"} or flag.severity == "hard":
+                if canon_a == "hyperliquid" or canon_b == "hyperliquid":
+                    hl_scope: GuardianHitScope = (
+                        "BOTH_LEGS"
+                        if (canon_a == "hyperliquid" and canon_b == "hyperliquid")
+                        else ("LONG_LEG" if canon_a == "hyperliquid" else "SHORT_LEG")
+                    )
+                    _add_ev(
+                        GuardianEvidenceItem(
+                            rule_code="A1_DELIST",
+                            category="hip3_halt",
+                            severity="red",
+                            title=flag.title or f"HIP-3 护栏触发 ({state_up or 'HARD'})",
+                            detail=flag.detail or "Hyperliquid HIP-3 护栏触发限制，存在接飞刀风险",
+                            source="event_intel",
+                            hit_scope=hl_scope,
+                            match_quality="EXACT_SYMBOL",
+                            venue="hyperliquid",
+                            observed_at=now_u,
+                            dedup_key=f"a1|hip3_ei|{state_up}",
+                        )
+                    )
+        elif flag.code == "CORP_ACTION_DIVIDEND" and scope in ("LONG_LEG", "SHORT_LEG", "BOTH_LEGS"):
+            _add_ev(
+                GuardianEvidenceItem(
+                    rule_code="A2_DIVIDEND",
+                    category="dividend",
+                    severity="yellow",
+                    title=flag.title or "公司行动/派息窗口",
+                    detail=flag.detail or "Event-Intel 提示目标标的处于派息/公司行动窗口",
+                    source="event_intel",
+                    hit_scope=scope,
+                    match_quality="EXACT_SYMBOL",
+                    venue=canonical_exchange_name(flag.venue),
+                    observed_at=now_u,
+                    dedup_key=f"a2|ei|{flag.venue}|{ev_base}",
+                )
+            )
+
+    index_change_pending_anns: list[GuardianEvidenceItem] = []
+    for ann in inp.announcements:
+        if _is_announcement_filtered_noise(ann):
+            continue
+        cat = classify_announcement_category(ann)
+        if cat not in ("delisting", "split_swap", "index_change"):
+            continue
+        ev_dt = _as_utc(ann.event_time)
+        pub_dt = _as_utc(ann.published_at)
+        if ev_dt is not None and (now_u - ev_dt).total_seconds() > 72 * 3600:
+            continue
+        if ev_dt is None and pub_dt is not None and (now_u - pub_dt).total_seconds() > 72 * 3600:
+            continue
+
+        mq_a = _match_announcement_to_leg(
+            ann,
+            leg_base=base_a,
+            leg_mult=mult_a,
+            leg_raw_symbol=inp.raw_symbol_a,
+            leg_symbol=inp.symbol_a,
+            leg_is_hip3_equity=hip3_a,
+        )
+        mq_b = _match_announcement_to_leg(
+            ann,
+            leg_base=base_b,
+            leg_mult=mult_b,
+            leg_raw_symbol=inp.raw_symbol_b,
+            leg_symbol=inp.symbol_b,
+            leg_is_hip3_equity=hip3_b,
+        )
+        if mq_a is None and mq_b is None:
+            continue
+
+        ann_scope = _announcement_market_scope(ann)
+        matches_a = mq_a is not None and (cat != "delisting" or _scope_matches_market_type(ann_scope, mt_a))
+        matches_b = mq_b is not None and (cat != "delisting" or _scope_matches_market_type(ann_scope, mt_b))
+        if not matches_a and not matches_b:
+            ev_ex = canonical_exchange_name(ann.exchange)
+            if cat == "delisting" and ev_ex and _constituent_venue_weight(ev_ex, inp.leg_a_constituents, inp.leg_b_constituents) >= 20.0:
+                hit_scope: GuardianHitScope = "ANCHOR_CONSTITUENT_VENUE"
+            else:
+                continue
+        else:
+            hit_scope = _resolve_hit_scope(
+                event_venue=ann.exchange,
+                matches_a=matches_a,
+                matches_b=matches_b,
+                canon_a=canon_a,
+                canon_b=canon_b,
+                prof_a=inp.leg_a_constituents,
+                prof_b=inp.leg_b_constituents,
+            )
+
+        mq_order = {"EXACT_SYMBOL": 3, "BASE_WITH_CONTEXT": 2, "BASE_ONLY": 1}
+        matched_mqs = [m for m, ok in ((mq_a, matches_a), (mq_b, matches_b)) if m is not None and ok]
+        if not matched_mqs:
+            matched_mqs = [m for m in (mq_a, mq_b) if m is not None]
+        best_mq: GuardianMatchQuality = max(matched_mqs, key=lambda x: mq_order[x])
+        ev_venue = canonical_exchange_name(ann.exchange) or "ALL"
+        title_show = (ann.title_zh or ann.title or "").strip()[:120]
+
+        if cat == "index_change":
+            if hit_scope in ("LONG_LEG", "SHORT_LEG", "BOTH_LEGS") and (ev_dt is None or ev_dt > now_u):
+                index_change_pending_anns.append(
+                    GuardianEvidenceItem(
+                        rule_code="A3_ANCHOR",
+                        category="anchor",
+                        severity="yellow",
+                        title=f"指数成分改表未生效：{title_show}",
+                        detail=f"{ev_venue} 已公告指数成分调整且尚未生效，请核对埋伏卡开仓线",
+                        source="announcement",
+                        hit_scope=hit_scope,
+                        match_quality=best_mq,
+                        venue=ev_venue,
+                        observed_at=pub_dt,
+                        event_time=ev_dt,
+                        url=ann.url,
+                        dedup_key=f"a3|ann_idx|{ann.id}",
+                    )
+                )
+            continue
+
+        if hit_scope == "EXTERNAL_INFO":
+            continue
+        if hit_scope == "ANCHOR_CONSTITUENT_VENUE":
+            _add_ev(
+                GuardianEvidenceItem(
+                    rule_code="A1_DELIST",
+                    category="delisting",
+                    severity="yellow",
+                    title=f"主锚成分所下架：{title_show}",
+                    detail=f"权重 ≥20% 成分所 {ev_venue} 发布下架/异动公告",
+                    source="announcement",
+                    hit_scope=hit_scope,
+                    match_quality=best_mq,
+                    venue=ev_venue,
+                    observed_at=pub_dt,
+                    event_time=ev_dt,
+                    url=ann.url,
+                    dedup_key=f"a1|ann_anc|{ann.id}",
+                )
+            )
+            continue
+
+        # 命中本路线腿
+        if best_mq == "BASE_ONLY":
+            sev_ann: Literal["red", "yellow"] = "yellow"
+            detail_ann = f"{ev_venue} 模糊标的公告（BASE_ONLY），建议人工核查"
+        else:
+            hours_left = ((ev_dt - now_u).total_seconds() / 3600.0) if ev_dt is not None else None
+            if hours_left is not None and hours_left > 72.0:
+                sev_ann = "yellow"
+                detail_ann = f"{ev_venue} 计划于 {hours_left:.1f}h 后生效（>72h），提前预警"
+            else:
+                sev_ann = "red"
+                detail_ann = (
+                    f"{ev_venue} 距生效 {hours_left:.1f}h（≤72h）"
+                    if hours_left is not None
+                    else f"{ev_venue} 已触发下架/拆合硬事件"
+                )
+        _add_ev(
+            GuardianEvidenceItem(
+                rule_code="A1_DELIST",
+                category="delisting",
+                severity=sev_ann,
+                title=title_show or f"{ev_venue} 下架/异动公告",
+                detail=detail_ann,
+                source="announcement",
+                hit_scope=hit_scope,
+                match_quality=best_mq,
+                venue=ev_venue,
+                observed_at=pub_dt,
+                event_time=ev_dt,
+                url=ann.url,
+                dedup_key=f"a1|ann|{ann.id}",
+            )
+        )
+
+    # ------------------------------------------------------------------
+    # A2_DIVIDEND：来自 dividend_context.evaluate_route（与 Event-Intel 取并集）
+    # ------------------------------------------------------------------
+    if inp.dividend_triggered:
+        open_cond_eff = max(0.5, float(inp.open_condition_pct)) if inp.open_condition_pct is not None else 0.5
+        cur_spread = inp.open_spread_now if inp.open_spread_now is not None else inp.close_spread_now
+        div_code = (inp.dividend_code or "").strip().upper()
+        is_red_a2 = False
+        if div_code == "DIVIDEND_WINDOW":
+            if inp.dividend_asymmetric:
+                is_red_a2 = True
+            elif (
+                inp.dividend_estimated_yield_pct is not None
+                and isfinite(inp.dividend_estimated_yield_pct)
+                and inp.dividend_estimated_yield_pct >= 0.5 * open_cond_eff
+            ):
+                is_red_a2 = True
+        elif div_code == "DIVIDEND_PREPRICE_SUSPECT":
+            if (
+                cur_spread is not None
+                and inp.open_condition_pct is not None
+                and isfinite(cur_spread)
+                and isfinite(inp.open_condition_pct)
+                and cur_spread >= 0.7 * float(inp.open_condition_pct)
+            ):
+                is_red_a2 = True
+
+        _add_ev(
+            GuardianEvidenceItem(
+                rule_code="A2_DIVIDEND",
+                category="dividend",
+                severity="red" if is_red_a2 else "yellow",
+                title=inp.dividend_label or ("派息窗口硬雷" if div_code == "DIVIDEND_WINDOW" else "疑似派息抢跑"),
+                detail=inp.dividend_summary or f"命中派息守卫 {div_code}",
+                source="dividend_context",
+                hit_scope="BOTH_LEGS",
+                match_quality="EXACT_SYMBOL",
+                observed_at=now_u,
+                dedup_key=f"a2|div|{div_code}",
+            )
+        )
+
+    # ------------------------------------------------------------------
+    # A3_ANCHOR：断锚结构态 + 单锚降幅 ≥30% / 新增归零源 / Δ_idx
+    # ------------------------------------------------------------------
+    anchor_overlap_pct = _compute_anchor_overlap_pct(
+        is_same_underlying=is_same_underlying,
+        mt_a=mt_a,
+        mt_b=mt_b,
+        canon_a=canon_a,
+        canon_b=canon_b,
+        prof_a=inp.leg_a_constituents,
+        prof_b=inp.leg_b_constituents,
+    )
+    anchor_severed, anchor_reasons = _check_anchor_severed(
+        is_same_underlying=is_same_underlying,
+        mt_a=mt_a,
+        mt_b=mt_b,
+        canon_a=canon_a,
+        canon_b=canon_b,
+        prof_a=inp.leg_a_constituents,
+        prof_b=inp.leg_b_constituents,
+        anchor_overlap_pct=anchor_overlap_pct,
+    )
+    delta_idx_pct = _compute_ambush_delta_idx_pct(
+        is_same_underlying=is_same_underlying,
+        index_price_a=inp.index_price_a,
+        index_price_b=inp.index_price_b,
+        mult_a=mult_a,
+        mult_b=mult_b,
+        alias_mult_a=inp.price_multiplier_a,
+        alias_mult_b=inp.price_multiplier_b,
+    )
+    deg_a, deg_reasons_a = _detect_anchor_degradation(
+        prof=inp.leg_a_constituents,
+        prev_weights_pairs=inp.prev_active_weights_a,
+        prev_zeroed=inp.prev_zeroed_a,
+    )
+    deg_b, deg_reasons_b = _detect_anchor_degradation(
+        prof=inp.leg_b_constituents,
+        prev_weights_pairs=inp.prev_active_weights_b,
+        prev_zeroed=inp.prev_zeroed_b,
+    )
+    has_dynamic_drop = deg_a or deg_b
+    dynamic_reasons = [*deg_reasons_a, *deg_reasons_b]
+
+    if anchor_severed:
+        if has_dynamic_drop or (delta_idx_pct is not None and delta_idx_pct >= 0.80):
+            parts = list(anchor_reasons)
+            if dynamic_reasons:
+                parts.extend(dynamic_reasons)
+            if delta_idx_pct is not None and delta_idx_pct >= 0.80:
+                parts.append(f"跨所指数劈叉 Δ_idx={delta_idx_pct:.2f}% (≥0.80%)")
+            _add_ev(
+                GuardianEvidenceItem(
+                    rule_code="A3_ANCHOR",
+                    category="anchor",
+                    severity="red",
+                    title="指数断锚且发生显著恶化/劈叉",
+                    detail="；".join(parts),
+                    source="constituent_sampler",
+                    hit_scope="BOTH_LEGS",
+                    match_quality="EXACT_SYMBOL",
+                    observed_at=now_u,
+                    dedup_key=f"a3|red|{inp.card_id}",
+                )
+            )
+        elif delta_idx_pct is not None and 0.50 <= delta_idx_pct < 0.80:
+            _add_ev(
+                GuardianEvidenceItem(
+                    rule_code="A3_ANCHOR",
+                    category="anchor",
+                    severity="yellow",
+                    title=f"静态低重叠且指数偏离 {delta_idx_pct:.2f}%",
+                    detail="；".join([*anchor_reasons, f"Δ_idx={delta_idx_pct:.2f}% ∈ [0.50%, 0.80%)"]),
+                    source="constituent_sampler",
+                    hit_scope="BOTH_LEGS",
+                    match_quality="EXACT_SYMBOL",
+                    observed_at=now_u,
+                    dedup_key=f"a3|yellow_idx|{inp.card_id}",
+                )
+            )
+
+    for idx_ev in index_change_pending_anns:
+        _add_ev(idx_ev)
+
+    # ------------------------------------------------------------------
+    # A4_FUNDING_BURN：实测费率吃穿（零溢价推导）
+    # ------------------------------------------------------------------
+    is_spot_a = mt_a == MarketType.SPOT
+    is_spot_b = mt_b == MarketType.SPOT
+    funding_missing = False
+
+    if is_spot_a:
+        f_a = 0.0
+        h_a = 1.0
+    else:
+        r_a = _worst_adverse_rate(
+            is_buy_leg=True,
+            live_rate=inp.funding_rate_a,
+            next_rate=inp.funding_next_rate_a,
+        )
+        if r_a is None or inp.funding_interval_h_a is None or inp.funding_interval_h_a <= 0:
+            funding_missing = True
+            f_a, h_a = 0.0, 1.0
+        else:
+            f_a = -r_a
+            h_a = float(inp.funding_interval_h_a)
+
+    if is_spot_b:
+        f_b = 0.0
+        h_b = 1.0
+    else:
+        r_b = _worst_adverse_rate(
+            is_buy_leg=False,
+            live_rate=inp.funding_rate_b,
+            next_rate=inp.funding_next_rate_b,
+        )
+        if r_b is None or inp.funding_interval_h_b is None or inp.funding_interval_h_b <= 0:
+            funding_missing = True
+            f_b, h_b = 0.0, 1.0
+        else:
+            f_b = r_b
+            h_b = float(inp.funding_interval_h_b)
+
+    if funding_missing:
+        degraded_reasons.append("资费或结算周期缺失（跳过 A4 评估，不推送）")
+        source_health.append(
+            GuardianSourceHealth(
+                source="funding",
+                critical=True,
+                status="missing",
+                detail="非现货腿实测费率或周期缺失",
+            )
+        )
+    else:
+        source_health.append(
+            GuardianSourceHealth(
+                source="funding",
+                critical=True,
+                status="ok",
+                detail="双腿实测资费齐全",
+            )
+        )
+        f_4h = 4.0 * (f_a / h_a + f_b / h_b)
+        f_imm = 0.0
+        if not is_spot_a and inp.tta_minutes_a is not None and inp.tta_minutes_a <= 60.0 and f_a < 0.0:
+            f_imm += f_a
+        if not is_spot_b and inp.tta_minutes_b is not None and inp.tta_minutes_b <= 60.0 and f_b < 0.0:
+            f_imm += f_b
+        b_eat = max(-f_4h, -f_imm, 0.0)
+
+        open_val = float(inp.open_condition_pct) if inp.open_condition_pct is not None else 0.50
+        if (not inp.disable_close) and (inp.close_condition_pct is not None) and (open_val > float(inp.close_condition_pct)):
+            margin_m = max(0.30, open_val - float(inp.close_condition_pct))
+        else:
+            margin_m = max(0.50, open_val)
+
+        red_th = max(0.90, 0.75 * margin_m, 0.60 * max(0.50, open_val))
+        yellow_th = max(0.60, 0.50 * margin_m)
+
+        if b_eat >= red_th:
+            _add_ev(
+                GuardianEvidenceItem(
+                    rule_code="A4_FUNDING_BURN",
+                    category="funding",
+                    severity="red",
+                    title=f"极端逆向资费吃穿垫子（B_eat={b_eat:.2f}% ≥ {red_th:.2f}%）",
+                    detail=(
+                        f"成交后 4h 逆风 {(-f_4h):+.2f}% / 临近结算硬扣 {(-f_imm):+.2f}%，"
+                        f"折算吃穿 {b_eat:.2f}%（垫子 M={margin_m:.2f}%，红线 {red_th:.2f}%）"
+                    ),
+                    source="funding_live",
+                    hit_scope="BOTH_LEGS",
+                    match_quality="EXACT_SYMBOL",
+                    observed_at=now_u,
+                    dedup_key=f"a4|red|{inp.card_id}",
+                )
+            )
+        elif b_eat >= yellow_th:
+            _add_ev(
+                GuardianEvidenceItem(
+                    rule_code="A4_FUNDING_BURN",
+                    category="funding",
+                    severity="yellow",
+                    title=f"逆向资费偏高预警（B_eat={b_eat:.2f}% ≥ {yellow_th:.2f}%）",
+                    detail=(
+                        f"成交后 4h 逆风 {(-f_4h):+.2f}% / 临近结算硬扣 {(-f_imm):+.2f}%，"
+                        f"折算吃穿 {b_eat:.2f}%（垫子 M={margin_m:.2f}%，黄线 {yellow_th:.2f}%）"
+                    ),
+                    source="funding_live",
+                    hit_scope="BOTH_LEGS",
+                    match_quality="EXACT_SYMBOL",
+                    observed_at=now_u,
+                    dedup_key=f"a4|yellow|{inp.card_id}",
+                )
+            )
+
+    if inp.stale:
+        degraded_reasons.append(inp.projection_error or "行情投影陈旧")
+        source_health.append(
+            GuardianSourceHealth(
+                source="projection",
+                critical=True,
+                status="stale",
+                age_s=inp.snapshot_age_s,
+                detail=inp.projection_error or "行情投影陈旧",
+            )
+        )
+    else:
+        source_health.append(
+            GuardianSourceHealth(
+                source="projection",
+                critical=True,
+                status="ok",
+                age_s=inp.snapshot_age_s,
+                detail="空仓埋伏行情投影正常",
+            )
+        )
+
+    # ------------------------------------------------------------------
+    # 汇总定级（严重度优先，同级 A1 > A3 > A2 > A4；统一 WATCH_REDUCE，绝不用 EXIT_NOW）
+    # ------------------------------------------------------------------
+    actionable = [ev for ev in evidences if ev.severity in ("red", "yellow")]
+    actionable.sort(
+        key=lambda ev: (
+            2 if ev.severity == "red" else 1,
+            _AMBUSH_RULE_PRIORITY.get(ev.rule_code, 0),
+        ),
+        reverse=True,
+    )
+
+    data_degraded = bool(degraded_reasons)
+    if actionable:
+        primary_ev = actionable[0]
+        primary_rule = primary_ev.rule_code
+        primary_reason = primary_ev.detail or primary_ev.title
+        severity: GuardianSeverity = "red" if primary_ev.severity == "red" else "yellow"
+        verdict: GuardianVerdict = "WATCH_REDUCE"
+        pushable_verdict: GuardianVerdict = "WATCH_REDUCE"
+        if severity == "red":
+            action_headline = f"🚨 埋伏有雷·建议暂停开仓 [{primary_rule}]"
+            action_detail = (
+                f"主雷[{primary_rule}]：{primary_reason}。脉冲触线将直接成交接飞刀，"
+                "请打开 Astro 卡片页手动关闭开仓或暂停该卡（系统只读，不会自动修改卡片）。"
+            )
+        else:
+            action_headline = f"⚠️ 埋伏警戒·建议核查 [{primary_rule}]"
+            action_detail = (
+                f"主雷[{primary_rule}]：{primary_reason}。请留意开仓条件，必要时手动关闭开仓或暂停该卡。"
+            )
+    elif data_degraded:
+        primary_rule = ""
+        primary_reason = "；".join(degraded_reasons)
+        severity = "incomplete"
+        verdict = "DATA_INCOMPLETE"
+        pushable_verdict = "NEUTRAL_HOLD"  # 空仓链路 incomplete 永不推送
+        action_headline = "⚪ 埋伏防飞刀数据待补"
+        action_detail = f"{primary_reason}。待数据恢复后继续监控（空仓链路不推送缺数告警）。"
+    else:
+        primary_rule = ""
+        primary_reason = "未命中 A1~A4 防飞刀硬雷"
+        severity = "neutral"
+        verdict = "NEUTRAL_HOLD"
+        pushable_verdict = "NEUTRAL_HOLD"
+        action_headline = "空仓埋伏卡防飞刀体检正常"
+        action_detail = "下架/停盘、派息、指数锚定及极端逆向资费均未命中风险阈值。"
+
+    leg_a_view = _build_leg_constituent_view(
+        leg="A",
+        side="long",
+        raw_exchange=inp.buy_ex,
+        canon_exchange=canon_a,
+        is_gc_route=is_gc_a,
+        symbol=inp.raw_symbol_a or inp.symbol_a or "",
+        profile=inp.leg_a_constituents,
+    )
+    leg_b_view = _build_leg_constituent_view(
+        leg="B",
+        side="short",
+        raw_exchange=inp.sell_ex,
+        canon_exchange=canon_b,
+        is_gc_route=is_gc_b,
+        symbol=inp.raw_symbol_b or inp.symbol_b or "",
+        profile=inp.leg_b_constituents,
+    )
+    accounting = GuardianAccountingView(
+        close_spread_now=round(inp.close_spread_now, 4) if inp.close_spread_now is not None else None,
+        real_open_spread=round(inp.open_condition_pct, 4) if inp.open_condition_pct is not None else None,
+        target_close_pct=round(inp.close_condition_pct, 4) if inp.close_condition_pct is not None else None,
+        anchor_overlap_pct=anchor_overlap_pct,
+    )
+    safe_close_hint = GuardianSafeCloseHint(
+        eligible=False,
+        block_code="AMBUSH_EMPTY_POSITION",
+        block_reason="空仓埋伏卡无持仓，请直接手动暂停卡片",
+        max_buffer_pct=3.0,
+    )
+
+    return GuardianEvalOutput(
+        card_id=inp.card_id,
+        card_name=inp.card_name,
+        holding=False,
+        verdict=verdict,
+        severity=severity,
+        action_headline=sanitize_ambush_text(action_headline),
+        action_detail=sanitize_ambush_text(action_detail),
+        primary_rule=primary_rule,
+        primary_reason=sanitize_ambush_text(primary_reason),
+        data_degraded=data_degraded,
+        degraded_reasons=tuple(sanitize_ambush_text(r) for r in degraded_reasons),
+        anchor_severed=anchor_severed,
+        anchor_severed_reasons=tuple(sanitize_ambush_text(r) for r in anchor_reasons),
+        leg_a_view=leg_a_view,
+        leg_b_view=leg_b_view,
+        accounting=accounting,
+        evidences=tuple(evidences),
+        source_health=tuple(source_health),
+        safe_close=safe_close_hint,
+        fast_pass_red=(severity == "red" and primary_rule != "A4_FUNDING_BURN"),
+        pushable_verdict=pushable_verdict,
+        hard_event_keys=tuple(sorted(ev.dedup_key or ev.rule_code for ev in actionable if ev.severity == "red")),
+        evaluated_at_ms=now_ms,
+        watch_role="ambush_open",
+        ambush_rule=primary_rule,
     )

@@ -34,6 +34,7 @@ import {
   TriageApiError,
   confirmWebAstroDraft,
   previewWebAstroDraft,
+  type AmbushStepOpenTier,
   type AstroDraftConfirmResponse,
   type AstroDraftDiffItem,
   type AstroDraftPreviewRequest,
@@ -59,6 +60,8 @@ export interface AstroDraftPresetOverride {
   strategy_intent: TriageStrategyIntent;
   requires_manual_close_ack: boolean;
   manual_close_deadline_text: string;
+  step_open_tiers?: AmbushStepOpenTier[] | null;
+  negative_ticket_warning?: string | null;
 }
 
 interface AstroDraftDrawerProps {
@@ -86,6 +89,7 @@ interface FormState {
   leverage: number | null;
   regression_value: string;
   rate_multiply: string;
+  step_open_tiers: AmbushStepOpenTier[] | null;
 }
 
 function isFiniteNum(v: number | null | undefined): v is number {
@@ -112,7 +116,8 @@ function buildInitialForm(dossier: TriageDossierResponse | null): FormState {
       max_notional: rec.max_notional,
       leverage: rec.leverage,
       regression_value: rec.regression_value || "1",
-      rate_multiply: "1"
+      rate_multiply: "1",
+      step_open_tiers: null
     };
   }
   const sym = (dossier?.route.symbol ?? "").toUpperCase().replace(/(USDT|USDC|USD)$/, "") || "BTC";
@@ -131,7 +136,8 @@ function buildInitialForm(dossier: TriageDossierResponse | null): FormState {
     max_notional: 25,
     leverage: 1,
     regression_value: "1",
-    rate_multiply: "1"
+    rate_multiply: "1",
+    step_open_tiers: null
   };
 }
 
@@ -314,7 +320,8 @@ function buildPreviewRequestPayload(
     regression_value: form.pair_type === "FR" ? form.regression_value : undefined,
     rate_multiply: form.pair_type === "FR" ? form.rate_multiply : undefined,
     signal_id: dossier.signal_id,
-    deadline_ms: effectiveDeadlineMs
+    deadline_ms: effectiveDeadlineMs,
+    step_open_tiers: form.step_open_tiers && form.step_open_tiers.length >= 2 ? form.step_open_tiers : undefined
   };
 }
 
@@ -376,6 +383,7 @@ export function AstroDraftDrawer({
   const [forceSpotExitRiskAck, setForceSpotExitRiskAck] = useState(false);
   const [noDeadlineConfirmed, setNoDeadlineConfirmed] = useState(false);
   const [appliedPresetNotice, setAppliedPresetNotice] = useState<string | null>(null);
+  const [negativeTicketWarning, setNegativeTicketWarning] = useState<string | null>(null);
   const [requiresManualCloseAck, setRequiresManualCloseAck] = useState(false);
   const [manualCloseDeadlineText, setManualCloseDeadlineText] = useState("");
   const [manualCloseAck, setManualCloseAck] = useState(false);
@@ -477,6 +485,7 @@ export function AstroDraftDrawer({
       setForceSpotExitRiskAck(false);
       setNoDeadlineConfirmed(false);
       setAppliedPresetNotice(null);
+      setNegativeTicketWarning(null);
       setRequiresManualCloseAck(false);
       setManualCloseDeadlineText("");
       setManualCloseAck(false);
@@ -525,7 +534,8 @@ export function AstroDraftDrawer({
       open_spread_pct: presetOverride.open_spread_pct,
       close_spread_pct: presetOverride.close_spread_pct,
       disable_close: presetOverride.disable_close || presetOverride.open_spread_pct < 0,
-      strategy_intent: presetOverride.strategy_intent
+      strategy_intent: presetOverride.strategy_intent,
+      step_open_tiers: presetOverride.step_open_tiers ?? null
     }));
     setPreviewDraft(null);
     setPreviewError(null);
@@ -535,8 +545,11 @@ export function AstroDraftDrawer({
     setForceSpotExitRiskAck(false);
     setOneClickBrakeReasons([]);
     setConfirmError(null);
+    setNegativeTicketWarning(presetOverride.negative_ticket_warning ?? null);
     setAppliedPresetNotice(
-      `已套用平衡点预设「${presetOverride.label}」：开 ${presetOverride.open_spread_pct.toFixed(2)}% / 清 ${presetOverride.close_spread_pct.toFixed(2)}%`
+      presetOverride.step_open_tiers && presetOverride.step_open_tiers.length >= 2
+        ? `已套用「${presetOverride.label}」3 档 stepOpen：${presetOverride.step_open_tiers.map((t) => `${t.label} ${t.open_pct.toFixed(2)}%(${t.weight_pct}%)`).join(" / ")} · 清 ${presetOverride.close_spread_pct.toFixed(2)}%（不启 stepClose）`
+        : `已套用预设「${presetOverride.label}」：开 ${presetOverride.open_spread_pct.toFixed(2)}% / 清 ${presetOverride.close_spread_pct.toFixed(2)}%`
     );
     setRequiresManualCloseAck(presetOverride.requires_manual_close_ack);
     setManualCloseDeadlineText(presetOverride.manual_close_deadline_text);
@@ -1470,6 +1483,31 @@ export function AstroDraftDrawer({
 
             {appliedPresetNotice ? (
               <Alert type="info" showIcon message={appliedPresetNotice} />
+            ) : null}
+            {negativeTicketWarning || (isFiniteNum(form.open_spread_pct) && form.open_spread_pct < 0) ? (
+              <Alert
+                type="warning"
+                showIcon
+                data-testid="astro-draft-negative-ticket-warning"
+                message={negativeTicketWarning || "⚠️ 负门票建卡：自动禁自动平仓，拉阔后需手动平仓/解禁"}
+              />
+            ) : null}
+            {form.step_open_tiers && form.step_open_tiers.length >= 2 ? (
+              <Alert
+                type="info"
+                showIcon
+                data-testid="astro-draft-step-open-banner"
+                message={`将启用 Astro 原生 stepOpen（${form.step_open_tiers.length} 档梯度开仓，严格不启 stepClose 以保留 Safe Close）`}
+                description={form.step_open_tiers.map((t) => `${t.label}: +${t.open_pct.toFixed(2)}% (${t.weight_pct}%)`).join(" ｜ ")}
+                action={
+                  <Button
+                    size="small"
+                    onClick={() => setForm((prev) => ({ ...prev, step_open_tiers: null }))}
+                  >
+                    改为单档
+                  </Button>
+                }
+              />
             ) : null}
             {requiresManualCloseAck ? (
               <Alert

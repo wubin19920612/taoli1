@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -30,7 +31,7 @@ from app.services.astro_alerts import (
     _same_logical_route,
 )
 from app.services.astro_card_attempts import route_key as attempt_route_key
-from app.services.astro_fr import FORMULA_VERSION, compute_fr_positions_dynamic
+from app.services.astro_fr import FORMULA_VERSION, compute_fr_positions_dynamic, format_fr_position
 from app.services.astro_thresholds import (
     ASTRO_POSITION_QUANTUM,
     canonical_pair_lock_key,
@@ -40,6 +41,7 @@ from app.services.astro_thresholds import (
     parse_finite_decimal,
     parse_positive_decimal,
     parse_rate_multiply,
+    ratio_position,
     strict_close_position,
 )
 from app.services.market_labels import astro_exchange_id, astro_pair_route_variants
@@ -157,6 +159,22 @@ def compute_pair_diff(existing: dict[str, Any], planned: dict[str, Any]) -> list
             n_norm = _norm_num_str(new_val)
             if o_norm != n_norm:
                 diffs.append({"field": key, "label": label, "old": o_norm or "—", "new": n_norm})
+
+    # 阶梯开仓 stepOpen 变化必显式透出（覆盖更新切回单档时会清空旧 stepOpen）
+    old_steps = existing.get("stepOpen") if isinstance(existing.get("stepOpen"), list) else []
+    new_steps = planned.get("stepOpen") if isinstance(planned.get("stepOpen"), list) else []
+    def _fmt_steps(steps: list[Any]) -> str:
+        if not steps:
+            return "无(单档)"
+        parts = []
+        for s in steps:
+            if isinstance(s, Mapping):
+                parts.append(f"{s.get('position', '?')}@{s.get('limit', '?')}U")
+        return f"{len(steps)}档({', '.join(parts)})" if parts else f"{len(steps)}档"
+    old_s_str = _fmt_steps(old_steps)
+    new_s_str = _fmt_steps(new_steps)
+    if old_s_str != new_s_str:
+        diffs.append({"field": "stepOpen", "label": "阶梯开仓(stepOpen)", "old": old_s_str, "new": new_s_str})
     return diffs
 
 
@@ -370,6 +388,7 @@ def build_authoritative_paused_pair(
     rate_multiply: Any = "1",
     max_leverage: int = 10,
     hl_gc_supported: bool = True,
+    step_open: Sequence[Mapping[str, Any]] | None = None,
 ) -> tuple[dict[str, Any] | None, tuple[str, ...]]:
     """使用唯一权威公式构建强制暂停态 Astro 卡片（支持 FF / SF / 动态倍率 FR，严禁 both 与自动开仓）。"""
     errors: list[str] = []
@@ -511,6 +530,56 @@ def build_authoritative_paused_pair(
         pair["aHlDex"] = b_dex
     if s_dex and s_dex != "main" and sell_ex in {"hl", "gc-hl"}:
         pair["bHlDex"] = s_dex
+
+    # 受控 stepOpen 透传（#T068 剧本 B 同路线 3 档铺网）：严格保住单路线单卡锁且绝不产出非空 stepClose（保住 Safe Close）
+    if step_open is not None and len(step_open) > 0:
+        if ptype == "FR" and mult_dec != Decimal("1"):
+            return None, ("FR 自定义倍率(rateMultiply!=1) 禁止启用 stepOpen 梯度开仓",)
+        if not (2 <= len(step_open) <= 3):
+            return None, ("stepOpen 梯档数量必须在 2 至 3 档之间",)
+        parsed_tiers: list[tuple[Decimal, Decimal]] = []
+        weight_sum = Decimal("0")
+        for idx, tier in enumerate(step_open):
+            if not isinstance(tier, Mapping):
+                return None, (f"stepOpen 第 {idx + 1} 档格式非法",)
+            t_open = parse_finite_decimal(tier.get("open_pct"))
+            t_weight = parse_positive_decimal(tier.get("weight_pct"))
+            if t_open is None or t_weight is None:
+                return None, (f"stepOpen 第 {idx + 1} 档 open_pct/weight_pct 必须为有效数值",)
+            if not (Decimal("0") < t_open <= Decimal("50")):
+                return None, (f"stepOpen 第 {idx + 1} 档开仓价差({t_open}%)必须为 (0%, 50%] 正值（stepOpen 仅限正向剧本 B）",)
+            if t_open <= s_close:
+                return None, (f"stepOpen 第 {idx + 1} 档开仓价差({t_open}%)必须严格大于清仓价差({s_close}%)",)
+            if parsed_tiers and t_open <= parsed_tiers[-1][0]:
+                return None, ("stepOpen 各档开仓价差必须严格递增 (T1 < T2 < T3)",)
+            parsed_tiers.append((t_open, t_weight))
+            weight_sum += t_weight
+        if abs(parsed_tiers[0][0] - s_open) > Decimal("0.01"):
+            return None, (f"stepOpen 首档开仓价差({parsed_tiers[0][0]}%)必须与 open_spread_pct({s_open}%) 一致",)
+        if abs(weight_sum - Decimal("100")) > Decimal("0.05"):
+            return None, (f"stepOpen 仓位权重和必须为 100%，当前为 {weight_sum}%",)
+        encoded_step_open: list[dict[str, Any]] = []
+        cum_weight = Decimal("0")
+        prev_limit = 0
+        for idx, (t_open, t_weight) in enumerate(parsed_tiers):
+            cum_weight += t_weight
+            if idx == len(parsed_tiers) - 1:
+                limit_val = int(round(float(mt)))
+            else:
+                limit_val = int(round(float(mt) * float(cum_weight) / 100.0))
+            if limit_val <= prev_limit:
+                return None, ("stepOpen 各档累计限额必须严格递增，请调大总仓位上限",)
+            prev_limit = limit_val
+            if ptype == "FR":
+                if ref_dec == Decimal("1") and mult_dec == Decimal("1"):
+                    pos_str = format_fr_position(t_open)
+                else:
+                    pos_str, _ = ratio_position(t_open, regression_value=ref_dec, rate_multiply=mult_dec)
+            else:
+                pos_str = decimal_position(t_open)
+            encoded_step_open.append({"position": pos_str, "limit": limit_val})
+        pair["stepOpen"] = encoded_step_open
+        pair["stepClose"] = []
     return pair, ()
 
 

@@ -911,6 +911,80 @@ class WebAstroCardService:
                 raw_by_id[cid] = pair
         return projected, raw_by_id, all_status
 
+    MAX_AMBUSH_GUARDIAN_CARDS = 64
+
+    async def project_ambush_open_cards_for_guardian(
+        self,
+        raw_pairs: list[Any] | tuple[Any, ...] | None = None,
+    ) -> tuple[list[WebAstroCard], dict[str, Any]]:
+        """仅供 PositionGuardianService #T069 调用：复用只读缓存，仅投影空仓且实盘可开仓的运行卡（0 SDK 写配额）。"""
+        client = getattr(self.state, "astro_client", None)
+        if raw_pairs is None:
+            if client is None or not getattr(getattr(client, "config", None), "configured", False):
+                return [], {}
+            try:
+                readonly_fn = getattr(client, "list_pairs_cached_readonly", None)
+                pairs = await (readonly_fn() if callable(readonly_fn) else client.list_pairs_cached())
+            except AstroClientError:
+                return [], {}
+        else:
+            pairs = raw_pairs
+
+        ambush_pairs: list[tuple[int, Any]] = []
+        for idx, pair in enumerate(pairs):
+            if not hasattr(pair, "get"):
+                continue
+            holding, _, _ = pair_holding_and_imbalance(pair)  # type: ignore[arg-type]
+            if holding:
+                continue
+            if not is_live_openable(pair):  # type: ignore[arg-type]
+                continue
+            ambush_pairs.append((idx, pair))
+            if len(ambush_pairs) >= self.MAX_AMBUSH_GUARDIAN_CARDS:
+                break
+
+        if not ambush_pairs:
+            return [], {}
+
+        cache_age_ms = compute_pairs_cache_age_ms(client) if client is not None else None
+        now = datetime.now(UTC)
+        risk_settings = await self._load_risk_settings_for_list()
+        stale_after = float(getattr(risk_settings, "stale_after_seconds", 120.0) or 120.0)
+        lookup = build_market_lookup_from_state(
+            self.state,
+            risk_settings,
+            now=now,
+            stale_after=stale_after,
+        )
+        est_mmr = float(self._settings().web_astro_est_mmr_pct)
+        unresolved = await self._unresolved_ops_by_card(use_cache=True)
+        pf_mem, trading_schedule, fee_settings, liq_risk_monitor, iv_tracker, symbol_index = self._projection_deps()
+
+        projected: list[WebAstroCard] = []
+        raw_by_id: dict[str, Any] = {}
+        for idx, pair in ambush_pairs:
+            cid = str(pair.get("id") or "")
+            card = project_web_astro_card(
+                pair,
+                lookup,
+                now=now,
+                stale_after=stale_after,
+                est_mmr_pct=est_mmr,
+                cache_age_ms=cache_age_ms,
+                unresolved_op_id=unresolved.get(cid),
+                upstream_order=idx,
+                premium_funding_memory=pf_mem,
+                trading_schedule=trading_schedule,
+                fee_settings=fee_settings,
+                liq_risk_monitor=liq_risk_monitor,
+                interval_transition_tracker=iv_tracker,
+                symbol_index=symbol_index,
+            )
+            projected.append(card)
+            if cid:
+                raw_by_id[cid] = pair
+        return projected, raw_by_id
+
     _SEEN_BOOTSTRAP_SENTINEL = "__BOOTSTRAP_DONE__"
     _SEEN_CACHE_MAX = 2048
     _TIME_META_CACHE_TTL_S = 30.0

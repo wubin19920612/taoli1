@@ -3945,4 +3945,127 @@ describe("AstroCardsStore & AstroCardsPage", () => {
     expect(await screen.findByText("ETH")).toBeTruthy();
     expect(screen.queryByTestId("astro-gate-refresh-btn")).toBeNull();
   });
+
+  it("#T069 空仓运行中埋伏卡防接飞刀：网格/表格徽章与详情抽屉切为防飞刀体检且严禁露出平仓/Safe Close", async () => {
+    const nowMs = Date.now();
+    const ambushCard = makeCard({
+      id: "c-ambush-red",
+      name: "NVDA",
+      type: "FF",
+      buy_ex: "hyperliquid",
+      sell_ex: "bybit",
+      status: true,
+      disable_open: false,
+      state: "running",
+      holding: false,
+      open_condition_pct: 0.8,
+      close_condition_pct: 0.1,
+      guardian: {
+        verdict: "WATCH_REDUCE",
+        severity: "red",
+        label: "🚨 埋伏有雷",
+        primary_rule: "A2_DIVIDEND",
+        primary_reason: "除息非对称派息风险，建议手动暂停开仓",
+        bleed_24h_usdt: null,
+        f24_pct: null,
+        adverse_dev_pct: null,
+        data_degraded: false,
+        evidence_count: 1,
+        post_close_hygiene: false,
+        hygiene_message: "",
+        evaluated_at_ms: nowMs,
+        watch_role: "ambush_open",
+        ambush_rule: "A2_DIVIDEND",
+      },
+    });
+    const ambushDossier: WebAstroGuardianDossier = {
+      card_id: "c-ambush-red",
+      card_name: "NVDA",
+      holding: false,
+      verdict: "WATCH_REDUCE",
+      severity: "red",
+      action_headline: "空仓埋伏有雷：建议手动暂停开仓",
+      action_detail: "检测到除息非对称派息风险，开仓即接除息跳空飞刀",
+      primary_rule: "A2_DIVIDEND",
+      primary_reason: "美股/ETF 除息非对称派息",
+      data_degraded: false,
+      degraded_reasons: [],
+      leg_a_constituents: null,
+      leg_b_constituents: null,
+      anchor_severed: false,
+      anchor_severed_reasons: [],
+      accounting: {
+        close_spread_now: null,
+        real_open_spread: null,
+        adverse_dev_pct: null,
+        target_close_pct: null,
+        f24_pct: null,
+        bleed_24h_usdt: null,
+        remaining_gross_usdt: null,
+        runway_h: null,
+        runway_infinite: false,
+        notional_a_usdt: null,
+        notional_b_usdt: null,
+        notional_imbalance_pct: null,
+        anchor_overlap_pct: null,
+        book_width_pct: null,
+        recommended_slippage_buffer_pct: 0,
+      },
+      evidences: [
+        {
+          rule_code: "A2_DIVIDEND",
+          category: "dividend",
+          severity: "red",
+          title: "美股/ETF 除息非对称派息",
+          detail: "买腿与卖腿派息补偿机制不一致，开仓即接除息跳空飞刀",
+          source: "dividend_context",
+        },
+      ],
+      source_health: [
+        {
+          source: "dividend_context",
+          critical: true,
+          status: "ok",
+          age_s: 5,
+          detail: "ok",
+        },
+      ],
+      safe_close: {
+        eligible: false,
+        block_code: "AMBUSH_EMPTY_POSITION",
+        block_reason: "空仓埋伏卡无需平仓",
+        recommended_buffer_pct: 0,
+        max_buffer_pct: 0,
+        active_safe_close_status: "none",
+        hygiene_message: "",
+      },
+      evaluated_at_ms: nowMs,
+      watch_role: "ambush_open",
+      ambush_rule: "A2_DIVIDEND",
+    };
+    vi.mocked(fetchWebAstroCards).mockResolvedValue({
+      cards: [ambushCard],
+      total_count: 1,
+      filtered_count: 1,
+      fetched_at_ms: nowMs,
+      cache_age_ms: 100,
+      switch: makeSwitch(),
+      unknown_card_ids: [],
+    });
+    vi.mocked(fetchWebAstroCardGuardian).mockResolvedValue(ambushDossier);
+
+    render(<AstroCardsPage />);
+    // 卡片视图命中“🚨 埋伏有雷”徽章
+    expect(await screen.findByText("🚨 埋伏有雷")).toBeTruthy();
+
+    // 切到详情抽屉，核对 Tab 标题为“防飞刀体检”，且严禁露出 Safe Close / 24h 失血文案
+    fireEvent.click(screen.getByRole("button", { name: "查看详情 NVDA" }));
+    const ambushTab = await screen.findByRole("tab", { name: /防飞刀体检/ });
+    expect(ambushTab).toBeTruthy();
+    fireEvent.click(ambushTab);
+    expect(await screen.findByText(/美股\/ETF 除息非对称派息/)).toBeTruthy();
+    expect(screen.queryByText(/Safe Close/i)).toBeNull();
+    expect(screen.queryByText(/24h.*失血/)).toBeNull();
+    expect(screen.queryByText(/持仓保镖/)).toBeNull();
+  });
 });

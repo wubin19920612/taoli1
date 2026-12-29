@@ -131,6 +131,10 @@ from app.services.position_guardian import (
     POSITION_GUARDIAN_TASK_NAME,
     PositionGuardianService,
 )
+from app.services.structural_ambush import (
+    STRUCTURAL_AMBUSH_TASK_NAME,
+    StructuralAmbushService,
+)
 from app.services.shared_constituent_sampler import SharedConstituentSampler
 from app.services.astro_alerts import AstroAlertService
 from app.services.astro_card_gate_monitor import ASTRO_CARD_GATE_TASK_NAME, AstroCardGateMonitor
@@ -1516,6 +1520,16 @@ def create_app(
             semi_relaxed_trial_enabled=app_settings.semi_relaxed_trial_enabled,
             feedback_store=app.state.semi_feedback_store,
         )
+        app.state.structural_ambush_service = StructuralAmbushService(
+            app_state=app.state,
+            enabled=app_settings.structural_ambush_enabled,
+            hydrate_delay_seconds=app_settings.structural_ambush_hydrate_delay_seconds,
+            poll_interval_seconds=app_settings.structural_ambush_poll_seconds,
+            keep_top_n=app_settings.history_keep_top_n,
+            min_volume_crypto_usdt=app_settings.structural_ambush_min_volume_crypto_usdt,
+            min_volume_hip3_usdt=app_settings.structural_ambush_min_volume_hip3_usdt,
+            hip3_max_book_spread_pct=app_settings.structural_ambush_hip3_max_book_spread_pct,
+        )
         app.state.alert_rule_repo = AlertRuleRepository(db)
         app.state.alert_event_repo = AlertEventRepository(db)
         app.state.phone_price_alert_rule_repo = PhonePriceAlertRuleRepository(db)
@@ -2320,6 +2334,12 @@ def create_app(
                         supervisor,
                         lambda: app.state.position_guardian.run_loop(stop_event),
                         name=POSITION_GUARDIAN_TASK_NAME,
+                    )
+                if app_settings.structural_ambush_enabled:
+                    _start_background_task(
+                        supervisor,
+                        lambda: app.state.structural_ambush_service.run_loop(stop_event),
+                        name=STRUCTURAL_AMBUSH_TASK_NAME,
                     )
             if app_settings.astro_card_gate_monitor_enabled:
                 _start_background_task(

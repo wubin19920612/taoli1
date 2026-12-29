@@ -13,6 +13,7 @@ GuardianVerdict = Literal[
     "NEUTRAL_HOLD",
     "DATA_INCOMPLETE",
 ]
+GuardianWatchRole = Literal["holding", "ambush_open"]
 GuardianSeverity = Literal["red", "yellow", "green", "neutral", "incomplete"]
 GuardianEvidenceSeverity = Literal["red", "yellow", "green", "info"]
 GuardianHitScope = Literal[
@@ -130,6 +131,8 @@ class WebAstroGuardianBadge(BaseModel):
     post_close_hygiene: bool = False
     hygiene_message: str = ""
     evaluated_at_ms: int = 0
+    watch_role: GuardianWatchRole = "holding"
+    ambush_rule: str = ""
 
 
 class WebAstroGuardianDossier(BaseModel):
@@ -155,3 +158,5 @@ class WebAstroGuardianDossier(BaseModel):
     source_health: list[GuardianSourceHealth] = Field(default_factory=list)
     safe_close: GuardianSafeCloseHint = Field(default_factory=GuardianSafeCloseHint)
     evaluated_at_ms: int = 0
+    watch_role: GuardianWatchRole = "holding"
+    ambush_rule: str = ""

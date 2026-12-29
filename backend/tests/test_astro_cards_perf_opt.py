@@ -41,6 +41,8 @@ def test_nginx_gzip_whitelist_includes_only_astro_cards_list_endpoint():
     assert pattern.fullmatch("/api/mobile/triage/signals")
     assert pattern.fullmatch("/api/triage/snapshots")
     assert pattern.fullmatch("/api/mobile/triage/snapshots")
+    assert pattern.fullmatch("/api/triage/ambush")
+    assert pattern.fullmatch("/api/mobile/triage/ambush")
     assert pattern.fullmatch("/api/trade-status/OPENAIUSDT")
     assert pattern.fullmatch("/api/trade-status/BTCUSDT")
     assert pattern.fullmatch("/api/opportunities")
@@ -67,12 +69,18 @@ def test_nginx_gzip_whitelist_includes_only_astro_cards_list_endpoint():
         "/api/triage/signals/sig-1",
         "/api/triage/snapshots/",
         "/api/triage/snapshots/123",
+        "/api/triage/ambush/",
+        "/api/triage/ambush/draft",
+        "/api/triage/ambush/123",
         "/api/triage/pinned-routes",
         "/api/mobile/triage/mute",
         "/api/mobile/triage/signals/",
         "/api/mobile/triage/signals/sig-1",
         "/api/mobile/triage/snapshots/",
         "/api/mobile/triage/snapshots/123",
+        "/api/mobile/triage/ambush/",
+        "/api/mobile/triage/ambush/draft",
+        "/api/mobile/triage/ambush/123",
         "/api/trade-status/",
         "/api/trade-status/watches",
         "/api/trade-status/watches/list",

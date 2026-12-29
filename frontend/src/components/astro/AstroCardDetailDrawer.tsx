@@ -334,15 +334,19 @@ export function AstroCardDetailDrawer({
       ? card.interval_transition_b
       : null;
 
+  const isAmbushGuardian =
+    card.guardian?.watch_role === "ambush_open" || dossier?.watch_role === "ambush_open";
+
   const isPostCloseHygiene =
+    !isAmbushGuardian &&
     !card.holding &&
     card.status &&
     Boolean(
       card.guardian?.post_close_hygiene ||
-        dossier?.safe_close.active_safe_close_status === "completed_hygiene"
+        dossier?.safe_close?.active_safe_close_status === "completed_hygiene"
     );
   const hygieneMessage =
-    dossier?.safe_close.hygiene_message ||
+    dossier?.safe_close?.hygiene_message ||
     card.guardian?.hygiene_message ||
     "安全平仓已双腿归零，建议一键停卡保持账面卫生（L0 刹车，不自动改参）";
 
@@ -508,7 +512,7 @@ export function AstroCardDetailDrawer({
     }
 
     const alertType =
-      dossier.verdict === "EXIT_NOW"
+      dossier.verdict === "EXIT_NOW" || (isAmbushGuardian && dossier.severity === "red")
         ? "error"
         : dossier.verdict === "WATCH_REDUCE"
           ? "warning"
@@ -522,7 +526,9 @@ export function AstroCardDetailDrawer({
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
           <Space size={6} wrap>
             <SafetyCertificateOutlined />
-            <Typography.Text strong>持仓事件保镖体检（纯内存只读）</Typography.Text>
+            <Typography.Text strong>
+              {isAmbushGuardian ? "空仓埋伏防飞刀体检（纯内存只读）" : "持仓事件保镖体检（纯内存只读）"}
+            </Typography.Text>
             {dossier.data_degraded ? <Tag color="default">数据降级</Tag> : null}
             {dossier.anchor_severed ? <Tag color="error">指数断锚</Tag> : null}
           </Space>
@@ -568,47 +574,66 @@ export function AstroCardDetailDrawer({
           />
         ) : null}
 
-        <Descriptions size="small" bordered column={2} title="方向性价差与流血算账" data-testid="guardian-accounting-desc">
-          <Descriptions.Item label="实清价差 / 实开均价差">
-            {formatPct(acct.close_spread_now, 2, true)} / {formatPct(acct.real_open_spread, 2, true)}
-          </Descriptions.Item>
-          <Descriptions.Item label="逆向偏离 (adverse_dev)">
-            <Typography.Text
-              strong={Boolean(acct.adverse_dev_pct !== null && acct.adverse_dev_pct >= 2)}
-              type={acct.adverse_dev_pct !== null && acct.adverse_dev_pct >= 2 ? "danger" : undefined}
-            >
-              {formatPct(acct.adverse_dev_pct, 2, true)}
-            </Typography.Text>
-          </Descriptions.Item>
-          <Descriptions.Item label="24h 净资费 (F24)">
-            <Typography.Text
-              strong={Boolean(acct.f24_pct !== null && acct.f24_pct <= -0.8)}
-              type={acct.f24_pct !== null && acct.f24_pct < 0 ? "danger" : acct.f24_pct !== null && acct.f24_pct > 0 ? "success" : undefined}
-            >
-              {formatPct(acct.f24_pct, 2, true)}
-            </Typography.Text>
-          </Descriptions.Item>
-          <Descriptions.Item label="24h 资费流血 (USDT)">
-            <Typography.Text
-              strong
-              type={acct.bleed_24h_usdt !== null && acct.bleed_24h_usdt < 0 ? "danger" : "success"}
-            >
-              {acct.bleed_24h_usdt !== null ? `${acct.bleed_24h_usdt >= 0 ? "+" : ""}${acct.bleed_24h_usdt.toFixed(1)} U/天` : "—"}
-            </Typography.Text>
-          </Descriptions.Item>
-          <Descriptions.Item label="剩余毛利空间 / 跑道">
-            {formatUsdt(acct.remaining_gross_usdt, 1)} ｜{" "}
-            {acct.runway_infinite ? "无流血 (∞)" : acct.runway_h !== null ? `${acct.runway_h.toFixed(1)}h` : "—"}
-          </Descriptions.Item>
-          <Descriptions.Item label="两腿重叠 / 名义失衡">
-            {acct.anchor_overlap_pct !== null ? `${acct.anchor_overlap_pct.toFixed(0)}%` : "—"} /{" "}
-            {acct.notional_imbalance_pct !== null ? `${acct.notional_imbalance_pct.toFixed(1)}%` : "—"}
-          </Descriptions.Item>
-          <Descriptions.Item label="双腿盘口宽 / 推荐滑点带" span={2}>
-            {acct.book_width_pct !== null ? `${acct.book_width_pct.toFixed(2)}%` : "缺失"} ｜ 推荐保护带{" "}
-            <strong>{acct.recommended_slippage_buffer_pct.toFixed(2)}%</strong>（上限 {dossier.safe_close.max_buffer_pct.toFixed(1)}%）
-          </Descriptions.Item>
-        </Descriptions>
+        {isAmbushGuardian ? (
+          <Descriptions size="small" bordered column={2} title="空仓埋伏防飞刀概览" data-testid="guardian-ambush-desc">
+            <Descriptions.Item label="触发规则">
+              <Tag color={dossier.severity === "red" ? "error" : dossier.severity === "yellow" ? "warning" : "default"}>
+                {dossier.ambush_rule || dossier.primary_rule || "无硬雷"}
+              </Tag>
+            </Descriptions.Item>
+            <Descriptions.Item label="开仓触发线">
+              {formatPct(acct.real_open_spread, 2, true)}
+            </Descriptions.Item>
+            <Descriptions.Item label="两腿指数重叠度">
+              {acct.anchor_overlap_pct !== null ? `${acct.anchor_overlap_pct.toFixed(0)}%` : "—"}
+            </Descriptions.Item>
+            <Descriptions.Item label="操作建议">
+              系统只读监控，请手动关闭开仓或暂停卡片
+            </Descriptions.Item>
+          </Descriptions>
+        ) : (
+          <Descriptions size="small" bordered column={2} title="方向性价差与流血算账" data-testid="guardian-accounting-desc">
+            <Descriptions.Item label="实清价差 / 实开均价差">
+              {formatPct(acct.close_spread_now, 2, true)} / {formatPct(acct.real_open_spread, 2, true)}
+            </Descriptions.Item>
+            <Descriptions.Item label="逆向偏离 (adverse_dev)">
+              <Typography.Text
+                strong={Boolean(acct.adverse_dev_pct !== null && acct.adverse_dev_pct >= 2)}
+                type={acct.adverse_dev_pct !== null && acct.adverse_dev_pct >= 2 ? "danger" : undefined}
+              >
+                {formatPct(acct.adverse_dev_pct, 2, true)}
+              </Typography.Text>
+            </Descriptions.Item>
+            <Descriptions.Item label="24h 净资费 (F24)">
+              <Typography.Text
+                strong={Boolean(acct.f24_pct !== null && acct.f24_pct <= -0.8)}
+                type={acct.f24_pct !== null && acct.f24_pct < 0 ? "danger" : acct.f24_pct !== null && acct.f24_pct > 0 ? "success" : undefined}
+              >
+                {formatPct(acct.f24_pct, 2, true)}
+              </Typography.Text>
+            </Descriptions.Item>
+            <Descriptions.Item label="24h 资费流血 (USDT)">
+              <Typography.Text
+                strong
+                type={acct.bleed_24h_usdt !== null && acct.bleed_24h_usdt < 0 ? "danger" : "success"}
+              >
+                {acct.bleed_24h_usdt !== null ? `${acct.bleed_24h_usdt >= 0 ? "+" : ""}${acct.bleed_24h_usdt.toFixed(1)} U/天` : "—"}
+              </Typography.Text>
+            </Descriptions.Item>
+            <Descriptions.Item label="剩余毛利空间 / 跑道">
+              {formatUsdt(acct.remaining_gross_usdt, 1)} ｜{" "}
+              {acct.runway_infinite ? "无流血 (∞)" : acct.runway_h !== null ? `${acct.runway_h.toFixed(1)}h` : "—"}
+            </Descriptions.Item>
+            <Descriptions.Item label="两腿重叠 / 名义失衡">
+              {acct.anchor_overlap_pct !== null ? `${acct.anchor_overlap_pct.toFixed(0)}%` : "—"} /{" "}
+              {acct.notional_imbalance_pct !== null ? `${acct.notional_imbalance_pct.toFixed(1)}%` : "—"}
+            </Descriptions.Item>
+            <Descriptions.Item label="双腿盘口宽 / 推荐滑点带" span={2}>
+              {acct.book_width_pct !== null ? `${acct.book_width_pct.toFixed(2)}%` : "缺失"} ｜ 推荐保护带{" "}
+              <strong>{acct.recommended_slippage_buffer_pct.toFixed(2)}%</strong>（上限 {dossier.safe_close.max_buffer_pct.toFixed(1)}%）
+            </Descriptions.Item>
+          </Descriptions>
+        )}
 
         <div>
           <Typography.Text strong style={{ display: "block", marginBottom: 6 }}>
@@ -704,7 +729,7 @@ export function AstroCardDetailDrawer({
   };
 
   const drawerFooter =
-    onSafeClose || onHygienePause ? (
+    !isAmbushGuardian && (onSafeClose || onHygienePause) ? (
       <div
         data-testid="astro-drawer-guardian-footer"
         style={{
@@ -1463,29 +1488,37 @@ export function AstroCardDetailDrawer({
               key: "guardian",
               label: (
                 <Space size={4} data-testid="astro-drawer-guardian-tab-label">
-                  <span>持仓体检</span>
+                  <span>{isAmbushGuardian ? "防飞刀体检" : "持仓体检"}</span>
                   {card.guardian && card.guardian.verdict !== "NEUTRAL_HOLD" ? (
                     <Tag
                       color={
-                        card.guardian.post_close_hygiene || card.guardian.verdict === "FAVORABLE_HOLD"
-                          ? "success"
-                          : card.guardian.verdict === "EXIT_NOW"
+                        card.guardian.watch_role === "ambush_open"
+                          ? card.guardian.severity === "red"
                             ? "error"
-                            : card.guardian.verdict === "WATCH_REDUCE"
-                              ? "warning"
-                              : "default"
+                            : "warning"
+                          : card.guardian.post_close_hygiene || card.guardian.verdict === "FAVORABLE_HOLD"
+                            ? "success"
+                            : card.guardian.verdict === "EXIT_NOW"
+                              ? "error"
+                              : card.guardian.verdict === "WATCH_REDUCE"
+                                ? "warning"
+                                : "default"
                       }
                       style={{ margin: 0, fontSize: 10, lineHeight: "16px", paddingInline: 4 }}
                     >
-                      {card.guardian.post_close_hygiene
-                        ? "已平清"
-                        : card.guardian.verdict === "EXIT_NOW"
-                          ? "🔴"
-                          : card.guardian.verdict === "WATCH_REDUCE"
-                            ? "🟡"
-                            : card.guardian.verdict === "FAVORABLE_HOLD"
-                              ? "🟢"
-                              : "⚪"}
+                      {card.guardian.watch_role === "ambush_open"
+                        ? card.guardian.severity === "red"
+                          ? "🚨"
+                          : "⚠️"
+                        : card.guardian.post_close_hygiene
+                          ? "已平清"
+                          : card.guardian.verdict === "EXIT_NOW"
+                            ? "🔴"
+                            : card.guardian.verdict === "WATCH_REDUCE"
+                              ? "🟡"
+                              : card.guardian.verdict === "FAVORABLE_HOLD"
+                                ? "🟢"
+                                : "⚪"}
                     </Tag>
                   ) : null}
                 </Space>

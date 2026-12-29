@@ -365,6 +365,8 @@ export interface GuardianSafeCloseHint {
   hygiene_message: string;
 }
 
+export type GuardianWatchRole = "holding" | "ambush_open";
+
 export interface WebAstroGuardianBadge {
   verdict: GuardianVerdict;
   severity: GuardianSeverity;
@@ -379,6 +381,8 @@ export interface WebAstroGuardianBadge {
   post_close_hygiene: boolean;
   hygiene_message: string;
   evaluated_at_ms: number;
+  watch_role?: GuardianWatchRole;
+  ambush_rule?: string;
 }
 
 export interface WebAstroGuardianDossier {
@@ -402,6 +406,8 @@ export interface WebAstroGuardianDossier {
   source_health: GuardianSourceHealth[];
   safe_close: GuardianSafeCloseHint;
   evaluated_at_ms: number;
+  watch_role?: GuardianWatchRole;
+  ambush_rule?: string;
 }
 
 export interface AstroStepTier {

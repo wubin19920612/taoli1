@@ -158,7 +158,15 @@ import {
   isNearFundingCap
 } from "../components/astro/AstroCardFormatters";
 import { AstroCardsTable } from "../components/astro/AstroCardsTable";
-import { AstroDraftDrawer } from "../components/triage/AstroDraftDrawer";
+import {
+  AstroDraftDrawer,
+  buildDossierRouteIdentityKey,
+  type AstroDraftPresetOverride
+} from "../components/triage/AstroDraftDrawer";
+import {
+  TriageAmbushPanel,
+  type TriageAmbushDraftSelection
+} from "../components/triage/TriageAmbushPanel";
 import {
   ArbSentinelDrawer,
   normalizeConstituentSourceClient,
@@ -1177,6 +1185,12 @@ export function TriagePage() {
   const [mutesDrawerOpen, setMutesDrawerOpen] = useState(false);
   const [snapshotDrawerOpen, setSnapshotDrawerOpen] = useState(false);
   const [queueSnapshotView, setQueueSnapshotView] = useState(false);
+  const [ambushDrawerOpen, setAmbushDrawerOpen] = useState(false);
+  const [queueAmbushView, setQueueAmbushView] = useState(false);
+  const [ambushSummaryCount, setAmbushSummaryCount] = useState(0);
+  const [queueCrackOnly, setQueueCrackOnly] = useState(false);
+  const [draftPresetOverride, setDraftPresetOverride] = useState<AstroDraftPresetOverride | null>(null);
+  const presetNonceRef = useRef(0);
   const spreadChartAnchorRef = useRef<HTMLDivElement | null>(null);
   const [removingMuteKey, setRemovingMuteKey] = useState<string | null>(null);
   const [muteLoading, setMuteLoading] = useState<string | null>(null);
@@ -1328,6 +1342,9 @@ export function TriagePage() {
       setQueueNowMs(syncedNowMs);
       setQueueLastUpdatedMs(syncedNowMs);
       setSignalsError(null);
+      if (sigResp.ambush_summary && typeof sigResp.ambush_summary.count === "number") {
+        setAmbushSummaryCount(sigResp.ambush_summary.count);
+      }
 
       // #T029 新标的进队检测（首次加载静默建基线 0 误报；待判含 v2.3 新增 S/J + 观察双池按 Symbol；10m 防闪回；观察->待判升级必再提醒）
       // 必须读取实时 ref 而非闭包旧值，防止 skipMutes 或 queueOnly 3s 静默轮询时已静音 v2.3 卡闪回
@@ -2170,7 +2187,7 @@ export function TriagePage() {
 
   // 可选详情页 10s 自动刷新（默认关闭；隐藏详情/纯队列小窗/页面隐藏零唤醒、失焦降频 30s；抽屉或改卡弹窗打开时自动暂停）
   useEffect(() => {
-    if (hideDetail || !dossierAutoRefresh || !activeQuery || drawerOpen || mutesDrawerOpen || sentinelDrawerOpen || snapshotDrawerOpen || inlineCardModalActive) return;
+    if (hideDetail || !dossierAutoRefresh || !activeQuery || drawerOpen || mutesDrawerOpen || sentinelDrawerOpen || snapshotDrawerOpen || ambushDrawerOpen || inlineCardModalActive) return;
     const stop = startAdaptivePoll(
       () => {
         if (dossierInFlightRef.current) return;
@@ -2183,7 +2200,7 @@ export function TriagePage() {
     return () => {
       stop();
     };
-  }, [hideDetail, dossierAutoRefresh, activeQuery, drawerOpen, mutesDrawerOpen, sentinelDrawerOpen, snapshotDrawerOpen, inlineCardModalActive, hours, loadDossier]);
+  }, [hideDetail, dossierAutoRefresh, activeQuery, drawerOpen, mutesDrawerOpen, sentinelDrawerOpen, snapshotDrawerOpen, ambushDrawerOpen, inlineCardModalActive, hours, loadDossier]);
 
   // P1-4：切换反手或同币多所路线时构造纯路由查询，显式清空 signal_id / draft_id / selectedDraft 防止被旧信号劫持
   const selectPureRoute = useCallback((target: TriageEquilibriumReverseTarget) => {
@@ -2489,6 +2506,7 @@ export function TriagePage() {
       return;
     }
     setSnapshotDrawerOpen(false);
+    setAmbushDrawerOpen(false);
     setDetailHidden(false);
     setActiveQuery(query);
     if (scrollToChart) {
@@ -2517,6 +2535,66 @@ export function TriagePage() {
     };
     void openQuickCreateForQuery(pureQuery, `snap:${occ?.snapshot_id ?? route.symbol}`);
   }, [openQuickCreateForQuery]);
+
+  const handleAmbushOpenDraft = useCallback(async (selection: TriageAmbushDraftSelection) => {
+    const pref = selection.prefill;
+    const pureQuery: TriageDossierQuery = {
+      signal_id: null,
+      draft_id: null,
+      symbol: pref.symbol,
+      pair_type: pref.pair_type,
+      buy_exchange: pref.buy_exchange,
+      buy_market_type: pref.buy_market_type || "future",
+      sell_exchange: pref.sell_exchange,
+      sell_market_type: pref.sell_market_type || "future",
+      buy_raw_symbol: pref.buy_raw_symbol ?? null,
+      sell_raw_symbol: pref.sell_raw_symbol ?? null,
+      buy_hl_dex: pref.buy_hl_dex ?? null,
+      sell_hl_dex: pref.sell_hl_dex ?? null,
+      strategy_type: "SPREAD_REVERSION"
+    };
+    const seq = ++quickDraftSeqRef.current;
+    quickDraftAbortRef.current?.abort();
+    const controller = new AbortController();
+    quickDraftAbortRef.current = controller;
+    setQuickDraftLoadingKey(`ambush:${selection.item.pair_key}:${selection.planKind}`);
+    try {
+      const resp = await getTriageDossier(pureQuery, controller.signal);
+      if (seq !== quickDraftSeqRef.current || controller.signal.aborted) return;
+      const stepTiers =
+        selection.useStepOpen && selection.stepOpenPrefill && selection.stepOpenPrefill.tiers.length === 3
+          ? selection.stepOpenPrefill.tiers
+          : null;
+      const openPct = stepTiers ? stepTiers[0].open_pct : pref.open_spread_pct;
+      const override: AstroDraftPresetOverride = {
+        nonce: ++presetNonceRef.current,
+        routeIdentityKey: buildDossierRouteIdentityKey(resp, null),
+        presetKey: `ambush-${selection.planKind.toLowerCase()}`,
+        label: selection.planKind === "A" ? "结构埋伏 · 剧本A" : stepTiers ? "结构埋伏 · 剧本B(3档stepOpen)" : "结构埋伏 · 剧本B",
+        targetRr: null,
+        evidenceTsMs: resp.generated_at_ms,
+        open_spread_pct: openPct,
+        close_spread_pct: pref.close_spread_pct,
+        disable_close: pref.disable_close || openPct < 0,
+        strategy_intent: pref.strategy_intent,
+        requires_manual_close_ack: false,
+        manual_close_deadline_text: "",
+        step_open_tiers: stepTiers,
+        negative_ticket_warning: selection.plan.negative_ticket_warning ?? null
+      };
+      setQuickDraftDossier(resp);
+      setDraftPresetOverride(override);
+      setQuickDraftOpen(true);
+      setDrawerOpen(true);
+    } catch (err) {
+      if (controller.signal.aborted || seq !== quickDraftSeqRef.current) return;
+      message.error(err instanceof Error ? `拉取埋伏建卡参数失败：${err.message}` : "拉取埋伏建卡参数失败");
+    } finally {
+      if (seq === quickDraftSeqRef.current) {
+        setQuickDraftLoadingKey(null);
+      }
+    }
+  }, []);
 
   const selectDraft = (draft: AstroDraftRecord, opts?: { revealDetail?: boolean }) => {
     const next: TriageDossierQuery = { draft_id: draft.draft_id };
@@ -3433,6 +3511,9 @@ export function TriagePage() {
 
     if (queueTab === "actionable") {
       return unifiedActionable.entries.filter((entry) => {
+        if (queueCrackOnly && !(Array.isArray(entry.signal.structural_cracks) && entry.signal.structural_cracks.length > 0)) {
+          return false;
+        }
         if (unifiedSourceFilter === "all" && hideLegacyOnly && entry.source === "legacy_only") {
           return false;
         }
@@ -3453,7 +3534,7 @@ export function TriagePage() {
       matchedHit: null,
       addedHit: null
     }));
-  }, [queueTab, unifiedActionable.entries, unifiedSourceFilter, hideLegacyOnly, watchQueue, pinnedQueue, strategyFilter, searchKeyword, aliasGroups]);
+  }, [queueTab, unifiedActionable.entries, queueCrackOnly, unifiedSourceFilter, hideLegacyOnly, watchQueue, pinnedQueue, strategyFilter, searchKeyword, aliasGroups]);
 
   // 4 列全大白话盘口深度表（已删除 VWAP、费用/资费、扣费净差）
   const depthColumns: ColumnsType<TriageDepthTier> = [
@@ -4244,6 +4325,12 @@ export function TriagePage() {
             变盘哨兵{activeSentinels.length > 0 ? ` (${activeSentinels.length})` : ""}
           </Button>
           <Button
+            data-testid="topbar-ambush-btn"
+            onClick={() => setAmbushDrawerOpen(true)}
+          >
+            🎯 埋伏池{ambushSummaryCount > 0 ? ` (${ambushSummaryCount})` : ""}
+          </Button>
+          <Button
             icon={<HistoryOutlined />}
             data-testid="topbar-snapshots-btn"
             onClick={() => setSnapshotDrawerOpen(true)}
@@ -4274,7 +4361,7 @@ export function TriagePage() {
                     onChange={setDossierAutoRefresh}
                   />
                   <Typography.Text style={{ fontSize: 12 }}>
-                    自动刷新 10s{dossierAutoRefresh && (drawerOpen || mutesDrawerOpen || sentinelDrawerOpen || snapshotDrawerOpen) ? "（暂停）" : ""}
+                    自动刷新 10s{dossierAutoRefresh && (drawerOpen || mutesDrawerOpen || sentinelDrawerOpen || snapshotDrawerOpen || ambushDrawerOpen) ? "（暂停）" : ""}
                   </Typography.Text>
                 </Space>
               </Tooltip>
@@ -4374,12 +4461,35 @@ export function TriagePage() {
                 <>
                   <button
                     type="button"
+                    className={`triage-queue-tool-btn${queueAmbushView ? " is-active" : ""}`}
+                    data-testid="triage-queue-ambush-btn"
+                    aria-pressed={queueAmbushView}
+                    aria-label="结构埋伏池"
+                    title="切入 🎯 结构埋伏池（A+B 双剧本）"
+                    onClick={() => {
+                      setQueueAmbushView((prev) => {
+                        const next = !prev;
+                        if (next) setQueueSnapshotView(false);
+                        return next;
+                      });
+                    }}
+                  >
+                    🎯{ambushSummaryCount > 0 ? ` ${ambushSummaryCount}` : ""}
+                  </button>
+                  <button
+                    type="button"
                     className={`triage-queue-tool-btn${queueSnapshotView ? " is-active" : ""}`}
                     data-testid="triage-queue-snapshots-btn"
                     aria-pressed={queueSnapshotView}
                     aria-label="待判快照回溯"
                     title="待判信号快照回溯与通知验真"
-                    onClick={() => setQueueSnapshotView((prev) => !prev)}
+                    onClick={() => {
+                      setQueueSnapshotView((prev) => {
+                        const next = !prev;
+                        if (next) setQueueAmbushView(false);
+                        return next;
+                      });
+                    }}
                   >
                     <ClockCircleOutlined />
                   </button>
@@ -4429,7 +4539,18 @@ export function TriagePage() {
             </div>
           }
         >
-          {queueOnlyMode && queueSnapshotView ? (
+          {queueOnlyMode && queueAmbushView ? (
+            <TriageAmbushPanel
+              active
+              compact
+              stealthMode={stealthMode}
+              onBack={() => setQueueAmbushView(false)}
+              onInspectRoute={(route) => handleSnapshotJump(route, false)}
+              onOpenChart={(route) => handleSnapshotJump(route, true)}
+              onOpenDraft={(sel) => void handleAmbushOpenDraft(sel)}
+              onBoardLoaded={(resp) => setAmbushSummaryCount(resp.summary.count)}
+            />
+          ) : queueOnlyMode && queueSnapshotView ? (
             <TriageSnapshotReplayPanel
               active
               compact
@@ -4613,12 +4734,38 @@ export function TriagePage() {
                     key={opt.key}
                     type="button"
                     data-testid={`triage-unified-chip-${opt.key}`}
-                    className={`triage-unified-chip${opt.key !== "all" ? ` is-${opt.key}` : ""}${unifiedSourceFilter === opt.key ? " is-active" : ""}`}
-                    onClick={() => setUnifiedSourceFilter(opt.key)}
+                    className={`triage-unified-chip${opt.key !== "all" ? ` is-${opt.key}` : ""}${!queueCrackOnly && unifiedSourceFilter === opt.key ? " is-active" : ""}`}
+                    onClick={() => {
+                      setQueueCrackOnly(false);
+                      setUnifiedSourceFilter(opt.key);
+                    }}
                   >
                     {opt.label}
                   </button>
                 ))}
+                <button
+                  type="button"
+                  data-testid="triage-queue-ambush-chip"
+                  className={`triage-unified-chip${queueCrackOnly ? " is-active" : ""}`}
+                  title="筛选带结构裂纹的信号，或进入 🎯 埋伏池"
+                  onClick={() => {
+                    const hasCracks = unifiedActionable.entries.some(
+                      (e) => Array.isArray(e.signal.structural_cracks) && e.signal.structural_cracks.length > 0
+                    );
+                    if (!hasCracks && ambushSummaryCount > 0) {
+                      if (queueOnlyMode) {
+                        setQueueSnapshotView(false);
+                        setQueueAmbushView(true);
+                      } else {
+                        setAmbushDrawerOpen(true);
+                      }
+                      return;
+                    }
+                    setQueueCrackOnly((prev) => !prev);
+                  }}
+                >
+                  🎯 埋伏 {ambushSummaryCount}
+                </button>
               </div>
               <label className="triage-unified-hide-legacy" title="仅隐藏旧推但被 v2.3 建议拦的信号">
                 <input
@@ -5028,6 +5175,19 @@ export function TriagePage() {
                           ) : null}
                           {!stealthMode && delistFlag ? (
                             <span className="triage-2a-badge is-danger">下架币</span>
+                          ) : null}
+                          {Array.isArray(sig.structural_cracks) && sig.structural_cracks.length > 0 ? (
+                            <Tooltip
+                              mouseEnterDelay={0.15}
+                              title={sig.structural_cracks.map((c) => c.badge_text).join(" · ")}
+                            >
+                              <span
+                                className={`triage-2a-badge${stealthMode ? "" : " is-amber"}`}
+                                data-testid="triage-card-crack-badge"
+                              >
+                                ⚡
+                              </span>
+                            </Tooltip>
                           ) : null}
                           {!stealthMode && dividendFlag ? (
                             <Tooltip mouseEnterDelay={0.15} title={dividendFlag.detail || dividendFlag.title}>
@@ -6950,6 +7110,38 @@ export function TriagePage() {
       {!queueOnlyMode ? (
         <>
       <Drawer
+        title="🎯 结构埋伏池（A+B 双剧本 · 默认零推送）"
+        open={ambushDrawerOpen}
+        width={780}
+        rootClassName={[
+          "triage-ambush-drawer-root",
+          typeof document !== "undefined" &&
+          (document.documentElement.classList.contains("taoli-theme-dark") ||
+            document.body.classList.contains("taoli-theme-dark"))
+            ? "taoli-theme-dark"
+            : "",
+          stealthMode ||
+          (typeof document !== "undefined" &&
+            (document.documentElement.classList.contains("app-shell-quiet") ||
+              document.body.classList.contains("app-shell-quiet")))
+            ? "app-shell-quiet"
+            : ""
+        ]
+          .filter(Boolean)
+          .join(" ")}
+        onClose={() => setAmbushDrawerOpen(false)}
+      >
+        <TriageAmbushPanel
+          active={ambushDrawerOpen}
+          stealthMode={stealthMode}
+          onInspectRoute={(route) => handleSnapshotJump(route, false)}
+          onOpenChart={(route) => handleSnapshotJump(route, true)}
+          onOpenDraft={(sel) => void handleAmbushOpenDraft(sel)}
+          onBoardLoaded={(resp) => setAmbushSummaryCount(resp.summary.count)}
+        />
+      </Drawer>
+
+      <Drawer
         title="待判信号快照回溯与通知验真"
         open={snapshotDrawerOpen}
         width={760}
@@ -7449,6 +7641,7 @@ export function TriagePage() {
         dossier={quickDraftOpen ? quickDraftDossier : dossier}
         initialDraft={quickDraftOpen ? null : (hasPreloadedDraft ? selectedDraft : null)}
         deadlineMs={quickDraftOpen ? null : (activeQuery?.deadline_ms ?? null)}
+        presetOverride={quickDraftOpen ? draftPresetOverride : null}
         onClose={() => {
           quickDraftSeqRef.current += 1;
           quickDraftAbortRef.current?.abort();
@@ -7456,6 +7649,7 @@ export function TriagePage() {
           setDrawerOpen(false);
           setQuickDraftOpen(false);
           setQuickDraftDossier(null);
+          setDraftPresetOverride(null);
         }}
         onConfirmed={(result: AstroDraftConfirmResponse) => {
           const cid = result.card_id ?? result.draft.expected_card_id ?? null;

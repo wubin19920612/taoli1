@@ -49,6 +49,7 @@ from app.api.routes_triage import (
     _triage_service,
     attach_huice_v23_dossier_eval,
     get_huice_v23_shadow_comparison,
+    get_triage_ambush,
     get_triage_price_performance,
     get_triage_snapshots,
     list_triage_mutes,
@@ -611,6 +612,16 @@ async def mobile_triage_snapshots(
 ):
     """手机端只读查询待判信号快照回溯与通知验真（与 Web /api/triage/snapshots 同源）。"""
     return await get_triage_snapshots(request, hours=hours, limit=limit)
+
+
+@router.get("/triage/ambush", dependencies=[Depends(require_session)])
+async def mobile_triage_ambush(
+    request: Request,
+    filter: str = Query(default="all"),
+    limit: int = Query(default=60, ge=1, le=80),
+):
+    """手机端只读查询结构埋伏池（与 Web /api/triage/ambush 同源，纯内存零 SQL）。"""
+    return await get_triage_ambush(request, filter=filter, limit=limit)
 
 
 @router.post("/triage/pinned-routes", dependencies=[Depends(require_session)])

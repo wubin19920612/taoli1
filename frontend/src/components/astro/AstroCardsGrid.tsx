@@ -116,6 +116,24 @@ function resolveGuardianPill(badge: WebAstroGuardianBadge | null | undefined): {
   tip: string;
 } | null {
   if (!badge) return null;
+  if (badge.watch_role === "ambush_open") {
+    if (badge.severity !== "red" && badge.severity !== "yellow") return null;
+    const isRed = badge.severity === "red";
+    const text = isRed ? "🚨 埋伏有雷" : "⚠️ 埋伏警戒";
+    const tipParts = [
+      badge.label || (isRed ? "埋伏有雷·建议暂停开仓" : "埋伏警戒·建议核查"),
+      badge.primary_reason || "",
+      "点击查看防飞刀体检",
+    ].filter(Boolean);
+    return {
+      text,
+      color: isRed ? "error" : "warning",
+      bleedText: null,
+      degraded: Boolean(badge.data_degraded),
+      hygiene: false,
+      tip: tipParts.join(" ｜ "),
+    };
+  }
   if (badge.post_close_hygiene) {
     return {
       text: "✅ 已平清 · 可停卡",

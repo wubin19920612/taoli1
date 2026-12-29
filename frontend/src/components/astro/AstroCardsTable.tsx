@@ -90,6 +90,18 @@ function resolveTableGuardianPill(badge: WebAstroGuardianBadge | null | undefine
   tip: string;
 } | null {
   if (!badge) return null;
+  if (badge.watch_role === "ambush_open") {
+    if (badge.severity !== "red" && badge.severity !== "yellow") return null;
+    const isRed = badge.severity === "red";
+    const text = isRed ? "🚨 埋伏有雷" : "⚠️ 埋伏警戒";
+    return {
+      text,
+      color: isRed ? "error" : "warning",
+      bleedText: null,
+      degraded: Boolean(badge.data_degraded),
+      tip: [badge.label || text, badge.primary_reason || "", "点击查看防飞刀体检"].filter(Boolean).join(" ｜ "),
+    };
+  }
   if (badge.post_close_hygiene) {
     return {
       text: "✅ 已平清 · 可停卡",
