@@ -2870,7 +2870,7 @@ class StructuralAmbushService:
             if q_cap is None or float(q_meta.get("w_bind", 0.4)) < 0.99:
                 return None
 
-        # 2) 排雷：下架 / 派息硬雷 (§2.4)
+        # 2) 排雷：下架硬雷 (§2.4；派息排雷移至去噪溢价就绪后统一执行，传入完整溢价/费率与 72h 冷却窗)
         for b_m, s_m in ((mx, my), (my, mx)):
             if s_m.market_type == MarketType.SPOT:
                 continue
@@ -2887,24 +2887,6 @@ class StructuralAmbushService:
                         now=now_u,
                     )
                     if isinstance(dflag, dict) and dflag.get("severity") == "hard" and dflag.get("on_route_leg"):
-                        return None
-                except Exception:  # noqa: BLE001
-                    pass
-            if div_ctx is not None and hasattr(div_ctx, "evaluate_route"):
-                try:
-                    dres = div_ctx.evaluate_route(
-                        symbol,
-                        buy_exchange=b_m.exchange.lower(),
-                        buy_market_type=b_m.market_type.value,
-                        buy_raw_symbol=b_m.raw_symbol,
-                        buy_hl_dex=b_m.dex,
-                        sell_exchange=s_m.exchange.lower(),
-                        sell_market_type=s_m.market_type.value,
-                        sell_raw_symbol=s_m.raw_symbol,
-                        sell_hl_dex=s_m.dex,
-                        now=now_u,
-                    )
-                    if getattr(dres, "triggered", False) and getattr(dres, "severity", "") == "hard":
                         return None
                 except Exception:  # noqa: BLE001
                     pass
@@ -2998,6 +2980,54 @@ class StructuralAmbushService:
         )
         if anchor_sev:
             return None
+
+        # 2b) 派息排雷（#T073）：层 ① 实锤公告/Event-Intel + 层 ② 无公告疑似派息抢跑；
+        # 埋伏池显式传 post_ex_grace_hours=72 覆盖 72h 假波峰回看窗，命中 triggered 一律剔除
+        if div_ctx is not None and hasattr(div_ctx, "evaluate_route"):
+            for b_m, s_m, b_prem, s_prem, eff_b, eff_s in (
+                (mx, my, px, py, eff_mx, eff_my),
+                (my, mx, py, px, eff_my, eff_mx),
+            ):
+                if s_m.market_type == MarketType.SPOT:
+                    continue
+                open_sp: float | None = None
+                if b_m.ask > 0 and s_m.bid > 0 and eff_b > 0 and eff_s > 0:
+                    norm_ask_b = b_m.ask / eff_b
+                    norm_bid_s = s_m.bid / eff_s
+                    if norm_ask_b > 0:
+                        open_sp = (norm_bid_s - norm_ask_b) / norm_ask_b * 100.0
+                ref_px = s_m.mark_price if (s_m.mark_price and s_m.mark_price > 0) else (
+                    ((s_m.bid + s_m.ask) * 0.5) if (s_m.bid > 0 and s_m.ask > 0) else None
+                )
+                try:
+                    dres = div_ctx.evaluate_route(
+                        symbol,
+                        buy_exchange=b_m.exchange.lower(),
+                        buy_market_type=b_m.market_type.value,
+                        buy_raw_symbol=b_m.raw_symbol,
+                        buy_hl_dex=b_m.dex,
+                        sell_exchange=s_m.exchange.lower(),
+                        sell_market_type=s_m.market_type.value,
+                        sell_raw_symbol=s_m.raw_symbol,
+                        sell_hl_dex=s_m.dex,
+                        buy_premium_pct=b_prem,
+                        sell_premium_pct=s_prem,
+                        buy_funding_rate_pct=b_m.funding_rate_pct,
+                        sell_funding_rate_pct=s_m.funding_rate_pct,
+                        buy_funding_interval_hours=b_m.funding_interval_hours,
+                        sell_funding_interval_hours=s_m.funding_interval_hours,
+                        open_spread_pct=open_sp,
+                        ref_price=ref_px,
+                        ref_price_multiplier=eff_s if eff_s > 0 else 1.0,
+                        now=now_u,
+                        post_ex_grace_hours=72.0,
+                    )
+                    if getattr(dres, "triggered", False):
+                        return None
+                    # evaluate_route 对层 ①/② 均对称评估双腿，首条有效方向即可覆盖整对
+                    break
+                except Exception:  # noqa: BLE001
+                    pass
 
         stress_sign = -1 if ((px or 0.0) + (py or 0.0)) <= 0 else 1
         cap_crack, cap_meta = evaluate_cap_mismatch(ctx_x, ctx_y, stress_sign=stress_sign)

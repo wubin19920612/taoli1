@@ -751,3 +751,152 @@ async def test_sticky_incumbent_dividend_suspect_forces_demotion_to_watch() -> N
     assert engine.thesis_fsm._groups["NVDUSDT"].tier == "O"
     assert engine.thesis_fsm._groups["NVDUSDT"].state == "COOL"
     repo.close_unified_wave_signal.assert_awaited()
+
+
+# 9. #T073 回归：SQL WHERE + 复数 Dividend Distributions + TokenStocks 尾标归并 + Binance 14 ETF Excise Distribution + 空投防误伤 + 96h 索引加载
+@pytest.mark.asyncio
+async def test_t073_sql_regex_tokenstocks_excise_and_airdrop_guard() -> None:
+    import aiosqlite
+    from app.db.repositories import AnnouncementRepository
+
+    now = datetime(2026, 12, 30, 12, 0, tzinfo=UTC)
+    t_gate_plural = "Gate Announcement on Dividend Distributions for DRAM, SSPC, SPCH, ANUU, ANDD, DAMD, RAM, BOTZ"
+    t_gate_tok = "Gate Announcement on TokenStocks Dividends for SAMSUNGG, SOXSG, SOXLG, KORUG, DRAMG, CSCOX, CSCOON, TQQQX, TQQQG, MUG, GEG"
+    t_bn_excise = (
+        "Binance Will Support Potential Excise Distribution for "
+        "EWY, EWZ, EWZS, EWT, EWJ, IWM, SOXX, IGV, ARTY, SMH, SQQQ, TQQQ, UVXY, SPY"
+    )
+    t_bn_long = (
+        "Binance Will Support Potential Excise Distribution for "
+        "AAAA, BBBB, CCCC, DDDD, EEEE, FFFF, GGGG, HHHH, IIII, JJJJ, "
+        "KKKK, LLLL, MMMM, NNNN, OOOO, PPPP, QQQQ, RRRR, SSSS, TTTT, "
+        "UUUU, VVVV, WWWW, XXXX, YYYY, ZZZZ, "
+        "EWY, EWZ, EWZS, EWT, EWJ, IWM, SOXX, IGV, ARTY, SMH, SQQQ, TQQQ, UVXY, and SPY (2026-12-30)"
+    )
+    t_cash_dist = "Issuer Special Cash Distribution Notice for XYZETF"
+    t_cap_gains = "Annual Capital Gains Distribution Update for QQQM"
+    t_airdrop_gas = "Binance Will Support the GAS Airdrop Distribution to NEO Holders"
+    t_airdrop_iost = "Binance Will Support the IOST Airdrop Distribution"
+
+    # 正则判定
+    assert is_dividend_or_corp_action_text(t_gate_plural) is True
+    assert is_dividend_or_corp_action_text(t_gate_tok) is True
+    assert is_dividend_or_corp_action_text(t_bn_excise) is True
+    assert is_dividend_or_corp_action_text(t_cash_dist) is True
+    assert is_dividend_or_corp_action_text(t_cap_gains) is True
+    assert is_dividend_or_corp_action_text("分红派发通知") is True
+    assert is_dividend_or_corp_action_text("股息公告") is True
+    assert is_dividend_or_corp_action_text("红利分配方案") is True
+    assert is_dividend_or_corp_action_text("收益分配公告") is True
+    # 空投分布严格零误伤
+    assert is_dividend_or_corp_action_text(t_airdrop_gas) is False
+    assert is_dividend_or_corp_action_text(t_airdrop_iost) is False
+
+    # 符号提取（含复数 8 币、TokenStocks 尾标归并、14 ETF 全量不截断、非 TokenStocks 不乱剥尾标）
+    syms_plural = extract_corp_action_symbols(t_gate_plural)
+    assert {"DRAM", "SSPC", "SPCH", "ANUU", "ANDD", "DAMD", "RAM", "BOTZ"}.issubset(syms_plural)
+
+    syms_tok = extract_corp_action_symbols(t_gate_tok)
+    assert {
+        "SAMSUNGG", "SAMSUNG", "SOXSG", "SOXS", "SOXLG", "SOXL", "KORUG", "KORU",
+        "DRAMG", "DRAM", "CSCOX", "CSCOON", "CSCO", "TQQQX", "TQQQG", "TQQQ",
+        "MUG", "MU", "GEG", "GE",
+    }.issubset(syms_tok)
+
+    # 无 for/of 的 TokenStocks 列表同样能提取并归并
+    syms_tok_colon = extract_corp_action_symbols("Gate TokenStocks Dividends: SAMSUNGG, SOXLG, DRAMG")
+    assert {"SAMSUNGG", "SAMSUNG", "SOXLG", "SOXL", "DRAMG", "DRAM"}.issubset(syms_tok_colon)
+
+    etfs_14 = {"EWY", "EWZ", "EWZS", "EWT", "EWJ", "IWM", "SOXX", "IGV", "ARTY", "SMH", "SQQQ", "TQQQ", "UVXY", "SPY"}
+    syms_excise = extract_corp_action_symbols(t_bn_excise)
+    assert etfs_14.issubset(syms_excise)
+    assert "SOX" not in syms_excise  # 非 TokenStocks 严禁乱剥尾标 X
+
+    syms_long = extract_corp_action_symbols(t_bn_long)
+    assert etfs_14.issubset(syms_long) and "AAAA" in syms_long and "ZZZZ" in syms_long
+
+    # 中文引导词提取（存量 symbols=[] 的中文派息公告）及纯数字年份防误提取
+    assert extract_corp_action_symbols("OKX 关于 KORU 股息结算的公告") == ["KORU"]
+    assert extract_corp_action_symbols("Gate 关于 DRAM, SSPC 分红派发的公告") == ["DRAM", "SSPC"]
+    assert extract_corp_action_symbols("关于 2026 年股息调整的公告") == []
+
+    # 真实 SQLite 仓库 list_recent_dividends() 端到端查询 + refresh_if_stale 96h 保留
+    async with aiosqlite.connect(":memory:") as db:
+        db.row_factory = aiosqlite.Row
+        await db.execute(
+            """
+            CREATE TABLE exchange_announcements (
+              id TEXT PRIMARY KEY,
+              exchange TEXT NOT NULL,
+              announcement_id TEXT NOT NULL,
+              kind TEXT NOT NULL,
+              title TEXT NOT NULL,
+              url TEXT NOT NULL,
+              source TEXT NOT NULL,
+              title_zh TEXT,
+              url_zh TEXT,
+              category TEXT,
+              symbols_json TEXT NOT NULL DEFAULT '[]',
+              market_type TEXT,
+              event_time TEXT,
+              event_schedule_json TEXT NOT NULL DEFAULT '[]',
+              summary TEXT,
+              asset_research_json TEXT NOT NULL DEFAULT '[]',
+              published_at TEXT NOT NULL,
+              fetched_at TEXT NOT NULL,
+              alert_status TEXT NOT NULL,
+              event_reminder_status TEXT NOT NULL DEFAULT 'not_applicable',
+              event_reminder_sent_at TEXT
+            )
+            """
+        )
+        rows = [
+            ("r-plural", "gate", "1", "other", t_gate_plural, "https://e/1", "gate", "Gate 分红派发通知", (now - timedelta(hours=36)).isoformat(), (now - timedelta(days=30)).isoformat(), (now - timedelta(days=30)).isoformat(), "sent"),
+            ("r-tok", "gate", "2", "other", t_gate_tok, "https://e/2", "gate", None, (now + timedelta(hours=12)).isoformat(), (now - timedelta(days=2)).isoformat(), (now - timedelta(days=2)).isoformat(), "sent"),
+            ("r-excise", "binance", "3", "other", t_bn_excise, "https://e/3", "binance", None, (now + timedelta(hours=12)).isoformat(), (now - timedelta(hours=12)).isoformat(), (now - timedelta(hours=12)).isoformat(), "sent"),
+            ("r-cash", "gate", "4", "other", "Cash Distribution for FUNDX", "https://e/4", "gate", None, None, (now - timedelta(hours=10)).isoformat(), (now - timedelta(hours=10)).isoformat(), "sent"),
+            ("r-special", "gate", "5", "other", "Special Distribution for FUNDY", "https://e/5", "gate", None, None, (now - timedelta(hours=10)).isoformat(), (now - timedelta(hours=10)).isoformat(), "sent"),
+            ("r-zh-only", "okx", "6", "other", "Notice", "https://e/6", "okx", "某某红利分配", None, (now - timedelta(hours=10)).isoformat(), (now - timedelta(hours=10)).isoformat(), "sent"),
+            ("r-cap-gains", "binance", "8", "other", t_cap_gains, "https://e/8", "binance", None, None, (now - timedelta(hours=8)).isoformat(), (now - timedelta(hours=8)).isoformat(), "sent"),
+            ("r-tok-singular", "gate", "9", "other", "Gate TokenStock Notice for MUG", "https://e/9", "gate", None, None, (now - timedelta(hours=8)).isoformat(), (now - timedelta(hours=8)).isoformat(), "sent"),
+            ("r-zh-in-title", "gate", "10", "other", "Gate 关于 VOO 分红派发的公告", "https://e/10", "gate", None, None, (now - timedelta(hours=6)).isoformat(), (now - timedelta(hours=6)).isoformat(), "sent"),
+            ("r-zh-merge", "okx", "11", "other", "关于 XXX 份额合并的通知", "https://e/11", "okx", None, None, (now - timedelta(hours=6)).isoformat(), (now - timedelta(hours=6)).isoformat(), "sent"),
+            ("r-airdrop", "binance", "7", "other", t_airdrop_gas, "https://e/7", "binance", None, None, (now - timedelta(hours=5)).isoformat(), (now - timedelta(hours=5)).isoformat(), "sent"),
+        ]
+        await db.executemany(
+            """
+            INSERT INTO exchange_announcements (
+              id, exchange, announcement_id, kind, title, url, source, title_zh, event_time, published_at, fetched_at, alert_status
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            rows,
+        )
+        await db.commit()
+
+        repo = AnnouncementRepository(db)
+        loaded = await repo.list_recent_dividends(
+            published_since=now - timedelta(days=21),
+            event_since=now - timedelta(hours=96),
+            limit=300,
+        )
+        loaded_ids = {r.id for r in loaded}
+        assert {
+            "r-plural", "r-tok", "r-excise", "r-cash", "r-special",
+            "r-zh-only", "r-cap-gains", "r-tok-singular", "r-zh-in-title", "r-zh-merge",
+        }.issubset(loaded_ids)
+        assert "r-airdrop" not in loaded_ids
+
+        # DividendContextIndex.refresh_if_stale 完整保留除息 36h 的 r-plural（published_at 30 天前仅靠 event_since=96h 命中）
+        idx = DividendContextIndex()
+        refreshed = await idx.refresh_if_stale(repo, now=now, force=True)
+        assert refreshed is True
+        # SSPC 仅在 r-plural（除息 36h）：常规 24h 已放行，埋伏池 72h 仍拦截
+        assert idx.evaluate_route("SSPCUSDT", buy_exchange="gate", sell_exchange="binance", now=now).triggered is False
+        assert idx.evaluate_route("SSPCUSDT", buy_exchange="gate", sell_exchange="binance", now=now, post_ex_grace_hours=72).triggered is True
+        # DRAM 同时命中仍生效的 r-tok（DRAMG），因此常规窗口亦拦截
+        assert idx.evaluate_route("DRAMUSDT", buy_exchange="gate", sell_exchange="binance", now=now).triggered is True
+        assert idx.evaluate_route("EWYUSDT", buy_exchange="bybit", sell_exchange="binance", now=now).triggered is True
+        assert idx.evaluate_route("QQQMUSDT", buy_exchange="bybit", sell_exchange="binance", now=now).triggered is True
+        assert idx.evaluate_route("VOOUSDT", buy_exchange="gate", sell_exchange="binance", now=now).triggered is True
+        assert idx.evaluate_route("SAMSUNGUSDT", buy_exchange="hyperliquid", buy_hl_dex="xyz", buy_raw_symbol="xyz:SMSN", sell_exchange="binance", now=now).triggered is True
+        assert idx.evaluate_route("GASUSDT", buy_exchange="bybit", sell_exchange="binance", now=now).triggered is False

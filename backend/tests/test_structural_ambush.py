@@ -871,3 +871,221 @@ def test_p2_1_live_observe_does_not_inflate_ticks_and_p2_5_cross_multiplier() ->
     )
     assert plan_b.status == "READY"
     assert plan_b.rho is not None and 0.90 <= plan_b.rho <= 1.05
+
+
+# ======================================================================
+# #T073: 真实 DividendContextIndex 端到端排雷（禁止 Mock severity="hard"）
+# ======================================================================
+
+
+@pytest.mark.asyncio
+async def test_t073_real_dividend_context_blocks_announcements_preprice_and_36h_cooling(tmp_path) -> None:
+    """用真实 DividendContextIndex 端到端验证：
+    1) 实锤公告（KORU / TokenStocks SAMSUNGG→SAMSUNG+SMSN / 复数 Dividend Distributions DRAM）即使 severity='warning' 也 100% 剔除出埋伏池与 _cracks_by_route；
+    2) 无公告疑似派息抢跑（NVD：Bybit 深贴水 -3.97% + -2%/8h 资费打顶）100% 剔除出埋伏池与 _cracks_by_route；
+    3) 除息 36h 后（24h < 36h < 72h）：常规机会队列 evaluate_route() 已放行，而埋伏池仍将其挡在池外（本地公告与 Event-Intel corp_actions 同步覆盖）；80h 后正常放行；
+    4) 对照组 SAFEUSDT 正常入池并挂出 _cracks_by_route，证明测试夹具本身通过全部埋伏闸门。
+    """
+    import json
+    from app.models.announcement import AnnouncementKind, ExchangeAnnouncement
+    from app.services.dividend_context import DividendContextIndex
+    from app.services.event_intel_context import EventIntelContextReader
+    from app.services.structural_ambush import exchange_route_token
+
+    now = datetime(2026, 12, 30, 12, 0, 0, tzinfo=UTC)
+    ex_36h_ago = now - timedelta(hours=36)
+    now_ms = int(now.timestamp() * 1000)
+    ex_36h_ms = int(ex_36h_ago.timestamp() * 1000)
+
+    def _mk_ann(aid: str, ex: str, title: str, *, pub: datetime, evt: datetime | None = None, syms: list[str] | None = None):
+        return ExchangeAnnouncement(
+            id=aid,
+            exchange=ex,
+            announcement_id=aid,
+            kind=AnnouncementKind.OTHER,
+            title=title,
+            url=f"https://example.com/{aid}",
+            source=ex,
+            symbols=syms or [],
+            event_time=evt,
+            published_at=pub,
+            fetched_at=pub,
+        )
+
+    export_dir = tmp_path / "intel"
+    export_dir.mkdir()
+    (export_dir / "active_context.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "generated_at_ms": now_ms - 1_000,
+                "writer_healthy": True,
+                "corp_actions": [
+                    {
+                        "asset": "SOXL",
+                        "venue": "gate",
+                        "title": "SOXL Cash Dividend Settlement",
+                        "published_at_ms": ex_36h_ms - 12 * 3_600_000,
+                        "ex_date": ex_36h_ago.isoformat(),
+                        "expires_at_ms": ex_36h_ms + 24 * 3_600_000,  # 常规 24h 窗口已过期 12h
+                    }
+                ],
+                "closed_corridors": [],
+                "depeg_freezes": [],
+                "hip3_guardrails": [],
+                "funding_param_events": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    intel = EventIntelContextReader(export_dir, stale_seconds=30.0)
+    div_idx = DividendContextIndex(event_intel=intel)
+    div_idx.load_announcements(
+        [
+            _mk_ann(
+                "okx-koru",
+                "okx",
+                "OKX Dividend Settlement Notice for KORU",
+                pub=now - timedelta(hours=6),
+                evt=now + timedelta(hours=12),
+                syms=["KORU"],
+            ),
+            _mk_ann(
+                "gate-tokenstocks",
+                "gate",
+                "Gate Announcement on TokenStocks Dividends for SAMSUNGG, DRAMG",
+                pub=now - timedelta(hours=6),
+                evt=now + timedelta(hours=12),
+            ),
+            _mk_ann(
+                "gate-dram-36h",
+                "gate",
+                "Gate Announcement on Dividend Distributions for DRAM, SSPC",
+                pub=ex_36h_ago - timedelta(days=1),
+                evt=ex_36h_ago,
+            ),
+        ],
+        now=now,
+    )
+
+    # 验证真实 DividendContextIndex 返回 severity="warning"（而非 "hard"），且 36h 窗口双口径分离
+    assert div_idx.evaluate_route("KORUUSDT", buy_exchange="gate", sell_exchange="binance", now=now).severity == "warning"
+    assert div_idx.evaluate_route("SSPCUSDT", buy_exchange="gate", sell_exchange="binance", now=now).triggered is False
+    assert div_idx.evaluate_route("SSPCUSDT", buy_exchange="gate", sell_exchange="binance", now=now, post_ex_grace_hours=72).triggered is True
+    assert div_idx.evaluate_route("SOXLUSDT", buy_exchange="gate", sell_exchange="binance", now=now).triggered is False
+    assert div_idx.evaluate_route("SOXLUSDT", buy_exchange="gate", sell_exchange="binance", now=now, post_ex_grace_hours=72).triggered is True
+    assert div_idx.evaluate_route("SOXLUSDT", buy_exchange="gate", sell_exchange="binance", now=ex_36h_ago + timedelta(hours=80), post_ex_grace_hours=72).triggered is False
+
+    def _pair_mkts(sym: str, b_ex: str, s_ex: str, *, b_raw: str | None = None, s_raw: str | None = None, b_dex: str | None = None,
+                   b_prem: float = -0.1, s_prem: float = 0.1, b_fr: float = 0.01, s_fr: float = 0.02, b_iv: int = 4, s_iv: int = 1):
+        return [
+            MarketSnapshot(
+                exchange=b_ex, symbol=sym, base=sym.removesuffix("USDT"), raw_symbol=b_raw or sym, dex=b_dex,
+                market_type=MarketType.FUTURE, bid=99.95, ask=100.0, mark_price=100.0, index_price=100.0,
+                volume_24h_usdt=5_000_000.0, funding_rate_pct=b_fr, funding_interval_hours=b_iv, funding_cap_pct=2.0,
+                premium_index_pct=b_prem, timestamp=now,
+            ),
+            MarketSnapshot(
+                exchange=s_ex, symbol=sym, base=sym.removesuffix("USDT"), raw_symbol=s_raw or sym,
+                market_type=MarketType.FUTURE, bid=100.05, ask=100.1, mark_price=100.05, index_price=100.0,
+                volume_24h_usdt=5_000_000.0, funding_rate_pct=s_fr, funding_interval_hours=s_iv, funding_cap_pct=2.0,
+                premium_index_pct=s_prem, timestamp=now,
+            ),
+        ]
+
+    markets: list[MarketSnapshot] = []
+    markets.extend(_pair_mkts("SAFEUSDT", "gate", "binance"))
+    markets.extend(_pair_mkts("KORUUSDT", "gate", "binance"))
+    markets.extend(_pair_mkts("SAMSUNGUSDT", "hyperliquid", "binance", b_raw="xyz:SMSN", b_dex="xyz", b_iv=1, s_iv=8))
+    markets.extend(_pair_mkts("DRAMUSDT", "gate", "binance"))
+    markets.extend(_pair_mkts("SSPCUSDT", "gate", "binance"))
+    markets.extend(_pair_mkts("SOXLUSDT", "gate", "binance"))
+    markets.extend(_pair_mkts("NVDUSDT", "bybit", "bitget", b_prem=-3.97, s_prem=0.20, b_fr=-2.0, s_fr=0.01, b_iv=8, s_iv=4))
+
+    class _Store:
+        def get_all_markets(self):
+            return markets
+
+        def get_opportunities(self):
+            return ()
+
+    state = SimpleNamespace(db=None, snapshot_store=_Store(), dividend_context=div_idx)
+    svc = StructuralAmbushService(app_state=state, now_fn=lambda: now)
+
+    cur_bucket = int(now.timestamp()) // 300
+    for b in range(cur_bucket - 863, cur_bucket + 1):
+        svc._global_grid.record_tick(b, tick_theta_pct=0.50)
+
+    specs = (
+        ("SAFEUSDT", "gate", "binance"),
+        ("KORUUSDT", "gate", "binance"),
+        ("SAMSUNGUSDT", "hyperliquid:xyz", "binance"),
+        ("DRAMUSDT", "gate", "binance"),
+        ("SSPCUSDT", "gate", "binance"),
+        ("SOXLUSDT", "gate", "binance"),
+        ("NVDUSDT", "bybit", "bitget"),
+    )
+    for sym, b_ex, s_ex in specs:
+        b_tok = exchange_route_token(b_ex.split(":")[0], hl_dex=b_ex.split(":")[1] if ":" in b_ex else None)
+        s_tok = exchange_route_token(s_ex)
+        rk = f"{sym}|{b_tok}:future->{s_tok}:future|FF"
+        rr = svc._get_or_create_route_rolling(rk, sym, "FF", b_tok, "future", s_tok, "future")
+        for w in range(6):
+            peak_b = cur_bucket - 780 + w * 120
+            rr.observe(peak_b, 3.2, buy_funding_pct=0.01, sell_funding_pct=0.05, buy_iv=4, sell_iv=1)
+            rr.observe(peak_b + 1, 2.6, buy_funding_pct=0.01, sell_funding_pct=0.05, buy_iv=4, sell_iv=1)
+            rr.observe(peak_b + 20, 0.25, buy_funding_pct=0.01, sell_funding_pct=0.02, buy_iv=4, sell_iv=1)
+
+    board_36h = await svc.rebuild_board(now=now)
+    syms_36h = {it.symbol for it in board_36h}
+    crack_syms_36h = {k.split(":", 1)[0] for k in svc._cracks_by_route}
+
+    assert syms_36h == {"SAFEUSDT"}
+    assert crack_syms_36h == {"SAFEUSDT"}
+
+    # 80h 后（超过 72h 冷却窗）：SSPC / SOXL 不再被 72h 冷却阻挡
+    later = ex_36h_ago + timedelta(hours=80)
+    later_ms = int(later.timestamp() * 1000)
+    (export_dir / "active_context.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "generated_at_ms": later_ms - 1_000,
+                "writer_healthy": True,
+                "corp_actions": [
+                    {
+                        "asset": "SOXL",
+                        "venue": "gate",
+                        "title": "SOXL Cash Dividend Settlement",
+                        "published_at_ms": ex_36h_ms - 12 * 3_600_000,
+                        "ex_date": ex_36h_ago.isoformat(),
+                        "expires_at_ms": ex_36h_ms + 24 * 3_600_000,
+                    }
+                ],
+                "closed_corridors": [],
+                "depeg_freezes": [],
+                "hip3_guardrails": [],
+                "funding_param_events": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    later_markets = [m.model_copy(update={"timestamp": later}) for m in markets]
+    later_bucket = int(later.timestamp()) // 300
+    for b in range(later_bucket - 863, later_bucket + 1):
+        svc._global_grid.record_tick(b, tick_theta_pct=0.50)
+    for sym, b_ex, s_ex in specs:
+        b_tok = exchange_route_token(b_ex.split(":")[0], hl_dex=b_ex.split(":")[1] if ":" in b_ex else None)
+        s_tok = exchange_route_token(s_ex)
+        rk = f"{sym}|{b_tok}:future->{s_tok}:future|FF"
+        rr = svc._get_or_create_route_rolling(rk, sym, "FF", b_tok, "future", s_tok, "future")
+        for w in range(6):
+            peak_b = later_bucket - 360 + w * 50
+            rr.observe(peak_b, 3.2, buy_funding_pct=0.01, sell_funding_pct=0.05, buy_iv=4, sell_iv=1)
+            rr.observe(peak_b + 1, 2.6, buy_funding_pct=0.01, sell_funding_pct=0.05, buy_iv=4, sell_iv=1)
+            rr.observe(peak_b + 15, 0.25, buy_funding_pct=0.01, sell_funding_pct=0.02, buy_iv=4, sell_iv=1)
+    state.snapshot_store = SimpleNamespace(get_all_markets=lambda: later_markets, get_opportunities=lambda: ())
+    board_80h = await svc.rebuild_board(now=later)
+    syms_80h = {it.symbol for it in board_80h}
+    assert {"SAFEUSDT", "SSPCUSDT", "SOXLUSDT"}.issubset(syms_80h)
+    assert "NVDUSDT" not in syms_80h

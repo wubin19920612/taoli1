@@ -699,3 +699,120 @@ describe("InstrumentLookupPage triage jump", () => {
     unmount();
   });
 });
+
+describe("InstrumentLookupPage hiddenSpreadTypes persistence (#T072)", () => {
+  const storageKey = "instrument-hidden-spread-types";
+  const spies: Array<{ mockRestore: () => void }> = [];
+
+  const mockBasicApis = () => {
+    const spreads = [
+      makeSpread({ id: "ff-1", opportunity_type: "FF", buy_market_type: "future", sell_market_type: "future" }),
+      makeSpread({ id: "sf-1", opportunity_type: "SF", buy_market_type: "spot", sell_market_type: "future" }),
+      makeSpread({ id: "ss-1", opportunity_type: "SS", buy_market_type: "spot", sell_market_type: "spot" }),
+      makeSpread({ id: "rsf-1", opportunity_type: null, buy_market_type: "future", sell_market_type: "spot" })
+    ];
+    spies.push(vi.spyOn(clientApi, "lookupInstrument").mockResolvedValue(makeLookupResult(spreads)));
+    spies.push(vi.spyOn(clientApi, "getTradeAvailability").mockResolvedValue({
+      query: "INITUSDT",
+      observed_at: "2026-12-30T01:00:00Z",
+      source: "mock",
+      markets: [],
+      index_compositions: [],
+      coverage: [],
+      errors: {},
+      limitations: []
+    }));
+    spies.push(vi.spyOn(clientApi, "listTradeAvailabilityWatches").mockResolvedValue([]));
+    spies.push(vi.spyOn(clientApi, "getInstrumentStatistics").mockResolvedValue({
+      symbol: "INITUSDT",
+      observed_at: "2026-12-30T01:00:00Z",
+      markets: {},
+      pending_count: 0,
+      pending_markets: [],
+      spreads: {}
+    }));
+    spies.push(vi.spyOn(triageApi, "listTriageMutes").mockResolvedValue({
+      items: [],
+      muted_exchanges: [],
+      total: 0,
+      permanent_count: 0
+    }));
+  };
+
+  beforeEach(() => {
+    window.localStorage.clear();
+    window.history.replaceState({}, "", "/?page=instrument-lookup&symbol=INIT");
+    mockBasicApis();
+  });
+
+  afterEach(() => {
+    while (spies.length > 0) {
+      spies.pop()!.mockRestore();
+    }
+  });
+
+  it("defaults to SS and reverse_sf when storage is empty, persists SF toggle and explicit empty array", async () => {
+    const first = render(<InstrumentLookupPage />);
+    await screen.findByText("跨市场差价");
+
+    const ff = () => screen.getByRole<HTMLInputElement>("checkbox", { name: "FF 合约-合约" });
+    const sf = () => screen.getByRole<HTMLInputElement>("checkbox", { name: "SF 现货-合约" });
+    const ss = () => screen.getByRole<HTMLInputElement>("checkbox", { name: "SS 现货-现货" });
+    const rsf = () => screen.getByRole<HTMLInputElement>("checkbox", { name: "反向 SF 合约-现货" });
+
+    // 首次无缓存：默认屏蔽 SS 与 reverse_sf
+    expect(ff().checked).toBe(false);
+    expect(sf().checked).toBe(false);
+    expect(ss().checked).toBe(true);
+    expect(rsf().checked).toBe(true);
+
+    // 勾选 SF 后写入 localStorage，卸载重挂仍保留
+    fireEvent.click(sf());
+    expect(JSON.parse(window.localStorage.getItem(storageKey) ?? "null")).toEqual(["SS", "reverse_sf", "SF"]);
+    first.unmount();
+
+    const second = render(<InstrumentLookupPage />);
+    await screen.findByText("跨市场差价");
+    expect(ff().checked).toBe(false);
+    expect(sf().checked).toBe(true);
+    expect(ss().checked).toBe(true);
+    expect(rsf().checked).toBe(true);
+
+    // 主动取消全部勾选：必须持久化为 [] 且重挂后保持 []，不得反弹回默认值
+    fireEvent.click(sf());
+    fireEvent.click(ss());
+    fireEvent.click(rsf());
+    expect(window.localStorage.getItem(storageKey)).toBe("[]");
+    second.unmount();
+
+    const third = render(<InstrumentLookupPage />);
+    await screen.findByText("跨市场差价");
+    expect(ff().checked).toBe(false);
+    expect(sf().checked).toBe(false);
+    expect(ss().checked).toBe(false);
+    expect(rsf().checked).toBe(false);
+    expect(screen.getByText("4 / 4 组")).toBeTruthy();
+    third.unmount();
+  });
+
+  it("falls back to defaults on corrupt or non-array JSON and filters unknown values strictly", async () => {
+    for (const badValue of ["{not-json", "{}", "\"SS\"", "123"]) {
+      window.localStorage.setItem(storageKey, badValue);
+      const view = render(<InstrumentLookupPage />);
+      await screen.findByText("跨市场差价");
+      expect(screen.getByRole<HTMLInputElement>("checkbox", { name: "FF 合约-合约" }).checked).toBe(false);
+      expect(screen.getByRole<HTMLInputElement>("checkbox", { name: "SF 现货-合约" }).checked).toBe(false);
+      expect(screen.getByRole<HTMLInputElement>("checkbox", { name: "SS 现货-现货" }).checked).toBe(true);
+      expect(screen.getByRole<HTMLInputElement>("checkbox", { name: "反向 SF 合约-现货" }).checked).toBe(true);
+      view.unmount();
+    }
+
+    window.localStorage.setItem(storageKey, JSON.stringify(["SF", "BOGUS", 42, "SF"]));
+    const filtered = render(<InstrumentLookupPage />);
+    await screen.findByText("跨市场差价");
+    expect(screen.getByRole<HTMLInputElement>("checkbox", { name: "SF 现货-合约" }).checked).toBe(true);
+    expect(screen.getByRole<HTMLInputElement>("checkbox", { name: "SS 现货-现货" }).checked).toBe(false);
+    expect(screen.getByRole<HTMLInputElement>("checkbox", { name: "反向 SF 合约-现货" }).checked).toBe(false);
+    filtered.unmount();
+  });
+});

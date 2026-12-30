@@ -38,6 +38,8 @@ _CST_TZ = ZoneInfo("Asia/Shanghai")
 
 # 派息/公司行动有效窗口参数（用户已拍板）
 _EX_DATE_POST_GRACE_HOURS = 24
+# 索引加载保留上限覆盖埋伏池 72h 冷却窗 + 纯日期除息日末锚定 24h，避免提前裁掉 24h~72h 刚除息公告
+_MAX_INDEX_POST_EX_GRACE_HOURS = 96
 _NO_EX_DATE_MAX_AGE_DAYS = 7
 _PARAM_EVENT_LOOKBACK_HOURS = 48.0
 
@@ -96,13 +98,15 @@ _CORP_ACTION_POSITIVE_RE = re.compile(
     r"(?:"
     r"\bcash\s+dividends?\b"
     r"|\bex[-\s]?dividends?\b"
-    r"|\bdividends?\s+(?:adjustment|settlement|distribution|event|payout|handling|support|notice)\b"
+    r"|\bdividends?\s+(?:adjustments?|settlements?|distributions?|events?|payouts?|handling|support|notice)\b"
+    r"|\b(?:excise|cash|special|capital\s+gains?)\s+distributions?\b"
+    r"|\btokenstocks?\s+dividends?\b"
     r"|\b(?:support|announces?|notice|update[sd]?)\b[^.\n]{0,60}\bdividends?\b"
     r"|\b(?:stock|share|token)\s+(?:tokens?\s+)?dividends?\b"
     r"|\bdividends?\s+for\b"
     r"|\b(?:stock|share|reverse)\s+(?:split|consolidation)\b"
     r"|\bsplit\s+adjustment\b"
-    r"|现金派息|派息|分红调整|分红结算|现金分红|除息|股息分配|股息结算|拆股|合股|股票分割|份额合并"
+    r"|现金派息|派息|分红派发|分红调整|分红结算|现金分红|除息|股息分配|股息结算|股息|红利分配|收益分配|拆股|合股|股票分割|份额合并"
     r")",
     re.I,
 )
@@ -153,9 +157,13 @@ _QUOTE_SUFFIXES = ("-USDT", "_USDT", "USDT", "-USDC", "_USDC", "USDC", "STOCKUSD
 _MULTIPLIER_RE = re.compile(r"^(?:1000000|100000|10000|1000)([A-Z]{2,})$")
 _PAREN_TICKER_RE = re.compile(r"\(([A-Z][A-Z0-9._-]{0,14})\)")
 _FOR_LIST_TICKER_RE = re.compile(
-    r"\b(?:for|of)\s+([A-Z0-9][A-Z0-9._/、,，\s&-]{0,180}?)(?=\s+(?:stock|perps?|perpetual|tokenized|tokens?|tradfi|via|on|starting|effective|at)\b|[.;\n]|$)",
+    r"\b(?:for|of)\s+([A-Z0-9][A-Z0-9._/、,，\s&-]{0,400}?)(?=\s+(?:stock|perps?|perpetual|tokenized|tokens?|tradfi|bstocks?|via|on|starting|effective|at)\b|[.;(\n]|$)",
     re.I,
 )
+_ZH_LIST_TICKER_RE = re.compile(
+    r"(?:关于|支持|对)\s*([A-Z0-9][A-Z0-9._/、,，\s&-]{0,400}?)(?=\s*[\u4e00-\u9fff]|[.;(\n]|$)"
+)
+_TOKENSTOCKS_TITLE_RE = re.compile(r"\btokenstocks?\b", re.I)
 _EXPLICIT_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_])([A-Z][A-Z0-9]{1,14}(?:USDT|USDC|STOCKUSDT)?)(?![A-Za-z0-9_])")
 
 _EN_MONTHS: dict[str, int] = {
@@ -352,26 +360,47 @@ def _parse_amount_per_share(text: str) -> float | None:
     return None
 
 
+def _strip_tokenstock_suffix(base: str) -> str | None:
+    """仅用于明确的 TokenStocks 派息公告：安全剥离 G/X/ON 尾标回正股 ticker。"""
+    if base.endswith("ON") and len(base) >= 4:
+        cand = base[:-2]
+    elif base.endswith(("G", "X")) and len(base) >= 3:
+        cand = base[:-1]
+    else:
+        return None
+    if len(cand) < 2 or cand in _STOP_TICKERS:
+        return None
+    return cand
+
+
 def extract_corp_action_symbols(
     title: str,
     *,
     summary: str = "",
     raw_symbols: tuple[str, ...] | list[str] = (),
 ) -> list[str]:
-    """严格词界提取股票/ETF 派息公告中的基础标的（防 NVD 误匹配 NVDA/NVDL；支持公司名别名）。"""
+    """严格词界提取股票/ETF 派息公告中的基础标的（防 NVD 误匹配 NVDA/NVDL；支持公司名别名与 TokenStocks 尾标归并）。"""
     out: list[str] = []
     seen: set[str] = set()
+    combined_title = str(title or "")
+    is_tokenstocks = _TOKENSTOCKS_TITLE_RE.search(combined_title) is not None
 
     def _add(raw_tok: str) -> None:
         base = _normalize_dividend_base(raw_tok)
-        if base and base not in seen:
+        if not base:
+            return
+        if base not in seen:
             seen.add(base)
             out.append(base)
+        if is_tokenstocks:
+            stripped = _strip_tokenstock_suffix(base)
+            if stripped and stripped not in seen:
+                seen.add(stripped)
+                out.append(stripped)
 
     for sym in raw_symbols or ():
         _add(sym)
 
-    combined_title = str(title or "")
     # 1) 公司名别名（专治 OKX "Samsung Electronics’ Year-End Cash Dividend Event" 空 tickers）
     for pat, ticker in _COMPANY_NAME_TO_TICKER:
         if pat.search(combined_title):
@@ -388,10 +417,21 @@ def extract_corp_action_symbols(
             if tok.isupper():
                 _add(tok)
 
-    # 4) 仅当以上均未命中且标题明确出现 *USDT / *STOCKUSDT 合约符号时补抓
+    # 3b) 中文引导词结构（如 "Gate 关于 DRAM, SSPC 分红派发的公告" / "OKX 关于 KORU 股息结算的公告"）
+    for seg_match in _ZH_LIST_TICKER_RE.finditer(combined_title):
+        seg = seg_match.group(1)
+        for tok in _EXPLICIT_TOKEN_RE.findall(seg):
+            if tok.isupper():
+                _add(tok)
+
+    # 4) 仅当以上均未命中且标题明确出现 *USDT / *STOCKUSDT 合约符号或 TokenStocks 全大写列表时补抓
     if not out:
         for tok in re.findall(r"(?<![A-Za-z0-9_])([A-Z][A-Z0-9]{1,14}(?:STOCK)?USDT)(?![A-Za-z0-9_])", combined_title):
             _add(tok)
+        if not out and is_tokenstocks:
+            for tok in _EXPLICIT_TOKEN_RE.findall(combined_title):
+                if tok.isupper() and len(tok) >= 2:
+                    _add(tok)
         if not out and summary:
             for pat, ticker in _COMPANY_NAME_TO_TICKER:
                 if pat.search(summary):
@@ -501,15 +541,20 @@ class DividendNotice:
     announcement_id: str = ""
     detail: str = ""
 
-    def window_end(self) -> datetime:
+    def window_end(self, post_ex_grace_hours: float | None = None) -> datetime:
+        grace_h = (
+            float(_EX_DATE_POST_GRACE_HOURS)
+            if post_ex_grace_hours is None
+            else max(0.0, float(post_ex_grace_hours))
+        )
         if self.ex_date is not None:
-            # 纯日期除息日（无时分）锚定到当日日末后再加 +24h，避免除息日当天纽约盘中提前失效
+            # 纯日期除息日（无时分）锚定到当日日末后再加宽限（默认 +24h；埋伏池显式传 72h）
             extra_day = timedelta(hours=24) if self.ex_date_is_date_only else timedelta(0)
-            return self.ex_date + extra_day + timedelta(hours=_EX_DATE_POST_GRACE_HOURS)
+            return self.ex_date + extra_day + timedelta(hours=grace_h)
         return self.published_at + timedelta(days=_NO_EX_DATE_MAX_AGE_DAYS)
 
-    def is_active(self, now: datetime) -> bool:
-        return now <= self.window_end()
+    def is_active(self, now: datetime, post_ex_grace_hours: float | None = None) -> bool:
+        return now <= self.window_end(post_ex_grace_hours=post_ex_grace_hours)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -593,6 +638,7 @@ def build_dividend_map(
     *,
     now: datetime,
     equiv_map: dict[str, frozenset[str]] | None = None,
+    post_ex_grace_hours: float = _MAX_INDEX_POST_EX_GRACE_HOURS,
 ) -> dict[str, list[DividendNotice]]:
     """从本地公告列表构建去重且已做窗口裁剪的 `base_symbol -> list[DividendNotice]` 索引。"""
     now_utc = _as_utc(now) or datetime.now(UTC)
@@ -641,7 +687,7 @@ def build_dividend_map(
                     url=ann.url_zh or ann.url or "",
                     announcement_id=ann.id,
                 )
-                if not notice.is_active(now_utc):
+                if not notice.is_active(now_utc, post_ex_grace_hours=post_ex_grace_hours):
                     continue
                 dedup_key = (key, exchange, (notice.title[:80]).lower())
                 prev = merged.get(dedup_key)
@@ -774,7 +820,7 @@ class DividendContextIndex:
                 if hasattr(announcement_repo, "list_recent_dividends"):
                     rows = await announcement_repo.list_recent_dividends(
                         published_since=current - timedelta(days=21),
-                        event_since=current - timedelta(hours=_EX_DATE_POST_GRACE_HOURS),
+                        event_since=current - timedelta(hours=_MAX_INDEX_POST_EX_GRACE_HOURS),
                         limit=300,
                     )
                 else:
@@ -802,13 +848,26 @@ class DividendContextIndex:
                 keys.update(_expand_alias_keys(base, self._equiv_map))
         return keys
 
-    def _intel_corp_notices(self, keys: set[str], *, now: datetime) -> list[DividendNotice]:
+    def _intel_corp_notices(
+        self,
+        keys: set[str],
+        *,
+        now: datetime,
+        post_ex_grace_hours: float | None = None,
+    ) -> list[DividendNotice]:
         if self.event_intel is None or not hasattr(self.event_intel, "get_active_corp_actions"):
             return []
         now_ms = int(now.timestamp() * 1000)
+        effective_grace_h = (
+            float(_EX_DATE_POST_GRACE_HOURS)
+            if post_ex_grace_hours is None
+            else max(0.0, float(post_ex_grace_hours))
+        )
+        extra_grace_ms = int(max(0.0, effective_grace_h - _EX_DATE_POST_GRACE_HOURS) * 3_600_000)
+        query_now_ms = now_ms - extra_grace_ms if extra_grace_ms > 0 else now_ms
         out: list[DividendNotice] = []
         try:
-            items = self.event_intel.get_active_corp_actions(now_ms=now_ms)
+            items = self.event_intel.get_active_corp_actions(now_ms=query_now_ms)
         except Exception:  # noqa: BLE001
             return []
         for item in items or ():
@@ -855,12 +914,18 @@ class DividendContextIndex:
                 url=str(item.get("url") or ""),
                 detail=detail,
             )
-            # 若快照自身已给出未来 expires_at_ms 则尊重，否则按标准窗口校验
+            # 若快照自身已给出未来 expires_at_ms 则尊重；扩窗查询（如埋伏池 72h）同步延长冷却窗
             exp_ms = item.get("expires_at_ms")
             if isinstance(exp_ms, (int, float)) and exp_ms > 0:
-                if exp_ms <= now_ms:
+                if extra_grace_ms > 0:
+                    if notice.ex_date is not None:
+                        if not (notice.is_active(now, post_ex_grace_hours=post_ex_grace_hours) or exp_ms > now_ms):
+                            continue
+                    elif exp_ms + extra_grace_ms <= now_ms:
+                        continue
+                elif exp_ms <= now_ms:
                     continue
-            elif not notice.is_active(now):
+            elif not notice.is_active(now, post_ex_grace_hours=post_ex_grace_hours):
                 continue
             out.append(notice)
         return out
@@ -898,6 +963,7 @@ class DividendContextIndex:
         buy_raw_symbol: str | None = None,
         sell_raw_symbol: str | None = None,
         now: datetime | None = None,
+        post_ex_grace_hours: float | None = None,
     ) -> list[DividendNotice]:
         """跨所传染匹配：任一所命中有效派息窗口即返回去重后的公告列表。"""
         current = _as_utc(now) or datetime.now(UTC)
@@ -912,13 +978,13 @@ class DividendContextIndex:
         dedup: dict[tuple[str, str], DividendNotice] = {}
         for k in keys:
             for notice in self._by_symbol.get(k, ()):
-                if not notice.is_active(current):
+                if not notice.is_active(current, post_ex_grace_hours=post_ex_grace_hours):
                     continue
                 dkey = (notice.exchange, notice.title[:80].lower())
                 prev = dedup.get(dkey)
                 if prev is None or (notice.ex_date is not None and prev.ex_date is None):
                     dedup[dkey] = notice
-        for notice in self._intel_corp_notices(keys, now=current):
+        for notice in self._intel_corp_notices(keys, now=current, post_ex_grace_hours=post_ex_grace_hours):
             dkey = (notice.exchange, notice.title[:80].lower())
             prev = dedup.get(dkey)
             if prev is None:
@@ -972,6 +1038,7 @@ class DividendContextIndex:
         ref_price: float | None = None,
         ref_price_multiplier: float = 1.0,
         now: datetime | None = None,
+        post_ex_grace_hours: float | None = None,
     ) -> DividendGuardResult:
         """统一评估层 ①（实锤跨所派息公告）与层 ②（无公告疑似派息抢跑）。"""
         current = _as_utc(now) or datetime.now(UTC)
@@ -988,6 +1055,7 @@ class DividendContextIndex:
             buy_raw_symbol=buy_raw_symbol,
             sell_raw_symbol=sell_raw_symbol,
             now=current,
+            post_ex_grace_hours=post_ex_grace_hours,
         )
         param_events = self._intel_param_events(keys, now=current)
         leg_comp = build_leg_compensation_comparison(

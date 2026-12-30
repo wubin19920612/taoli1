@@ -114,6 +114,9 @@ dayjs.extend(utc);
 const LAST_SYMBOL_KEY = "taoli1.instrumentLookup.lastSymbol.v1";
 const SAVED_SYMBOLS_KEY = "taoli1.instrumentLookup.savedSymbols.v1";
 const MAX_SAVED_SYMBOLS = 30;
+const HIDDEN_SPREAD_TYPES_KEY = "instrument-hidden-spread-types";
+const DEFAULT_HIDDEN_SPREAD_TYPES: SpreadTypeFilter[] = ["SS", "reverse_sf"];
+const SPREAD_TYPE_FILTER_SET = new Set<SpreadTypeFilter>(["FF", "SF", "SS", "reverse_sf"]);
 const AUTO_REFRESH_MS = 10_000;
 const MARKET_CAP_REFRESH_MS = 300_000;
 const STATISTICS_REFRESH_MS = 120_000;
@@ -135,6 +138,25 @@ function saveLayoutPreference(key: string, value: string) {
     window.localStorage.setItem(key, value);
   } catch {
     // Layout preferences remain usable when storage is unavailable.
+  }
+}
+
+function readHiddenSpreadTypesPreference(): SpreadTypeFilter[] {
+  const raw = readLayoutPreference(HIDDEN_SPREAD_TYPES_KEY);
+  if (raw === null) return [...DEFAULT_HIDDEN_SPREAD_TYPES];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [...DEFAULT_HIDDEN_SPREAD_TYPES];
+    const valid: SpreadTypeFilter[] = [];
+    for (const item of parsed) {
+      if (typeof item === "string" && SPREAD_TYPE_FILTER_SET.has(item as SpreadTypeFilter)) {
+        const typed = item as SpreadTypeFilter;
+        if (!valid.includes(typed)) valid.push(typed);
+      }
+    }
+    return valid;
+  } catch {
+    return [...DEFAULT_HIDDEN_SPREAD_TYPES];
   }
 }
 
@@ -1357,10 +1379,7 @@ export function InstrumentLookupPage() {
   const [trendType, setTrendType] = useState<MarketType>("future");
   const [trendHours, setTrendHours] = useState(24);
   const [trendCache, setTrendCache] = useState<Record<string, TrendState>>({});
-  const [hiddenSpreadTypes, setHiddenSpreadTypes] = useState<SpreadTypeFilter[]>([
-    "SS",
-    "reverse_sf"
-  ]);
+  const [hiddenSpreadTypes, setHiddenSpreadTypes] = useState<SpreadTypeFilter[]>(readHiddenSpreadTypesPreference);
   const [spreadExchangeSearch, setSpreadExchangeSearch] = useState("");
   const [spreadSort, setSpreadSort] = useState<SpreadSort>({ key: "executable_spread_pct", order: "descend" });
   const [spreadOrderLock, setSpreadOrderLock] = useState<SpreadOrderLock | null>(null);
@@ -2314,9 +2333,13 @@ export function InstrumentLookupPage() {
   };
 
   const setSpreadTypeHidden = (type: SpreadTypeFilter, hidden: boolean) => {
-    setHiddenSpreadTypes((current) => hidden
-      ? current.includes(type) ? current : [...current, type]
-      : current.filter((item) => item !== type));
+    setHiddenSpreadTypes((current) => {
+      const next = hidden
+        ? current.includes(type) ? current : [...current, type]
+        : current.filter((item) => item !== type);
+      saveLayoutPreference(HIDDEN_SPREAD_TYPES_KEY, JSON.stringify(next));
+      return next;
+    });
   };
 
   const addCurrentSymbolToWatch = async () => {
