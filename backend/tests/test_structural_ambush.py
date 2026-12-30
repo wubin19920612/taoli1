@@ -479,7 +479,7 @@ def test_g09_t064_per_plan_direction_mute_and_hl_dex() -> None:
                 buy_exchange="binance",
                 sell_exchange="gate",
                 both_directions=False,
-                until=now + timedelta(hours=24),
+                until=None,
             )
         ]
     )
@@ -496,7 +496,7 @@ def test_g09_t064_per_plan_direction_mute_and_hl_dex() -> None:
                 buy_exchange="binance",
                 sell_exchange="gate",
                 both_directions=True,
-                until=now + timedelta(hours=24),
+                until=None,
             )
         ]
     )
@@ -534,7 +534,7 @@ def test_g09_t064_per_plan_direction_mute_and_hl_dex() -> None:
                 buy_exchange="hyperliquid:xyz",
                 sell_exchange="gate",
                 both_directions=True,
-                until=now + timedelta(hours=24),
+                until=None,
             )
         ]
     )
