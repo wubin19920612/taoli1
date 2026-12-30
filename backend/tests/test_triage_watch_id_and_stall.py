@@ -387,3 +387,394 @@ async def test_risk_settings_readonly_skips_write_and_save_rolls_back_on_cancel(
             db.commit = orig_commit  # type: ignore[method-assign]
     finally:
         await db.close()
+
+
+@pytest.mark.asyncio
+async def test_t074_super_stale_o_cache_penetrates_to_sqlite_j_and_normalizes_hl_dex() -> None:
+    """1:1 复现 SUPER 事故：O 层 bitget→bybit 600s 僵尸缓存不得压制 SQLite J 层 hyperliquid(main)→bybit，且严守 HL dex 校验。"""
+    from app.api.routes_triage import resolve_dossier_spec
+
+    engine = SemiSignalEngine(
+        baseline=RollingSpreadBaseline(),
+        event_intel=EventIntelContextReader(None),
+        orderbook_validator=SimpleNamespace(),  # type: ignore[arg-type]
+        thresholds=SemiSignalThresholds(max_depth_checks_per_round=0),
+    )
+    sid = "32d5581df94f41eb"
+    stale_o_sig = {
+        "signal_id": sid,
+        "signal_key": "semi:funding_carry:SUPERUSDT:FF:bitget:future:main:bybit:future:main",
+        "symbol": "SUPERUSDT",
+        "pair_type": "FF",
+        "strategy_type": "FUNDING_CARRY",
+        "tier": "WATCH",
+        "route": {
+            "symbol": "SUPERUSDT",
+            "pair_type": "FF",
+            "buy_exchange": "bitget",
+            "buy_market_type": "future",
+            "buy_raw_symbol": "SUPERUSDT",
+            "buy_hl_dex": None,
+            "sell_exchange": "bybit",
+            "sell_market_type": "future",
+            "sell_raw_symbol": "SUPERUSDT",
+            "sell_hl_dex": None,
+        },
+        "metrics": {"queue_tier": "O", "trigger_mode": "REVERSE_FUNDING_CAPTURE"},
+    }
+    fresh_j_sig = {
+        "signal_id": sid,
+        "signal_key": "semi:spread_reversion:SUPERUSDT:FF:hyperliquid:future:main:bybit:future:main",
+        "symbol": "SUPERUSDT",
+        "pair_type": "FF",
+        "strategy_type": "SPREAD_REVERSION",
+        "tier": "ACTIONABLE",
+        "route": {
+            "symbol": "SUPERUSDT",
+            "pair_type": "FF",
+            "buy_exchange": "hyperliquid",
+            "buy_market_type": "future",
+            "buy_raw_symbol": "SUPER",
+            "buy_hl_dex": "main",
+            "sell_exchange": "bybit",
+            "sell_market_type": "future",
+            "sell_raw_symbol": "SUPERUSDT",
+            "sell_hl_dex": None,
+        },
+        "metrics": {"queue_tier": "J", "trigger_mode": "SPREAD_PULSE"},
+    }
+    # 人工向 _recent_watch_by_id 注入未过期的旧 O 层僵尸缓存
+    import time
+
+    engine._recent_watch_by_id[sid] = (time.monotonic(), stale_o_sig)
+    repo = SimpleNamespace(get=AsyncMock(return_value=fresh_j_sig))
+    req = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(semi_signal_engine=engine, semi_signal_repo=repo)))
+
+    # 1) 显式请求 hyperliquid(main)→bybit：跳过过期 O 层缓存，穿透查到 SQLite J 层真身
+    spec = await resolve_dossier_spec(
+        req,  # type: ignore[arg-type]
+        signal_id=sid,
+        symbol="SUPERUSDT",
+        pair_type="FF",
+        buy_exchange="hyperliquid",
+        buy_market_type="future",
+        sell_exchange="bybit",
+        sell_market_type="future",
+        buy_raw_symbol="SUPER",
+        sell_raw_symbol="SUPERUSDT",
+        buy_hl_dex="main",
+        strategy_type="SPREAD_REVERSION",
+    )
+    assert repo.get.await_count == 1
+    assert spec.signal_id == sid
+    assert spec.buy_exchange == "hyperliquid"
+    assert spec.buy_hl_dex == "main"
+    assert spec.sell_exchange == "bybit"
+    assert spec.strategy_type == "SPREAD_REVERSION"
+    assert spec.trigger_mode == "SPREAD_PULSE"
+
+    # 2) buy_hl_dex=None（HL 缺省归 main）应等价命中 SQLite 中的 main
+    spec_none_dex = await resolve_dossier_spec(
+        req,  # type: ignore[arg-type]
+        signal_id=sid,
+        symbol="SUPERUSDT",
+        pair_type="FF",
+        buy_exchange="hyperliquid",
+        buy_market_type="future",
+        sell_exchange="bybit",
+        sell_market_type="future",
+        buy_raw_symbol="SUPER",
+        sell_raw_symbol="SUPERUSDT",
+        buy_hl_dex=None,
+        strategy_type="SPREAD_REVERSION",
+    )
+    assert spec_none_dex.signal_id == sid
+    assert spec_none_dex.buy_exchange == "hyperliquid"
+    assert spec_none_dex.buy_hl_dex == "main"
+
+    # 3) buy_hl_dex="xyz" 与 SQLite 中的 "main" 不一致：绝不静默偷换为 main，降级纯显式路线且 signal_id=None
+    spec_xyz = await resolve_dossier_spec(
+        req,  # type: ignore[arg-type]
+        signal_id=sid,
+        symbol="SUPERUSDT",
+        pair_type="FF",
+        buy_exchange="hyperliquid",
+        buy_market_type="future",
+        sell_exchange="bybit",
+        sell_market_type="future",
+        buy_raw_symbol="xyz:SUPER",
+        sell_raw_symbol="SUPERUSDT",
+        buy_hl_dex="xyz",
+        strategy_type="SPREAD_REVERSION",
+    )
+    assert spec_xyz.signal_id is None
+    assert spec_xyz.buy_exchange == "hyperliquid"
+    assert spec_xyz.buy_hl_dex == "xyz"
+    assert spec_xyz.sell_exchange == "bybit"
+
+    # 4) 红队回归：显式 buy_exchange="hl" + buy_raw_symbol="xyz:SUPER" 回退构造须规范化为 hyperliquid/xyz；
+    #    双合约传 pair_type="FR" 与库内 "FF" 等价；显式 spot 不被默认 pair_type="FF" 误拒且自动归一为 SF
+    spec_hl_fallback = await resolve_dossier_spec(
+        req,  # type: ignore[arg-type]
+        signal_id=None,
+        symbol="SUPERUSDT",
+        buy_exchange="hl",
+        buy_market_type="future",
+        sell_exchange="bybit",
+        sell_market_type="future",
+        buy_raw_symbol="xyz:SUPER",
+        sell_raw_symbol="SUPERUSDT",
+        buy_hl_dex=None,
+        strategy_type="SPREAD_REVERSION",
+    )
+    assert spec_hl_fallback.buy_exchange == "hyperliquid"
+    assert spec_hl_fallback.buy_hl_dex == "xyz"
+
+    spec_fr = await resolve_dossier_spec(
+        req,  # type: ignore[arg-type]
+        signal_id=sid,
+        symbol="SUPERUSDT",
+        pair_type="FR",
+        buy_exchange="hl",
+        buy_market_type="future",
+        sell_exchange="bybit",
+        sell_market_type="future",
+        buy_raw_symbol="SUPER",
+        sell_raw_symbol="SUPERUSDT",
+        buy_hl_dex="main",
+        strategy_type="SPREAD_REVERSION",
+    )
+    assert spec_fr.signal_id == sid
+    assert spec_fr.buy_exchange == "hyperliquid"
+
+    sf_sig = {
+        **fresh_j_sig,
+        "signal_id": "sf-sig-1",
+        "pair_type": "SF",
+        "route": {
+            **fresh_j_sig["route"],
+            "pair_type": "SF",
+            "buy_exchange": "bybit",
+            "buy_market_type": "spot",
+            "buy_hl_dex": None,
+        },
+    }
+    repo_sf = SimpleNamespace(get=AsyncMock(return_value=sf_sig))
+    req_sf = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(semi_signal_engine=engine, semi_signal_repo=repo_sf)))
+    spec_sf = await resolve_dossier_spec(
+        req_sf,  # type: ignore[arg-type]
+        signal_id="sf-sig-1",
+        symbol="SUPERUSDT",
+        buy_exchange="bybit",
+        buy_market_type="spot",
+        sell_exchange="bybit",
+        sell_market_type="future",
+    )
+    assert spec_sf.signal_id == "sf-sig-1"
+    assert spec_sf.pair_type == "SF"
+
+    spec_sf_fallback = await resolve_dossier_spec(
+        req_sf,  # type: ignore[arg-type]
+        signal_id="dead-sf-id",
+        symbol="SUPERUSDT",
+        buy_exchange="bybit",
+        buy_market_type="spot",
+        sell_exchange="okx",
+        sell_market_type="future",
+    )
+    assert spec_sf_fallback.signal_id is None
+    assert spec_sf_fallback.pair_type == "SF"
+    assert spec_sf_fallback.buy_market_type == MarketType.SPOT
+
+    # 5) 向后兼容：仅传 signal_id 不传显式交易所时保持原内存优先行为
+    repo_unused = SimpleNamespace(get=AsyncMock(side_effect=AssertionError("repo.get should not run")))
+    req_mem_only = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(semi_signal_engine=engine, semi_signal_repo=repo_unused)))
+    spec_legacy = await resolve_dossier_spec(req_mem_only, signal_id=sid)  # type: ignore[arg-type]
+    assert spec_legacy.signal_id == sid
+    assert spec_legacy.buy_exchange == "bitget"
+    assert repo_unused.get.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_t074_resolve_dossier_spec_blocks_primary_switch_hijack() -> None:
+    """SQLite 已被 PRIMARY_SWITCH 原地切至 gate→bybit 时，显式点击 hyperliquid→bybit 绝不被偷换。"""
+    sid = "32d5581df94f41eb"
+    switched_db_sig = {
+        "signal_id": sid,
+        "signal_key": "SUPERUSDT:gate:future::->bybit:future::",
+        "symbol": "SUPERUSDT",
+        "pair_type": "FF",
+        "strategy_type": "FUNDING_CARRY",
+        "tier": "ACTIONABLE",
+        "route": {
+            "symbol": "SUPERUSDT",
+            "pair_type": "FF",
+            "buy_exchange": "gate",
+            "buy_market_type": "future",
+            "buy_raw_symbol": "SUPER_USDT",
+            "buy_hl_dex": None,
+            "sell_exchange": "bybit",
+            "sell_market_type": "future",
+            "sell_raw_symbol": "SUPERUSDT",
+            "sell_hl_dex": None,
+        },
+        "metrics": {"queue_tier": "J", "trigger_mode": "BASIS_FUNDING_CONFLUENCE"},
+    }
+    engine = SemiSignalEngine(
+        baseline=RollingSpreadBaseline(),
+        event_intel=EventIntelContextReader(None),
+        orderbook_validator=SimpleNamespace(),  # type: ignore[arg-type]
+        thresholds=SemiSignalThresholds(max_depth_checks_per_round=0),
+    )
+    repo = SimpleNamespace(get=AsyncMock(return_value=switched_db_sig))
+    req = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(semi_signal_engine=engine, semi_signal_repo=repo)))
+
+    spec = await resolve_dossier_spec(
+        req,  # type: ignore[arg-type]
+        signal_id=sid,
+        symbol="SUPERUSDT",
+        pair_type="FF",
+        buy_exchange="hyperliquid",
+        buy_market_type="future",
+        sell_exchange="bybit",
+        sell_market_type="future",
+        buy_raw_symbol="SUPER",
+        sell_raw_symbol="SUPERUSDT",
+        buy_hl_dex="main",
+        strategy_type="SPREAD_REVERSION",
+    )
+    assert spec.signal_id is None
+    assert spec.buy_exchange == "hyperliquid"
+    assert spec.buy_hl_dex == "main"
+    assert spec.sell_exchange == "bybit"
+    assert spec.strategy_type == "SPREAD_REVERSION"
+    assert spec.trigger_mode is None
+
+
+@pytest.mark.asyncio
+async def test_t074_feedback_label_skips_stale_o_tier_cache_and_rejects_mismatched_route() -> None:
+    """反馈归因接口：S/J 反馈优先查 SQLite 真身；带路线反馈跳过过期 O 层缓存；仍不匹配时不污染标签。"""
+    import time
+    from app.api.routes_triage import TriageFeedbackLabelRequest, submit_triage_feedback_label
+
+    sid = "32d5581df94f41eb"
+    stale_o_sig = {
+        "signal_id": sid,
+        "signal_key": "semi:funding_carry:SUPERUSDT:FF:bitget:future:main:bybit:future:main",
+        "symbol": "SUPERUSDT",
+        "pair_type": "FF",
+        "tier": "WATCH",
+        "route": {"symbol": "SUPERUSDT", "buy_exchange": "bitget", "sell_exchange": "bybit"},
+        "metrics": {"queue_tier": "O"},
+    }
+    fresh_j_sig = {
+        "signal_id": sid,
+        "signal_key": "semi:spread_reversion:SUPERUSDT:FF:hyperliquid:future:main:bybit:future:main",
+        "symbol": "SUPERUSDT",
+        "pair_type": "FF",
+        "tier": "ACTIONABLE",
+        "route": {"symbol": "SUPERUSDT", "buy_exchange": "hyperliquid", "buy_hl_dex": "main", "sell_exchange": "bybit"},
+        "metrics": {"queue_tier": "J"},
+    }
+    engine = SemiSignalEngine(
+        baseline=RollingSpreadBaseline(),
+        event_intel=EventIntelContextReader(None),
+        orderbook_validator=SimpleNamespace(),  # type: ignore[arg-type]
+        thresholds=SemiSignalThresholds(max_depth_checks_per_round=0),
+    )
+    engine._recent_watch_by_id[sid] = (time.monotonic(), stale_o_sig)
+
+    recorded: list[dict] = []
+
+    async def _fake_record(**kwargs):
+        recorded.append(kwargs)
+        return (len(recorded), len(recorded))
+
+    fb_store = SimpleNamespace(record_user_label_atomic=_fake_record)
+    repo = SimpleNamespace(get=AsyncMock(return_value=fresh_j_sig))
+    req = SimpleNamespace(
+        app=SimpleNamespace(
+            state=SimpleNamespace(
+                semi_signal_engine=engine,
+                semi_signal_repo=repo,
+                semi_feedback_store=fb_store,
+            )
+        )
+    )
+
+    # 1) tier="J" 优先查 SQLite，跳过内存过期 O 层缓存
+    await submit_triage_feedback_label(
+        TriageFeedbackLabelRequest(signal_id=sid, symbol="SUPERUSDT", tier="J", label="APPROVE"),
+        req,  # type: ignore[arg-type]
+    )
+    assert repo.get.await_count == 1
+    assert recorded[-1]["features"]["route"]["buy_exchange"] == "hyperliquid"
+    assert recorded[-1]["primary_route_key"] == fresh_j_sig["signal_key"]
+
+    # 2) 未传 tier 但传了 primary_route_key：内存 O 层路线键不匹配，穿透查到 SQLite J 层真身
+    await submit_triage_feedback_label(
+        TriageFeedbackLabelRequest(
+            signal_id=sid,
+            symbol="SUPERUSDT",
+            primary_route_key=fresh_j_sig["signal_key"],
+            label="REJECT",
+            reason="SLIPPAGE_DEPTH",
+        ),
+        req,  # type: ignore[arg-type]
+    )
+    assert repo.get.await_count == 2
+    assert recorded[-1]["features"]["route"]["buy_exchange"] == "hyperliquid"
+
+    # 3) 红队回归：带 :arch: 后缀、跨 family 前缀切换、canonical route_key 均可精确匹配同一七元路线；合成 ID 跳过 repo.get
+    await submit_triage_feedback_label(
+        TriageFeedbackLabelRequest(
+            signal_id=sid,
+            symbol="SUPERUSDT",
+            tier="J",
+            primary_route_key="semi:funding_carry:SUPERUSDT:FF:hl:future:main:bybit:future:main:arch:old999",
+            label="APPROVE",
+        ),
+        req,  # type: ignore[arg-type]
+    )
+    assert recorded[-1]["features"]["route"]["buy_exchange"] == "hyperliquid"
+
+    await submit_triage_feedback_label(
+        TriageFeedbackLabelRequest(
+            signal_id=sid,
+            symbol="SUPERUSDT",
+            tier="J",
+            primary_route_key="SUPERUSDT:hyperliquid:future:main:SUPER->bybit:future::SUPERUSDT",
+            label="APPROVE",
+        ),
+        req,  # type: ignore[arg-type]
+    )
+    assert recorded[-1]["features"]["route"]["buy_exchange"] == "hyperliquid"
+
+    await_count_before_synth = repo.get.await_count
+    await submit_triage_feedback_label(
+        TriageFeedbackLabelRequest(
+            signal_id="v23:super-hl-bybit",
+            symbol="SUPERUSDT",
+            tier="J",
+            primary_route_key="SUPERUSDT:hyperliquid:future:main:SUPER->bybit:future::SUPERUSDT",
+            label="APPROVE",
+        ),
+        req,  # type: ignore[arg-type]
+    )
+    assert repo.get.await_count == await_count_before_synth
+
+    # 4) DB 仍被 PRIMARY_SWITCH 改成另一条路线：不把旧 O 层或错 DB 路线塞进 features["route"]
+    other_rk = "semi:spread_reversion:SUPERUSDT:FF:aster:future:main:bybit:future:main"
+    await submit_triage_feedback_label(
+        TriageFeedbackLabelRequest(
+            signal_id=sid,
+            symbol="SUPERUSDT",
+            tier="J",
+            primary_route_key=other_rk,
+            label="REJECT",
+            reason="SLIPPAGE_DEPTH",
+        ),
+        req,  # type: ignore[arg-type]
+    )
+    assert recorded[-1]["features"]["route"] == {}
+    assert recorded[-1]["primary_route_key"] == other_rk

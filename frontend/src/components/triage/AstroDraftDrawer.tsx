@@ -400,6 +400,7 @@ export function AstroDraftDrawer({
   const prevOpenRef = useRef(false);
   const prevIdentityRef = useRef<string>("");
   const lastPresetNonceRef = useRef<number>(0);
+  const prevPresetActiveRef = useRef(false);
   const mountedRef = useRef(true);
   const openRef = useRef(open);
   openRef.current = open;
@@ -469,11 +470,13 @@ export function AstroDraftDrawer({
     const identityChanged = routeIdentityKey !== prevIdentityRef.current;
     prevOpenRef.current = open;
     if (!open) {
+      prevPresetActiveRef.current = false;
       cancelPendingPreview();
       return;
     }
     if (justOpened || identityChanged) {
       prevIdentityRef.current = routeIdentityKey;
+      prevPresetActiveRef.current = false;
       cancelPendingPreview();
       const savedWrite = routeWriteMapRef.current.get(routeIdentityKey) ?? null;
       setForm(buildInitialForm(dossier));
@@ -500,7 +503,57 @@ export function AstroDraftDrawer({
 
   // P1-5 / P1-10 安全预设覆写：保持 routeIdentityKey 不可变，严格校验路线与证据时间戳一致、未预载旧草案/未锁定、无在途提交，并立即作废旧预览
   useEffect(() => {
-    if (!open || !presetOverride) return;
+    if (!open) {
+      prevPresetActiveRef.current = false;
+      return;
+    }
+    if (!presetOverride) {
+      if (!prevPresetActiveRef.current) return;
+      const savedWrite = routeWriteMapRef.current.get(routeIdentityKey) ?? null;
+      const lockedUnknown = Boolean(
+        savedWrite?.status === "unknown" ||
+        savedWrite?.status === "submitting" ||
+        (previewDraft && (previewDraft.status === "unknown" || previewDraft.status === "submitting")) ||
+        (initialDraft && (initialDraft.status === "unknown" || initialDraft.status === "submitting"))
+      );
+      const alreadyConfirmed = Boolean(
+        savedWrite?.status === "confirmed" ||
+        (previewDraft && previewDraft.status === "confirmed") ||
+        (initialDraft && initialDraft.status === "confirmed")
+      );
+      const liveConfirmed = Boolean(confirmResult !== null && !confirmResult.dry_run);
+      // 仅真实写锁/已落单确认阻断清理；dry_run 演练与只读 previewing 不得阻止同路线切回普通建卡时清除埋伏预设
+      if (
+        hasPreloadedInitialDraft ||
+        isStaticHmacDraft ||
+        lockedUnknown ||
+        alreadyConfirmed ||
+        oneClickPhase === "confirming" ||
+        confirmLoading === "live" ||
+        liveConfirmed
+      ) {
+        return;
+      }
+      prevPresetActiveRef.current = false;
+      cancelPendingPreview();
+      setForm(buildInitialForm(dossier));
+      setPreviewDraft(null);
+      setPreviewError(null);
+      setConflictDetail(null);
+      setConfirmPairInput("");
+      setForceReloadAck(false);
+      setForceSpotExitRiskAck(false);
+      setNoDeadlineConfirmed(false);
+      setAppliedPresetNotice(null);
+      setNegativeTicketWarning(null);
+      setRequiresManualCloseAck(false);
+      setManualCloseDeadlineText("");
+      setManualCloseAck(false);
+      setOneClickBrakeReasons([]);
+      setConfirmError(null);
+      setConfirmResult(null);
+      return;
+    }
     if (presetOverride.nonce === lastPresetNonceRef.current) return;
     if (presetOverride.routeIdentityKey !== routeIdentityKey) return;
     if (dossier && presetOverride.evidenceTsMs !== dossier.generated_at_ms) return;
@@ -546,6 +599,7 @@ export function AstroDraftDrawer({
     setOneClickBrakeReasons([]);
     setConfirmError(null);
     setNegativeTicketWarning(presetOverride.negative_ticket_warning ?? null);
+    prevPresetActiveRef.current = true;
     setAppliedPresetNotice(
       presetOverride.step_open_tiers && presetOverride.step_open_tiers.length >= 2
         ? `已套用「${presetOverride.label}」3 档 stepOpen：${presetOverride.step_open_tiers.map((t) => `${t.label} ${t.open_pct.toFixed(2)}%(${t.weight_pct}%)`).join(" / ")} · 清 ${presetOverride.close_spread_pct.toFixed(2)}%（不启 stepClose）`

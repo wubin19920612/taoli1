@@ -1636,3 +1636,160 @@ async def test_t040_runtime_sj_to_o_downgrade_and_overflow_close_db_row():
         assert await repo.list_status_active() == []
     finally:
         await db.close()
+
+
+@pytest.mark.asyncio
+async def test_t074_unified_queue_evicts_recent_watch_on_promote_and_close() -> None:
+    """#T074: O→S/J 晋升、波次关闭与 reconcile_unified_waves 孤儿/超时关闭均须立即清理 _recent_watch_by_id 与 _o_tier_queue。"""
+    import time
+    from unittest.mock import AsyncMock, patch
+
+    db_lock = asyncio.Lock()
+    db = await _open_mem_db()
+    try:
+        repo = SemiSignalRepository(db, db_lock=db_lock)
+        fb = SemiFeedbackStore(db, db_lock=db_lock)
+        validator = _StubOrderbookValidator(default_capacity_usdt=4_000.0)
+        engine = _mk_engine(repo, fb, orderbook_validator=validator)
+        t0 = datetime(2026, 12, 30, 11, 36, tzinfo=UTC)
+        risk = RiskSettings()
+        fee = FeeSettings()
+
+        # 1) O 层出生后，人工确认 _recent_watch_by_id 已记录该 signal_id
+        rk_old = baseline_route_key("FF", "SUPERUSDT", "bitget", "future", "bybit", "future")
+        rk_new = baseline_route_key("FF", "SUPERUSDT", "hyperliquid", "future", "bybit", "future")
+        for k in range(30):
+            ts_b = int((t0 - timedelta(hours=3) + timedelta(minutes=k * 5)).timestamp())
+            engine.baseline.observe(rk_old, 0.05, ts_b)
+            engine.baseline.observe(rk_new, 0.05, ts_b)
+
+        m_o1 = _mk_market(exchange="bitget", symbol="SUPERUSDT", bid=1.00, ask=1.0002, now=t0)
+        m_o2 = _mk_market(exchange="bybit", symbol="SUPERUSDT", bid=1.0068, ask=1.0070, now=t0)
+        opp_o = _mk_opp(symbol="SUPERUSDT", buy_ex="bitget", sell_ex="bybit", buy_ask=m_o1.ask, sell_bid=m_o2.bid, now=t0)
+        res_o = await engine.evaluate_unified_queue([opp_o], [m_o1, m_o2], risk, fee_settings=fee, now=t0)
+        assert len(res_o["O"]) == 1
+        sid = res_o["O"][0].signal_id
+        assert engine.get_watch_signal(sid) is not None
+        assert sid in engine._recent_watch_by_id
+
+        # 2) 切换路线并拉升至 J/S 晋升（连续 2 拍确认）：晋升后 _recent_watch_by_id 与 _o_tier_queue 不得再残留旧 O 层记录
+        res_sj = None
+        for step in (1, 2):
+            ts_s = t0 + timedelta(seconds=step * 5)
+            m_s1 = _mk_market(exchange="hyperliquid", symbol="SUPERUSDT", bid=1.00, ask=1.0002, now=ts_s)
+            m_s2 = _mk_market(exchange="bybit", symbol="SUPERUSDT", bid=1.0160, ask=1.0162, now=ts_s)
+            opp_s = _mk_opp(symbol="SUPERUSDT", buy_ex="hyperliquid", sell_ex="bybit", buy_ask=m_s1.ask, sell_bid=m_s2.bid, now=ts_s)
+            res_sj = await engine.evaluate_unified_queue([opp_s], [m_s1, m_s2], risk, fee_settings=fee, now=ts_s)
+        assert res_sj is not None and (len(res_sj["S"]) + len(res_sj["J"])) == 1
+        assert sid not in engine._recent_watch_by_id
+        assert all(item.signal_id != sid for item in engine._o_tier_queue)
+        assert engine.get_watch_signal(sid) is None
+
+        # 3) 模拟波次在 reconcile_unified_waves 中因 GAP 超时收口（第 1 拍入 GAP，超 T_gap 后第 2 拍 CLOSED）时清理残留缓存
+        stale_cand = res_o["O"][0]
+        engine._recent_watch_by_id[sid] = (time.monotonic(), stale_cand.to_dict())
+        engine._o_tier_queue = [stale_cand]
+        await engine.reconcile_unified_waves(
+            [],
+            markets=[],
+            risk_settings=risk,
+            now=t0 + timedelta(seconds=15),
+            slot_seconds=5.0,
+            orphan_grace_seconds=0.0,
+        )
+        closed = await engine.reconcile_unified_waves(
+            [],
+            markets=[],
+            risk_settings=risk,
+            now=t0 + timedelta(minutes=15),
+            slot_seconds=5.0,
+            orphan_grace_seconds=0.0,
+        )
+        assert closed >= 1
+        assert sid not in engine._recent_watch_by_id
+        assert all(item.signal_id != sid for item in engine._o_tier_queue)
+
+        # 4) 红队回归：upsert_unified_wave_signal 失败时不得提前摘除旧观察缓存；孤儿对账不得误清活跃 O 层
+        engine._recent_watch_by_id[sid] = (time.monotonic(), stale_cand.to_dict())
+        engine._o_tier_queue = [stale_cand]
+        with patch.object(repo, "list_status_active", AsyncMock(return_value=[{"group_key": stale_cand.metrics["group_key"], "signal_id": sid}])), \
+             patch.object(repo, "close_unified_wave_signal", AsyncMock(return_value=True)):
+            # 构造活跃 O 层波次（state="ACTIVE", tier="O"）模拟孤儿行对账
+            from app.services.semi_thesis_fsm import WaveThesisState
+
+            active_o_wave = WaveThesisState(
+                group_key=stale_cand.metrics["group_key"],
+                wave_id="w_o_live",
+                signal_id=sid,
+                symbol="SUPERUSDT",
+                tier="O",
+                state="ACTIVE",
+                family="PULSE",
+                h_star="1h",
+                v_star=0.4,
+                primary_route_key=stale_cand.signal_key,
+                entered_at_ms=int(t0.timestamp() * 1000),
+                last_seen_ms=int(t0.timestamp() * 1000),
+                primary_since_ms=int(t0.timestamp() * 1000),
+                initial_anchor_pct=0.0,
+                last_open_spread_pct=0.5,
+            )
+            engine.thesis_fsm._groups["SUPERUSDT"] = active_o_wave
+            await engine.reconcile_unified_waves([], markets=[], risk_settings=risk, now=t0 + timedelta(minutes=20), orphan_grace_seconds=0.0)
+            assert sid in engine._recent_watch_by_id
+
+        # 5) J→O 降级且未超出 O 容量时：清理旧 S/J 期间记录后重新写入新 O 层
+        from app.services.semi_thesis_fsm import ThesisTransition
+
+        t5 = t0 + timedelta(minutes=30)
+        engine.thesis_fsm._groups.pop("SUPERUSDT", None)
+        m_o5_1 = _mk_market(exchange="bitget", symbol="SUPERUSDT", bid=1.00, ask=1.0002, now=t5)
+        m_o5_2 = _mk_market(exchange="bybit", symbol="SUPERUSDT", bid=1.0068, ask=1.0070, now=t5)
+        opp_o5 = _mk_opp(symbol="SUPERUSDT", buy_ex="bitget", sell_ex="bybit", buy_ask=m_o5_1.ask, sell_bid=m_o5_2.bid, now=t5)
+        res_o_re = await engine.evaluate_unified_queue([opp_o5], [m_o5_1, m_o5_2], risk, fee_settings=fee, now=t5)
+        assert len(res_o_re["O"]) == 1
+        sid_o_re = res_o_re["O"][0].signal_id
+        assert sid_o_re in engine._recent_watch_by_id
+
+        # 模拟原波次已落盘在 J 层后降级到 O 层（未溢出容量）：先清旧缓存再写入新 O 层候选
+        w_j_down = engine.thesis_fsm._groups["SUPERUSDT"]
+        w_j_down.tier = "J"
+
+        def _fake_down_cap(evals, sj_cap=15):
+            out_o = []
+            for _gk, _tier, _rk, bundle in evals:
+                w = bundle["wave"]
+                w.tier = "O"
+                bundle["transition"] = ThesisTransition(
+                    group_key=w.group_key,
+                    wave_id=w.wave_id,
+                    prev_state="ACTIVE",
+                    new_state="COOL",
+                    prev_tier="J",
+                    new_tier="O",
+                    events=("TIER_CHANGE",),
+                    should_increment_ver=True,
+                    reason="mock J->O downgrade",
+                )
+                out_o.append(bundle)
+            return [], [], out_o
+
+        with patch("app.services.semi_signal_engine.apply_sj_capacity_cap", side_effect=_fake_down_cap), \
+             patch.object(repo, "close_unified_wave_signal", AsyncMock(return_value=True)):
+            res_down = await engine.evaluate_unified_queue([opp_o5], [m_o5_1, m_o5_2], risk, fee_settings=fee, now=t5 + timedelta(seconds=5))
+        assert len(res_down["O"]) == 1
+        assert sid_o_re in engine._recent_watch_by_id
+        assert engine.get_watch_signal(sid_o_re) is not None
+
+        # 6) upsert_unified_wave_signal 抛异常（db_ok=False）时不得提前摘除旧缓存
+        engine._recent_watch_by_id[sid_o_re] = (time.monotonic(), res_o_re["O"][0].to_dict())
+        with patch.object(repo, "upsert_unified_wave_signal", AsyncMock(side_effect=RuntimeError("db busy"))):
+            for step in (1, 2):
+                ts_f = t5 + timedelta(seconds=10 + step * 5)
+                m_f1 = _mk_market(exchange="bitget", symbol="SUPERUSDT", bid=1.00, ask=1.0002, now=ts_f)
+                m_f2 = _mk_market(exchange="bybit", symbol="SUPERUSDT", bid=1.0160, ask=1.0162, now=ts_f)
+                opp_f = _mk_opp(symbol="SUPERUSDT", buy_ex="bitget", sell_ex="bybit", buy_ask=m_f1.ask, sell_bid=m_f2.bid, now=ts_f)
+                await engine.evaluate_unified_queue([opp_f], [m_f1, m_f2], risk, fee_settings=fee, now=ts_f)
+        assert sid_o_re in engine._recent_watch_by_id
+    finally:
+        await db.close()

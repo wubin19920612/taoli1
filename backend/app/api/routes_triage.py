@@ -34,6 +34,7 @@ from app.models.settings import (
     exchange_rule_matches,
     is_valid_triage_venue_key,
     normalize_mute_symbol,
+    normalize_triage_hl_dex,
 )
 from app.services.arb_sentinel import ArbSentinelService
 from app.services.astro_card_projection import (
@@ -97,6 +98,180 @@ def _triage_service(request: Request) -> TriageDossierService:
     return svc
 
 
+def _normalize_route_exchange(exchange: Any) -> str:
+    ex = str(exchange or "").strip().lower()
+    return "hyperliquid" if ex == "hl" else ex
+
+
+def _normalize_route_market_type(market_type: Any) -> str:
+    if isinstance(market_type, MarketType):
+        return market_type.value
+    return str(market_type or "future").strip().lower() or "future"
+
+
+def _normalize_route_hl_dex(exchange: str, hl_dex: Any, raw_symbol: Any = None) -> str:
+    norm_ex = _normalize_route_exchange(exchange)
+    return normalize_triage_hl_dex(norm_ex, str(hl_dex or "").strip() or None, str(raw_symbol or "").strip() or None) or ""
+
+
+def _infer_leg_market_type(raw_mt: Any, pair_type: str, leg_idx: int) -> str:
+    if isinstance(raw_mt, MarketType):
+        return raw_mt.value
+    cleaned = str(raw_mt or "").strip().lower()
+    if cleaned in {"spot", "future"}:
+        return cleaned
+    pt = str(pair_type or "").strip().upper()
+    if len(pt) > leg_idx and pt[leg_idx] == "S":
+        return "spot"
+    return "future"
+
+
+def _parse_route_key_legs(raw_key: str) -> tuple[str, str, str, str, str, str, str] | None:
+    """解析 semi:... 与 canonical_triage_route_key（剥离 :arch: 后缀），返回七元规范腿元组。"""
+    base = str(raw_key or "").split(":arch:", 1)[0].strip()
+    if not base:
+        return None
+    if "->" in base:
+        left, right = base.split("->", 1)
+        lp = left.split(":", 4)
+        rp = right.split(":", 3)
+        if len(lp) >= 4 and len(rp) >= 3:
+            b_ex = _normalize_route_exchange(lp[1])
+            s_ex = _normalize_route_exchange(rp[0])
+            b_raw = lp[4] if len(lp) > 4 else None
+            s_raw = rp[3] if len(rp) > 3 else None
+            return (
+                lp[0].strip().upper(),
+                b_ex,
+                _normalize_route_market_type(lp[2]),
+                _normalize_route_hl_dex(b_ex, lp[3], b_raw),
+                s_ex,
+                _normalize_route_market_type(rp[1]),
+                _normalize_route_hl_dex(s_ex, rp[2], s_raw),
+            )
+        return None
+    if base.lower().startswith("semi:"):
+        parts = base.split(":")
+        if len(parts) >= 10:
+            b_ex = _normalize_route_exchange(parts[4])
+            s_ex = _normalize_route_exchange(parts[7])
+            return (
+                parts[2].strip().upper(),
+                b_ex,
+                _normalize_route_market_type(parts[5]),
+                _normalize_route_hl_dex(b_ex, parts[6]),
+                s_ex,
+                _normalize_route_market_type(parts[8]),
+                _normalize_route_hl_dex(s_ex, parts[9]),
+            )
+    return None
+
+
+def _signal_route_legs(sig: dict[str, Any]) -> tuple[str, str, str, str, str, str, str] | None:
+    route = sig.get("route") if isinstance(sig.get("route"), dict) else {}
+    b_ex = _normalize_route_exchange(route.get("buy_exchange"))
+    s_ex = _normalize_route_exchange(route.get("sell_exchange"))
+    sym = str(route.get("symbol") or sig.get("symbol") or "").strip().upper()
+    sig_pt = str(route.get("pair_type") or sig.get("pair_type") or "").strip().upper()
+    if sym and b_ex and s_ex:
+        b_mt = _infer_leg_market_type(route.get("buy_market_type"), sig_pt, 0)
+        s_mt = _infer_leg_market_type(route.get("sell_market_type"), sig_pt, 1)
+        return (
+            sym,
+            b_ex,
+            b_mt,
+            _normalize_route_hl_dex(b_ex, route.get("buy_hl_dex"), route.get("buy_raw_symbol")),
+            s_ex,
+            s_mt,
+            _normalize_route_hl_dex(s_ex, route.get("sell_hl_dex"), route.get("sell_raw_symbol")),
+        )
+    return _parse_route_key_legs(str(sig.get("signal_key") or ""))
+
+
+def _signal_matches_explicit_route(
+    sig: dict[str, Any],
+    *,
+    symbol: str,
+    pair_type: str | None,
+    buy_exchange: str,
+    buy_market_type: str,
+    sell_exchange: str,
+    sell_market_type: str,
+    buy_hl_dex: str | None = None,
+    sell_hl_dex: str | None = None,
+    buy_raw_symbol: str | None = None,
+    sell_raw_symbol: str | None = None,
+) -> bool:
+    route = sig.get("route") if isinstance(sig.get("route"), dict) else {}
+    sig_sym = str(route.get("symbol") or sig.get("symbol") or "").strip().upper()
+    if sig_sym != symbol.strip().upper():
+        return False
+    exp_buy_ex = _normalize_route_exchange(buy_exchange)
+    exp_sell_ex = _normalize_route_exchange(sell_exchange)
+    sig_buy_ex = _normalize_route_exchange(route.get("buy_exchange"))
+    sig_sell_ex = _normalize_route_exchange(route.get("sell_exchange"))
+    if sig_buy_ex != exp_buy_ex or sig_sell_ex != exp_sell_ex:
+        return False
+    sig_pt = str(route.get("pair_type") or sig.get("pair_type") or "").strip().upper()
+    exp_buy_mt = _normalize_route_market_type(buy_market_type)
+    exp_sell_mt = _normalize_route_market_type(sell_market_type)
+    sig_buy_mt = _infer_leg_market_type(route.get("buy_market_type"), sig_pt, 0)
+    sig_sell_mt = _infer_leg_market_type(route.get("sell_market_type"), sig_pt, 1)
+    if sig_buy_mt != exp_buy_mt or sig_sell_mt != exp_sell_mt:
+        return False
+    if _normalize_route_hl_dex(sig_buy_ex, route.get("buy_hl_dex"), route.get("buy_raw_symbol")) != _normalize_route_hl_dex(
+        exp_buy_ex, buy_hl_dex, buy_raw_symbol
+    ):
+        return False
+    if _normalize_route_hl_dex(sig_sell_ex, route.get("sell_hl_dex"), route.get("sell_raw_symbol")) != _normalize_route_hl_dex(
+        exp_sell_ex, sell_hl_dex, sell_raw_symbol
+    ):
+        return False
+    exp_pt = str(pair_type or "").strip().upper()
+    # 以双腿 market_type 等价为准：双合约下 FF 与 FR 等价；显式含 spot 腿时不让默认 pair_type="FF" 否决匹配的 SF/FS/SS
+    if exp_pt and sig_pt:
+        if exp_buy_mt == "future" and exp_sell_mt == "future":
+            norm_exp = "FF" if exp_pt in {"FF", "FR"} else exp_pt
+            norm_sig = "FF" if sig_pt in {"FF", "FR"} else sig_pt
+            if norm_sig != norm_exp:
+                return False
+        elif exp_pt not in {"FF", "FR"} and sig_pt != exp_pt:
+            return False
+    return True
+
+
+def _feedback_signal_matches(
+    sig: dict[str, Any] | None,
+    *,
+    sym_u: str,
+    req_tier: str | None,
+    req_primary_route_key: str | None,
+) -> bool:
+    if not isinstance(sig, dict):
+        return False
+    sig_sym = str(sig.get("symbol") or "").strip().upper()
+    if sig_sym and sig_sym != sym_u:
+        return False
+    sig_metrics = sig.get("metrics") if isinstance(sig.get("metrics"), dict) else {}
+    sig_qtier = str(sig.get("queue_tier") or sig_metrics.get("queue_tier") or "").strip().upper()
+    if req_tier in {"S", "J"} and (sig_qtier == "O" or str(sig.get("tier") or "").strip().upper() == "WATCH"):
+        return False
+    req_rk = str(req_primary_route_key or "").strip()
+    sig_rk = str(sig.get("signal_key") or "").strip()
+    if req_rk and not req_rk.startswith("MANUAL:"):
+        req_legs = _parse_route_key_legs(req_rk)
+        sig_legs = _signal_route_legs(sig)
+        if req_legs is not None and sig_legs is not None:
+            if req_legs != sig_legs:
+                return False
+        elif sig_rk:
+            norm_req_rk = req_rk.split(":arch:", 1)[0].strip().lower()
+            norm_sig_rk = sig_rk.split(":arch:", 1)[0].strip().lower()
+            if norm_req_rk != norm_sig_rk:
+                return False
+    return True
+
+
 def _matches_route_fields(
     route_obj: dict,
     *,
@@ -107,20 +282,36 @@ def _matches_route_fields(
     sell_mt: str,
     buy_hl_dex: str | None = None,
     sell_hl_dex: str | None = None,
+    buy_raw_symbol: str | None = None,
+    sell_raw_symbol: str | None = None,
 ) -> bool:
     if str(route_obj.get("symbol") or "").strip().upper() != sym_u:
         return False
-    if str(route_obj.get("buy_exchange") or "").strip().lower() != buy_ex:
+    norm_buy_ex = _normalize_route_exchange(buy_ex)
+    norm_sell_ex = _normalize_route_exchange(sell_ex)
+    obj_buy_ex = _normalize_route_exchange(route_obj.get("buy_exchange"))
+    obj_sell_ex = _normalize_route_exchange(route_obj.get("sell_exchange"))
+    if obj_buy_ex != norm_buy_ex:
         return False
-    if str(route_obj.get("sell_exchange") or "").strip().lower() != sell_ex:
+    if obj_sell_ex != norm_sell_ex:
         return False
     if str(route_obj.get("buy_market_type") or "future").strip().lower() != buy_mt:
         return False
     if str(route_obj.get("sell_market_type") or "future").strip().lower() != sell_mt:
         return False
-    if buy_hl_dex and (str(route_obj.get("buy_hl_dex") or "main").strip().lower() != buy_hl_dex.strip().lower()):
+    if norm_buy_ex == "hyperliquid":
+        if _normalize_route_hl_dex(obj_buy_ex, route_obj.get("buy_hl_dex"), route_obj.get("buy_raw_symbol")) != _normalize_route_hl_dex(
+            norm_buy_ex, buy_hl_dex, buy_raw_symbol
+        ):
+            return False
+    elif buy_hl_dex and (str(route_obj.get("buy_hl_dex") or "").strip().lower() != buy_hl_dex.strip().lower()):
         return False
-    if sell_hl_dex and (str(route_obj.get("sell_hl_dex") or "main").strip().lower() != sell_hl_dex.strip().lower()):
+    if norm_sell_ex == "hyperliquid":
+        if _normalize_route_hl_dex(obj_sell_ex, route_obj.get("sell_hl_dex"), route_obj.get("sell_raw_symbol")) != _normalize_route_hl_dex(
+            norm_sell_ex, sell_hl_dex, sell_raw_symbol
+        ):
+            return False
+    elif sell_hl_dex and (str(route_obj.get("sell_hl_dex") or "").strip().lower() != sell_hl_dex.strip().lower()):
         return False
     return True
 
@@ -186,13 +377,17 @@ async def _infer_funding_trigger_mode(
     sell_market_type: str,
     buy_hl_dex: str | None = None,
     sell_hl_dex: str | None = None,
+    buy_raw_symbol: str | None = None,
+    sell_raw_symbol: str | None = None,
 ) -> str | None:
     """零前端改动下，纯路线参数切换 alt_routes 或 WATCH 缓存回退时自动回查活跃/观察信号推断 trigger_mode。"""
     sym_u = symbol.strip().upper()
-    buy_ex = buy_exchange.strip().lower()
-    sell_ex = sell_exchange.strip().lower()
+    buy_ex = _normalize_route_exchange(buy_exchange)
+    sell_ex = _normalize_route_exchange(sell_exchange)
     buy_mt = buy_market_type.strip().lower()
     sell_mt = sell_market_type.strip().lower()
+    norm_buy_dex = normalize_triage_hl_dex(buy_ex, buy_hl_dex, buy_raw_symbol)
+    norm_sell_dex = normalize_triage_hl_dex(sell_ex, sell_hl_dex, sell_raw_symbol)
 
     # 1) 优先查活跃 DB 信号（短超时保护，确保现役主推或 alt_routes 精确匹配）
     repo: SemiSignalRepository | None = getattr(request.app.state, "semi_signal_repo", None)
@@ -212,8 +407,8 @@ async def _infer_funding_trigger_mode(
                     buy_mt=buy_mt,
                     sell_ex=sell_ex,
                     sell_mt=sell_mt,
-                    buy_hl_dex=buy_hl_dex,
-                    sell_hl_dex=sell_hl_dex,
+                    buy_hl_dex=norm_buy_dex,
+                    sell_hl_dex=norm_sell_dex,
                 )
                 if inferred:
                     return inferred
@@ -231,8 +426,8 @@ async def _infer_funding_trigger_mode(
             buy_mt=buy_mt,
             sell_ex=sell_ex,
             sell_mt=sell_mt,
-            buy_hl_dex=buy_hl_dex,
-            sell_hl_dex=sell_hl_dex,
+            buy_hl_dex=norm_buy_dex,
+            sell_hl_dex=norm_sell_dex,
         )
         if inferred:
             return inferred
@@ -246,8 +441,8 @@ async def _infer_funding_trigger_mode(
                 buy_mt=buy_mt,
                 sell_ex=sell_ex,
                 sell_mt=sell_mt,
-                buy_hl_dex=buy_hl_dex,
-                sell_hl_dex=sell_hl_dex,
+                buy_hl_dex=norm_buy_dex,
+                sell_hl_dex=norm_sell_dex,
             )
             if inferred:
                 return inferred
@@ -274,32 +469,57 @@ async def resolve_dossier_spec(
 ) -> DossierRouteSpec:
     has_route_fallback = bool(symbol and buy_exchange and sell_exchange)
     if signal_id:
+        def _accept_sig(candidate: dict | None) -> bool:
+            if not isinstance(candidate, dict):
+                return False
+            if not has_route_fallback:
+                return True
+            return _signal_matches_explicit_route(
+                candidate,
+                symbol=symbol or "",
+                pair_type=pair_type,
+                buy_exchange=buy_exchange or "",
+                buy_market_type=buy_market_type,
+                sell_exchange=sell_exchange or "",
+                sell_market_type=sell_market_type,
+                buy_hl_dex=buy_hl_dex,
+                sell_hl_dex=sell_hl_dex,
+                buy_raw_symbol=buy_raw_symbol,
+                sell_raw_symbol=sell_raw_symbol,
+            )
+
         sig: dict | None = None
         engine: SemiSignalEngine | None = getattr(request.app.state, "semi_signal_engine", None)
         if engine is not None:
-            # 优先零锁查内存 WATCH 队列与近期缓存，避免被 SQLite 写锁拖慢甚至把观察 ID 拖过期
+            # 优先零锁查内存 WATCH 队列与近期缓存；若命中路线与显式请求不一致，绝不采纳并继续穿透查 SQLite 真身
             finder = getattr(engine, "get_watch_signal", None)
             if callable(finder):
-                sig = finder(signal_id)
+                mem_sig = finder(signal_id)
             else:
-                sig = next((item for item in engine.watch_queue if item["signal_id"] == signal_id), None)
+                mem_sig = next((item for item in engine.watch_queue if item["signal_id"] == signal_id), None)
+            if _accept_sig(mem_sig):
+                sig = mem_sig
         if sig is None and signal_id.startswith("v23:"):
             shadow_svc: HuiceV23ShadowEvaluator | None = getattr(request.app.state, "huice_v23_shadow", None)
             if shadow_svc is not None:
-                sig = next(
+                v23_sig = next(
                     (item for item in shadow_svc.get_active_queue_signals(limit=100) if item.get("signal_id") == signal_id),
                     None,
                 )
+                if _accept_sig(v23_sig):
+                    sig = v23_sig
         if sig is None and not signal_id.startswith("promoted:"):
             repo: SemiSignalRepository | None = getattr(request.app.state, "semi_signal_repo", None)
             if repo is not None:
                 try:
                     if has_route_fallback:
-                        sig = await asyncio.wait_for(repo.get(signal_id), timeout=1.5)
+                        db_sig = await asyncio.wait_for(repo.get(signal_id), timeout=1.5)
                     else:
-                        sig = await repo.get(signal_id)
+                        db_sig = await repo.get(signal_id)
                 except TimeoutError:
-                    sig = None
+                    db_sig = None
+                if _accept_sig(db_sig):
+                    sig = db_sig
         if sig is not None:
             route = sig["route"]
             sig_metrics = sig.get("metrics") if isinstance(sig.get("metrics"), dict) else {}
@@ -370,29 +590,42 @@ async def resolve_dossier_spec(
         s_mt = MarketType(sell_market_type.lower())
     except ValueError as exc:
         raise HTTPException(status_code=422, detail="market_type 仅支持 spot 或 future") from exc
+    norm_buy_ex = _normalize_route_exchange(buy_exchange)
+    norm_sell_ex = _normalize_route_exchange(sell_exchange)
+    norm_buy_hl_dex = normalize_triage_hl_dex(norm_buy_ex, buy_hl_dex, buy_raw_symbol)
+    norm_sell_hl_dex = normalize_triage_hl_dex(norm_sell_ex, sell_hl_dex, sell_raw_symbol)
+    norm_pair_type = pair_type.strip().upper()
+    if (b_mt == MarketType.SPOT or s_mt == MarketType.SPOT) and norm_pair_type in {"", "FF", "FR"}:
+        norm_pair_type = (
+            "SS"
+            if (b_mt == MarketType.SPOT and s_mt == MarketType.SPOT)
+            else ("SF" if b_mt == MarketType.SPOT else "FS")
+        )
     resolved_tm = str(trigger_mode or "").strip().upper() or None
     if resolved_tm is None and str(strategy_type or "").strip().upper() == "FUNDING_CARRY":
         resolved_tm = await _infer_funding_trigger_mode(
             request,
             symbol=symbol,
-            buy_exchange=buy_exchange,
+            buy_exchange=norm_buy_ex,
             buy_market_type=b_mt.value,
-            sell_exchange=sell_exchange,
+            sell_exchange=norm_sell_ex,
             sell_market_type=s_mt.value,
-            buy_hl_dex=buy_hl_dex,
-            sell_hl_dex=sell_hl_dex,
+            buy_hl_dex=norm_buy_hl_dex,
+            sell_hl_dex=norm_sell_hl_dex,
+            buy_raw_symbol=buy_raw_symbol,
+            sell_raw_symbol=sell_raw_symbol,
         )
     return DossierRouteSpec(
         symbol=symbol.strip().upper(),
-        pair_type=pair_type.strip().upper(),
-        buy_exchange=buy_exchange.strip().lower(),
+        pair_type=norm_pair_type,
+        buy_exchange=norm_buy_ex,
         buy_market_type=b_mt,
-        sell_exchange=sell_exchange.strip().lower(),
+        sell_exchange=norm_sell_ex,
         sell_market_type=s_mt,
         buy_raw_symbol=buy_raw_symbol,
         sell_raw_symbol=sell_raw_symbol,
-        buy_hl_dex=buy_hl_dex,
-        sell_hl_dex=sell_hl_dex,
+        buy_hl_dex=norm_buy_hl_dex,
+        sell_hl_dex=norm_sell_hl_dex,
         strategy_type=strategy_type,
         trigger_mode=resolved_tm,
     )
@@ -2264,13 +2497,40 @@ async def submit_triage_feedback_label(
 
     sig: dict | None = None
     if payload.signal_id:
-        if engine is not None:
-            sig = engine.get_watch_signal(payload.signal_id)
-        if sig is None and repo is not None:
-            try:
-                sig = await asyncio.wait_for(repo.get(payload.signal_id), timeout=1.5)
-            except TimeoutError:
-                sig = None
+        def _accept_feedback_sig(candidate: dict | None) -> bool:
+            return _feedback_signal_matches(
+                candidate,
+                sym_u=sym_u,
+                req_tier=payload.tier,
+                req_primary_route_key=payload.primary_route_key,
+            )
+
+        is_synthetic_id = payload.signal_id.startswith(("promoted:", "v23:", "pin:"))
+        if payload.tier in {"S", "J"}:
+            # S/J 活跃态反馈优先查 SQLite 真身，避免被过期 O 层内存缓存误归因到旧路线（合成 ID 跳过无效查库）
+            if repo is not None and not is_synthetic_id:
+                try:
+                    db_sig = await asyncio.wait_for(repo.get(payload.signal_id), timeout=1.5)
+                except TimeoutError:
+                    db_sig = None
+                if _accept_feedback_sig(db_sig):
+                    sig = db_sig
+            if sig is None and engine is not None:
+                mem_sig = engine.get_watch_signal(payload.signal_id)
+                if _accept_feedback_sig(mem_sig):
+                    sig = mem_sig
+        else:
+            if engine is not None:
+                mem_sig = engine.get_watch_signal(payload.signal_id)
+                if _accept_feedback_sig(mem_sig):
+                    sig = mem_sig
+            if sig is None and repo is not None and not is_synthetic_id:
+                try:
+                    db_sig = await asyncio.wait_for(repo.get(payload.signal_id), timeout=1.5)
+                except TimeoutError:
+                    db_sig = None
+                if _accept_feedback_sig(db_sig):
+                    sig = db_sig
 
     sig_metrics = (sig.get("metrics") if isinstance(sig, dict) and isinstance(sig.get("metrics"), dict) else {})
     sig_route = (sig.get("route") if isinstance(sig, dict) and isinstance(sig.get("route"), dict) else {})

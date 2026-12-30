@@ -381,8 +381,13 @@ function isOfflinePinnedSignal(sig: TriageSignalItem): boolean {
   );
 }
 
-function normalizeClientHlDex(exchange: string, hlDex?: string | null, rawSymbol?: string | null): string {
+function normalizeClientExchange(exchange?: string | null): string {
   const ex = (exchange || "").trim().toLowerCase();
+  return ex === "hl" ? "hyperliquid" : ex;
+}
+
+function normalizeClientHlDex(exchange: string, hlDex?: string | null, rawSymbol?: string | null): string {
+  const ex = normalizeClientExchange(exchange);
   if (ex !== "hyperliquid") return "";
   const dexClean = (hlDex || "").trim().toLowerCase();
   if (dexClean) return dexClean;
@@ -392,6 +397,44 @@ function normalizeClientHlDex(exchange: string, hlDex?: string | null, rawSymbol
     return raw.slice(0, sepIdx).trim().toLowerCase() || "main";
   }
   return "main";
+}
+
+function doesDossierRouteMatchQuery(
+  query: TriageDossierQuery,
+  respRoute: TriageDossierResponse["route"] | null | undefined
+): boolean {
+  const qBuyEx = normalizeClientExchange(query.buy_exchange);
+  const qSellEx = normalizeClientExchange(query.sell_exchange);
+  if (!qBuyEx || !qSellEx) return true;
+  if (!respRoute) return false;
+  const rBuyEx = normalizeClientExchange(respRoute.buy_exchange);
+  const rSellEx = normalizeClientExchange(respRoute.sell_exchange);
+  if (rBuyEx !== qBuyEx || rSellEx !== qSellEx) return false;
+  if (query.symbol && (respRoute.symbol || "").trim().toUpperCase() !== query.symbol.trim().toUpperCase()) {
+    return false;
+  }
+  const qBuyMt = (query.buy_market_type || "future").trim().toLowerCase();
+  const qSellMt = (query.sell_market_type || "future").trim().toLowerCase();
+  const rBuyMt = (respRoute.buy_market_type || "future").trim().toLowerCase();
+  const rSellMt = (respRoute.sell_market_type || "future").trim().toLowerCase();
+  if (rBuyMt !== qBuyMt || rSellMt !== qSellMt) return false;
+  const qBuyDex = normalizeClientHlDex(qBuyEx, query.buy_hl_dex, query.buy_raw_symbol);
+  const qSellDex = normalizeClientHlDex(qSellEx, query.sell_hl_dex, query.sell_raw_symbol);
+  const rBuyDex = normalizeClientHlDex(rBuyEx, respRoute.buy_hl_dex, respRoute.buy_raw_symbol);
+  const rSellDex = normalizeClientHlDex(rSellEx, respRoute.sell_hl_dex, respRoute.sell_raw_symbol);
+  return rBuyDex === qBuyDex && rSellDex === qSellDex;
+}
+
+function formatDossierLegLabel(
+  exchange?: string | null,
+  marketType?: string | null,
+  hlDex?: string | null,
+  rawSymbol?: string | null
+): string {
+  const ex = normalizeClientExchange(exchange) || "?";
+  const dex = normalizeClientHlDex(ex, hlDex, rawSymbol);
+  const mkt = (marketType || "future").trim().toLowerCase() === "spot" ? "现货" : "";
+  return `${ex}${dex ? `(${dex})` : ""}${mkt}`;
 }
 
 function buildCanonicalRouteKey(params: {
@@ -2450,6 +2493,13 @@ export function TriagePage() {
     try {
       const resp = await getTriageDossier(query, controller.signal);
       if (seq !== quickDraftSeqRef.current || controller.signal.aborted) return;
+      if (!doesDossierRouteMatchQuery(query, resp.route)) {
+        const expText = `${formatDossierLegLabel(query.buy_exchange, query.buy_market_type, query.buy_hl_dex, query.buy_raw_symbol)}→${formatDossierLegLabel(query.sell_exchange, query.sell_market_type, query.sell_hl_dex, query.sell_raw_symbol)}`;
+        const gotText = `${formatDossierLegLabel(resp.route?.buy_exchange, resp.route?.buy_market_type, resp.route?.buy_hl_dex, resp.route?.buy_raw_symbol)}→${formatDossierLegLabel(resp.route?.sell_exchange, resp.route?.sell_market_type, resp.route?.sell_hl_dex, resp.route?.sell_raw_symbol)}`;
+        message.error(`建卡路线校验失败：期望 ${expText}，实际返回 ${gotText}，已拦截以防误建卡`);
+        return;
+      }
+      setDraftPresetOverride(null);
       setQuickDraftDossier(resp);
       setQuickDraftOpen(true);
       setDrawerOpen(true);

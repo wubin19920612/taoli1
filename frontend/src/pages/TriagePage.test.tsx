@@ -6,6 +6,7 @@ import {
   confirmWebAstroDraft,
   deleteTriageSentinel,
   getAstroDraft,
+  getTriageAmbush,
   getTriageDossier,
   getTriagePricePerformance,
   listAstroDrafts,
@@ -87,6 +88,7 @@ vi.mock("../api/triage", async () => {
     upsertTriageSentinel: vi.fn(),
     deleteTriageSentinel: vi.fn(),
     updateTriageSentinelRadarSettings: vi.fn(),
+    getTriageAmbush: vi.fn(),
     getTriageDossier: vi.fn(),
     muteTriageRoute: vi.fn(),
     removeTriageMute: vi.fn(),
@@ -5834,6 +5836,170 @@ describe("TriagePage & AstroDraftDrawer (Phase 2)", () => {
       unmount();
     } finally {
       vi.useRealTimers();
+      window.history.replaceState({}, "", "/");
+    }
+  });
+
+  it("#T074: blocks drifted quick-create routes, normalizes HL dex null/main, and clears stale ambush presetOverride", async () => {
+    window.history.replaceState({}, "", "/?page=triage");
+    const baseResp = makeSignalsResp();
+    const superSig: TriageSignalItem = {
+      ...baseResp.actionable[0],
+      signal_id: "32d5581df94f41eb",
+      symbol: "SUPERUSDT",
+      pair_type: "FF",
+      strategy_type: "SPREAD_REVERSION",
+      route: {
+        ...baseResp.actionable[0].route,
+        symbol: "SUPERUSDT",
+        pair_type: "FF",
+        buy_exchange: "hyperliquid",
+        buy_market_type: "future",
+        buy_raw_symbol: "SUPER",
+        buy_hl_dex: null,
+        sell_exchange: "bybit",
+        sell_market_type: "future",
+        sell_raw_symbol: "SUPERUSDT",
+        sell_hl_dex: null
+      },
+      metrics: {
+        ...baseResp.actionable[0].metrics,
+        queue_tier: "J",
+        trigger_mode: "SPREAD_PULSE"
+      }
+    };
+    vi.mocked(listTriageSignals).mockResolvedValue({
+      ...baseResp,
+      actionable: [superSig],
+      watch: [],
+      pinned: []
+    });
+    const baseDossier = makeDossier();
+    const makeSuperDossier = (buyEx: string, buyDex: string | null, pairName = "SUPER-SUPER"): TriageDossierResponse => ({
+      ...baseDossier,
+      route: {
+        ...baseDossier.route,
+        symbol: "SUPERUSDT",
+        pair_type: "FF",
+        buy_exchange: buyEx,
+        buy_market_type: "future",
+        buy_raw_symbol: buyEx === "hyperliquid" ? (buyDex === "xyz" ? "xyz:SUPER" : "SUPER") : "SUPERUSDT",
+        buy_hl_dex: buyDex,
+        sell_exchange: "bybit",
+        sell_market_type: "future",
+        sell_raw_symbol: "SUPERUSDT",
+        sell_hl_dex: null
+      },
+      astro_context: {
+        ...baseDossier.astro_context,
+        recommended_params: baseDossier.astro_context.recommended_params
+          ? {
+              ...baseDossier.astro_context.recommended_params,
+              pair_name: pairName
+            }
+          : null
+      }
+    });
+    vi.mocked(getTriageAmbush).mockResolvedValue({
+      items: [
+        {
+          pair_key: "SUPERUSDT:hyperliquid:bybit",
+          symbol: "SUPERUSDT",
+          legs: {
+            x: { exchange: "hyperliquid", hl_dex: "main", raw_symbol: "SUPER", cap_source: "AUTHORITATIVE", phase: "flat" },
+            y: { exchange: "bybit", hl_dex: null, raw_symbol: "SUPERUSDT", cap_source: "AUTHORITATIVE", phase: "flat" }
+          },
+          cracks: [],
+          volcano: { peak72_pct: 3.2, waves_72h: 2, rev_ratio: 0.7, alpha: 0.8, sparkline_96: [0.1, 0.2] },
+          index: { split_pct: 0.05, prem_source: "native" },
+          plan_a: {
+            route_key: "SUPERUSDT:hyperliquid:future:main:SUPER->bybit:future::SUPERUSDT",
+            buy_token: "hl:",
+            sell_token: "bybit",
+            status: "READY",
+            executable: true,
+            score_prem: 0.6,
+            tiers: [{ label: "A", open_pct: 1.0, close_pct: 0.1, close_basis: "live" }],
+            toxic: { flag: false, n: 0, prefill_blocked: false },
+            invalidation: { state: "valid", reasons: [] },
+            draft_prefill: {
+              symbol: "SUPERUSDT",
+              pair_type: "FF",
+              pair_name: "SUPER-AMBUSH",
+              buy_exchange: "hyperliquid",
+              sell_exchange: "bybit",
+              card_variant: "non_gc",
+              open_spread_pct: 1.0,
+              close_spread_pct: 0.1,
+              max_trade_usdt: 500,
+              min_notional: 50,
+              max_notional: 1000,
+              leverage: 3,
+              disable_close: false,
+              strategy_intent: "SPREAD_REVERSION",
+              buy_raw_symbol: "SUPER",
+              sell_raw_symbol: "SUPERUSDT",
+              buy_market_type: "future",
+              sell_market_type: "future",
+              buy_hl_dex: "main",
+              sell_hl_dex: null
+            }
+          },
+          plan_b: {
+            route_key: "SUPERUSDT:bybit:future::SUPERUSDT->hyperliquid:future:main:SUPER",
+            buy_token: "bybit",
+            sell_token: "hl:",
+            status: "WAIT_FLAT",
+            executable: false,
+            score_prem: 0.1,
+            tiers: [],
+            toxic: { flag: false, n: 0, prefill_blocked: false },
+            invalidation: { state: "valid", reasons: [] }
+          },
+          score: 80,
+          stage: "flat",
+          data_degraded: false,
+          degraded_reasons: [],
+          updated_at_ms: Date.now()
+        }
+      ],
+      summary: { count: 1, a_ready: 1, b_ready: 0, muted_hidden: 0 },
+      warming_up: false,
+      generated_at_ms: Date.now(),
+      schema_version: 1
+    });
+
+    try {
+      vi.mocked(getTriageDossier).mockResolvedValue(makeSuperDossier("hyperliquid", "main", "SUPER-INIT"));
+      const { unmount } = render(<TriagePage />);
+      const createBtn = await screen.findByTestId("triage-card-create-btn");
+      await waitFor(() => expect(vi.mocked(getTriageDossier).mock.calls.length).toBeGreaterThanOrEqual(1));
+
+      // 1) 1:1 复现 SUPER 事故：点击 hyperliquid→bybit，返回 bitget→bybit -> 报错拦截且不弹抽屉
+      vi.mocked(getTriageDossier).mockResolvedValueOnce(makeSuperDossier("bitget", null, "HIJACK-PAIR"));
+      fireEvent.click(createBtn);
+      expect(await screen.findByText(/建卡路线校验失败.*hyperliquid\(main\)→bybit.*bitget→bybit/)).toBeTruthy();
+      expect(screen.queryByDisplayValue("HIJACK-PAIR")).toBeNull();
+
+      // 2) HL dex 漂移：点击 hyperliquid(null→main)，返回 hyperliquid(xyz) -> 同样拦截
+      vi.mocked(getTriageDossier).mockResolvedValueOnce(makeSuperDossier("hyperliquid", "xyz", "XYZ-DRIFT"));
+      fireEvent.click(createBtn);
+      expect(await screen.findByText(/建卡路线校验失败.*hyperliquid\(main\)→bybit.*hyperliquid\(xyz\)→bybit/)).toBeTruthy();
+      expect(screen.queryByDisplayValue("XYZ-DRIFT")).toBeNull();
+
+      // 3) 先通过埋伏池打开带 presetOverride 的抽屉，再不关闭抽屉直接点普通卡片「+ 建卡」（null vs "main" 归一化放行）
+      vi.mocked(getTriageDossier).mockResolvedValue(makeSuperDossier("hyperliquid", "main", "SUPER-OK"));
+      fireEvent.click(await screen.findByTestId("topbar-ambush-btn"));
+      fireEvent.click(await screen.findByTestId("ambush-create-a-SUPERUSDT"));
+      expect(await screen.findByText(/已套用预设「结构埋伏 · 剧本A」/)).toBeTruthy();
+
+      fireEvent.click(createBtn);
+      await waitFor(() => {
+        expect(screen.getByDisplayValue("SUPER-OK")).toBeTruthy();
+        expect(screen.queryByText(/已套用预设「结构埋伏 · 剧本A」/)).toBeNull();
+      });
+      unmount();
+    } finally {
       window.history.replaceState({}, "", "/");
     }
   });

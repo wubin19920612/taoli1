@@ -4968,6 +4968,17 @@ class SemiSignalEngine:
             else:
                 break
 
+    def evict_recent_watch(self, signal_id: str | None) -> bool:
+        """从近期 O/WATCH 内存缓存与当前 O 层队列显式摘除指定 signal_id，防止晋升 S/J 或关闭后旧路线压制 SQLite 真身。"""
+        sid = str(signal_id or "").strip()
+        if not sid:
+            return False
+        evicted = self._recent_watch_by_id.pop(sid, None) is not None
+        if self._o_tier_queue and any(item.signal_id == sid for item in self._o_tier_queue):
+            self._o_tier_queue = [item for item in self._o_tier_queue if item.signal_id != sid]
+            evicted = True
+        return evicted
+
     def get_watch_signal(self, signal_id: str) -> dict[str, Any] | None:
         """零锁内存查找 WATCH / O 层信号（先查当前队列，再查近期有界缓存），避免阻塞于 SQLite。"""
         for item in (*self._o_tier_queue, *self._spread_watch_queue, *self._funding_watch_queue, *self._interval_watch_queue):
@@ -13718,6 +13729,7 @@ class SemiSignalEngine:
                         active_primary = incumbent_entry
 
             if tr.new_state == "CLOSED":
+                self.evict_recent_watch(wave.signal_id)
                 push_dec = self.push_policy.decide(
                     event_kind="CLOSE",
                     group_key=wave.group_key,
@@ -13806,6 +13818,7 @@ class SemiSignalEngine:
                 now_ms=now_ms,
             )
             if tr_drop.new_state == "CLOSED":
+                self.evict_recent_watch(existing_w.signal_id)
                 push_dec_d = self.push_policy.decide(
                     event_kind="CLOSE",
                     group_key=existing_w.group_key,
@@ -14001,6 +14014,9 @@ class SemiSignalEngine:
                     except Exception:  # noqa: BLE001 - 单组落库异常绝不拖垮整拍其余币种，且不消费推送冷却配额
                         db_ok = False
                         logger.warning("unified_queue upsert_unified_wave_signal failed sym=%s", primary.symbol, exc_info=True)
+                if db_ok:
+                    # 仅在 SQLite 落库成功后摘除旧 O 层缓存，避免落库前双池同瞬消失或落库失败导致深链 404
+                    self.evict_recent_watch(wave.signal_id)
                 if db_ok and ev_kind is not None:
                     self.push_policy.commit_decision(
                         push_dec,
@@ -14090,6 +14106,7 @@ class SemiSignalEngine:
             # 若原波次曾落盘在 S/J 层且因正常降层（advance_wave 已先把 wave.tier 改为 O）或溢出/截断退入 O，静默灰显原库记录
             if was_persisted_sj:
                 wave.tier = "O"
+                self.evict_recent_watch(wave.signal_id)
                 if self.repo is not None:
                     push_dec = self.push_policy.decide(
                         event_kind="DOWNGRADE",
@@ -14198,6 +14215,7 @@ class SemiSignalEngine:
                 now_ms=now_ms,
             )
             if tr.new_state == "CLOSED":
+                self.evict_recent_watch(wave.signal_id)
                 closed_cnt += 1
                 push_dec = self.push_policy.decide(
                     event_kind="CLOSE",
@@ -14259,6 +14277,8 @@ class SemiSignalEngine:
                 if wave is not None and wave.state != "CLOSED" and wave.tier in {"S", "J"}:
                     continue
                 closed_orphan_groups.add(gk)
+                if wave is None or wave.state == "CLOSED":
+                    self.evict_recent_watch(row.get("signal_id"))
                 orphan_reason = (
                     "重启孤儿/失联波次自动撤旧"
                     if wave is None
