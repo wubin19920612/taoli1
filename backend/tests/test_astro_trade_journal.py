@@ -437,12 +437,12 @@ async def test_full_lifecycle_sticky_frame_snapshot_signals_and_reopen(tmp_path,
         assert rc["close_reason"] == "FLAT"
         assert rc["open_avg_a"] == 1.0 and rc["open_avg_b"] == 1.03
         assert rc["add_count"] == 1 and rc["reduce_count"] == 1 and rc["fill_count"] == 5
-        assert rc["est_pnl_usdt"] == pytest.approx(15.0)
+        assert rc["est_pnl_usdt"] == pytest.approx(5.1219, abs=1e-4)
         assert rc["max_unrealized_usdt"] == pytest.approx(18.8)
         assert rc["close_spread_pct"] == pytest.approx(0.45)
         assert rc["close_snapshot"]["close_spread_source"] == "LAST_HOLDING_FRAME"
-        assert rc["close_snapshot"]["est_pnl_source"] == "last_frame_unrealized"
-        assert rc["est_spread_capture_pct"] == pytest.approx(2.76 - 0.45, abs=1e-4)
+        assert rc["close_snapshot"]["est_pnl_source"] == "reduce_events_spread_sum"
+        assert rc["est_spread_capture_pct"] == pytest.approx(2.525, abs=1e-3)
         assert [e["event_type"] for e in rc["events"]] == ["OPEN", "ADD", "REDUCE", "REBALANCE", "CLOSE"]
 
         # Tick 7: 同卡再次开仓（双腿齐全 -> 使用真实成交均价算开仓价差 AVG_OPEN_FILL）

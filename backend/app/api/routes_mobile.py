@@ -849,6 +849,15 @@ async def mobile_astro_trade_journal(
     )
     if repo is None:
         raise HTTPException(503, "Astro 实盘留档服务未初始化")
+    reconciler = getattr(request.app.state, "astro_trade_reconciler", None) or getattr(
+        journal, "reconciler", None
+    )
+    key_configured = False
+    if reconciler is not None:
+        try:
+            key_configured = bool(await reconciler.is_key_configured())
+        except Exception:  # noqa: BLE001
+            key_configured = False
     return await repo.query_journal(
         status=status,
         card_id=card_id,
@@ -858,6 +867,7 @@ async def mobile_astro_trade_journal(
         limit=limit,
         offset=offset,
         include_events=include_events,
+        key_configured=key_configured,
     )
 
 

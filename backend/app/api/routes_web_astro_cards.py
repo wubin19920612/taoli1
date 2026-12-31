@@ -15,6 +15,8 @@ from fastapi.responses import JSONResponse
 from app.core.security import client_ip, require_authentication
 from app.models.position_guardian import WebAstroGuardianDossier
 from app.models.web_astro_cards import (
+    AstroTradeJournalReconcileRequest,
+    AstroTradeJournalReconcileResponse,
     AstroTradeJournalResponse,
     WebAstroCardCommitRequest,
     WebAstroCardCommitResponse,
@@ -232,6 +234,15 @@ async def list_astro_trade_journal(
     )
     if repo is None:
         raise HTTPException(503, "Astro 实盘留档服务未初始化")
+    reconciler = getattr(request.app.state, "astro_trade_reconciler", None) or getattr(
+        journal, "reconciler", None
+    )
+    key_configured = False
+    if reconciler is not None:
+        try:
+            key_configured = bool(await reconciler.is_key_configured())
+        except Exception:  # noqa: BLE001 - fail-open
+            key_configured = False
     return await repo.query_journal(
         status=status,
         card_id=card_id,
@@ -241,6 +252,60 @@ async def list_astro_trade_journal(
         limit=limit,
         offset=offset,
         include_events=include_events,
+        key_configured=key_configured,
+    )
+
+
+@router.post(
+    "/journal/reconcile",
+    response_model=AstroTradeJournalReconcileResponse,
+    dependencies=[Depends(_verify_same_origin_intent)],
+)
+async def reconcile_astro_trade_journal(
+    request: Request,
+    body: AstroTradeJournalReconcileRequest,
+):
+    """手动触发单轮重算、在途已结费用同步或历史一键真账回填（纯只读交易所查询 + 单飞限频）。"""
+    from app.services.astro_trade_reconciler import (
+        ReconcilerBusyError,
+        ReconcilerRateLimitError,
+    )
+
+    journal = getattr(request.app.state, "astro_trade_journal", None)
+    reconciler = getattr(request.app.state, "astro_trade_reconciler", None) or getattr(
+        journal, "reconciler", None
+    )
+    if reconciler is None:
+        raise HTTPException(503, "Astro 实盘真账对账服务未初始化")
+    try:
+        result = await reconciler.reconcile(
+            round_id=body.round_id.strip() if isinstance(body.round_id, str) and body.round_id.strip() else None,
+            mode=body.mode,
+            force=bool(body.force),
+            respect_cooldown=True,
+        )
+    except ReconcilerBusyError as exc:
+        raise HTTPException(409, str(exc)) from None
+    except ReconcilerRateLimitError as exc:
+        return JSONResponse(
+            status_code=429,
+            content={"detail": str(exc), "retry_after_s": round(exc.retry_after_s, 1)},
+            headers={"Retry-After": str(max(1, int(round(exc.retry_after_s))))},
+        )
+    return AstroTradeJournalReconcileResponse(
+        ok=bool(result.get("ok")),
+        key_configured=bool(result.get("key_configured")),
+        account_label=str(result.get("account_label") or ""),
+        status=str(result.get("status") or "error"),
+        message=str(result.get("message") or ""),
+        checked_count=int(result.get("checked_count") or 0),
+        verified_count=int(result.get("verified_count") or 0),
+        shared_count=int(result.get("shared_count") or 0),
+        partial_count=int(result.get("partial_count") or 0),
+        estimated_count=int(result.get("estimated_count") or 0),
+        failed_count=int(result.get("failed_count") or 0),
+        updated_round_ids=[str(x) for x in (result.get("updated_round_ids") or [])],
+        errors=list(result.get("errors") or []),
     )
 
 

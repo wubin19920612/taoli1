@@ -162,6 +162,7 @@ from app.services.astro_trade_journal import (
     AstroTradeJournalRepository,
     AstroTradeJournalService,
 )
+from app.services.astro_trade_reconciler import AstroTradeReconcilerService
 from app.services.collector import MarketCollector, default_exchange_adapters, run_collector_loop
 from app.services.data_filters import filter_opportunities
 from app.services.feishu import FeishuConfig, FeishuNotifier
@@ -1713,6 +1714,28 @@ def create_app(
             master_key=app_settings.account_credentials_master_key,
             dashboard_password=app_settings.dashboard_password,
         )
+
+        def _reconcile_price_lookup(coin: str) -> float | None:
+            target = (coin or "").strip().upper()
+            if not target:
+                return None
+            want = {f"{target}USDT", f"{target}USDC"}
+            markets = store.get_markets() if hasattr(store, "get_markets") else []
+            for m in markets:
+                if getattr(m, "symbol", "") in want:
+                    px = getattr(m, "mark_price", None) or getattr(m, "bid", None)
+                    if isinstance(px, (int, float)) and px > 0:
+                        return float(px)
+            return None
+
+        app.state.astro_trade_reconciler = AstroTradeReconcilerService(
+            app.state.astro_trade_journal_repo,
+            account_connection_service=app.state.account_connection_service,
+            settings=app_settings,
+            http_client=query_http_client,
+            price_lookup=_reconcile_price_lookup,
+        )
+        app.state.astro_trade_journal.reconciler = app.state.astro_trade_reconciler
         if getattr(app.state, "trade_availability_service", None) is not None:
             app.state.trade_availability_service.account_connection_service = (
                 app.state.account_connection_service
@@ -2418,6 +2441,13 @@ def create_app(
                     await collector.close()
                 if announcement_provider is not None:
                     await announcement_provider.aclose()
+                # 先于 account_connection_service 与 query_http_client 取消后台真账对账任务，防止停机窗口误写错误
+                journal_pre = getattr(app.state, "astro_trade_journal", None)
+                if journal_pre is not None and hasattr(journal_pre, "cancel_reconcile_tasks"):
+                    try:
+                        await journal_pre.cancel_reconcile_tasks()
+                    except Exception:  # noqa: BLE001
+                        logger.warning("Failed to cancel astro trade reconcile tasks on shutdown", exc_info=True)
                 await _close_state_resources(
                     app,
                     "astro_client",
@@ -2568,6 +2598,7 @@ def create_app(
     app.state.web_astro_card_service = None
     app.state.astro_trade_journal_repo = None
     app.state.astro_trade_journal = None
+    app.state.astro_trade_reconciler = None
     app.state.service_controller = DockerServiceController(
         ServiceControlConfig(
             enabled=app_settings.service_control_enabled,

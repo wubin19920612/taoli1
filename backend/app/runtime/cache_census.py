@@ -314,6 +314,7 @@ SERVICE_PATHS = (
     "astro_trade_journal._last_positions",
     "astro_trade_journal._last_holding_frames",
     "astro_trade_journal._missing_streaks",
+    "astro_trade_journal._reconcile_tasks",
     "position_guardian._reports_by_card_id",
     "position_guardian._alert_states",
     "position_guardian._ann_by_base",

@@ -729,6 +729,7 @@ class WebAstroPreferencesUpdateRequest(BaseModel):
 
 AstroTradeRoundStatus = Literal["OPEN", "CLOSED", "CLOSED_DISAPPEARED"]
 AstroTradeOpenSource = Literal["LIVE_OPEN", "RECOVERED_ON_STARTUP"]
+AstroTradeReconcileStatus = Literal["ESTIMATED", "PARTIAL", "SHARED_LEG", "VERIFIED"]
 AstroTradeFillEventType = Literal[
     "OPEN",
     "ADD",
@@ -782,6 +783,7 @@ class AstroTradeRoundItem(BaseModel):
     add_count: int
     reduce_count: int
     open_signal_id: str | None = None
+    open_snapshot_id: int | None = None
     open_signal_strategy: str | None = None
     open_signal_trigger_mode: str | None = None
     open_avg_a: float | None = None
@@ -800,10 +802,42 @@ class AstroTradeRoundItem(BaseModel):
     close_realized_profit: float | None = None
     est_pnl_usdt: float | None = None
     est_spread_capture_pct: float | None = None
+    reconcile_status: AstroTradeReconcileStatus = "ESTIMATED"
+    reconciled_at_ms: int | None = None
+    reconcile_error: str | None = None
+    actual_open_avg_a: float | None = None
+    actual_open_avg_b: float | None = None
+    actual_close_avg_a: float | None = None
+    actual_close_avg_b: float | None = None
+    actual_open_spread_pct: float | None = None
+    actual_close_spread_pct: float | None = None
+    actual_spread_capture_pct: float | None = None
+    actual_trade_pnl_usdt: float | None = None
+    actual_funding_usdt: float | None = None
+    actual_fee_usdt: float | None = None
+    actual_net_pnl_usdt: float | None = None
+    actual_trade_count: int | None = None
+    actual_funding_count: int | None = None
+    reconcile_meta: dict = Field(default_factory=dict)
     open_snapshot: dict = Field(default_factory=dict)
     close_snapshot: dict | None = None
     updated_at_ms: int
     events: list[AstroTradeFillEventItem] = Field(default_factory=list)
+
+
+class AstroTradeJournalSummary(BaseModel):
+    key_configured: bool = False
+    verified_count: int = 0
+    shared_count: int = 0
+    partial_count: int = 0
+    estimated_count: int = 0
+    verified_net_pnl_usdt: float = 0.0
+    verified_trade_pnl_usdt: float = 0.0
+    verified_funding_usdt: float = 0.0
+    verified_fee_usdt: float = 0.0
+    total_est_pnl_usdt: float = 0.0
+    combined_pnl_usdt: float = 0.0
+    last_reconciled_at_ms: int | None = None
 
 
 class AstroTradeJournalResponse(BaseModel):
@@ -811,4 +845,29 @@ class AstroTradeJournalResponse(BaseModel):
     open_count: int
     closed_count: int
     disappeared_count: int
+    summary: AstroTradeJournalSummary | None = None
     items: list[AstroTradeRoundItem] = Field(default_factory=list)
+
+
+class AstroTradeJournalReconcileRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    round_id: str | None = Field(default=None, max_length=64)
+    mode: Literal["unreconciled", "all", "open"] = "unreconciled"
+    force: bool = False
+
+
+class AstroTradeJournalReconcileResponse(BaseModel):
+    ok: bool
+    key_configured: bool
+    account_label: str = ""
+    status: str = "ok"
+    message: str = ""
+    checked_count: int = 0
+    verified_count: int = 0
+    shared_count: int = 0
+    partial_count: int = 0
+    estimated_count: int = 0
+    failed_count: int = 0
+    updated_round_ids: list[str] = Field(default_factory=list)
+    errors: list[dict] = Field(default_factory=list)

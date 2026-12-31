@@ -11,6 +11,7 @@ import {
   fetchWebAstroTradeJournal,
   previewWebAstroCard,
   reconcileWebAstroOp,
+  reconcileWebAstroTradeJournal,
   refreshWebAstroGateHealth,
   updateWebAstroPreferences,
   updateWebAstroSwitch,
@@ -81,6 +82,7 @@ vi.mock("../api/astroCards", async () => {
     reconcileWebAstroOp: vi.fn(),
     fetchWebAstroOps: vi.fn(),
     fetchWebAstroTradeJournal: vi.fn(),
+    reconcileWebAstroTradeJournal: vi.fn(),
     fetchWebAstroSwitch: vi.fn(),
     updateWebAstroSwitch: vi.fn(),
     updateWebAstroPreferences: vi.fn(),
@@ -3503,6 +3505,203 @@ describe("AstroCardsStore & AstroCardsPage", () => {
     expect(fetchWebAstroTradeJournal).toHaveBeenCalledWith(
       expect.objectContaining({ status: "OPEN", symbol: "NONE", offset: 0, include_events: false })
     );
+  });
+
+  it("#T080: renders reconcile summary bar, 4-state badges, unconfigured key guide, expanded 4-item breakdown and reconcile buttons", async () => {
+    vi.mocked(fetchWebAstroCards).mockResolvedValue({
+      cards: [makeCard({ id: "c-r1", name: "ACU" })],
+      total_count: 1,
+      filtered_count: 1,
+      fetched_at_ms: Date.now(),
+      cache_age_ms: 50,
+      switch: makeSwitch(),
+      unknown_card_ids: [],
+    });
+    vi.mocked(fetchLiqRiskOverview).mockResolvedValue({
+      is_muted: false,
+      muted_until_ms: null,
+      accounts: [],
+      summary: {
+        account_count: 0,
+        stale_count: 0,
+        highest_level: "safe",
+        gc_account: null,
+        worst_other_account: null,
+        spot_exit_risk_count: 0,
+      },
+    } as unknown as LiqRiskOverviewResponse);
+
+    const t0 = Date.UTC(2026, 11, 30, 8, 0, 0);
+    const baseRound = {
+      round_id: "r-ver",
+      card_id: "c-r1",
+      card_name: "ACU-ACU",
+      pair_type: "FF",
+      buy_ex: "gc-okx",
+      sell_ex: "gc-binance",
+      symbol_a: "ACUUSDT",
+      symbol_b: "ACUUSDT",
+      status: "CLOSED",
+      open_source: "LIVE_OPEN",
+      opened_at_ms: t0,
+      closed_at_ms: t0 + 3_600_000,
+      close_reason: "FLAT",
+      duration_s: 3600,
+      fill_count: 4,
+      add_count: 1,
+      reduce_count: 1,
+      open_signal_id: null,
+      open_snapshot_id: null,
+      open_signal_strategy: "SPREAD_REVERSION",
+      open_signal_trigger_mode: null,
+      open_avg_a: 1.0,
+      open_avg_b: 1.02,
+      peak_notional_usdt: 1000,
+      last_qty_a: 0,
+      last_qty_b: 0,
+      last_avg_open_a: 1.0,
+      last_avg_open_b: 1.02,
+      last_notional_usdt: 0,
+      last_unrealized_usdt: 0,
+      max_unrealized_usdt: 18,
+      min_unrealized_usdt: -2,
+      open_spread_pct: 2.0,
+      close_spread_pct: 0.5,
+      close_realized_profit: null,
+      est_pnl_usdt: 14.0,
+      est_spread_capture_pct: 1.5,
+      reconcile_status: "VERIFIED",
+      reconciled_at_ms: t0 + 3_700_000,
+      reconcile_error: null,
+      actual_open_avg_a: 1.0,
+      actual_open_avg_b: 1.02,
+      actual_close_avg_a: 1.01,
+      actual_close_avg_b: 1.015,
+      actual_open_spread_pct: 2.0,
+      actual_close_spread_pct: 0.5,
+      actual_spread_capture_pct: 1.5,
+      actual_trade_pnl_usdt: 15.0,
+      actual_funding_usdt: 1.7,
+      actual_fee_usdt: 1.2,
+      actual_net_pnl_usdt: 15.5,
+      actual_trade_count: 4,
+      actual_funding_count: 2,
+      reconcile_meta: { verified_legs: ["A", "B"], estimated_legs: [], shared_legs: [] },
+      open_snapshot: {},
+      close_snapshot: null,
+      updated_at_ms: t0 + 3_600_000,
+      events: [],
+    };
+    const sharedRound = {
+      ...baseRound,
+      round_id: "r-sh",
+      card_name: "OPENAI-OAI",
+      reconcile_status: "SHARED_LEG",
+      actual_net_pnl_usdt: 9.5,
+      reconcile_meta: {
+        verified_legs: ["A", "B"],
+        estimated_legs: [],
+        shared_legs: ["B"],
+        shared_leg_peers: [{ round_id: "r-sh2", card_name: "OPENAI-OAI-2", leg: "B", share_pct: 62.5 }],
+      },
+    };
+    const partialRound = {
+      ...baseRound,
+      round_id: "r-pt",
+      card_name: "PROVE-PROVE",
+      sell_ex: "bitget",
+      reconcile_status: "PARTIAL",
+      actual_net_pnl_usdt: 4.2,
+      reconcile_meta: { verified_legs: ["A"], estimated_legs: ["B"], shared_legs: [] },
+    };
+    const estRound = {
+      ...baseRound,
+      round_id: "r-est",
+      card_name: "ENJ-ENJ",
+      reconcile_status: "ESTIMATED",
+      actual_net_pnl_usdt: null,
+      actual_open_spread_pct: null,
+      actual_close_spread_pct: null,
+      actual_spread_capture_pct: null,
+      est_pnl_usdt: 11.2,
+      reconcile_meta: { est_pnl_source: "reduce_events_spread_sum" },
+    };
+
+    vi.mocked(fetchWebAstroTradeJournal).mockResolvedValue({
+      total: 4,
+      open_count: 0,
+      closed_count: 4,
+      disappeared_count: 0,
+      summary: {
+        key_configured: false,
+        verified_count: 1,
+        shared_count: 1,
+        partial_count: 1,
+        estimated_count: 1,
+        verified_net_pnl_usdt: 29.2,
+        verified_trade_pnl_usdt: 30.0,
+        verified_funding_usdt: 1.7,
+        verified_fee_usdt: 2.5,
+        total_est_pnl_usdt: 11.2,
+        combined_pnl_usdt: 40.4,
+        last_reconciled_at_ms: t0 + 3_700_000,
+      },
+      items: [baseRound, sharedRound, partialRound, estRound],
+    });
+    vi.mocked(reconcileWebAstroTradeJournal).mockResolvedValue({
+      ok: false,
+      key_configured: false,
+      account_label: "",
+      status: "unconfigured",
+      message: "未配置已启用的 Gate CrossEx 纯只读 API Key",
+      checked_count: 4,
+      verified_count: 0,
+      shared_count: 0,
+      partial_count: 0,
+      estimated_count: 1,
+      failed_count: 0,
+      updated_round_ids: ["r-est"],
+      errors: [],
+    });
+
+    render(<AstroCardsPage />);
+    await screen.findByText("Astro 卡片管控");
+    fireEvent.click(screen.getByRole("button", { name: /实盘留档/ }));
+
+    expect(await screen.findByLabelText("真账汇总条")).toBeTruthy();
+    expect(screen.getByText("真账 1")).toBeTruthy();
+    expect(screen.getByText("共享分摊 1")).toBeTruthy();
+    expect(screen.getByText("半真账 1")).toBeTruthy();
+    expect(screen.getByText("估算 1")).toBeTruthy();
+    expect(screen.getByText("+15.50 U")).toBeTruthy();
+    expect(screen.getByText("累加估算·未含费息")).toBeTruthy();
+
+    // 点击「同步交易所真账」
+    fireEvent.click(screen.getByRole("button", { name: /同步交易所真账/ }));
+    await waitFor(() =>
+      expect(reconcileWebAstroTradeJournal).toHaveBeenCalledWith({ mode: "unreconciled", force: false })
+    );
+    expect(await screen.findByText(/未配置已启用的 Gate CrossEx 纯只读 API Key/)).toBeTruthy();
+
+    // 展开第 2 行（SHARED_LEG）验证 4 项拆解与共享腿提示 + 单轮重算
+    const expandBtns = document.querySelectorAll(".ant-table-row-expand-icon");
+    fireEvent.click(expandBtns[1] as HTMLElement);
+    expect(await screen.findByText(/OPENAI-OAI-2（B腿 占比 62.5%）/)).toBeTruthy();
+    expect(screen.getByText("价差盈亏")).toBeTruthy();
+    expect(screen.getByText("资金费净额（收+/付-）")).toBeTruthy();
+    expect(screen.getByText("手续费（支出+/返佣-）")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /重算此轮/ }));
+    await waitFor(() =>
+      expect(reconcileWebAstroTradeJournal).toHaveBeenCalledWith({ round_id: "r-sh", force: true })
+    );
+
+    // 验证直达「账户连接」跳转事件
+    const onNav = vi.fn();
+    window.addEventListener("taoli1:navigate", onNav);
+    fireEvent.click(screen.getByRole("button", { name: /去「账户连接」配置/ }));
+    window.removeEventListener("taoli1:navigate", onNav);
+    expect(window.location.search).toContain("page=account-connections");
+    expect(onNav).toHaveBeenCalled();
   });
 
   it("#T034: 标的快捷筛选栏按 Union-Find 归并异名、按活跃度排序并支持与状态筛选正交叠加和清空", async () => {

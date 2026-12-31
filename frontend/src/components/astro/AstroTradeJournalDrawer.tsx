@@ -1,4 +1,4 @@
-import { ReloadOutlined } from "@ant-design/icons";
+import { ReloadOutlined, SyncOutlined } from "@ant-design/icons";
 import {
   Alert,
   Button,
@@ -13,14 +13,17 @@ import {
   Tag,
   Timeline,
   Typography,
+  theme,
 } from "antd";
 import type { ColumnsType } from "antd/es/table";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import {
   fetchWebAstroTradeJournal,
+  reconcileWebAstroTradeJournal,
   type AstroTradeFillEventItem,
   type AstroTradeJournalResponse,
+  type AstroTradeReconcilePeer,
   type AstroTradeRoundItem,
   type AstroTradeRoundStatus,
 } from "../../api/astroCards";
@@ -57,6 +60,13 @@ const ROUND_STATUS_META: Record<string, { label: string; color: string }> = {
   OPEN: { label: "在途", color: "blue" },
   CLOSED: { label: "已平", color: "green" },
   CLOSED_DISAPPEARED: { label: "删卡", color: "orange" },
+};
+
+const RECONCILE_BADGE_META: Record<string, { label: string; color: string }> = {
+  VERIFIED: { label: "真账", color: "green" },
+  SHARED_LEG: { label: "共享分摊", color: "orange" },
+  PARTIAL: { label: "半真账", color: "blue" },
+  ESTIMATED: { label: "估算", color: "default" },
 };
 
 function asObj(val: unknown): Record<string, unknown> | null {
@@ -103,6 +113,28 @@ function fmtQty(val: number | null | undefined): string {
   return Number(val.toFixed(6)).toString();
 }
 
+function hasActualPnl(r: AstroTradeRoundItem): boolean {
+  const st = (r.reconcile_status ?? "ESTIMATED").toUpperCase();
+  return (
+    (st === "VERIFIED" || st === "SHARED_LEG" || st === "PARTIAL") &&
+    typeof r.actual_net_pnl_usdt === "number" &&
+    Number.isFinite(r.actual_net_pnl_usdt)
+  );
+}
+
+function formatPeersHint(peers: AstroTradeReconcilePeer[] | undefined): string {
+  if (!Array.isArray(peers) || peers.length === 0) return "";
+  return peers
+    .map((p) => {
+      const pct =
+        typeof p.share_pct === "number" && Number.isFinite(p.share_pct)
+          ? ` 占比 ${p.share_pct.toFixed(1)}%`
+          : "";
+      return `${p.card_name || p.round_id.slice(0, 8)}（${p.leg}腿${pct}）`;
+    })
+    .join("、");
+}
+
 function renderLegSummary(label: string, rawLeg: unknown) {
   const leg = asObj(rawLeg);
   if (!leg) return `${label}: —`;
@@ -117,7 +149,12 @@ function renderLegSummary(label: string, rawLeg: unknown) {
   return parts.join(" · ");
 }
 
-function renderSnapshotBlock(title: string, snapshot: Record<string, unknown> | null | undefined) {
+function renderSnapshotBlock(
+  title: string,
+  snapshot: Record<string, unknown> | null | undefined,
+  borderColor: string,
+  secondaryColor: string
+) {
   const snap = asObj(snapshot);
   if (!snap || (!snap.pair_metrics && !snap.leg_a && !snap.leg_b)) return null;
   const pairMetrics = asObj(snap.pair_metrics);
@@ -129,7 +166,7 @@ function renderSnapshotBlock(title: string, snapshot: Record<string, unknown> | 
       style={{
         padding: "6px 10px",
         borderRadius: 6,
-        border: "1px solid rgba(148, 163, 184, 0.28)",
+        border: `1px solid ${borderColor}`,
         fontSize: 12,
         display: "grid",
         gap: 3,
@@ -141,7 +178,7 @@ function renderSnapshotBlock(title: string, snapshot: Record<string, unknown> | 
         {bookWidth !== null ? <span>盘口宽：{fmtSignedPct(bookWidth)}</span> : null}
         {netHr !== null ? <span>净小时资费：{fmtSignedPct(netHr, 4)}/h</span> : null}
       </div>
-      <div style={{ color: "var(--ant-color-text-secondary, #64748b)", display: "flex", flexWrap: "wrap", gap: "2px 16px" }}>
+      <div style={{ color: secondaryColor, display: "flex", flexWrap: "wrap", gap: "2px 16px" }}>
         <span>{renderLegSummary("A腿", snap.leg_a)}</span>
         <span>{renderLegSummary("B腿", snap.leg_b)}</span>
       </div>
@@ -149,7 +186,7 @@ function renderSnapshotBlock(title: string, snapshot: Record<string, unknown> | 
   );
 }
 
-function renderEventItem(ev: AstroTradeFillEventItem) {
+function renderEventItem(ev: AstroTradeFillEventItem, secondaryColor: string) {
   const meta = EVENT_META[ev.event_type] ?? { label: ev.event_type, color: "default" };
   const snap = asObj(ev.snapshot);
   const pairMetrics = asObj(snap?.pair_metrics);
@@ -170,7 +207,7 @@ function renderEventItem(ev: AstroTradeFillEventItem) {
           {ev.unrealized_usdt !== null ? <span>浮盈 {fmtUsdt(ev.unrealized_usdt, true)}</span> : null}
           {ev.leg_imbalance ? <Tag color="red" style={{ margin: 0 }}>单腿失衡</Tag> : null}
         </Space>
-        <div style={{ color: "var(--ant-color-text-secondary, #64748b)" }}>
+        <div style={{ color: secondaryColor }}>
           A: {fmtQty(ev.qty_a_before)} → {fmtQty(ev.qty_a_after)} ｜ B: {fmtQty(ev.qty_b_before)} → {fmtQty(ev.qty_b_after)}
           {ev.avg_open_a !== null || ev.avg_open_b !== null
             ? ` ｜ 均价 ${fmtQty(ev.avg_open_a)} / ${fmtQty(ev.avg_open_b)}`
@@ -178,7 +215,7 @@ function renderEventItem(ev: AstroTradeFillEventItem) {
           {idxDiff !== null ? ` ｜ 指数差 ${fmtSignedPct(idxDiff)}` : ""}
         </div>
         {snap ? (
-          <div style={{ color: "var(--ant-color-text-secondary, #64748b)", fontSize: 11.5 }}>
+          <div style={{ color: secondaryColor, fontSize: 11.5 }}>
             {renderLegSummary("A腿", snap.leg_a)} ｜ {renderLegSummary("B腿", snap.leg_b)}
           </div>
         ) : null}
@@ -188,6 +225,7 @@ function renderEventItem(ev: AstroTradeFillEventItem) {
 }
 
 export function AstroTradeJournalDrawer({ open, onClose }: AstroTradeJournalDrawerProps) {
+  const { token } = theme.useToken();
   const [statusFilter, setStatusFilter] = useState<JournalStatusFilter>("ALL");
   const [symbolInput, setSymbolInput] = useState("");
   const [appliedSymbol, setAppliedSymbol] = useState("");
@@ -199,10 +237,18 @@ export function AstroTradeJournalDrawer({ open, onClose }: AstroTradeJournalDraw
     open_count: 0,
     closed_count: 0,
     disappeared_count: 0,
+    summary: null,
     items: [],
   });
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [reconciling, setReconciling] = useState(false);
+  const [reconcilingRoundId, setReconcilingRoundId] = useState<string | null>(null);
+  const [reconcileBanner, setReconcileBanner] = useState<{
+    type: "success" | "info" | "warning" | "error";
+    text: string;
+    showAccountsLink?: boolean;
+  } | null>(null);
 
   const [expandedKeys, setExpandedKeys] = useState<string[]>([]);
   const [eventsByRound, setEventsByRound] = useState<Record<string, AstroTradeFillEventItem[]>>({});
@@ -212,6 +258,12 @@ export function AstroTradeJournalDrawer({ open, onClose }: AstroTradeJournalDraw
   const reqSeqRef = useRef(0);
   const detailSeqGenRef = useRef(0);
   const detailSeqRef = useRef<Record<string, number>>({});
+
+  const goAccountConnections = useCallback(() => {
+    window.history.pushState({}, "", "/?page=account-connections");
+    onClose();
+    window.dispatchEvent(new Event("taoli1:navigate"));
+  }, [onClose]);
 
   const loadJournal = useCallback(
     async (opts?: {
@@ -261,8 +313,87 @@ export function AstroTradeJournalDrawer({ open, onClose }: AstroTradeJournalDraw
 
   useEffect(() => {
     if (!open) return;
+    setReconcileBanner(null);
     void loadJournal({ clearExpanded: true });
   }, [open, loadJournal]);
+
+  const handleBatchReconcile = useCallback(
+    async (mode: "unreconciled" | "all" = "unreconciled") => {
+      setReconciling(true);
+      setReconcileBanner(null);
+      try {
+        const res = await reconcileWebAstroTradeJournal({
+          mode,
+          force: mode === "all",
+        });
+        if (!res.key_configured) {
+          setReconcileBanner({
+            type: "warning",
+            text: res.message || "未配置 Gate CrossEx 纯只读 API Key，已完成估算态累加修复。",
+            showAccountsLink: res.status === "unconfigured",
+          });
+        } else if (!res.ok) {
+          setReconcileBanner({
+            type: "error",
+            text: res.message || "交易所真账对账失败，已保留原有真账数据。",
+          });
+        } else {
+          setReconcileBanner({
+            type: "success",
+            text: `${res.message}${res.account_label ? `（${res.account_label}）` : ""}`,
+          });
+        }
+        await loadJournal({ clearExpanded: false });
+      } catch (err: unknown) {
+        setReconcileBanner({
+          type: "error",
+          text: err instanceof Error ? err.message : "触发真账对账失败",
+        });
+      } finally {
+        setReconciling(false);
+      }
+    },
+    [loadJournal]
+  );
+
+  const handleSingleReconcile = useCallback(
+    async (roundId: string) => {
+      setReconcilingRoundId(roundId);
+      setReconcileBanner(null);
+      try {
+        const res = await reconcileWebAstroTradeJournal({
+          round_id: roundId,
+          force: true,
+        });
+        if (!res.key_configured) {
+          setReconcileBanner({
+            type: "warning",
+            text: res.message || "未配置 Gate CrossEx 纯只读 API Key",
+            showAccountsLink: res.status === "unconfigured",
+          });
+        } else if (!res.ok) {
+          setReconcileBanner({
+            type: "error",
+            text: res.message || "单轮重算失败",
+          });
+        } else {
+          setReconcileBanner({
+            type: "success",
+            text: `单轮重算完成：${res.message}`,
+          });
+        }
+        await loadJournal({ clearExpanded: false });
+      } catch (err: unknown) {
+        setReconcileBanner({
+          type: "error",
+          text: err instanceof Error ? err.message : "单轮重算失败",
+        });
+      } finally {
+        setReconcilingRoundId(null);
+      }
+    },
+    [loadJournal]
+  );
 
   const loadRoundEvents = useCallback(async (roundId: string) => {
     const seq = ++detailSeqGenRef.current;
@@ -317,6 +448,15 @@ export function AstroTradeJournalDrawer({ open, onClose }: AstroTradeJournalDraw
     setAppliedSymbol(clean);
   };
 
+  const pnlColor = (val: number | null | undefined) => {
+    if (typeof val !== "number" || !Number.isFinite(val)) return undefined;
+    if (val > 0) return token.colorSuccess;
+    if (val < 0) return token.colorError;
+    return undefined;
+  };
+
+  const summary = data.summary ?? null;
+
   const columns: ColumnsType<AstroTradeRoundItem> = [
     {
       title: "标的 / 路线",
@@ -363,11 +503,11 @@ export function AstroTradeJournalDrawer({ open, onClose }: AstroTradeJournalDraw
     {
       title: "开 / 平时间 · 时长",
       key: "time",
-      width: 175,
+      width: 170,
       render: (_, r) => (
         <Space direction="vertical" size={1} style={{ fontSize: 12 }}>
           <span>开：{fmtTime(r.opened_at_ms)}</span>
-          <span style={{ color: "var(--ant-color-text-secondary, #64748b)" }}>
+          <span style={{ color: token.colorTextSecondary }}>
             平：{r.closed_at_ms ? fmtTime(r.closed_at_ms) : "持仓中"}
           </span>
           <Typography.Text type="secondary" style={{ fontSize: 11 }}>
@@ -377,23 +517,43 @@ export function AstroTradeJournalDrawer({ open, onClose }: AstroTradeJournalDraw
       ),
     },
     {
-      title: "价差（开 / 平 / 捕获）",
+      title: "价差 (开/平/捕)",
       key: "spread",
-      width: 150,
-      render: (_, r) => (
-        <Space direction="vertical" size={1} style={{ fontSize: 12, fontVariantNumeric: "tabular-nums" }}>
-          <span>开：{fmtSignedPct(r.open_spread_pct)}</span>
-          <span>平：{fmtSignedPct(r.close_spread_pct)}</span>
-          <Typography.Text type="secondary" style={{ fontSize: 11 }}>
-            捕获：{fmtSignedPct(r.est_spread_capture_pct)}
-          </Typography.Text>
-        </Space>
-      ),
+      width: 172,
+      render: (_, r) => {
+        const useActualSpread =
+          r.actual_open_spread_pct !== null && r.actual_open_spread_pct !== undefined;
+        const openSp = useActualSpread ? r.actual_open_spread_pct : r.open_spread_pct;
+        const closeSp =
+          r.actual_close_spread_pct !== null && r.actual_close_spread_pct !== undefined
+            ? r.actual_close_spread_pct
+            : r.close_spread_pct;
+        const capSp =
+          r.actual_spread_capture_pct !== null && r.actual_spread_capture_pct !== undefined
+            ? r.actual_spread_capture_pct
+            : r.est_spread_capture_pct;
+        return (
+          <Space direction="vertical" size={1} style={{ fontSize: 12, fontVariantNumeric: "tabular-nums" }}>
+            <span>
+              开：{fmtSignedPct(openSp)}
+              {useActualSpread ? (
+                <Tag color="green" style={{ marginLeft: 4, marginInlineEnd: 0, fontSize: 10, lineHeight: "14px", padding: "0 3px" }}>
+                  真
+                </Tag>
+              ) : null}
+            </span>
+            <span>平：{fmtSignedPct(closeSp)}</span>
+            <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+              捕获：{fmtSignedPct(capSp)}
+            </Typography.Text>
+          </Space>
+        );
+      },
     },
     {
       title: "峰值仓位",
       key: "notional",
-      width: 108,
+      width: 105,
       render: (_, r) => (
         <Space direction="vertical" size={1} style={{ fontSize: 12, fontVariantNumeric: "tabular-nums" }}>
           <strong>{fmtUsdt(r.peak_notional_usdt)}</strong>
@@ -406,25 +566,43 @@ export function AstroTradeJournalDrawer({ open, onClose }: AstroTradeJournalDraw
       ),
     },
     {
-      title: "估算盈亏",
+      title: "盈亏 / 来源",
       key: "pnl",
-      width: 122,
+      width: 150,
       render: (_, r) => {
+        const recStatus = (r.reconcile_status ?? "ESTIMATED").toUpperCase();
+        const badge = RECONCILE_BADGE_META[recStatus] ?? RECONCILE_BADGE_META.ESTIMATED;
+        const actualReady = hasActualPnl(r);
         const isRealized = r.status !== "OPEN" && r.close_realized_profit !== null;
-        const pnlVal = r.est_pnl_usdt ?? (r.status === "OPEN" ? r.last_unrealized_usdt : null);
-        const color =
-          pnlVal === null
-            ? undefined
-            : pnlVal > 0
-              ? "#10b981"
-              : pnlVal < 0
-                ? "#ef4444"
-                : undefined;
+        const estSrc = String(r.reconcile_meta?.est_pnl_source ?? "");
+        const pnlVal = actualReady
+          ? r.actual_net_pnl_usdt ?? null
+          : r.est_pnl_usdt ?? (r.status === "OPEN" ? r.last_unrealized_usdt : null);
+        const subLabel = actualReady
+          ? recStatus === "PARTIAL"
+            ? "仅已核腿·缺另一腿"
+            : recStatus === "SHARED_LEG"
+              ? "共享分摊净盈亏"
+              : r.status === "OPEN"
+                ? "在途已结净额"
+                : "真账净盈亏"
+          : isRealized
+            ? "realized 差值"
+            : r.status === "OPEN"
+              ? "实时 unrealized"
+              : estSrc === "reduce_events_spread_sum"
+                ? "累加估算·未含费息"
+                : "粘性 unrealized·未含费息";
         return (
-          <Space direction="vertical" size={1} style={{ fontSize: 12, fontVariantNumeric: "tabular-nums" }}>
-            <strong style={{ color }}>{fmtUsdt(pnlVal, true)}</strong>
+          <Space direction="vertical" size={2} style={{ fontSize: 12, fontVariantNumeric: "tabular-nums" }}>
+            <Space size={4} wrap>
+              <Tag color={badge.color} style={{ margin: 0, fontSize: 10.5, lineHeight: "16px" }}>
+                {badge.label}
+              </Tag>
+              <strong style={{ color: pnlColor(pnlVal) }}>{fmtUsdt(pnlVal, true)}</strong>
+            </Space>
             <Typography.Text type="secondary" style={{ fontSize: 10.5 }}>
-              {isRealized ? "realized 差值" : r.status === "OPEN" ? "实时 unrealized" : "粘性 unrealized"}
+              {subLabel}
             </Typography.Text>
           </Space>
         );
@@ -433,7 +611,7 @@ export function AstroTradeJournalDrawer({ open, onClose }: AstroTradeJournalDraw
     {
       title: "策略",
       key: "strategy",
-      width: 130,
+      width: 125,
       render: (_, r) =>
         r.open_signal_strategy ? (
           <Space direction="vertical" size={2}>
@@ -466,7 +644,7 @@ export function AstroTradeJournalDrawer({ open, onClose }: AstroTradeJournalDraw
     <Drawer
       open={open}
       onClose={onClose}
-      width="min(1080px, 96vw)"
+      width="min(1120px, 96vw)"
       title={
         <Space size={8} wrap>
           <span>Astro 实盘留档（只读）</span>
@@ -481,17 +659,113 @@ export function AstroTradeJournalDrawer({ open, onClose }: AstroTradeJournalDraw
         </Space>
       }
       extra={
-        <Button
-          size="small"
-          icon={<ReloadOutlined />}
-          loading={loading}
-          onClick={() => void loadJournal({ clearExpanded: true })}
-        >
-          刷新
-        </Button>
+        <Space size={6} wrap>
+          <Button
+            size="small"
+            type="primary"
+            icon={<SyncOutlined spin={reconciling} />}
+            loading={reconciling}
+            onClick={() => void handleBatchReconcile("unreconciled")}
+          >
+            同步交易所真账
+          </Button>
+          <Button
+            size="small"
+            loading={reconciling}
+            onClick={() => void handleBatchReconcile("all")}
+          >
+            全量重算
+          </Button>
+          <Button
+            size="small"
+            icon={<ReloadOutlined />}
+            loading={loading}
+            onClick={() => void loadJournal({ clearExpanded: true })}
+          >
+            刷新
+          </Button>
+        </Space>
       }
     >
       <Space direction="vertical" size={12} style={{ width: "100%" }}>
+        {summary ? (
+          <div
+            aria-label="真账汇总条"
+            style={{
+              padding: "8px 12px",
+              borderRadius: 8,
+              background: token.colorFillAlter,
+              border: `1px solid ${token.colorBorderSecondary}`,
+              display: "flex",
+              flexWrap: "wrap",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: "6px 16px",
+              fontSize: 12,
+              fontVariantNumeric: "tabular-nums",
+            }}
+          >
+            <Space size={6} wrap>
+              <Tag color="green" style={{ margin: 0 }}>真账 {summary.verified_count}</Tag>
+              <Tag color={summary.shared_count > 0 ? "orange" : "default"} style={{ margin: 0 }}>
+                共享分摊 {summary.shared_count}
+              </Tag>
+              <Tag color={summary.partial_count > 0 ? "blue" : "default"} style={{ margin: 0 }}>
+                半真账 {summary.partial_count}
+              </Tag>
+              <Tag style={{ margin: 0 }}>估算 {summary.estimated_count}</Tag>
+            </Space>
+            <Space size={12} wrap>
+              <span>
+                已核净盈亏：
+                <strong style={{ color: pnlColor(summary.verified_net_pnl_usdt) }}>
+                  {fmtUsdt(summary.verified_net_pnl_usdt, true)}
+                </strong>
+              </span>
+              <Typography.Text type="secondary" style={{ fontSize: 11.5 }}>
+                价差 {fmtUsdt(summary.verified_trade_pnl_usdt, true)} · 资费{" "}
+                {fmtUsdt(summary.verified_funding_usdt, true)} · 手续费{" "}
+                {fmtUsdt(summary.verified_fee_usdt, false)}
+              </Typography.Text>
+              {summary.estimated_count > 0 ? (
+                <Typography.Text type="secondary" style={{ fontSize: 11.5 }}>
+                  估算(未含费息) {fmtUsdt(summary.total_est_pnl_usdt, true)}
+                </Typography.Text>
+              ) : null}
+            </Space>
+          </div>
+        ) : null}
+
+        {summary && !summary.key_configured ? (
+          <Alert
+            type="info"
+            showIcon
+            message="未配置 Gate CrossEx 纯只读 API Key，当前仅显示估算态（未含手续费与资金费）"
+            action={
+              <Button size="small" onClick={goAccountConnections}>
+                去「账户连接」配置
+              </Button>
+            }
+          />
+        ) : null}
+
+        {reconcileBanner ? (
+          <Alert
+            type={reconcileBanner.type}
+            showIcon
+            closable
+            onClose={() => setReconcileBanner(null)}
+            message={reconcileBanner.text}
+            action={
+              reconcileBanner.showAccountsLink ? (
+                <Button size="small" onClick={goAccountConnections}>
+                  去「账户连接」
+                </Button>
+              ) : undefined
+            }
+          />
+        ) : null}
+
         <Space size={8} wrap style={{ width: "100%", justifyContent: "space-between" }}>
           <Space size={8} wrap>
             <Segmented
@@ -548,7 +822,9 @@ export function AstroTradeJournalDrawer({ open, onClose }: AstroTradeJournalDraw
             />
           </Space>
           <Typography.Text type="secondary" style={{ fontSize: 11.5 }}>
-            仅打开时按需拉取，展开单轮按需加载成交时间轴与行情快照
+            {summary?.last_reconciled_at_ms
+              ? `上次核对：${fmtTime(summary.last_reconciled_at_ms)}`
+              : "仅打开时按需拉取，展开单轮查看真账四项拆解与成交时间轴"}
           </Typography.Text>
         </Space>
 
@@ -560,7 +836,7 @@ export function AstroTradeJournalDrawer({ open, onClose }: AstroTradeJournalDraw
           loading={loading}
           columns={columns}
           dataSource={data.items}
-          scroll={{ x: 960 }}
+          scroll={{ x: 1000 }}
           locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无符合条件的实盘留档记录" /> }}
           pagination={{
             current: page,
@@ -576,11 +852,111 @@ export function AstroTradeJournalDrawer({ open, onClose }: AstroTradeJournalDraw
               const evs = eventsByRound[record.round_id];
               const evLoading = Boolean(eventsLoadingRound[record.round_id]);
               const evError = eventsErrorRound[record.round_id];
+              const recStatus = (record.reconcile_status ?? "ESTIMATED").toUpperCase();
+              const badge = RECONCILE_BADGE_META[recStatus] ?? RECONCILE_BADGE_META.ESTIMATED;
+              const actualReady = hasActualPnl(record);
+              const meta = record.reconcile_meta;
+              const peersHint = formatPeersHint(meta?.shared_leg_peers);
+              const verifiedLegs = Array.isArray(meta?.verified_legs) ? meta.verified_legs : [];
+              const estimatedLegs = Array.isArray(meta?.estimated_legs) ? meta.estimated_legs : [];
+
               return (
                 <Space direction="vertical" size={10} style={{ width: "100%", paddingBlock: 4 }}>
+                  <div
+                    style={{
+                      padding: "8px 10px",
+                      borderRadius: 6,
+                      background: token.colorFillAlter,
+                      border: `1px solid ${token.colorBorderSecondary}`,
+                      display: "grid",
+                      gap: 6,
+                      fontSize: 12,
+                      fontVariantNumeric: "tabular-nums",
+                    }}
+                  >
+                    <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                      <Space size={6} wrap>
+                        <strong>真账拆解</strong>
+                        <Tag color={badge.color} style={{ margin: 0 }}>{badge.label}</Tag>
+                        {record.reconciled_at_ms ? (
+                          <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                            核对 {fmtTime(record.reconciled_at_ms)}
+                          </Typography.Text>
+                        ) : null}
+                      </Space>
+                      <Button
+                        size="small"
+                        icon={<SyncOutlined spin={reconcilingRoundId === record.round_id} />}
+                        loading={reconcilingRoundId === record.round_id}
+                        onClick={() => void handleSingleReconcile(record.round_id)}
+                      >
+                        重算此轮
+                      </Button>
+                    </div>
+
+                    {actualReady ? (
+                      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(175px, 1fr))", gap: 8 }}>
+                        <div>
+                          <Typography.Text type="secondary" style={{ fontSize: 11 }}>价差盈亏</Typography.Text>
+                          <div style={{ fontWeight: 600, color: pnlColor(record.actual_trade_pnl_usdt) }}>
+                            {fmtUsdt(record.actual_trade_pnl_usdt, true)}
+                          </div>
+                        </div>
+                        <div>
+                          <Typography.Text type="secondary" style={{ fontSize: 11 }}>资金费净额（收+/付-）</Typography.Text>
+                          <div style={{ fontWeight: 600, color: pnlColor(record.actual_funding_usdt) }}>
+                            {fmtUsdt(record.actual_funding_usdt, true)}
+                          </div>
+                        </div>
+                        <div>
+                          <Typography.Text type="secondary" style={{ fontSize: 11 }}>手续费（支出+/返佣-）</Typography.Text>
+                          <div style={{ fontWeight: 600 }}>
+                            {fmtUsdt(record.actual_fee_usdt, false)}
+                          </div>
+                        </div>
+                        <div>
+                          <Typography.Text type="secondary" style={{ fontSize: 11 }}>真实加权价差 / 笔数</Typography.Text>
+                          <div>
+                            开 {fmtSignedPct(record.actual_open_spread_pct)} · 平{" "}
+                            {fmtSignedPct(record.actual_close_spread_pct)} · 成交{" "}
+                            {record.actual_trade_count ?? 0} / 资费 {record.actual_funding_count ?? 0}
+                          </div>
+                        </div>
+                      </div>
+                    ) : (
+                      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                        当前为估算态（未含手续费与资金费）；配置 Gate CrossEx 纯只读 API Key 后点击「同步交易所真账」即可回填真实价差盈亏、资金费与手续费。
+                      </Typography.Text>
+                    )}
+
+                    {recStatus === "SHARED_LEG" && peersHint ? (
+                      <Alert
+                        type="warning"
+                        showIcon
+                        style={{ padding: "4px 8px", fontSize: 11.5 }}
+                        message={`共享腿分摊：与 ${peersHint} 时间窗重叠，共享腿成交/费/息已按 fill_events 占比分摊`}
+                      />
+                    ) : null}
+
+                    {recStatus === "PARTIAL" ? (
+                      <Alert
+                        type="info"
+                        showIcon
+                        style={{ padding: "4px 8px", fontSize: 11.5 }}
+                        message={`半真账：已核验 ${verifiedLegs.join("/") || "—"} 腿，未覆盖 ${estimatedLegs.join("/") || "—"} 腿（当前净额仅含已核验腿）`}
+                      />
+                    ) : null}
+
+                    {record.reconcile_error ? (
+                      <Typography.Text type="warning" style={{ fontSize: 11.5 }}>
+                        对账提示：{record.reconcile_error}
+                      </Typography.Text>
+                    ) : null}
+                  </div>
+
                   <div style={{ display: "grid", gap: 6 }}>
-                    {renderSnapshotBlock("开仓快照", record.open_snapshot)}
-                    {renderSnapshotBlock("平仓快照", record.close_snapshot)}
+                    {renderSnapshotBlock("开仓快照", record.open_snapshot, token.colorBorderSecondary, token.colorTextSecondary)}
+                    {renderSnapshotBlock("平仓快照", record.close_snapshot, token.colorBorderSecondary, token.colorTextSecondary)}
                     {record.close_reason ? (
                       <Typography.Text type="secondary" style={{ fontSize: 12 }}>
                         结束原因：{record.close_reason}
@@ -612,7 +988,7 @@ export function AstroTradeJournalDrawer({ open, onClose }: AstroTradeJournalDraw
                         暂无成交明细事件
                       </Typography.Text>
                     ) : (
-                      <Timeline items={evs.map(renderEventItem)} />
+                      <Timeline items={evs.map((ev) => renderEventItem(ev, token.colorTextSecondary))} />
                     )}
                   </div>
                 </Space>

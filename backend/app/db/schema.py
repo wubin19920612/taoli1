@@ -165,6 +165,39 @@ async def _ensure_astro_trade_rounds_snapshot_column(db: aiosqlite.Connection) -
         await db.execute("ALTER TABLE astro_trade_rounds ADD COLUMN open_snapshot_id INTEGER")
 
 
+_ASTRO_TRADE_RECONCILE_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("reconcile_status", "TEXT"),
+    ("reconciled_at_ms", "INTEGER"),
+    ("reconcile_error", "TEXT"),
+    ("actual_open_avg_a", "REAL"),
+    ("actual_open_avg_b", "REAL"),
+    ("actual_close_avg_a", "REAL"),
+    ("actual_close_avg_b", "REAL"),
+    ("actual_open_spread_pct", "REAL"),
+    ("actual_close_spread_pct", "REAL"),
+    ("actual_spread_capture_pct", "REAL"),
+    ("actual_trade_pnl_usdt", "REAL"),
+    ("actual_funding_usdt", "REAL"),
+    ("actual_fee_usdt", "REAL"),
+    ("actual_net_pnl_usdt", "REAL"),
+    ("actual_trade_count", "INTEGER"),
+    ("actual_funding_count", "INTEGER"),
+    ("reconcile_meta_json", "TEXT"),
+)
+
+
+async def _ensure_astro_trade_rounds_reconcile_columns(db: aiosqlite.Connection) -> None:
+    """#T080 幂等扩展真账对账可空列（零 rollback、零重建、旧库零数据丢失）。"""
+    cursor = await db.execute("PRAGMA table_info(astro_trade_rounds)")
+    rows = await cursor.fetchall()
+    existing = {row["name"] for row in rows}
+    if not existing:
+        return
+    for col_name, col_type in _ASTRO_TRADE_RECONCILE_COLUMNS:
+        if col_name not in existing:
+            await db.execute(f"ALTER TABLE astro_trade_rounds ADD COLUMN {col_name} {col_type}")
+
+
 async def _ensure_semi_feedback_tables(db: aiosqlite.Connection) -> None:
     """P0-b 不可变三表（semi_snapshots / semi_labels / semi_outcomes）与单语句原子标注视图触发器。"""
     await db.executescript(
@@ -1625,6 +1658,7 @@ async def initialize_schema(db: aiosqlite.Connection) -> None:
     await _ensure_options_monitor_state_columns(db)
     await _ensure_semi_signals_v2_columns(db)
     await _ensure_astro_trade_rounds_snapshot_column(db)
+    await _ensure_astro_trade_rounds_reconcile_columns(db)
     await _ensure_semi_feedback_tables(db)
     await _migrate_alert_rule_excluded_labels(db)
     from app.db.retired_squeeze_schema import initialize_squeeze_schema

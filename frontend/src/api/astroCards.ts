@@ -881,6 +881,42 @@ export interface AstroTradeFillEventItem {
   snapshot: Record<string, unknown>;
 }
 
+export type AstroTradeReconcileStatus = "ESTIMATED" | "PARTIAL" | "SHARED_LEG" | "VERIFIED";
+
+export interface AstroTradeJournalSummary {
+  key_configured: boolean;
+  verified_count: number;
+  shared_count: number;
+  partial_count: number;
+  estimated_count: number;
+  verified_net_pnl_usdt: number;
+  verified_trade_pnl_usdt: number;
+  verified_funding_usdt: number;
+  verified_fee_usdt: number;
+  total_est_pnl_usdt: number;
+  combined_pnl_usdt: number;
+  last_reconciled_at_ms: number | null;
+}
+
+export interface AstroTradeReconcilePeer {
+  round_id: string;
+  card_name: string;
+  leg: string;
+  share_pct: number | null;
+}
+
+export interface AstroTradeReconcileMeta {
+  account_label?: string;
+  verified_legs?: string[];
+  estimated_legs?: string[];
+  shared_legs?: string[];
+  shared_leg_peers?: AstroTradeReconcilePeer[];
+  fee_unpriced_coins?: string[];
+  est_pnl_source?: string;
+  in_flight?: boolean;
+  [key: string]: unknown;
+}
+
 export interface AstroTradeRoundItem {
   round_id: string;
   card_id: string;
@@ -919,6 +955,23 @@ export interface AstroTradeRoundItem {
   close_realized_profit: number | null;
   est_pnl_usdt: number | null;
   est_spread_capture_pct: number | null;
+  reconcile_status?: AstroTradeReconcileStatus | string;
+  reconciled_at_ms?: number | null;
+  reconcile_error?: string | null;
+  actual_open_avg_a?: number | null;
+  actual_open_avg_b?: number | null;
+  actual_close_avg_a?: number | null;
+  actual_close_avg_b?: number | null;
+  actual_open_spread_pct?: number | null;
+  actual_close_spread_pct?: number | null;
+  actual_spread_capture_pct?: number | null;
+  actual_trade_pnl_usdt?: number | null;
+  actual_funding_usdt?: number | null;
+  actual_fee_usdt?: number | null;
+  actual_net_pnl_usdt?: number | null;
+  actual_trade_count?: number | null;
+  actual_funding_count?: number | null;
+  reconcile_meta?: AstroTradeReconcileMeta;
   open_snapshot: Record<string, unknown>;
   close_snapshot: Record<string, unknown> | null;
   updated_at_ms: number;
@@ -930,7 +983,30 @@ export interface AstroTradeJournalResponse {
   open_count: number;
   closed_count: number;
   disappeared_count: number;
+  summary?: AstroTradeJournalSummary | null;
   items: AstroTradeRoundItem[];
+}
+
+export interface AstroTradeJournalReconcileRequest {
+  round_id?: string | null;
+  mode?: "unreconciled" | "all" | "open";
+  force?: boolean;
+}
+
+export interface AstroTradeJournalReconcileResponse {
+  ok: boolean;
+  key_configured: boolean;
+  account_label: string;
+  status: string;
+  message: string;
+  checked_count: number;
+  verified_count: number;
+  shared_count: number;
+  partial_count: number;
+  estimated_count: number;
+  failed_count: number;
+  updated_round_ids: string[];
+  errors: Array<Record<string, unknown>>;
 }
 
 export async function fetchWebAstroOps(params?: {
@@ -971,6 +1047,17 @@ export async function fetchWebAstroTradeJournal(params?: {
   const qs = sp.toString();
   const res = await sessionFetch(`${API_BASE}/journal${qs ? `?${qs}` : ""}`);
   return parseJsonOrThrow<AstroTradeJournalResponse>(res);
+}
+
+export async function reconcileWebAstroTradeJournal(
+  body: AstroTradeJournalReconcileRequest = {}
+): Promise<AstroTradeJournalReconcileResponse> {
+  const res = await sessionFetch(`${API_BASE}/journal/reconcile`, {
+    method: "POST",
+    headers: writeHeaders(),
+    body: JSON.stringify(body),
+  });
+  return parseJsonOrThrow<AstroTradeJournalReconcileResponse>(res);
 }
 
 export async function fetchWebAstroSwitch(): Promise<WebAstroSwitchStatus> {

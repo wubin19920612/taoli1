@@ -35,6 +35,12 @@ from app.services.astro_card_projection import (
     build_market_lookup_from_state,
     load_risk_settings_from_state,
 )
+from app.services.astro_trade_reconciler import (
+    _build_leg_spec,
+    _compute_spread_pct,
+    _is_cross_asset_ratio,
+    _safe_json_loads as _reconciler_json_loads,
+)
 from app.services.astro_thresholds import is_ratio_pair_type
 from app.services.mobile_summary import (
     Leg,
@@ -53,6 +59,134 @@ DEFAULT_MAX_FILL_EVENTS = 10_000
 MISSING_CLOSE_STREAK_SINGLE = 2
 MISSING_CLOSE_STREAK_ALL_EMPTY = 3
 MALFORMED_CARD_ERROR = "卡片数据格式异常"
+AUTO_RECONCILE_DELAY_S = 30.0
+AUTO_RECONCILE_RETRY_DELAY_S = 60.0
+MAX_RECONCILE_TASKS = 64
+
+
+def estimate_round_from_events(
+    events: list[Mapping[str, Any]],
+    *,
+    open_avg_a: float | None = None,
+    open_avg_b: float | None = None,
+    open_spread_pct: float | None = None,
+    mult_a: float = 1.0,
+    mult_b: float = 1.0,
+    ratio_mode: bool = False,
+) -> dict[str, Any]:
+    """#T080 估算态防误导核心算法：按历次 REDUCE/CLOSE/CLOSE_DISAPPEARED 事件累加估算盈亏与加权价差。
+
+    彻底消除「close_realized_profit is None 时把最后一口残仓浮盈当全轮盈亏」的系统性低估，
+    并用加权 avg_open 算开仓价差与吃差（仍不含手续费与资金费，由 UI 诚实标注）。
+    """
+    eff_mult_a = mult_a if mult_a and mult_a > 0 else 1.0
+    eff_mult_b = mult_b if mult_b and mult_b > 0 else 1.0
+
+    # 先按最后有效持仓均价兜底（Astro avg_open 已是该腿实时加权均价）
+    round_avg_spread: float | None = None
+    if not ratio_mode and open_avg_a and open_avg_b and open_avg_a > 0 and open_avg_b > 0:
+        round_avg_spread = _compute_spread_pct(open_avg_a * eff_mult_a, open_avg_b * eff_mult_b)
+
+    pnl_sum = 0.0
+    has_any_pnl = False
+    open_w_sum = 0.0
+    open_w_val = 0.0
+    close_w_sum = 0.0
+    close_w_val = 0.0
+    prev_notional: float | None = None
+
+    for ev in events:
+        etype = str(ev.get("event_type") or "").upper()
+        cur_notional = _finite(ev.get("notional_after"))
+        if etype not in ("REDUCE", "CLOSE", "CLOSE_DISAPPEARED"):
+            if cur_notional is not None:
+                prev_notional = cur_notional
+            continue
+
+        qa_before = float(ev.get("qty_a_before") or 0.0)
+        qb_before = float(ev.get("qty_b_before") or 0.0)
+        da = float(ev.get("delta_a") or 0.0)
+        db = float(ev.get("delta_b") or 0.0)
+        avg_a = positive(_finite(ev.get("avg_open_a"))) or positive(open_avg_a)
+        avg_b = positive(_finite(ev.get("avg_open_b"))) or positive(open_avg_b)
+
+        red_a = abs(da) * avg_a * eff_mult_a if (da < 0 and avg_a) else None
+        red_b = abs(db) * avg_b * eff_mult_b if (db < 0 and avg_b) else None
+        # 若 avg 乘完跨倍率异常（比如 raw qty 已含倍率），回退原始单腿均价
+        if red_a is not None and red_b is not None and max(red_a, red_b) / max(min(red_a, red_b), 1e-12) > 5.0:
+            red_a = abs(da) * avg_a if (da < 0 and avg_a) else None
+            red_b = abs(db) * avg_b if (db < 0 and avg_b) else None
+
+        if red_a is not None and red_b is not None:
+            red_notional = 0.5 * (red_a + red_b)
+        elif red_a is not None:
+            red_notional = red_a
+        elif red_b is not None:
+            red_notional = red_b
+        elif prev_notional is not None and cur_notional is not None and prev_notional > cur_notional:
+            red_notional = prev_notional - cur_notional
+        else:
+            red_notional = 0.0
+
+        ev_open_spread: float | None = None
+        if not ratio_mode and avg_a and avg_b:
+            ev_open_spread = _compute_spread_pct(avg_a * eff_mult_a, avg_b * eff_mult_b)
+        if ev_open_spread is None:
+            ev_open_spread = round_avg_spread if round_avg_spread is not None else _finite(open_spread_pct)
+        if ev_open_spread is None:
+            ev_open_spread = _finite(ev.get("open_spread_pct"))
+
+        ev_close_spread = _finite(ev.get("close_spread_pct"))
+        if ev_open_spread is not None and red_notional > 0:
+            open_w_val += ev_open_spread * red_notional
+            open_w_sum += red_notional
+        if ev_close_spread is not None and red_notional > 0:
+            close_w_val += ev_close_spread * red_notional
+            close_w_sum += red_notional
+
+        if ev_open_spread is not None and ev_close_spread is not None and red_notional > 0:
+            pnl_sum += red_notional * (ev_open_spread - ev_close_spread) / 100.0
+            has_any_pnl = True
+        else:
+            ev_u = _finite(ev.get("unrealized_usdt"))
+            if ev_u is not None:
+                fracs: list[float] = []
+                if qa_before > 0 and da < 0:
+                    fracs.append(min(1.0, abs(da) / qa_before))
+                if qb_before > 0 and db < 0:
+                    fracs.append(min(1.0, abs(db) / qb_before))
+                frac = (sum(fracs) / len(fracs)) if fracs else (1.0 if etype in ("CLOSE", "CLOSE_DISAPPEARED") else 0.0)
+                if frac > 0:
+                    pnl_sum += ev_u * frac
+                    has_any_pnl = True
+
+        if cur_notional is not None:
+            prev_notional = cur_notional
+
+    w_open = _round_or_none(open_w_val / open_w_sum, 4) if open_w_sum > 0 else _round_or_none(
+        round_avg_spread if round_avg_spread is not None else open_spread_pct, 4
+    )
+    w_close = _round_or_none(close_w_val / close_w_sum, 4) if close_w_sum > 0 else None
+    capture = (
+        round(w_open - w_close, 4)
+        if (w_open is not None and w_close is not None)
+        else None
+    )
+    if has_any_pnl:
+        return {
+            "est_pnl_usdt": _round_or_none(pnl_sum, 4),
+            "est_pnl_source": "reduce_events_spread_sum",
+            "open_spread_pct": w_open,
+            "close_spread_pct": w_close,
+            "est_spread_capture_pct": capture,
+        }
+    return {
+        "est_pnl_usdt": None,
+        "est_pnl_source": "missing",
+        "open_spread_pct": w_open,
+        "close_spread_pct": w_close,
+        "est_spread_capture_pct": capture,
+    }
 
 
 def _finite(value: Any) -> float | None:
@@ -533,6 +667,221 @@ class AstroTradeJournalRepository:
             )
             return [dict(row) for row in rows]
 
+    async def list_round_events(self, round_id: str) -> list[dict[str, Any]]:
+        if not round_id:
+            return []
+        async with self._lock:
+            rows = await self.db.execute_fetchall(
+                """
+                SELECT * FROM astro_fill_events
+                WHERE round_id = ?
+                ORDER BY observed_at_ms ASC, event_id ASC
+                """,
+                (round_id,),
+            )
+            return [dict(row) for row in rows]
+
+    async def list_events_for_rounds(self, round_ids: list[str]) -> dict[str, list[dict[str, Any]]]:
+        clean = [str(rid) for rid in round_ids if rid]
+        if not clean:
+            return {}
+        out: dict[str, list[dict[str, Any]]] = {}
+        async with self._lock:
+            # SQLite 默认单语句参数上限 999，分片 IN 查询避免超限
+            for start in range(0, len(clean), 500):
+                chunk = clean[start : start + 500]
+                ph = ",".join("?" for _ in chunk)
+                rows = await self.db.execute_fetchall(
+                    f"""
+                    SELECT * FROM astro_fill_events
+                    WHERE round_id IN ({ph})
+                    ORDER BY observed_at_ms ASC, event_id ASC
+                    """,
+                    chunk,
+                )
+                for row in rows:
+                    d = dict(row)
+                    out.setdefault(str(d["round_id"]), []).append(d)
+        return out
+
+    async def list_rounds_for_reconcile(
+        self,
+        *,
+        round_id: str | None = None,
+        mode: str = "unreconciled",
+        force: bool = False,
+    ) -> list[dict[str, Any]]:
+        async with self._lock:
+            if round_id:
+                rows = await self.db.execute_fetchall(
+                    "SELECT * FROM astro_trade_rounds WHERE round_id = ? LIMIT 1",
+                    (round_id,),
+                )
+                return [dict(row) for row in rows]
+            if mode == "all" or force:
+                rows = await self.db.execute_fetchall(
+                    "SELECT * FROM astro_trade_rounds ORDER BY opened_at_ms ASC LIMIT 500"
+                )
+            elif mode == "open":
+                rows = await self.db.execute_fetchall(
+                    "SELECT * FROM astro_trade_rounds WHERE status = 'OPEN' ORDER BY opened_at_ms ASC LIMIT 200"
+                )
+            else:
+                cutoff_ms = int((datetime.now(UTC) - timedelta(days=self.retention_days)).timestamp() * 1000)
+                rows = await self.db.execute_fetchall(
+                    """
+                    SELECT * FROM astro_trade_rounds
+                    WHERE status = 'OPEN'
+                       OR (
+                            opened_at_ms >= ?
+                            AND (
+                              reconcile_status IS NULL
+                              OR reconcile_status = 'ESTIMATED'
+                              OR (reconcile_error IS NOT NULL AND reconcile_error != '')
+                            )
+                       )
+                    ORDER BY opened_at_ms ASC
+                    LIMIT 500
+                    """,
+                    (cutoff_ms,),
+                )
+            return [dict(row) for row in rows]
+
+    async def list_all_rounds_for_overlap(self, min_ms: int, max_ms: int) -> list[dict[str, Any]]:
+        async with self._lock:
+            rows = await self.db.execute_fetchall(
+                """
+                SELECT * FROM astro_trade_rounds
+                WHERE opened_at_ms <= ?
+                  AND (closed_at_ms IS NULL OR closed_at_ms >= ?)
+                ORDER BY opened_at_ms ASC
+                """,
+                (int(max_ms), int(min_ms)),
+            )
+            return [dict(row) for row in rows]
+
+    async def record_reconcile_error(self, round_id: str, error_msg: str, *, now_ms: int) -> None:
+        """仅更新 reconcile_error 与检查时间，绝不覆盖已有 VERIFIED / SHARED_LEG / PARTIAL 真账列。"""
+        async with self._lock:
+            await self.db.execute(
+                """
+                UPDATE astro_trade_rounds
+                SET reconcile_error = ?,
+                    reconciled_at_ms = ?
+                WHERE round_id = ?
+                """,
+                (str(error_msg)[:500], int(now_ms), round_id),
+            )
+            await self._commit_if_needed()
+
+    async def update_round_reconcile_outcome(self, outcome: Any) -> None:
+        """单条原子 UPDATE 写入真账对账结果（失败降级时严守 preserve_existing_actuals 不覆盖真账）。"""
+        async with self._lock:
+            if outcome.preserve_existing_actuals:
+                await self.db.execute(
+                    """
+                    UPDATE astro_trade_rounds
+                    SET reconcile_error = ?,
+                        reconciled_at_ms = ?
+                    WHERE round_id = ?
+                    """,
+                    (
+                        str(outcome.reconcile_error)[:500] if outcome.reconcile_error else None,
+                        int(outcome.reconciled_at_ms),
+                        str(outcome.round_id),
+                    ),
+                )
+            else:
+                meta_json = _safe_json_dumps(outcome.reconcile_meta or {})
+                await self.db.execute(
+                    """
+                    UPDATE astro_trade_rounds
+                    SET reconcile_status = ?,
+                        reconciled_at_ms = ?,
+                        reconcile_error = ?,
+                        actual_open_avg_a = ?,
+                        actual_open_avg_b = ?,
+                        actual_close_avg_a = ?,
+                        actual_close_avg_b = ?,
+                        actual_open_spread_pct = ?,
+                        actual_close_spread_pct = ?,
+                        actual_spread_capture_pct = ?,
+                        actual_trade_pnl_usdt = ?,
+                        actual_funding_usdt = ?,
+                        actual_fee_usdt = ?,
+                        actual_net_pnl_usdt = ?,
+                        actual_trade_count = ?,
+                        actual_funding_count = ?,
+                        reconcile_meta_json = ?
+                    WHERE round_id = ?
+                    """,
+                    (
+                        str(outcome.reconcile_status),
+                        int(outcome.reconciled_at_ms),
+                        str(outcome.reconcile_error)[:500] if outcome.reconcile_error else None,
+                        outcome.actual_open_avg_a,
+                        outcome.actual_open_avg_b,
+                        outcome.actual_close_avg_a,
+                        outcome.actual_close_avg_b,
+                        outcome.actual_open_spread_pct,
+                        outcome.actual_close_spread_pct,
+                        outcome.actual_spread_capture_pct,
+                        outcome.actual_trade_pnl_usdt,
+                        outcome.actual_funding_usdt,
+                        outcome.actual_fee_usdt,
+                        outcome.actual_net_pnl_usdt,
+                        outcome.actual_trade_count,
+                        outcome.actual_funding_count,
+                        meta_json,
+                        str(outcome.round_id),
+                    ),
+                )
+            await self._commit_if_needed()
+
+    async def update_round_estimate(
+        self,
+        *,
+        round_id: str,
+        est_pnl_usdt: float | None,
+        est_spread_capture_pct: float | None,
+        open_spread_pct: float | None,
+        close_spread_pct: float | None,
+        est_pnl_source: str,
+    ) -> None:
+        """修复估算态历史轮次的累加估算盈亏与加权价差，绝不触碰 realized_profit 或任何真账列。"""
+        async with self._lock:
+            async with self.db.execute(
+                "SELECT reconcile_meta_json, close_snapshot_json FROM astro_trade_rounds WHERE round_id = ?",
+                (round_id,),
+            ) as cur:
+                row = await cur.fetchone()
+            if row is None:
+                return
+            meta = _safe_json_loads(row["reconcile_meta_json"])
+            meta["est_pnl_source"] = est_pnl_source
+            await self.db.execute(
+                """
+                UPDATE astro_trade_rounds
+                SET est_pnl_usdt = COALESCE(?, est_pnl_usdt),
+                    est_spread_capture_pct = COALESCE(?, est_spread_capture_pct),
+                    open_spread_pct = COALESCE(?, open_spread_pct),
+                    close_spread_pct = COALESCE(?, close_spread_pct),
+                    reconcile_meta_json = ?
+                WHERE round_id = ?
+                  AND close_realized_profit IS NULL
+                  AND COALESCE(reconcile_status, 'ESTIMATED') = 'ESTIMATED'
+                """,
+                (
+                    est_pnl_usdt,
+                    est_spread_capture_pct,
+                    open_spread_pct,
+                    close_spread_pct,
+                    _safe_json_dumps(meta),
+                    round_id,
+                ),
+            )
+            await self._commit_if_needed()
+
     async def record_open_round_and_event(
         self,
         *,
@@ -964,8 +1313,9 @@ class AstroTradeJournalRepository:
         limit: int = 50,
         offset: int = 0,
         include_events: bool = False,
+        key_configured: bool = False,
     ) -> dict[str, Any]:
-        """只读分页查询轮次、三态闭合计数及按需批量展开流水（单次 IN 查询零 N+1）。"""
+        """只读分页查询轮次、三态闭合计数、全量筛选范围真账汇总及按需批量展开流水（零 N+1）。"""
         clauses: list[str] = []
         params: list[Any] = []
 
@@ -1006,7 +1356,17 @@ class AstroTradeJournalRepository:
                     COUNT(*) AS total,
                     COALESCE(SUM(CASE WHEN status = 'OPEN' THEN 1 ELSE 0 END), 0) AS open_count,
                     COALESCE(SUM(CASE WHEN status = 'CLOSED' THEN 1 ELSE 0 END), 0) AS closed_count,
-                    COALESCE(SUM(CASE WHEN status = 'CLOSED_DISAPPEARED' THEN 1 ELSE 0 END), 0) AS disappeared_count
+                    COALESCE(SUM(CASE WHEN status = 'CLOSED_DISAPPEARED' THEN 1 ELSE 0 END), 0) AS disappeared_count,
+                    COALESCE(SUM(CASE WHEN reconcile_status = 'VERIFIED' THEN 1 ELSE 0 END), 0) AS verified_count,
+                    COALESCE(SUM(CASE WHEN reconcile_status = 'SHARED_LEG' THEN 1 ELSE 0 END), 0) AS shared_count,
+                    COALESCE(SUM(CASE WHEN reconcile_status = 'PARTIAL' THEN 1 ELSE 0 END), 0) AS partial_count,
+                    COALESCE(SUM(CASE WHEN COALESCE(reconcile_status, 'ESTIMATED') = 'ESTIMATED' THEN 1 ELSE 0 END), 0) AS estimated_count,
+                    COALESCE(SUM(CASE WHEN reconcile_status IN ('VERIFIED', 'SHARED_LEG', 'PARTIAL') THEN COALESCE(actual_net_pnl_usdt, 0.0) ELSE 0.0 END), 0.0) AS verified_net_pnl_usdt,
+                    COALESCE(SUM(CASE WHEN reconcile_status IN ('VERIFIED', 'SHARED_LEG', 'PARTIAL') THEN COALESCE(actual_trade_pnl_usdt, 0.0) ELSE 0.0 END), 0.0) AS verified_trade_pnl_usdt,
+                    COALESCE(SUM(CASE WHEN reconcile_status IN ('VERIFIED', 'SHARED_LEG', 'PARTIAL') THEN COALESCE(actual_funding_usdt, 0.0) ELSE 0.0 END), 0.0) AS verified_funding_usdt,
+                    COALESCE(SUM(CASE WHEN reconcile_status IN ('VERIFIED', 'SHARED_LEG', 'PARTIAL') THEN COALESCE(actual_fee_usdt, 0.0) ELSE 0.0 END), 0.0) AS verified_fee_usdt,
+                    COALESCE(SUM(CASE WHEN COALESCE(reconcile_status, 'ESTIMATED') = 'ESTIMATED' AND status != 'OPEN' THEN COALESCE(est_pnl_usdt, 0.0) ELSE 0.0 END), 0.0) AS total_est_pnl_usdt,
+                    MAX(reconciled_at_ms) AS last_reconciled_at_ms
                 FROM astro_trade_rounds
                 {where_sql}
                 """,
@@ -1116,6 +1476,45 @@ class AstroTradeJournalRepository:
                     "close_realized_profit": _finite(row["close_realized_profit"]),
                     "est_pnl_usdt": _finite(row["est_pnl_usdt"]),
                     "est_spread_capture_pct": _finite(row["est_spread_capture_pct"]),
+                    "reconcile_status": (
+                        str(row["reconcile_status"])
+                        if ("reconcile_status" in row.keys() and row["reconcile_status"] in ("ESTIMATED", "PARTIAL", "SHARED_LEG", "VERIFIED"))
+                        else "ESTIMATED"
+                    ),
+                    "reconciled_at_ms": (
+                        int(row["reconciled_at_ms"])
+                        if ("reconciled_at_ms" in row.keys() and row["reconciled_at_ms"] is not None)
+                        else None
+                    ),
+                    "reconcile_error": (
+                        row["reconcile_error"] if "reconcile_error" in row.keys() else None
+                    ),
+                    "actual_open_avg_a": _finite(row["actual_open_avg_a"]) if "actual_open_avg_a" in row.keys() else None,
+                    "actual_open_avg_b": _finite(row["actual_open_avg_b"]) if "actual_open_avg_b" in row.keys() else None,
+                    "actual_close_avg_a": _finite(row["actual_close_avg_a"]) if "actual_close_avg_a" in row.keys() else None,
+                    "actual_close_avg_b": _finite(row["actual_close_avg_b"]) if "actual_close_avg_b" in row.keys() else None,
+                    "actual_open_spread_pct": _finite(row["actual_open_spread_pct"]) if "actual_open_spread_pct" in row.keys() else None,
+                    "actual_close_spread_pct": _finite(row["actual_close_spread_pct"]) if "actual_close_spread_pct" in row.keys() else None,
+                    "actual_spread_capture_pct": _finite(row["actual_spread_capture_pct"]) if "actual_spread_capture_pct" in row.keys() else None,
+                    "actual_trade_pnl_usdt": _finite(row["actual_trade_pnl_usdt"]) if "actual_trade_pnl_usdt" in row.keys() else None,
+                    "actual_funding_usdt": _finite(row["actual_funding_usdt"]) if "actual_funding_usdt" in row.keys() else None,
+                    "actual_fee_usdt": _finite(row["actual_fee_usdt"]) if "actual_fee_usdt" in row.keys() else None,
+                    "actual_net_pnl_usdt": _finite(row["actual_net_pnl_usdt"]) if "actual_net_pnl_usdt" in row.keys() else None,
+                    "actual_trade_count": (
+                        int(row["actual_trade_count"])
+                        if ("actual_trade_count" in row.keys() and row["actual_trade_count"] is not None)
+                        else None
+                    ),
+                    "actual_funding_count": (
+                        int(row["actual_funding_count"])
+                        if ("actual_funding_count" in row.keys() and row["actual_funding_count"] is not None)
+                        else None
+                    ),
+                    "reconcile_meta": (
+                        _safe_json_loads(row["reconcile_meta_json"])
+                        if "reconcile_meta_json" in row.keys()
+                        else {}
+                    ),
                     "open_snapshot": _safe_json_loads(row["open_snapshot_json"]),
                     "close_snapshot": (
                         _safe_json_loads(row["close_snapshot_json"])
@@ -1127,11 +1526,34 @@ class AstroTradeJournalRepository:
                 }
             )
 
+        v_net = round(float(agg["verified_net_pnl_usdt"] or 0.0), 4) if agg is not None else 0.0
+        v_trade = round(float(agg["verified_trade_pnl_usdt"] or 0.0), 4) if agg is not None else 0.0
+        v_fund = round(float(agg["verified_funding_usdt"] or 0.0), 4) if agg is not None else 0.0
+        v_fee = round(float(agg["verified_fee_usdt"] or 0.0), 4) if agg is not None else 0.0
+        est_sum = round(float(agg["total_est_pnl_usdt"] or 0.0), 4) if agg is not None else 0.0
         return {
             "total": int(agg["total"]) if agg is not None else 0,
             "open_count": int(agg["open_count"]) if agg is not None else 0,
             "closed_count": int(agg["closed_count"]) if agg is not None else 0,
             "disappeared_count": int(agg["disappeared_count"]) if agg is not None else 0,
+            "summary": {
+                "key_configured": bool(key_configured),
+                "verified_count": int(agg["verified_count"]) if agg is not None else 0,
+                "shared_count": int(agg["shared_count"]) if agg is not None else 0,
+                "partial_count": int(agg["partial_count"]) if agg is not None else 0,
+                "estimated_count": int(agg["estimated_count"]) if agg is not None else 0,
+                "verified_net_pnl_usdt": v_net,
+                "verified_trade_pnl_usdt": v_trade,
+                "verified_funding_usdt": v_fund,
+                "verified_fee_usdt": v_fee,
+                "total_est_pnl_usdt": est_sum,
+                "combined_pnl_usdt": round(v_net + est_sum, 4),
+                "last_reconciled_at_ms": (
+                    int(agg["last_reconciled_at_ms"])
+                    if (agg is not None and agg["last_reconciled_at_ms"] is not None)
+                    else None
+                ),
+            },
             "items": items,
         }
 
@@ -1147,19 +1569,26 @@ class AstroTradeJournalService:
         is_astro_configured: Callable[[], bool] | None = None,
         now_fn: Callable[[], datetime] | None = None,
         wait_for_collector: bool = False,
+        reconciler: Any = None,
+        auto_reconcile_delay_s: float = AUTO_RECONCILE_DELAY_S,
+        auto_reconcile_retry_delay_s: float = AUTO_RECONCILE_RETRY_DELAY_S,
     ) -> None:
         self.repo = repo
         self.app_state = app_state
         self._is_astro_configured = is_astro_configured or (lambda: True)
         self._now_fn = now_fn or (lambda: datetime.now(UTC))
         self._wait_for_collector = bool(wait_for_collector)
+        self.reconciler = reconciler
+        self._auto_reconcile_delay_s = max(0.0, float(auto_reconcile_delay_s))
+        self._auto_reconcile_retry_delay_s = max(0.0, float(auto_reconcile_retry_delay_s))
         self._initialized = False
         self._startup_defer_count = 0
-        # 4 个显式有界内存容器，登记于 cache_census.SERVICE_PATHS
+        # 5 个显式有界内存容器，登记于 cache_census.SERVICE_PATHS
         self._open_rounds: dict[str, _OpenRoundState] = {}
         self._last_positions: dict[str, tuple[float, float]] = {}
         self._last_holding_frames: dict[str, _HoldingFrame] = {}
         self._missing_streaks: dict[str, int] = {}
+        self._reconcile_tasks: dict[str, asyncio.Task[None]] = {}
 
     def should_scan(self) -> bool:
         """无手机设备或关 FCM 时，只要配置了 Astro SDK 或存在未平仓轮次即保持扫描。"""
@@ -1847,21 +2276,89 @@ class AstroTradeJournalService:
             if (frame is not None and frame.unrealized_usdt is not None)
             else open_state.last_unrealized_usdt
         )
+        eff_open_spread = open_state.open_spread_pct
+        eff_close_spread = close_spread
         if round_realized is not None and realized_source is not None:
             est_pnl = _round_or_none(round_realized, 4)
             est_pnl_source = realized_source
-        elif last_unrealized is not None:
-            est_pnl = _round_or_none(last_unrealized, 4)
-            est_pnl_source = "last_frame_unrealized"
+            est_capture = (
+                round(eff_open_spread - eff_close_spread, 4)
+                if (eff_open_spread is not None and eff_close_spread is not None)
+                else None
+            )
         else:
-            est_pnl = None
-            est_pnl_source = "missing"
-
-        est_capture = (
-            round(open_state.open_spread_pct - close_spread, 4)
-            if (open_state.open_spread_pct is not None and close_spread is not None)
-            else None
-        )
+            # #T080 修复：close_realized_profit is None 时不再把最后一口残仓浮盈当全轮盈亏，
+            # 改按历次 REDUCE/CLOSE 减仓事件累加估算并用加权 avg_open 算开平价差与吃差。
+            round_events = await self.repo.list_round_events(open_state.round_id)
+            has_prior_reduce = any(
+                str(ev.get("event_type") or "").upper() == "REDUCE"
+                for ev in round_events
+            )
+            est_res: dict[str, Any] | None = None
+            if has_prior_reduce:
+                open_snap_json = next(
+                    (
+                        str(ev.get("snapshot_json") or "")
+                        for ev in round_events
+                        if str(ev.get("event_type") or "").upper() in ("OPEN", "RECOVERED_OPEN")
+                    ),
+                    "{}",
+                )
+                synth_close_event = {
+                    "event_type": "CLOSE",
+                    "qty_a_before": open_state.last_qty_a,
+                    "qty_b_before": open_state.last_qty_b,
+                    "delta_a": -open_state.last_qty_a,
+                    "delta_b": -open_state.last_qty_b,
+                    "avg_open_a": frame.avg_open_a if frame is not None else open_state.last_avg_open_a,
+                    "avg_open_b": frame.avg_open_b if frame is not None else open_state.last_avg_open_b,
+                    "notional_after": 0.0,
+                    "unrealized_usdt": last_unrealized,
+                    "open_spread_pct": _round_or_none(card.open_spread_now, 4),
+                    "close_spread_pct": close_spread,
+                }
+                round_row_hint = {
+                    "buy_ex": open_state.buy_ex,
+                    "sell_ex": open_state.sell_ex,
+                    "pair_type": open_state.pair_type,
+                    "symbol_a": open_state.symbol_a,
+                    "symbol_b": open_state.symbol_b,
+                    "card_name": open_state.card_name,
+                    "open_snapshot_json": open_snap_json or "{}",
+                }
+                sp_a = _build_leg_spec(round_row_hint, "A")
+                sp_b = _build_leg_spec(round_row_hint, "B")
+                est_res = estimate_round_from_events(
+                    [*round_events, synth_close_event],
+                    open_avg_a=open_state.last_avg_open_a or open_state.open_avg_a,
+                    open_avg_b=open_state.last_avg_open_b or open_state.open_avg_b,
+                    open_spread_pct=open_state.open_spread_pct,
+                    mult_a=sp_a.price_multiplier if sp_a is not None else 1.0,
+                    mult_b=sp_b.price_multiplier if sp_b is not None else 1.0,
+                    ratio_mode=_is_cross_asset_ratio(open_state.pair_type, sp_a, sp_b),
+                )
+            if est_res is not None and est_res["est_pnl_usdt"] is not None:
+                est_pnl = est_res["est_pnl_usdt"]
+                est_pnl_source = est_res["est_pnl_source"]
+                if est_res["open_spread_pct"] is not None:
+                    eff_open_spread = est_res["open_spread_pct"]
+                est_capture = est_res["est_spread_capture_pct"]
+            elif last_unrealized is not None:
+                est_pnl = _round_or_none(last_unrealized, 4)
+                est_pnl_source = "last_frame_unrealized"
+                est_capture = (
+                    round(eff_open_spread - eff_close_spread, 4)
+                    if (eff_open_spread is not None and eff_close_spread is not None)
+                    else None
+                )
+            else:
+                est_pnl = None
+                est_pnl_source = "missing"
+                est_capture = (
+                    round(eff_open_spread - eff_close_spread, 4)
+                    if (eff_open_spread is not None and eff_close_spread is not None)
+                    else None
+                )
 
         extra = {
             "close_reason": close_reason,
@@ -1958,6 +2455,7 @@ class AstroTradeJournalService:
         self._last_holding_frames.pop(card_id, None)
         self._missing_streaks.pop(card_id, None)
         self._last_positions[card_id] = (0.0, 0.0)
+        self._schedule_auto_reconcile(open_state.round_id)
 
     async def _close_disappeared_round(
         self, card_id: str, now: datetime, now_ms: int
@@ -1968,23 +2466,80 @@ class AstroTradeJournalService:
         frame = self._last_holding_frames.get(card_id)
         close_spread = _round_or_none(frame.close_spread_now, 4) if frame is not None else None
         close_spread_source = "LAST_HOLDING_FRAME" if close_spread is not None else "MISSING"
-        # CARD_REMOVED 未观测到平仓成交，严禁采信持仓期卡面历史 realized_profit，一律回退本轮最后浮盈
+        # CARD_REMOVED 未观测到平仓成交，严禁采信持仓期卡面历史 realized_profit，优先按减仓事件累加估算
         last_unrealized = (
             frame.unrealized_usdt
             if (frame is not None and frame.unrealized_usdt is not None)
             else open_state.last_unrealized_usdt
         )
-        if last_unrealized is not None:
+        round_events = await self.repo.list_round_events(open_state.round_id)
+        has_prior_reduce = any(
+            str(ev.get("event_type") or "").upper() == "REDUCE"
+            for ev in round_events
+        )
+        est_res: dict[str, Any] | None = None
+        if has_prior_reduce:
+            open_snap_json = next(
+                (
+                    str(ev.get("snapshot_json") or "")
+                    for ev in round_events
+                    if str(ev.get("event_type") or "").upper() in ("OPEN", "RECOVERED_OPEN")
+                ),
+                "{}",
+            )
+            synth_close_event = {
+                "event_type": "CLOSE_DISAPPEARED",
+                "qty_a_before": open_state.last_qty_a,
+                "qty_b_before": open_state.last_qty_b,
+                "delta_a": -open_state.last_qty_a,
+                "delta_b": -open_state.last_qty_b,
+                "avg_open_a": frame.avg_open_a if frame is not None else open_state.last_avg_open_a,
+                "avg_open_b": frame.avg_open_b if frame is not None else open_state.last_avg_open_b,
+                "notional_after": 0.0,
+                "unrealized_usdt": last_unrealized,
+                "open_spread_pct": frame.open_spread_now if frame is not None else None,
+                "close_spread_pct": close_spread,
+            }
+            round_row_hint = {
+                "buy_ex": open_state.buy_ex,
+                "sell_ex": open_state.sell_ex,
+                "pair_type": open_state.pair_type,
+                "symbol_a": open_state.symbol_a,
+                "symbol_b": open_state.symbol_b,
+                "card_name": open_state.card_name,
+                "open_snapshot_json": open_snap_json or "{}",
+            }
+            sp_a = _build_leg_spec(round_row_hint, "A")
+            sp_b = _build_leg_spec(round_row_hint, "B")
+            est_res = estimate_round_from_events(
+                [*round_events, synth_close_event],
+                open_avg_a=open_state.last_avg_open_a or open_state.open_avg_a,
+                open_avg_b=open_state.last_avg_open_b or open_state.open_avg_b,
+                open_spread_pct=open_state.open_spread_pct,
+                mult_a=sp_a.price_multiplier if sp_a is not None else 1.0,
+                mult_b=sp_b.price_multiplier if sp_b is not None else 1.0,
+                ratio_mode=_is_cross_asset_ratio(open_state.pair_type, sp_a, sp_b),
+            )
+        if est_res is not None and est_res["est_pnl_usdt"] is not None:
+            est_pnl = est_res["est_pnl_usdt"]
+            est_pnl_source = est_res["est_pnl_source"]
+            est_capture = est_res["est_spread_capture_pct"]
+        elif last_unrealized is not None:
             est_pnl = _round_or_none(last_unrealized, 4)
             est_pnl_source = "last_frame_unrealized"
+            est_capture = (
+                round(open_state.open_spread_pct - close_spread, 4)
+                if (open_state.open_spread_pct is not None and close_spread is not None)
+                else None
+            )
         else:
             est_pnl = None
             est_pnl_source = "missing"
-        est_capture = (
-            round(open_state.open_spread_pct - close_spread, 4)
-            if (open_state.open_spread_pct is not None and close_spread is not None)
-            else None
-        )
+            est_capture = (
+                round(open_state.open_spread_pct - close_spread, 4)
+                if (open_state.open_spread_pct is not None and close_spread is not None)
+                else None
+            )
         snapshot = {
             "close_reason": "CARD_REMOVED",
             "close_spread_source": close_spread_source,
@@ -2076,6 +2631,7 @@ class AstroTradeJournalService:
         self._last_holding_frames.pop(card_id, None)
         self._missing_streaks.pop(card_id, None)
         self._last_positions.pop(card_id, None)
+        self._schedule_auto_reconcile(open_state.round_id)
 
     def _update_sticky_frame(
         self,
@@ -2257,8 +2813,58 @@ class AstroTradeJournalService:
                 if cid not in protected:
                     self._last_positions.pop(cid, None)
 
+    def _schedule_auto_reconcile(self, round_id: str) -> None:
+        """平仓后延迟 30s 经有界后台任务自动对账（限频/暂未出账退避重试 1 次）。"""
+        if self.reconciler is None or not round_id:
+            return
+        if round_id in self._reconcile_tasks or len(self._reconcile_tasks) >= MAX_RECONCILE_TASKS:
+            return
+
+        async def _runner() -> None:
+            try:
+                if self._auto_reconcile_delay_s > 0:
+                    await asyncio.sleep(self._auto_reconcile_delay_s)
+                for attempt in range(2):
+                    try:
+                        res = await self.reconciler.reconcile(
+                            round_id=round_id,
+                            force=True,
+                            respect_cooldown=False,
+                        )
+                    except Exception:  # noqa: BLE001 - 后台对账绝不拖垮主循环
+                        logger.warning("Astro 留档自动对账异常: round_id=%s", round_id, exc_info=True)
+                        if attempt == 0 and self._auto_reconcile_retry_delay_s > 0:
+                            await asyncio.sleep(self._auto_reconcile_retry_delay_s)
+                            continue
+                        return
+                    if not res.get("key_configured"):
+                        return
+                    if res.get("retryable") and attempt == 0:
+                        if self._auto_reconcile_retry_delay_s > 0:
+                            await asyncio.sleep(self._auto_reconcile_retry_delay_s)
+                        continue
+                    return
+            except asyncio.CancelledError:
+                raise
+            finally:
+                self._reconcile_tasks.pop(round_id, None)
+
+        task = asyncio.create_task(_runner(), name=f"astro-reconcile-{round_id[:8]}")
+        self._reconcile_tasks[round_id] = task
+
+    async def cancel_reconcile_tasks(self) -> None:
+        """停机前先行取消并等待全部后台真账对账任务退出，避免 HTTP 客户端关闭后污染 reconcile_error。"""
+        pending_tasks = list(self._reconcile_tasks.values())
+        self._reconcile_tasks.clear()
+        for task in pending_tasks:
+            if not task.done():
+                task.cancel()
+        if pending_tasks:
+            await asyncio.gather(*pending_tasks, return_exceptions=True)
+
     async def flush_open_frames(self) -> int:
-        """进程优雅退出时将内存中所有在途轮次最新浮盈/极值持久化至 DB（零报错冒泡）。"""
+        """进程优雅退出时取消在途自动对账任务并将所有在途轮次最新浮盈/极值持久化至 DB（零报错冒泡）。"""
+        await self.cancel_reconcile_tasks()
         if not self._initialized or not self._open_rounds:
             return 0
         now_ms = int(self._now_fn().timestamp() * 1000)
