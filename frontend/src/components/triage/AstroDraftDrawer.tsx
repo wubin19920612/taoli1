@@ -28,7 +28,7 @@ import {
   theme
 } from "antd";
 import type { ColumnsType } from "antd/es/table";
-import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from "react";
 import { getAstroStatus } from "../../api/client";
 import {
   TriageApiError,
@@ -46,28 +46,35 @@ import {
 } from "../../api/triage";
 import type { AstroSdkStatus } from "../../api/types";
 import { startAdaptivePoll } from "../../utils/pageVisibility";
+import {
+  acquireRouteInFlight,
+  buildDossierRouteIdentityKey,
+  evaluateOneClickAutoConfirmBlockers,
+  getRouteKeyFromDossier,
+  getRouteLockVersion,
+  hasRiskyConflictReason,
+  isRouteInFlight,
+  isRouteLockedUnknown,
+  markRouteUnknown,
+  releaseRouteInFlight,
+  subscribeRouteLocks,
+  type AstroDraftPresetOverride,
+  type OneClickBrakeEvalInput
+} from "./quickCreatePausedCard";
 
-export interface AstroDraftPresetOverride {
-  nonce: number;
-  routeIdentityKey: string;
-  presetKey: string;
-  label: string;
-  targetRr: number | null;
-  evidenceTsMs: number;
-  open_spread_pct: number;
-  close_spread_pct: number;
-  disable_close: boolean;
-  strategy_intent: TriageStrategyIntent;
-  requires_manual_close_ack: boolean;
-  manual_close_deadline_text: string;
-  step_open_tiers?: AmbushStepOpenTier[] | null;
-  negative_ticket_warning?: string | null;
-}
+export {
+  buildDossierRouteIdentityKey,
+  evaluateOneClickAutoConfirmBlockers,
+  hasRiskyConflictReason,
+  type AstroDraftPresetOverride,
+  type OneClickBrakeEvalInput
+};
 
 interface AstroDraftDrawerProps {
   open: boolean;
   dossier: TriageDossierResponse | null;
   initialDraft?: AstroDraftRecord | null;
+  initialBrakeReasons?: string[];
   deadlineMs?: number | null;
   presetOverride?: AstroDraftPresetOverride | null;
   compact?: boolean;
@@ -154,125 +161,6 @@ function fmtDiffVal(val: string | boolean): string {
   return val;
 }
 
-// 后端 routes_astro.py:1368 在干净 CREATE_PAUSED 路径恒写入 classify_route_conflict 的干净文案；
-// 仅豁免该条明确的“无现存卡片”说明，其余任何非空 conflict_reason 一律触发一键建卡自动刹停。
-const BENIGN_CREATE_CONFLICT_REASONS = new Set<string>([
-  "无同路线现存卡片，将新建暂停态卡片"
-]);
-
-export function hasRiskyConflictReason(reason: string | null | undefined): boolean {
-  const trimmed = (reason ?? "").trim();
-  if (!trimmed) return false;
-  return !BENIGN_CREATE_CONFLICT_REASONS.has(trimmed);
-}
-
-export interface OneClickBrakeEvalInput {
-  draft: AstroDraftRecord;
-  submittedPairName: string;
-  submittedPairType: TriagePairType;
-  submittedOpenSpreadPct: number;
-  hasPreloadedInitialDraft: boolean;
-  requiresManualCloseAck: boolean;
-  effectiveDeadlineMs: number | null;
-  dryRunOnly: boolean;
-  astroStatusUnknown?: boolean;
-  nowMs?: number;
-}
-
-/**
- * 纯前端安全一键建卡自动刹停评估（零放宽后端硬锁）：
- * 仅当返回空数组时，前端才允许自动衔接 confirmWebAstroDraft；
- * 命中任意一条风险项一律刹停在第二步预览确认态并向用户明示原因。
- */
-export function evaluateOneClickAutoConfirmBlockers(input: OneClickBrakeEvalInput): string[] {
-  const {
-    draft,
-    submittedPairName,
-    submittedPairType,
-    submittedOpenSpreadPct,
-    hasPreloadedInitialDraft,
-    requiresManualCloseAck,
-    effectiveDeadlineMs,
-    dryRunOnly,
-    astroStatusUnknown = false
-  } = input;
-  const now = input.nowMs ?? Date.now();
-  const reasons: string[] = [];
-
-  if (hasPreloadedInitialDraft || draft.source === "event_intel_hmac" || draft.source !== "web_session") {
-    reasons.push("当前为预载或静态草案，保持既有审阅确认流（严禁跳过人工确认）");
-  }
-  if (dryRunOnly) {
-    reasons.push("服务端当前处于 ASTRO_DRY_RUN_ONLY=true 模式，仅允许演练校验");
-  } else if (astroStatusUnknown) {
-    reasons.push("未能确认服务端 Astro 运行模式（dry_run_only 状态未知），已按安全策略自动刹停退回第二步人工确认");
-  }
-  if (draft.expected_action !== "CREATE_PAUSED") {
-    reasons.push(
-      draft.expected_action === "UPDATE_PAUSED_EMPTY"
-        ? "命中同路线空仓暂停卡（将走原地更新），请核对旧值→新值差异后人工确认"
-        : `服务端返回非新建动作（${String(draft.expected_action)}），请人工核对后确认`
-    );
-  }
-  if (draft.expected_card_id) {
-    reasons.push(`预览结果关联了现存卡片（ID: ${draft.expected_card_id}），请人工核对后确认`);
-  }
-  if (Array.isArray(draft.diff) && draft.diff.length > 0) {
-    reasons.push("预览存在参数变更对比（diff 非空），请人工核对后确认");
-  }
-  if (draft.status !== "pending" || draft.expired || draft.remaining_sec <= 0 || draft.expires_at_ms <= now) {
-    reasons.push("草案状态非待确认或已过有效期，已中止自动提交");
-  }
-
-  const draftOpenPct = Number(draft.open_spread_pct);
-  if (submittedOpenSpreadPct < 0 || !Number.isFinite(draftOpenPct) || draftOpenPct < 0) {
-    reasons.push("开仓价差为负值（吃息/负基差），已自动刹停，请核对后人工确认");
-  }
-  if (requiresManualCloseAck) {
-    reasons.push("命中快枪档手动强平确认闸门，请复核截止时间后人工确认");
-  }
-  if (draft.source === "event_intel_hmac" && !effectiveDeadlineMs) {
-    reasons.push("静态草案缺少事件死线，需人工勾选 no_deadline_confirmed");
-  }
-  if (draft.in_reload_blackout === true) {
-    reasons.push("当前处于关键死线重载禁窗，需人工勾选 force_reload_ack 后确认");
-  }
-  if (draft.spot_exit_blocked === true) {
-    reasons.push("当前路线现货平仓退路受限，禁止一键自动建卡，请人工核对并显式勾选风险确认");
-  }
-  if (hasRiskyConflictReason(draft.conflict_reason)) {
-    reasons.push(`服务端返回冲突提示：${draft.conflict_reason?.trim()}`);
-  }
-  if (Array.isArray(draft.warnings) && draft.warnings.length > 0) {
-    reasons.push(`服务端返回 ${draft.warnings.length} 条风险提醒，请人工核对后再确认`);
-  }
-
-  const normalizedSubmittedName = submittedPairName.trim().toUpperCase();
-  const returnedName = (draft.pair_name ?? "").trim();
-  const authPairName = typeof draft.authoritative_pair?.name === "string"
-    ? draft.authoritative_pair.name.trim()
-    : "";
-  if (
-    !returnedName
-    || returnedName !== normalizedSubmittedName
-    || (authPairName && authPairName !== normalizedSubmittedName)
-  ) {
-    reasons.push(
-      `服务端规范化后卡片名发生变更（表单：${normalizedSubmittedName || "空"} → 服务端：${returnedName || "空"}），请人工核对后确认`
-    );
-  }
-  if ((draft.pair_type ?? "").trim().toUpperCase() !== submittedPairType) {
-    reasons.push(
-      `服务端返回卡片类型不一致（表单：${submittedPairType} → 服务端：${draft.pair_type || "空"}），请人工核对后确认`
-    );
-  }
-  if (draft.authoritative_pair?.status !== false || draft.authoritative_pair?.disableOpen !== true) {
-    reasons.push("权威草案安全锁（status=false、disableOpen=true）校验未通过，已中止自动提交");
-  }
-
-  return reasons;
-}
-
 function buildPreviewRequestPayload(
   dossier: TriageDossierResponse,
   form: FormState,
@@ -325,30 +213,6 @@ function buildPreviewRequestPayload(
   };
 }
 
-export function buildDossierRouteIdentityKey(
-  dossier: TriageDossierResponse | null,
-  initialDraft: AstroDraftRecord | null
-): string {
-  const r = dossier?.route;
-  const routeKey = r
-    ? [
-        r.symbol,
-        r.pair_type,
-        r.buy_exchange,
-        r.buy_market_type,
-        r.buy_raw_symbol ?? "",
-        r.buy_hl_dex ?? "",
-        r.sell_exchange,
-        r.sell_market_type,
-        r.sell_raw_symbol ?? "",
-        r.sell_hl_dex ?? "",
-        dossier?.signal_id ?? "",
-        dossier?.draft_id ?? ""
-      ].join("|")
-    : "no-dossier";
-  return `${routeKey}::${initialDraft?.draft_id ?? ""}`;
-}
-
 interface RouteLiveWriteState {
   status: "submitting" | "confirmed" | "unknown";
   draft: AstroDraftRecord;
@@ -360,6 +224,7 @@ export function AstroDraftDrawer({
   open,
   dossier,
   initialDraft = null,
+  initialBrakeReasons,
   deadlineMs = null,
   presetOverride = null,
   compact = false,
@@ -479,7 +344,42 @@ export function AstroDraftDrawer({
       prevPresetActiveRef.current = false;
       cancelPendingPreview();
       const savedWrite = routeWriteMapRef.current.get(routeIdentityKey) ?? null;
-      setForm(buildInitialForm(dossier));
+      const baseForm = buildInitialForm(dossier);
+      const canApplyInitialPreset = Boolean(
+        presetOverride
+        && presetOverride.routeIdentityKey === routeIdentityKey
+        && (!dossier || presetOverride.evidenceTsMs === dossier.generated_at_ms)
+        && !isStaticHmacDraft
+        && savedWrite?.status !== "unknown"
+        && savedWrite?.status !== "submitting"
+        && savedWrite?.status !== "confirmed"
+      );
+      if (canApplyInitialPreset && presetOverride) {
+        lastPresetNonceRef.current = presetOverride.nonce;
+        prevPresetActiveRef.current = true;
+        setForm({
+          ...baseForm,
+          open_spread_pct: presetOverride.open_spread_pct,
+          close_spread_pct: presetOverride.close_spread_pct,
+          disable_close: presetOverride.disable_close || presetOverride.open_spread_pct < 0,
+          strategy_intent: presetOverride.strategy_intent,
+          step_open_tiers: presetOverride.step_open_tiers ?? null
+        });
+        setAppliedPresetNotice(
+          presetOverride.step_open_tiers && presetOverride.step_open_tiers.length >= 2
+            ? `已套用「${presetOverride.label}」3 档 stepOpen：${presetOverride.step_open_tiers.map((t) => `${t.label} ${t.open_pct.toFixed(2)}%(${t.weight_pct}%)`).join(" / ")} · 清 ${presetOverride.close_spread_pct.toFixed(2)}%（不启 stepClose）`
+            : `已套用预设「${presetOverride.label}」：开 ${presetOverride.open_spread_pct.toFixed(2)}% / 清 ${presetOverride.close_spread_pct.toFixed(2)}%`
+        );
+        setNegativeTicketWarning(presetOverride.negative_ticket_warning ?? null);
+        setRequiresManualCloseAck(presetOverride.requires_manual_close_ack);
+        setManualCloseDeadlineText(presetOverride.manual_close_deadline_text);
+      } else {
+        setForm(baseForm);
+        setAppliedPresetNotice(null);
+        setNegativeTicketWarning(null);
+        setRequiresManualCloseAck(false);
+        setManualCloseDeadlineText("");
+      }
       setPreviewDraft(savedWrite ? savedWrite.draft : initialDraft);
       setPreviewError(null);
       setConflictDetail(null);
@@ -487,19 +387,15 @@ export function AstroDraftDrawer({
       setForceReloadAck(false);
       setForceSpotExitRiskAck(false);
       setNoDeadlineConfirmed(false);
-      setAppliedPresetNotice(null);
-      setNegativeTicketWarning(null);
-      setRequiresManualCloseAck(false);
-      setManualCloseDeadlineText("");
       setManualCloseAck(false);
       setOneClickPhase(null);
-      setOneClickBrakeReasons([]);
+      setOneClickBrakeReasons(initialBrakeReasons && initialBrakeReasons.length > 0 ? initialBrakeReasons : []);
       setConfirmLoading(savedWrite?.status === "submitting" ? "live" : null);
       setConfirmError(savedWrite?.confirmError ?? null);
       setConfirmResult(savedWrite?.confirmResult ?? null);
       setNowMs(Date.now());
     }
-  }, [open, routeIdentityKey, dossier, initialDraft]);
+  }, [open, routeIdentityKey, dossier, initialDraft, initialBrakeReasons, presetOverride, isStaticHmacDraft]);
 
   // P1-5 / P1-10 安全预设覆写：保持 routeIdentityKey 不可变，严格校验路线与证据时间戳一致、未预载旧草案/未锁定、无在途提交，并立即作废旧预览
   useEffect(() => {
@@ -655,15 +551,33 @@ export function AstroDraftDrawer({
     return Math.max(0, Math.ceil((previewDraft.expires_at_ms - nowMs) / 1000));
   }, [previewDraft, nowMs]);
 
+  const routeLockVersion = useSyncExternalStore(
+    subscribeRouteLocks,
+    getRouteLockVersion,
+    getRouteLockVersion
+  );
   const isRouteConfirmSubmitting = currentRouteWriteState?.status === "submitting";
   const isRouteWriteUnknown = currentRouteWriteState?.status === "unknown";
+  const sharedRouteKey = useMemo(
+    () => (dossier ? getRouteKeyFromDossier(dossier) : ""),
+    [dossier]
+  );
+  const isSharedUnknownLocked = useMemo(
+    () => Boolean(sharedRouteKey && isRouteLockedUnknown(sharedRouteKey)),
+    [sharedRouteKey, routeLockVersion]
+  );
+  const isSharedInFlight = useMemo(
+    () => Boolean(sharedRouteKey && isRouteInFlight(sharedRouteKey)),
+    [sharedRouteKey, routeLockVersion]
+  );
   const isDraftExpired = Boolean(
     previewDraft && (previewDraft.status === "expired" || previewDraft.expired || remainingSec <= 0)
   );
   const isDraftUnknown = Boolean(
     isRouteWriteUnknown
+    || isSharedUnknownLocked
     || (previewDraft && previewDraft.status === "unknown")
-    || (!isRouteConfirmSubmitting && previewDraft?.status === "submitting")
+    || (!isRouteConfirmSubmitting && !isSharedInFlight && previewDraft?.status === "submitting")
   );
   const isDraftConfirmed = Boolean(
     currentRouteWriteState?.status === "confirmed"
@@ -672,10 +586,11 @@ export function AstroDraftDrawer({
   const isLiveConfirmInFlight = Boolean(
     isRouteConfirmSubmitting || confirmLoading === "live" || oneClickPhase === "confirming"
   );
+  const isExternalInFlight = Boolean(isSharedInFlight && !isLiveConfirmInFlight);
   const isAnyActionBusy = Boolean(
-    previewLoading || oneClickPhase !== null || confirmLoading !== null || isRouteConfirmSubmitting
+    previewLoading || oneClickPhase !== null || confirmLoading !== null || isRouteConfirmSubmitting || isSharedInFlight
   );
-  const formInputsDisabled = isDraftUnknown || isLiveConfirmInFlight;
+  const formInputsDisabled = isDraftUnknown || isLiveConfirmInFlight || isSharedInFlight;
 
   // 仅当抽屉打开且存在未过期 pending 草案时启用倒计时，到期立即停表零重渲染，隐藏态零唤醒
   useEffect(() => {
@@ -811,9 +726,20 @@ export function AstroDraftDrawer({
     }
   ) => {
     const existingWrite = routeWriteMapRef.current.get(startIdentity);
-    if (existingWrite?.status === "submitting" || existingWrite?.status === "unknown") {
+    const currentSharedKey = dossier ? getRouteKeyFromDossier(dossier) : "";
+    if (
+      existingWrite?.status === "submitting"
+      || existingWrite?.status === "unknown"
+      || (currentSharedKey && (isRouteLockedUnknown(currentSharedKey) || isRouteInFlight(currentSharedKey)))
+    ) {
       return;
     }
+    let acquiredSharedKey = "";
+    if (currentSharedKey) {
+      if (!acquireRouteInFlight(currentSharedKey)) return;
+      acquiredSharedKey = currentSharedKey;
+    }
+    let enteredUnknown = false;
     const submittingDraft: AstroDraftRecord = { ...draft, status: "submitting" };
     setRouteWriteState(startIdentity, {
       status: "submitting",
@@ -833,6 +759,10 @@ export function AstroDraftDrawer({
       });
       const persistedStatus: RouteLiveWriteState["status"] =
         resp.draft.status === "unknown" ? "unknown" : "confirmed";
+      if (persistedStatus === "unknown" && currentSharedKey) {
+        enteredUnknown = true;
+        markRouteUnknown(currentSharedKey);
+      }
       setRouteWriteState(startIdentity, {
         status: persistedStatus,
         draft: resp.draft,
@@ -860,6 +790,10 @@ export function AstroDraftDrawer({
           || (err.status === 409 && /unknown|未明|盲重试/i.test(msg))
         );
       if (uncertainWrite) {
+        if (currentSharedKey) {
+          enteredUnknown = true;
+          markRouteUnknown(currentSharedKey);
+        }
         const lockedDraft: AstroDraftRecord = {
           ...draft,
           status: "unknown",
@@ -902,6 +836,9 @@ export function AstroDraftDrawer({
         }
       }
     } finally {
+      if (acquiredSharedKey && !enteredUnknown) {
+        releaseRouteInFlight(acquiredSharedKey);
+      }
       if (mountedRef.current && routeIdentityRef.current === startIdentity) {
         setOneClickPhase(null);
         setConfirmLoading(null);
@@ -1288,6 +1225,24 @@ export function AstroDraftDrawer({
           />
         ) : null}
 
+        {isDraftUnknown ? (
+          <Alert
+            type="error"
+            showIcon
+            data-testid="astro-unknown-locked-alert"
+            message="上笔提交状态未明 (unknown) — 已锁死防盲重试"
+            description={previewDraft?.result_message || "请先前往 Astro 卡片配置页只读核查是否已落库，严禁换新草案盲目重提。"}
+          />
+        ) : isExternalInFlight ? (
+          <Alert
+            type="info"
+            showIcon
+            data-testid="astro-external-inflight-alert"
+            message="当前路线正在后台提交暂停卡中"
+            description="已锁定表单与操作按钮，避免跨入口并发重复建卡。"
+          />
+        ) : null}
+
         {!isStaticHmacDraft && dossier && (!recommended || !recommended.can_create_paused) ? (
           <Alert
             type="error"
@@ -1591,7 +1546,7 @@ export function AstroDraftDrawer({
                       ? "当前为预载草案，请在下方人工核对确认或点击「仅预览 / 演练」重新校验"
                       : isDraftConfirmed
                         ? "当前参数已创建完成；如需重新建卡请调整参数后再试"
-                        : "常规干净的新建暂停卡（CREATE_PAUSED）将自动完成预览查重并一步落库；命中更新旧卡、负开仓价差、重载禁窗、409 冲突、警告或卡片名变更将自动刹停退回第二步人工确认"
+                        : "干净新建暂停卡（含普通软提醒及已锁禁清的负开仓价差）将一步完成预览并建卡；命中同路空仓暂停卡、现货退路受限、重载禁窗、409 冲突或卡片名变更将自动刹停退回第二步人工确认"
                 }
               >
                 <Button
@@ -1759,15 +1714,6 @@ export function AstroDraftDrawer({
                   data-testid="astro-confirm-submitting-alert"
                   message="正在向 Astro 提交暂停卡，请稍候"
                   description="真实提交结果返回前已锁定当前路线的表单与操作按钮，防止重复创建。"
-                />
-              ) : null}
-
-              {isDraftUnknown ? (
-                <Alert
-                  type="error"
-                  showIcon
-                  message="上笔提交状态未明 (unknown) — 已锁死防盲重试"
-                  description={previewDraft.result_message || "请先前往 Astro 只读核查卡片列表确认是否已落库。"}
                 />
               ) : null}
 

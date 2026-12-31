@@ -28,6 +28,7 @@ export interface TriageAmbushPanelProps {
   active?: boolean;
   compact?: boolean;
   stealthMode?: boolean;
+  createStateByKey?: Record<string, "creating" | "created" | "unknown">;
   onBack?: () => void;
   onInspectRoute: (route: TriageSignalRoute) => void;
   onOpenChart: (route: TriageSignalRoute) => void;
@@ -156,6 +157,7 @@ export function TriageAmbushPanel({
   active = true,
   compact = false,
   stealthMode = false,
+  createStateByKey,
   onBack,
   onInspectRoute,
   onOpenChart,
@@ -300,10 +302,10 @@ export function TriageAmbushPanel({
     if (plan.toxic?.flag && !plan.toxic.prefill_blocked) {
       Modal.confirm({
         title: "毒路线二次确认",
-        content: `${item.symbol} 该方向近 72h 4h 均亏 ${fmtSigned(plan.toxic.mean_pnl_4h_pct)}（n=${plan.toxic.n}），确认仍要带入建卡抽屉？${
+        content: `${item.symbol} 该方向近 72h 4h 均亏 ${fmtSigned(plan.toxic.mean_pnl_4h_pct)}（n=${plan.toxic.n}），确认仍直接创建暂停卡？${
           plan.toxic.alt_safe_route_hint ? ` 建议优先查看兄弟路线：${plan.toxic.alt_safe_route_hint}` : ""
         }`,
-        okText: "继续带入",
+        okText: "继续建暂停卡",
         cancelText: "取消",
         onOk: launch
       });
@@ -515,15 +517,22 @@ export function TriageAmbushPanel({
           <Button
             size="small"
             type={planKind === "A" ? "primary" : "default"}
-            disabled={!plan.executable || !plan.draft_prefill}
+            disabled={!plan.executable || !plan.draft_prefill || createStateByKey?.[`ambush:${item.pair_key}:${planKind}`] === "creating"}
+            loading={createStateByKey?.[`ambush:${item.pair_key}:${planKind}`] === "creating"}
             data-testid={`ambush-create-${planKind.toLowerCase()}-${item.symbol}`}
             onClick={() => void handleSingleCreateClick(item, planKind, plan)}
           >
-            {planKind === "A"
-              ? "＋ 按剧本 A 建暂停卡"
-              : useStep
-                ? "＋ 3档 stepOpen 建埋伏卡"
-                : "＋ 按剧本 B 建埋伏卡"}
+            {(() => {
+              const st = createStateByKey?.[`ambush:${item.pair_key}:${planKind}`];
+              if (st === "creating") return "建卡中…";
+              if (st === "created") return "✓ 已建";
+              if (st === "unknown") return "待核对";
+              return planKind === "A"
+                ? "＋ 按剧本 A 建暂停卡"
+                : useStep
+                  ? "＋ 3档 stepOpen 建埋伏卡"
+                  : "＋ 按剧本 B 建埋伏卡";
+            })()}
           </Button>
         </div>
       </div>

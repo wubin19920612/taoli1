@@ -21,6 +21,7 @@ import {
   RightOutlined,
   SaveOutlined,
   SearchOutlined,
+  SettingOutlined,
   StopOutlined,
   SwapOutlined
 } from "@ant-design/icons";
@@ -30,6 +31,7 @@ import {
   Button,
   Checkbox,
   Drawer,
+  Dropdown,
   Empty,
   Form,
   Input,
@@ -50,7 +52,7 @@ import {
 import type { ColumnsType } from "antd/es/table";
 import dayjs from "dayjs";
 import utc from "dayjs/plugin/utc";
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
 import {
   createTradeAvailabilityWatch,
@@ -91,9 +93,21 @@ import {
   muteTriageRoute,
   navigateToTriage,
   removeTriageMute,
+  type AstroDraftRecord,
   type TriageDossierQuery,
+  type TriageDossierResponse,
   type TriageMuteItem
 } from "../api/triage";
+import { AstroDraftDrawer } from "../components/triage/AstroDraftDrawer";
+import {
+  buildCanonicalRouteKey,
+  getRouteLockVersion,
+  isRouteInFlight,
+  isRouteLockedUnknown,
+  notifyQuickCreateOutcome,
+  quickCreatePausedCard,
+  subscribeRouteLocks
+} from "../components/triage/quickCreatePausedCard";
 import { resolveHistoryIntervalSeconds } from "../constants/queryLimits";
 import { addFloatingWatchSymbol } from "../utils/floatingWatch";
 import { formatAliasOriginalBadge, matchesWithAliasGroups } from "../utils/symbolAliases";
@@ -1407,6 +1421,19 @@ export function InstrumentLookupPage() {
   const submission = useAstroSubmitResult();
   const { setResult: setAstroSubmitResult } = submission;
   const [astroSubmitError, setAstroSubmitError] = useState("");
+  const [qcStateByKey, setQcStateByKey] = useState<Record<string, "creating" | "created" | "unknown">>({});
+  const qcTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const routeLockVersion = useSyncExternalStore(
+    subscribeRouteLocks,
+    getRouteLockVersion,
+    getRouteLockVersion
+  );
+  const [qcDrawer, setQcDrawer] = useState<{
+    open: boolean;
+    dossier: TriageDossierResponse | null;
+    initialDraft: AstroDraftRecord | null;
+    brakeReasons: string[];
+  }>({ open: false, dossier: null, initialDraft: null, brakeReasons: [] });
   const requestIdRef = useRef(0);
   const tradeSeqRef = useRef(0);
   const statsSeqRef = useRef(0);
@@ -1434,9 +1461,12 @@ export function InstrumentLookupPage() {
 
   useEffect(() => {
     mountedRef.current = true;
+    const qcTimers = qcTimersRef.current;
     return () => {
       mountedRef.current = false;
       clearStatsPendingTimer();
+      qcTimers.forEach((t) => clearTimeout(t));
+      qcTimers.clear();
       lookupAbortRef.current?.abort();
       tradeAbortRef.current?.abort();
       statsAbortRef.current?.abort();
@@ -1462,8 +1492,69 @@ export function InstrumentLookupPage() {
     setAstroSubmitLoading(false);
     setAstroSubmitResult(null);
     setAstroSubmitError("");
+    setQcDrawer({ open: false, dossier: null, initialDraft: null, brakeReasons: [] });
     astroSizingForm.resetFields();
   }, [astroSizingForm, setAstroSubmitResult]);
+
+  const handleQuickCreateSpread = useCallback(async (
+    spread: InstrumentSpreadComparison,
+    reversed = false
+  ) => {
+    if (!result || switchingInstrument) return;
+    const selectedSpread = reversed ? reverseInstrumentSpread(result, spread) : spread;
+    if (!selectedSpread) {
+      message.error("无法读取反向路线的最新盘口，请刷新后重试");
+      return;
+    }
+    const query = buildInstrumentSpreadTriageQuery(result.symbol, selectedSpread, result);
+    const routeKey = buildCanonicalRouteKey(query);
+    const uiKey = routeKey;
+    if (isRouteLockedUnknown(routeKey)) {
+      setQcStateByKey((prev) => ({ ...prev, [uiKey]: "unknown" }));
+      notifyQuickCreateOutcome({
+        status: "unknown_locked",
+        routeKey,
+        message: "提交结果未明，请先去卡片配置核对，切勿盲目连点重提"
+      });
+      return;
+    }
+    const oldTimer = qcTimersRef.current.get(uiKey);
+    if (oldTimer) {
+      clearTimeout(oldTimer);
+      qcTimersRef.current.delete(uiKey);
+    }
+    setQcStateByKey((prev) => ({ ...prev, [uiKey]: "creating" }));
+    const outcome = await quickCreatePausedCard(query);
+    if (!mountedRef.current) return;
+    if (outcome.status === "created") {
+      setQcStateByKey((prev) => ({ ...prev, [uiKey]: "created" }));
+      const timer = setTimeout(() => {
+        qcTimersRef.current.delete(uiKey);
+        if (!mountedRef.current) return;
+        setQcStateByKey((prev) => {
+          if (prev[uiKey] !== "created") return prev;
+          const next = { ...prev };
+          delete next[uiKey];
+          return next;
+        });
+      }, 6000);
+      qcTimersRef.current.set(uiKey, timer);
+    } else if (outcome.status === "unknown_locked") {
+      setQcStateByKey((prev) => ({ ...prev, [uiKey]: "unknown" }));
+    } else if (outcome.status !== "locked_in_flight") {
+      setQcStateByKey((prev) => {
+        if (!prev[uiKey]) return prev;
+        const next = { ...prev };
+        delete next[uiKey];
+        return next;
+      });
+    }
+    notifyQuickCreateOutcome(outcome, {
+      onExpandDrawer: (dos, draft, brakeReasons) => {
+        setQcDrawer({ open: true, dossier: dos, initialDraft: draft, brakeReasons });
+      }
+    });
+  }, [result, switchingInstrument]);
 
   const loadMarketCap = useCallback(async (base: string, coinId?: string, background = false) => {
     marketCapAbortRef.current?.abort();
@@ -2925,6 +3016,30 @@ export function InstrumentLookupPage() {
             </div>
           </div>
         );
+        const fwdRouteKey = result
+          ? buildCanonicalRouteKey(buildInstrumentSpreadTriageQuery(result.symbol, spread, result))
+          : "";
+        const revRouteKey = fwdRouteKey && result
+          ? buildCanonicalRouteKey({
+              symbol: result.symbol,
+              buy_exchange: spread.sell_exchange,
+              buy_market_type: spread.sell_market_type,
+              buy_raw_symbol: spread.sell_raw_symbol,
+              buy_hl_dex: spread.sell_dex,
+              sell_exchange: spread.buy_exchange,
+              sell_market_type: spread.buy_market_type,
+              sell_raw_symbol: spread.buy_raw_symbol,
+              sell_hl_dex: spread.buy_dex
+            })
+          : "";
+        const resolveSpreadQcState = (rk: string) => {
+          if (!rk) return undefined;
+          if (routeLockVersion >= 0 && isRouteLockedUnknown(rk)) return "unknown" as const;
+          if (routeLockVersion >= 0 && isRouteInFlight(rk)) return "creating" as const;
+          return qcStateByKey[rk];
+        };
+        const fwdState = resolveSpreadQcState(fwdRouteKey);
+        const revState = resolveSpreadQcState(revRouteKey);
         return (
           <div className="instrument-spread-actions">
             <Tooltip
@@ -2934,19 +3049,27 @@ export function InstrumentLookupPage() {
                   : spread.quoteUnavailable
                     ? "行情暂不可用，等待刷新"
                     : spread.astro_blocker
-                      ? `${spread.astro_blocker}；人工建卡仅提示，不会拦截`
-                      : "按当前方向创建卡片"
+                      ? `${spread.astro_blocker}；点击将校验并按暂停态安全处理`
+                      : "一键直接创建暂停态 Astro 卡（不弹窗，如需调参或选 arb 请点下方「调参」）"
               }
             >
               <Button
                 className="instrument-spread-action-primary"
                 size="small"
                 type="primary"
-                icon={<PlusOutlined />}
-                disabled={spread.quoteUnavailable || switchingInstrument || Boolean(spread.price_scale_anomaly)}
-                onClick={() => void openAstroPreview(spread)}
+                icon={fwdState === "created" || fwdState === "unknown" ? undefined : <PlusOutlined />}
+                loading={fwdState === "creating"}
+                disabled={spread.quoteUnavailable || switchingInstrument || Boolean(spread.price_scale_anomaly) || fwdState === "creating"}
+                data-testid={`instrument-spread-create-${spread.id}`}
+                onClick={() => void handleQuickCreateSpread(spread, false)}
               >
-                建卡
+                {fwdState === "creating"
+                  ? "建卡中…"
+                  : fwdState === "created"
+                    ? "✓ 已建"
+                    : fwdState === "unknown"
+                      ? "待核对"
+                      : "建卡"}
               </Button>
             </Tooltip>
             <Tooltip title={spread.quoteUnavailable ? "行情暂不可用，等待刷新" : "跳到半自动一屏研判台评估盘口、防雷并生成暂停态 Astro 草案"}>
@@ -2980,37 +3103,76 @@ export function InstrumentLookupPage() {
                     ? spread.price_scale_reason || "归一化价格量级异常，已禁用反向建卡防错仓"
                     : spread.quoteUnavailable
                       ? "行情暂不可用，等待刷新"
-                      : "交换买卖方向，按反向盘口创建卡片"
+                      : "交换买卖方向，一键直接创建反向暂停态 Astro 卡"
                 }
               >
                 <Button
                   size="small"
-                  icon={<SwapOutlined />}
-                  disabled={spread.quoteUnavailable || switchingInstrument || Boolean(spread.price_scale_anomaly)}
-                  onClick={() => void openAstroPreview(spread, true)}
+                  icon={revState === "created" || revState === "unknown" ? undefined : <SwapOutlined />}
+                  loading={revState === "creating"}
+                  disabled={spread.quoteUnavailable || switchingInstrument || Boolean(spread.price_scale_anomaly) || revState === "creating"}
+                  data-testid={`instrument-spread-reverse-create-${spread.id}`}
+                  onClick={() => void handleQuickCreateSpread(spread, true)}
                 >
-                  反向
+                  {revState === "creating"
+                    ? "建卡中…"
+                    : revState === "created"
+                      ? "✓ 已建"
+                      : revState === "unknown"
+                        ? "待核对"
+                        : "反向"}
                 </Button>
               </Tooltip>
             </div>
-            <Popover
-              trigger="click"
-              placement="bottomRight"
-              open={openMuteMenuRowId === spread.id}
-              onOpenChange={(open) => setOpenMuteMenuRowId(open ? spread.id : null)}
-              content={mutePopoverContent}
-            >
-              <Button
-                className="instrument-spread-action-mute"
-                size="small"
-                icon={<StopOutlined />}
-                aria-label={`快速屏蔽 ${result?.symbol ?? ""} ${spread.id}`}
-                data-testid={`instrument-spread-mute-${spread.id}`}
-                disabled={!result || spread.quoteUnavailable || switchingInstrument}
+            <div className="instrument-spread-action-sub">
+              <Dropdown
+                trigger={["click"]}
+                placement="bottomRight"
+                disabled={spread.quoteUnavailable || switchingInstrument || Boolean(spread.price_scale_anomaly)}
+                menu={{
+                  items: [
+                    {
+                      key: "custom-fwd",
+                      label: "自定义参数（正向 · 可选 arb）",
+                      onClick: () => void openAstroPreview(spread, false)
+                    },
+                    {
+                      key: "custom-rev",
+                      label: "自定义参数（反向 · 可选 arb）",
+                      onClick: () => void openAstroPreview(spread, true)
+                    }
+                  ]
+                }}
               >
-                屏蔽
-              </Button>
-            </Popover>
+                <Tooltip title="打开原弹窗自定义仓位、选 FR/FF 或 arb 执行器">
+                  <Button
+                    size="small"
+                    icon={<SettingOutlined />}
+                    aria-label={`自定义调参 ${result?.symbol ?? ""} ${spread.id}`}
+                    data-testid={`instrument-spread-custom-${spread.id}`}
+                    disabled={spread.quoteUnavailable || switchingInstrument || Boolean(spread.price_scale_anomaly)}
+                  />
+                </Tooltip>
+              </Dropdown>
+              <Popover
+                trigger="click"
+                placement="bottomRight"
+                open={openMuteMenuRowId === spread.id}
+                onOpenChange={(open) => setOpenMuteMenuRowId(open ? spread.id : null)}
+                content={mutePopoverContent}
+              >
+                <Button
+                  className="instrument-spread-action-mute"
+                  size="small"
+                  icon={<StopOutlined />}
+                  aria-label={`快速屏蔽 ${result?.symbol ?? ""} ${spread.id}`}
+                  data-testid={`instrument-spread-mute-${spread.id}`}
+                  disabled={!result || spread.quoteUnavailable || switchingInstrument}
+                >
+                  屏蔽
+                </Button>
+              </Popover>
+            </div>
           </div>
         );
       }
@@ -3805,6 +3967,13 @@ export function InstrumentLookupPage() {
         closeAstroPreview={closeAstroPreview}
         submitAstroCard={submitAstroCard}
         changeCardTarget={changeCardTarget}
+      />
+      <AstroDraftDrawer
+        open={qcDrawer.open}
+        dossier={qcDrawer.dossier}
+        initialDraft={qcDrawer.initialDraft}
+        initialBrakeReasons={qcDrawer.brakeReasons}
+        onClose={() => setQcDrawer({ open: false, dossier: null, initialDraft: null, brakeReasons: [] })}
       />
       <Drawer
         title={`全局屏蔽与黑名单管理（共 ${triageMutes.length} 项）`}

@@ -16,6 +16,13 @@ import {
   hasRiskyConflictReason,
   type AstroDraftPresetOverride
 } from "./AstroDraftDrawer";
+import {
+  acquireRouteInFlight,
+  getRouteKeyFromDossier,
+  markRouteUnknown,
+  releaseRouteInFlight,
+  resetQuickCreateLocksForTest
+} from "./quickCreatePausedCard";
 
 vi.mock("../../api/triage", async () => {
   const actual = await vi.importActual<typeof import("../../api/triage")>("../../api/triage");
@@ -206,6 +213,7 @@ function makeCleanDraft(overrides: Partial<AstroDraftRecord> = {}): AstroDraftRe
 
 describe("AstroDraftDrawer safe one-click create & auto-brake guards", () => {
   beforeEach(() => {
+    resetQuickCreateLocksForTest();
     vi.mocked(previewWebAstroDraft).mockReset();
     vi.mocked(confirmWebAstroDraft).mockReset();
     vi.mocked(getAstroStatus).mockReset().mockResolvedValue({
@@ -286,11 +294,6 @@ describe("AstroDraftDrawer safe one-click create & auto-brake guards", () => {
       expectedReasonPattern: /冲突提示/
     },
     {
-      name: "non-empty warnings",
-      draftOverrides: { warnings: ["存在流动性预警"] },
-      expectedReasonPattern: /风险提醒/
-    },
-    {
       name: "server-normalized pair_name mismatch",
       draftOverrides: {
         pair_name: "1000XMR-XMR",
@@ -302,9 +305,15 @@ describe("AstroDraftDrawer safe one-click create & auto-brake guards", () => {
       expectedReasonPattern: /卡片名发生变更/
     },
     {
-      name: "negative draft open_spread_pct",
-      draftOverrides: { open_spread_pct: "-0.25" },
-      expectedReasonPattern: /开仓价差为负值/
+      name: "negative draft open_spread_pct missing disableClose lock",
+      draftOverrides: {
+        open_spread_pct: "-0.25",
+        authoritative_pair: {
+          ...makeCleanDraft().authoritative_pair,
+          disableClose: false
+        }
+      },
+      expectedReasonPattern: /disableClose=true/
     }
   ])(
     "auto-brakes to Step 2 manual confirm without calling confirmWebAstroDraft when hitting $name",
@@ -332,7 +341,7 @@ describe("AstroDraftDrawer safe one-click create & auto-brake guards", () => {
     }
   );
 
-  it("auto-brakes on negative form open_spread_pct (funding carry negative basis)", async () => {
+  it("auto-confirms soft warnings and negative open_spread_pct when disableClose=true is locked (#T075)", async () => {
     const negDossier = makeCleanDossier({
       astro_context: {
         ...makeCleanDossier().astro_context,
@@ -346,16 +355,36 @@ describe("AstroDraftDrawer safe one-click create & auto-brake guards", () => {
         }
       }
     });
-    vi.mocked(previewWebAstroDraft).mockResolvedValueOnce(
-      makeCleanDraft({ open_spread_pct: "-0.18", close_spread_pct: "-0.23" })
-    );
+    const negDraft = makeCleanDraft({
+      draft_id: "draft-neg-auto-ok",
+      open_spread_pct: "-0.18",
+      close_spread_pct: "-0.23",
+      warnings: ["单笔深度略薄，已下调推荐额度"],
+      authoritative_pair: {
+        ...makeCleanDraft().authoritative_pair,
+        disableClose: true
+      }
+    });
+    vi.mocked(previewWebAstroDraft).mockResolvedValueOnce(negDraft);
+    vi.mocked(confirmWebAstroDraft).mockResolvedValueOnce({
+      ok: true,
+      dry_run: false,
+      action: "CREATE_PAUSED",
+      card_id: "CARD_NEG_OK",
+      pair_type: "FR",
+      pair_name: "XMR-XMR",
+      buy_ex: "binance",
+      sell_ex: "bybit",
+      message: "已创建负基差暂停卡",
+      draft: { ...negDraft, status: "confirmed", expected_card_id: "CARD_NEG_OK" }
+    });
 
     render(<AstroDraftDrawer open={true} dossier={negDossier} onClose={() => {}} />);
     fireEvent.click(screen.getByRole("button", { name: /一键创建暂停卡/ }));
 
-    const brakeAlert = await screen.findByTestId("astro-one-click-brake-alert");
-    expect(brakeAlert.textContent).toMatch(/开仓价差为负值/);
-    expect(confirmWebAstroDraft).not.toHaveBeenCalled();
+    expect(await screen.findByText("CARD_NEG_OK")).toBeTruthy();
+    expect(screen.queryByTestId("astro-one-click-brake-alert")).toBeNull();
+    expect(confirmWebAstroDraft).toHaveBeenCalledTimes(1);
   });
 
   it("blocks 409 conflict during one-click without calling confirmWebAstroDraft", async () => {
@@ -752,5 +781,87 @@ describe("AstroDraftDrawer safe one-click create & auto-brake guards", () => {
     const unknownStatusBrake = await screen.findByTestId("astro-one-click-brake-alert");
     expect(unknownStatusBrake.textContent).toMatch(/dry_run_only 状态未知/);
     expect(confirmWebAstroDraft).not.toHaveBeenCalled();
+  });
+
+  it("renders initialBrakeReasons immediately when expanded from quick-create brake (#T075)", async () => {
+    const updDraft = makeCleanDraft({
+      draft_id: "draft-upd-initial",
+      expected_action: "UPDATE_PAUSED_EMPTY",
+      expected_card_id: "CARD_OLD_1",
+      diff: [{ field: "openPosition", label: "开仓阈值", old: "0.99", new: "0.98" }]
+    });
+    render(
+      <AstroDraftDrawer
+        open={true}
+        dossier={makeCleanDossier()}
+        initialDraft={updDraft}
+        initialBrakeReasons={["命中同路线空仓暂停卡（将走原地更新），请核对旧值→新值差异后人工确认"]}
+        onClose={() => {}}
+      />
+    );
+    const brakeAlert = await screen.findByTestId("astro-one-click-brake-alert");
+    expect(brakeAlert.textContent).toContain("原地更新");
+  });
+
+  it("redteam P1: preserves presetOverride notice and requires_manual_close_ack gate when opening with initialDraft", async () => {
+    const dossier = makeCleanDossier();
+    const updDraft = makeCleanDraft({
+      draft_id: "draft-upd-with-preset",
+      expected_action: "UPDATE_PAUSED_EMPTY",
+      expected_card_id: "CARD_OLD_2",
+      diff: [{ field: "openPosition", label: "开仓阈值", old: "0.99", new: "0.985" }]
+    });
+    const override: AstroDraftPresetOverride = {
+      nonce: 202,
+      routeIdentityKey: buildDossierRouteIdentityKey(dossier, updDraft),
+      presetKey: "ambush-b-ack",
+      label: "快枪档",
+      targetRr: 1.4,
+      evidenceTsMs: dossier.generated_at_ms,
+      open_spread_pct: 1.45,
+      close_spread_pct: 0.25,
+      disable_close: false,
+      strategy_intent: "SPREAD_REVERSION",
+      requires_manual_close_ack: true,
+      manual_close_deadline_text: "20:00 前"
+    };
+    render(
+      <AstroDraftDrawer
+        open={true}
+        dossier={dossier}
+        initialDraft={updDraft}
+        presetOverride={override}
+        onClose={() => {}}
+      />
+    );
+    expect(await screen.findByText(/已套用预设「快枪档」/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /填入 XMR-XMR/ }));
+    const confirmBtn = screen.getByRole("button", { name: /确认原地更新暂停卡/ }) as HTMLButtonElement;
+    expect(confirmBtn.disabled).toBe(true);
+    fireEvent.click(screen.getByRole("checkbox"));
+    expect(confirmBtn.disabled).toBe(false);
+  });
+
+  it("redteam P1: shows external in-flight and unknown lock alerts even when previewDraft is null", async () => {
+    const dossier = makeCleanDossier();
+    const rk = getRouteKeyFromDossier(dossier);
+
+    acquireRouteInFlight(rk);
+    const { rerender } = render(<AstroDraftDrawer open={true} dossier={dossier} onClose={() => {}} />);
+    expect(await screen.findByTestId("astro-external-inflight-alert")).toBeTruthy();
+    expect((screen.getByLabelText("Astro 卡片名") as HTMLInputElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: /一键创建暂停卡/ }) as HTMLButtonElement).disabled).toBe(true);
+
+    releaseRouteInFlight(rk);
+    rerender(<AstroDraftDrawer open={true} dossier={dossier} onClose={() => {}} />);
+    await waitFor(() => {
+      expect(screen.queryByTestId("astro-external-inflight-alert")).toBeNull();
+    });
+
+    markRouteUnknown(rk);
+    expect(await screen.findByTestId("astro-unknown-locked-alert")).toBeTruthy();
+    expect((screen.getByLabelText("Astro 卡片名") as HTMLInputElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: /一键创建暂停卡/ }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: /仅预览 \/ 演练/ }) as HTMLButtonElement).disabled).toBe(true);
   });
 });

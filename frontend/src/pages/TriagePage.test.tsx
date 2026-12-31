@@ -46,6 +46,7 @@ import {
   buildDossierRouteIdentityKey,
   type AstroDraftPresetOverride
 } from "../components/triage/AstroDraftDrawer";
+import { resetQuickCreateLocksForTest } from "../components/triage/quickCreatePausedCard";
 import { TriagePage } from "./TriagePage";
 
 vi.mock("../api/astroCards", async () => {
@@ -456,6 +457,7 @@ function makePreviewDraft(overrides: Partial<AstroDraftRecord> = {}): AstroDraft
 
 describe("TriagePage & AstroDraftDrawer (Phase 2)", () => {
   beforeEach(() => {
+    resetQuickCreateLocksForTest();
     vi.mocked(listTriageSignals).mockReset().mockResolvedValue(makeSignalsResp());
     vi.mocked(listTriageMutes).mockReset().mockResolvedValue({ items: [], total: 0, permanent_count: 0 });
     vi.mocked(listTriageSentinels).mockReset().mockResolvedValue({
@@ -587,7 +589,7 @@ describe("TriagePage & AstroDraftDrawer (Phase 2)", () => {
       });
 
     render(<TriagePage />);
-    const openBtn = await screen.findByRole("button", { name: /预览原地更新暂停卡/ });
+    const openBtn = await screen.findByTestId("triage-hero-open-drawer-btn");
     fireEvent.click(openBtn);
 
     // 点击仅预览 / 演练
@@ -657,7 +659,7 @@ describe("TriagePage & AstroDraftDrawer (Phase 2)", () => {
     );
 
     render(<TriagePage />);
-    fireEvent.click(await screen.findByRole("button", { name: /预览原地更新暂停卡/ }));
+    fireEvent.click(await screen.findByTestId("triage-hero-open-drawer-btn"));
 
     // 1) 409 冲突展示卡片 ID 并阻断
     fireEvent.click(await screen.findByRole("button", { name: /仅预览 \/ 演练/ }));
@@ -720,7 +722,7 @@ describe("TriagePage & AstroDraftDrawer (Phase 2)", () => {
     });
     vi.mocked(getTriageDossier).mockResolvedValueOnce(revSfDossier);
     const { unmount } = render(<TriagePage />);
-    const ctaBtn = (await screen.findByRole("button", { name: /预览并建暂停卡/ })) as HTMLButtonElement;
+    const ctaBtn = (await screen.findByTestId("triage-hero-create-btn")) as HTMLButtonElement;
     expect(ctaBtn.disabled).toBe(true);
     unmount();
 
@@ -743,7 +745,7 @@ describe("TriagePage & AstroDraftDrawer (Phase 2)", () => {
     });
 
     render(<TriagePage />);
-    fireEvent.click(await screen.findByRole("button", { name: /预览原地更新暂停卡/ }));
+    fireEvent.click(await screen.findByTestId("triage-hero-open-drawer-btn"));
     expect(await screen.findByText(/ASTRO_DRY_RUN_ONLY=true/)).toBeTruthy();
     expect((screen.getByRole("button", { name: /一键创建暂停卡/ }) as HTMLButtonElement).disabled).toBe(true);
     fireEvent.click(screen.getByRole("button", { name: /仅预览 \/ 演练/ }));
@@ -836,7 +838,7 @@ describe("TriagePage & AstroDraftDrawer (Phase 2)", () => {
     render(<TriagePage />);
     expect(await screen.findByText("本地历史库")).toBeTruthy();
 
-    fireEvent.click(await screen.findByRole("button", { name: /预览原地更新暂停卡/ }));
+    fireEvent.click(await screen.findByTestId("triage-hero-open-drawer-btn"));
 
     // 跨倍率 1000PEPE-PEPE 禁用 FF 选项
     const ffRadio = screen.getByRole("radio", { name: /FF/ }) as HTMLInputElement;
@@ -946,7 +948,7 @@ describe("TriagePage & AstroDraftDrawer (Phase 2)", () => {
     });
 
     // 2) 打开抽屉 -> 验证 单笔最大额 > 总仓位上限 被拦 -> 套用全局配置(3000U / 5x) -> 确认建卡展示 ID 与 FR 分区提示
-    fireEvent.click(await screen.findByRole("button", { name: /预览原地更新暂停卡/ }));
+    fireEvent.click(await screen.findByTestId("triage-hero-open-drawer-btn"));
     const maxTradeInput = await screen.findByLabelText("总仓位上限");
     const maxNotionalInput = screen.getByLabelText("单笔最大额");
     const previewBtn = screen.getByRole("button", { name: /仅预览 \/ 演练/ }) as HTMLButtonElement;
@@ -1763,7 +1765,7 @@ describe("TriagePage & AstroDraftDrawer (Phase 2)", () => {
       });
 
       // 打开建卡抽屉后自动暂停，推进 15s 不应再发自动刷新
-      fireEvent.click(screen.getByRole("button", { name: /预览原地更新暂停卡|准备创建安全暂停卡/ }));
+      fireEvent.click(screen.getByTestId("triage-hero-open-drawer-btn"));
       expect(await screen.findByText(/自动刷新 10s（暂停）/)).toBeTruthy();
       const pausedCalls = vi.mocked(getTriageDossier).mock.calls.length;
       await vi.advanceTimersByTimeAsync(15_000);
@@ -1794,7 +1796,7 @@ describe("TriagePage & AstroDraftDrawer (Phase 2)", () => {
     render(<TriagePage />);
     expect(await screen.findByText(/已禁清（占位值，不触发自动平仓）/)).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("button", { name: /预览原地更新暂停卡|准备创建安全暂停卡/ }));
+    fireEvent.click(screen.getByTestId("triage-hero-open-drawer-btn"));
     await waitFor(() => {
       expect(screen.getAllByText(/已禁清（占位值，不触发自动平仓）/).length).toBeGreaterThanOrEqual(2);
     });
@@ -2778,7 +2780,7 @@ describe("TriagePage & AstroDraftDrawer (Phase 2)", () => {
     });
 
     render(<TriagePage />);
-    fireEvent.click(await screen.findByRole("button", { name: /预览并建暂停卡/ }));
+    fireEvent.click(await screen.findByTestId("triage-hero-open-drawer-btn"));
     fireEvent.click(await screen.findByRole("button", { name: /一键创建暂停卡/ }));
 
     expect(await screen.findByText("暂停态 Astro 卡已创建")).toBeTruthy();
@@ -5432,30 +5434,96 @@ describe("TriagePage & AstroDraftDrawer (Phase 2)", () => {
       expect(screen.getAllByTestId("triage-card-create-btn")[0].className).toContain("is-stealth");
     });
 
-    // 连点第 1 颗与第 2 颗卡片「＋ 建卡」：先发的慢响应 resolve 后不得覆盖第 2 颗抽屉
-    fireEvent.click(screen.getAllByTestId("triage-card-create-btn")[0]);
-    fireEvent.click(screen.getAllByTestId("triage-card-create-btn")[1]);
-    await waitFor(() => {
-      expect(screen.getByDisplayValue("ETH-ETH")).toBeTruthy();
-    });
+    // #T075：连点第 1 颗与第 2 颗不同路线卡片「建卡」：原地直建不弹抽屉、互不阻塞，且双击同路线仅发 1 次请求
+    vi.mocked(previewWebAstroDraft).mockImplementation(async (p) => ({
+      draft_id: `draft-${p.symbol}`,
+      source: "web_session",
+      signal_id: p.signal_id ?? null,
+      pair_name: p.pair_name,
+      pair_type: p.pair_type,
+      expected_action: "CREATE_PAUSED",
+      expected_card_id: null,
+      strategy_intent: p.strategy_intent,
+      open_spread_pct: String(p.open_spread_pct),
+      close_spread_pct: String(p.close_spread_pct),
+      authoritative_pair: {
+        name: p.pair_name,
+        type: p.pair_type,
+        buyEx: p.buy_exchange,
+        sellEx: p.sell_exchange,
+        status: false,
+        disableOpen: true,
+        disableClose: Boolean(p.disable_close),
+      },
+      diff: [],
+      warnings: [],
+      created_at_ms: Date.now(),
+      expires_at_ms: Date.now() + 120_000,
+      remaining_sec: 120,
+      expired: false,
+      status: "pending",
+      result_message: "",
+      confirmed_at_ms: null,
+      in_reload_blackout: false,
+      conflict_reason: "无同路线现存卡片，将新建暂停态卡片",
+    }));
+    vi.mocked(confirmWebAstroDraft).mockImplementation(async (draftId, body) => ({
+      ok: true,
+      dry_run: false,
+      action: "CREATE_PAUSED",
+      card_id: draftId === "draft-SOLUSDT" ? "SOL_QC_1" : "ETH_QC_2",
+      pair_type: "FR",
+      pair_name: body.confirm_pair_name,
+      buy_ex: "binance",
+      sell_ex: "bybit",
+      message: "ok",
+      draft: {
+        draft_id: draftId,
+        source: "web_session",
+        pair_name: body.confirm_pair_name,
+        pair_type: "FR",
+        expected_action: "CREATE_PAUSED",
+        expected_card_id: draftId === "draft-SOLUSDT" ? "SOL_QC_1" : "ETH_QC_2",
+        open_spread_pct: "1.0",
+        close_spread_pct: "0.2",
+        authoritative_pair: { status: false, disableOpen: true },
+        diff: [],
+        warnings: [],
+        created_at_ms: Date.now(),
+        expires_at_ms: Date.now() + 120_000,
+        remaining_sec: 120,
+        expired: false,
+        status: "confirmed",
+        result_message: "ok",
+        confirmed_at_ms: Date.now(),
+      },
+    }));
+
+    const btnA = screen.getAllByTestId("triage-card-create-btn")[0];
+    const btnB = screen.getAllByTestId("triage-card-create-btn")[1];
+    fireEvent.click(btnA);
+    fireEvent.click(btnA); // 双击防重入
+    fireEvent.click(btnB); // 不同路线并发不阻塞
+
+    expect((screen.getAllByTestId("triage-card-create-btn")[0] as HTMLButtonElement).disabled).toBe(true);
+    expect(await screen.findByText("已建暂停卡 ETH-ETH")).toBeTruthy();
+
     resolveFirst({
       ...baseDossier,
       route: { ...baseDossier.route, symbol: sigA.symbol },
       astro_context: {
         ...baseDossier.astro_context,
         recommended_params: baseDossier.astro_context.recommended_params
-          ? { ...baseDossier.astro_context.recommended_params, pair_name: "STALE-FIRST" }
+          ? { ...baseDossier.astro_context.recommended_params, pair_name: "SOL-SOL" }
           : null,
       },
     });
-    await waitFor(() => {
-      expect(screen.queryByDisplayValue("STALE-FIRST")).toBeNull();
-      expect(screen.getByDisplayValue("ETH-ETH")).toBeTruthy();
-    });
+    expect(await screen.findByText("已建暂停卡 SOL-SOL")).toBeTruthy();
+    expect(screen.queryByLabelText("Astro 卡片名")).toBeNull();
+    expect(confirmWebAstroDraft).toHaveBeenCalledTimes(2);
+    expect(screen.getAllByRole("button", { name: /去卡片配置改参数/ }).length).toBeGreaterThanOrEqual(2);
 
-    // 关闭抽屉，切到「固定」Tab 检查 #T037 行情滞后 45s 提示及离队固定卡「＋ 建卡」
-    const closeBtn = document.querySelector(".ant-drawer-close") as HTMLElement | null;
-    if (closeBtn) fireEvent.click(closeBtn);
+    // 切到「固定」Tab 检查 #T037 行情滞后 45s 提示及离队固定卡「建卡」
     const tabsEl = document.querySelector(".triage-queue-tabs") as HTMLElement;
     fireEvent.click(within(tabsEl).getByText("固定"));
     expect(await screen.findByText("行情滞后 45s")).toBeTruthy();
@@ -5987,17 +6055,93 @@ describe("TriagePage & AstroDraftDrawer (Phase 2)", () => {
       expect(await screen.findByText(/建卡路线校验失败.*hyperliquid\(main\)→bybit.*hyperliquid\(xyz\)→bybit/)).toBeTruthy();
       expect(screen.queryByDisplayValue("XYZ-DRIFT")).toBeNull();
 
-      // 3) 先通过埋伏池打开带 presetOverride 的抽屉，再不关闭抽屉直接点普通卡片「+ 建卡」（null vs "main" 归一化放行）
+      // 3) #T075：埋伏池命中 UPDATE_PAUSED_EMPTY 不自动覆盖 -> 弹出双按钮通知 -> 展开抽屉核对预设 -> 再点队列普通卡直建不携带旧预设
       vi.mocked(getTriageDossier).mockResolvedValue(makeSuperDossier("hyperliquid", "main", "SUPER-OK"));
+      vi.mocked(previewWebAstroDraft).mockResolvedValueOnce({
+        draft_id: "draft-ambush-upd",
+        source: "web_session",
+        pair_name: "SUPER-OK",
+        pair_type: "FR",
+        expected_action: "UPDATE_PAUSED_EMPTY",
+        expected_card_id: "SUPER_OLD_1",
+        open_spread_pct: "1.2",
+        close_spread_pct: "0.2",
+        authoritative_pair: { name: "SUPER-OK", type: "FR", status: false, disableOpen: true },
+        diff: [{ field: "openPosition", label: "开仓阈值", old: "0.99", new: "0.988" }],
+        warnings: [],
+        created_at_ms: Date.now(),
+        expires_at_ms: Date.now() + 120_000,
+        remaining_sec: 120,
+        expired: false,
+        status: "pending",
+        result_message: "",
+        confirmed_at_ms: null,
+        conflict_reason: "命中同路线空仓暂停卡"
+      });
       fireEvent.click(await screen.findByTestId("topbar-ambush-btn"));
       fireEvent.click(await screen.findByTestId("ambush-create-a-SUPERUSDT"));
+      expect(await screen.findByText(/已有同路线空仓暂停卡.*SUPER_OLD_1/)).toBeTruthy();
+      expect(confirmWebAstroDraft).not.toHaveBeenCalled();
+      fireEvent.click(await screen.findByRole("button", { name: /展开抽屉覆盖更新/ }));
+      expect(await screen.findByDisplayValue("SUPER-OK")).toBeTruthy();
       expect(await screen.findByText(/已套用预设「结构埋伏 · 剧本A」/)).toBeTruthy();
 
-      fireEvent.click(createBtn);
-      await waitFor(() => {
-        expect(screen.getByDisplayValue("SUPER-OK")).toBeTruthy();
-        expect(screen.queryByText(/已套用预设「结构埋伏 · 剧本A」/)).toBeNull();
+      // 再直接点普通队列卡片：一键直建干净 CREATE_PAUSED 且未沿用埋伏 preset
+      vi.mocked(previewWebAstroDraft).mockResolvedValueOnce({
+        draft_id: "draft-super-clean",
+        source: "web_session",
+        pair_name: "SUPER-OK",
+        pair_type: "FR",
+        expected_action: "CREATE_PAUSED",
+        expected_card_id: null,
+        open_spread_pct: "1.1",
+        close_spread_pct: "0.2",
+        authoritative_pair: { name: "SUPER-OK", type: "FR", status: false, disableOpen: true },
+        diff: [],
+        warnings: [],
+        created_at_ms: Date.now(),
+        expires_at_ms: Date.now() + 120_000,
+        remaining_sec: 120,
+        expired: false,
+        status: "pending",
+        result_message: "",
+        confirmed_at_ms: null,
+        conflict_reason: "无同路线现存卡片，将新建暂停态卡片"
       });
+      vi.mocked(confirmWebAstroDraft).mockResolvedValueOnce({
+        ok: true,
+        dry_run: false,
+        action: "CREATE_PAUSED",
+        card_id: "SUPER_NEW_2",
+        pair_type: "FR",
+        pair_name: "SUPER-OK",
+        buy_ex: "hyperliquid",
+        sell_ex: "bybit",
+        message: "ok",
+        draft: {
+          draft_id: "draft-super-clean",
+          source: "web_session",
+          pair_name: "SUPER-OK",
+          pair_type: "FR",
+          expected_action: "CREATE_PAUSED",
+          expected_card_id: "SUPER_NEW_2",
+          open_spread_pct: "1.1",
+          close_spread_pct: "0.2",
+          authoritative_pair: { name: "SUPER-OK", type: "FR", status: false, disableOpen: true },
+          diff: [],
+          warnings: [],
+          created_at_ms: Date.now(),
+          expires_at_ms: Date.now() + 120_000,
+          remaining_sec: 120,
+          expired: false,
+          status: "confirmed",
+          result_message: "ok",
+          confirmed_at_ms: Date.now()
+        }
+      });
+      fireEvent.click(createBtn);
+      expect(await screen.findByText(/SUPER_NEW_2/)).toBeTruthy();
+      expect(confirmWebAstroDraft).toHaveBeenCalledTimes(1);
       unmount();
     } finally {
       window.history.replaceState({}, "", "/");

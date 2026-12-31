@@ -49,7 +49,7 @@ import {
 } from "antd";
 import type { MenuProps } from "antd";
 import type { ColumnsType } from "antd/es/table";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   createIndexComponentWatchItem,
   deleteIndexComponentWatchItem,
@@ -160,9 +160,19 @@ import {
 import { AstroCardsTable } from "../components/astro/AstroCardsTable";
 import {
   AstroDraftDrawer,
-  buildDossierRouteIdentityKey,
   type AstroDraftPresetOverride
 } from "../components/triage/AstroDraftDrawer";
+import {
+  buildAstroCardsUrl,
+  buildCanonicalRouteKey,
+  buildDossierRouteIdentityKey,
+  getRouteLockVersion,
+  isRouteInFlight,
+  isRouteLockedUnknown,
+  notifyQuickCreateOutcome,
+  quickCreatePausedCard,
+  subscribeRouteLocks
+} from "../components/triage/quickCreatePausedCard";
 import {
   TriageAmbushPanel,
   type TriageAmbushDraftSelection
@@ -379,85 +389,6 @@ function isOfflinePinnedSignal(sig: TriageSignalItem): boolean {
     || sig.pinned_source === "offline"
     || sig.signal_id.startsWith("pin:")
   );
-}
-
-function normalizeClientExchange(exchange?: string | null): string {
-  const ex = (exchange || "").trim().toLowerCase();
-  return ex === "hl" ? "hyperliquid" : ex;
-}
-
-function normalizeClientHlDex(exchange: string, hlDex?: string | null, rawSymbol?: string | null): string {
-  const ex = normalizeClientExchange(exchange);
-  if (ex !== "hyperliquid") return "";
-  const dexClean = (hlDex || "").trim().toLowerCase();
-  if (dexClean) return dexClean;
-  const raw = (rawSymbol || "").trim();
-  const sepIdx = raw.indexOf(":");
-  if (sepIdx > 0) {
-    return raw.slice(0, sepIdx).trim().toLowerCase() || "main";
-  }
-  return "main";
-}
-
-function doesDossierRouteMatchQuery(
-  query: TriageDossierQuery,
-  respRoute: TriageDossierResponse["route"] | null | undefined
-): boolean {
-  const qBuyEx = normalizeClientExchange(query.buy_exchange);
-  const qSellEx = normalizeClientExchange(query.sell_exchange);
-  if (!qBuyEx || !qSellEx) return true;
-  if (!respRoute) return false;
-  const rBuyEx = normalizeClientExchange(respRoute.buy_exchange);
-  const rSellEx = normalizeClientExchange(respRoute.sell_exchange);
-  if (rBuyEx !== qBuyEx || rSellEx !== qSellEx) return false;
-  if (query.symbol && (respRoute.symbol || "").trim().toUpperCase() !== query.symbol.trim().toUpperCase()) {
-    return false;
-  }
-  const qBuyMt = (query.buy_market_type || "future").trim().toLowerCase();
-  const qSellMt = (query.sell_market_type || "future").trim().toLowerCase();
-  const rBuyMt = (respRoute.buy_market_type || "future").trim().toLowerCase();
-  const rSellMt = (respRoute.sell_market_type || "future").trim().toLowerCase();
-  if (rBuyMt !== qBuyMt || rSellMt !== qSellMt) return false;
-  const qBuyDex = normalizeClientHlDex(qBuyEx, query.buy_hl_dex, query.buy_raw_symbol);
-  const qSellDex = normalizeClientHlDex(qSellEx, query.sell_hl_dex, query.sell_raw_symbol);
-  const rBuyDex = normalizeClientHlDex(rBuyEx, respRoute.buy_hl_dex, respRoute.buy_raw_symbol);
-  const rSellDex = normalizeClientHlDex(rSellEx, respRoute.sell_hl_dex, respRoute.sell_raw_symbol);
-  return rBuyDex === qBuyDex && rSellDex === qSellDex;
-}
-
-function formatDossierLegLabel(
-  exchange?: string | null,
-  marketType?: string | null,
-  hlDex?: string | null,
-  rawSymbol?: string | null
-): string {
-  const ex = normalizeClientExchange(exchange) || "?";
-  const dex = normalizeClientHlDex(ex, hlDex, rawSymbol);
-  const mkt = (marketType || "future").trim().toLowerCase() === "spot" ? "现货" : "";
-  return `${ex}${dex ? `(${dex})` : ""}${mkt}`;
-}
-
-function buildCanonicalRouteKey(params: {
-  symbol?: string | null;
-  buy_exchange?: string | null;
-  buy_market_type?: string | null;
-  buy_raw_symbol?: string | null;
-  buy_hl_dex?: string | null;
-  sell_exchange?: string | null;
-  sell_market_type?: string | null;
-  sell_raw_symbol?: string | null;
-  sell_hl_dex?: string | null;
-}): string {
-  const sym = (params.symbol || "").trim().toUpperCase();
-  const bEx = (params.buy_exchange || "").trim().toLowerCase();
-  const sEx = (params.sell_exchange || "").trim().toLowerCase();
-  const bMt = (params.buy_market_type || "future").trim().toLowerCase();
-  const sMt = (params.sell_market_type || "future").trim().toLowerCase();
-  const bRaw = (params.buy_raw_symbol || "").trim().toUpperCase();
-  const sRaw = (params.sell_raw_symbol || "").trim().toUpperCase();
-  const bDex = normalizeClientHlDex(bEx, params.buy_hl_dex, params.buy_raw_symbol);
-  const sDex = normalizeClientHlDex(sEx, params.sell_hl_dex, params.sell_raw_symbol);
-  return `${sym}:${bEx}:${bMt}:${bDex}:${bRaw}->${sEx}:${sMt}:${sDex}:${sRaw}`;
 }
 
 function getSignalRouteKey(sig: TriageSignalItem): string {
@@ -1212,9 +1143,15 @@ export function TriagePage() {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [quickDraftOpen, setQuickDraftOpen] = useState(false);
   const [quickDraftDossier, setQuickDraftDossier] = useState<TriageDossierResponse | null>(null);
-  const [quickDraftLoadingKey, setQuickDraftLoadingKey] = useState<string | null>(null);
-  const quickDraftSeqRef = useRef(0);
-  const quickDraftAbortRef = useRef<AbortController | null>(null);
+  const [quickDraftInitialDraft, setQuickDraftInitialDraft] = useState<AstroDraftRecord | null>(null);
+  const [quickDraftBrakeReasons, setQuickDraftBrakeReasons] = useState<string[]>([]);
+  const [quickCreateStateByKey, setQuickCreateStateByKey] = useState<Record<string, "creating" | "created" | "unknown">>({});
+  const quickCreateTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const routeLockVersion = useSyncExternalStore(
+    subscribeRouteLocks,
+    getRouteLockVersion,
+    getRouteLockVersion
+  );
   const [mutes, setMutes] = useState<TriageMuteItem[]>([]);
   const mutesRef = useRef<TriageMuteItem[]>(mutes);
   mutesRef.current = mutes;
@@ -2478,40 +2415,106 @@ export function TriagePage() {
   };
 
   useEffect(() => {
+    const timers = quickCreateTimersRef.current;
     return () => {
-      quickDraftSeqRef.current += 1;
-      quickDraftAbortRef.current?.abort();
+      timers.forEach((t) => clearTimeout(t));
+      timers.clear();
     };
   }, []);
 
-  const openQuickCreateForQuery = useCallback(async (query: TriageDossierQuery, loadingKey: string) => {
-    const seq = ++quickDraftSeqRef.current;
-    quickDraftAbortRef.current?.abort();
-    const controller = new AbortController();
-    quickDraftAbortRef.current = controller;
-    setQuickDraftLoadingKey(loadingKey);
-    try {
-      const resp = await getTriageDossier(query, controller.signal);
-      if (seq !== quickDraftSeqRef.current || controller.signal.aborted) return;
-      if (!doesDossierRouteMatchQuery(query, resp.route)) {
-        const expText = `${formatDossierLegLabel(query.buy_exchange, query.buy_market_type, query.buy_hl_dex, query.buy_raw_symbol)}→${formatDossierLegLabel(query.sell_exchange, query.sell_market_type, query.sell_hl_dex, query.sell_raw_symbol)}`;
-        const gotText = `${formatDossierLegLabel(resp.route?.buy_exchange, resp.route?.buy_market_type, resp.route?.buy_hl_dex, resp.route?.buy_raw_symbol)}→${formatDossierLegLabel(resp.route?.sell_exchange, resp.route?.sell_market_type, resp.route?.sell_hl_dex, resp.route?.sell_raw_symbol)}`;
-        message.error(`建卡路线校验失败：期望 ${expText}，实际返回 ${gotText}，已拦截以防误建卡`);
-        return;
-      }
-      setDraftPresetOverride(null);
-      setQuickDraftDossier(resp);
-      setQuickDraftOpen(true);
-      setDrawerOpen(true);
-    } catch (err) {
-      if (controller.signal.aborted || seq !== quickDraftSeqRef.current) return;
-      message.error(err instanceof Error ? `拉取建卡参数失败：${err.message}` : "拉取建卡参数失败");
-    } finally {
-      if (seq === quickDraftSeqRef.current) {
-        setQuickDraftLoadingKey(null);
-      }
-    }
+  const openQuickDraftDrawer = useCallback((
+    targetDossier: TriageDossierResponse,
+    draft: AstroDraftRecord | null,
+    brakeReasons: string[],
+    override?: AstroDraftPresetOverride | null
+  ) => {
+    setQuickDraftDossier(targetDossier);
+    setQuickDraftInitialDraft(draft);
+    setQuickDraftBrakeReasons(brakeReasons);
+    setDraftPresetOverride(
+      override
+        ? { ...override, routeIdentityKey: buildDossierRouteIdentityKey(targetDossier, draft) }
+        : null
+    );
+    setQuickDraftOpen(true);
+    setDrawerOpen(true);
   }, []);
+
+  const openAstroCardsTarget = useCallback((cardId: string | null) => {
+    if (queueOnlyMode) {
+      openFullTriageFromQueue(buildAstroCardsUrl(cardId));
+      return;
+    }
+    const url = new URL("/", window.location.origin);
+    url.searchParams.set("page", "astro-cards");
+    if (cardId) url.searchParams.set("card_id", cardId);
+    window.history.pushState({}, "", `${url.pathname}${url.search}`);
+    window.dispatchEvent(new Event("taoli1:navigate"));
+  }, [queueOnlyMode]);
+
+  const runOneClickCreate = useCallback(async (
+    query: TriageDossierQuery,
+    loadingKey: string,
+    buildPresetOverride?: (resp: TriageDossierResponse) => AstroDraftPresetOverride | null
+  ) => {
+    const routeKey = query.symbol && query.buy_exchange && query.sell_exchange
+      ? buildCanonicalRouteKey(query)
+      : "";
+    if (routeKey && isRouteLockedUnknown(routeKey)) {
+      setQuickCreateStateByKey((prev) => ({ ...prev, [loadingKey]: "unknown" }));
+      notifyQuickCreateOutcome(
+        {
+          status: "unknown_locked",
+          routeKey,
+          message: "提交结果未明，请先去卡片配置核对，切勿盲目连点重提"
+        },
+        { stealthMode: queueOnlyMode ? stealthMode : false, onOpenCard: openAstroCardsTarget }
+      );
+      return;
+    }
+    const oldTimer = quickCreateTimersRef.current.get(loadingKey);
+    if (oldTimer) {
+      clearTimeout(oldTimer);
+      quickCreateTimersRef.current.delete(loadingKey);
+    }
+    setQuickCreateStateByKey((prev) => ({ ...prev, [loadingKey]: "creating" }));
+    const outcome = await quickCreatePausedCard(query, { buildPresetOverride });
+
+    if (outcome.status === "created") {
+      setQuickCreateStateByKey((prev) => ({ ...prev, [loadingKey]: "created" }));
+      const timer = setTimeout(() => {
+        quickCreateTimersRef.current.delete(loadingKey);
+        setQuickCreateStateByKey((prev) => {
+          if (prev[loadingKey] !== "created") return prev;
+          const next = { ...prev };
+          delete next[loadingKey];
+          return next;
+        });
+      }, 6000);
+      quickCreateTimersRef.current.set(loadingKey, timer);
+      if (outcome.cardId) setLastConfirmedCardId(outcome.cardId);
+      void loadSignals({ silent: true, forceDrafts: true });
+      if (!queueOnlyMode && activeQueryRef.current) {
+        void loadDossier(activeQueryRef.current, { forceRefresh: true, silent: true });
+      }
+    } else if (outcome.status === "unknown_locked") {
+      setQuickCreateStateByKey((prev) => ({ ...prev, [loadingKey]: "unknown" }));
+      void loadSignals({ silent: true, forceDrafts: true });
+    } else if (outcome.status !== "locked_in_flight") {
+      setQuickCreateStateByKey((prev) => {
+        if (!prev[loadingKey]) return prev;
+        const next = { ...prev };
+        delete next[loadingKey];
+        return next;
+      });
+    }
+
+    notifyQuickCreateOutcome(outcome, {
+      stealthMode: queueOnlyMode ? stealthMode : false,
+      onOpenCard: openAstroCardsTarget,
+      onExpandDrawer: openQuickDraftDrawer
+    });
+  }, [loadDossier, loadSignals, openAstroCardsTarget, openQuickDraftDrawer, queueOnlyMode, stealthMode]);
 
   const handleQuickCreateDraft = useCallback(async (sig: TriageSignalItem, alt?: TriageAltRoute) => {
     const query: TriageDossierQuery = alt
@@ -2533,8 +2536,8 @@ export function TriagePage() {
     const loadingKey = alt
       ? `alt:${sig.signal_id}:${alt.buy_exchange}:${alt.sell_exchange}:${alt.buy_raw_symbol ?? ""}:${alt.sell_hl_dex ?? ""}`
       : `sig:${sig.signal_id}`;
-    await openQuickCreateForQuery(query, loadingKey);
-  }, [openQuickCreateForQuery]);
+    await runOneClickCreate(query, loadingKey);
+  }, [runOneClickCreate]);
 
   const handleSnapshotJump = useCallback((route: TriageSignalRoute, scrollToChart: boolean) => {
     const query: TriageDossierQuery = {
@@ -2583,8 +2586,8 @@ export function TriagePage() {
       sell_hl_dex: route.sell_hl_dex ?? null,
       strategy_type: "SPREAD_REVERSION"
     };
-    void openQuickCreateForQuery(pureQuery, `snap:${occ?.snapshot_id ?? route.symbol}`);
-  }, [openQuickCreateForQuery]);
+    void runOneClickCreate(pureQuery, `snap:${occ?.snapshot_id ?? route.symbol}`);
+  }, [runOneClickCreate]);
 
   const handleAmbushOpenDraft = useCallback(async (selection: TriageAmbushDraftSelection) => {
     const pref = selection.prefill;
@@ -2603,20 +2606,14 @@ export function TriagePage() {
       sell_hl_dex: pref.sell_hl_dex ?? null,
       strategy_type: "SPREAD_REVERSION"
     };
-    const seq = ++quickDraftSeqRef.current;
-    quickDraftAbortRef.current?.abort();
-    const controller = new AbortController();
-    quickDraftAbortRef.current = controller;
-    setQuickDraftLoadingKey(`ambush:${selection.item.pair_key}:${selection.planKind}`);
-    try {
-      const resp = await getTriageDossier(pureQuery, controller.signal);
-      if (seq !== quickDraftSeqRef.current || controller.signal.aborted) return;
+    const loadingKey = `ambush:${selection.item.pair_key}:${selection.planKind}`;
+    await runOneClickCreate(pureQuery, loadingKey, (resp) => {
       const stepTiers =
         selection.useStepOpen && selection.stepOpenPrefill && selection.stepOpenPrefill.tiers.length === 3
           ? selection.stepOpenPrefill.tiers
           : null;
       const openPct = stepTiers ? stepTiers[0].open_pct : pref.open_spread_pct;
-      const override: AstroDraftPresetOverride = {
+      return {
         nonce: ++presetNonceRef.current,
         routeIdentityKey: buildDossierRouteIdentityKey(resp, null),
         presetKey: `ambush-${selection.planKind.toLowerCase()}`,
@@ -2632,19 +2629,8 @@ export function TriagePage() {
         step_open_tiers: stepTiers,
         negative_ticket_warning: selection.plan.negative_ticket_warning ?? null
       };
-      setQuickDraftDossier(resp);
-      setDraftPresetOverride(override);
-      setQuickDraftOpen(true);
-      setDrawerOpen(true);
-    } catch (err) {
-      if (controller.signal.aborted || seq !== quickDraftSeqRef.current) return;
-      message.error(err instanceof Error ? `拉取埋伏建卡参数失败：${err.message}` : "拉取埋伏建卡参数失败");
-    } finally {
-      if (seq === quickDraftSeqRef.current) {
-        setQuickDraftLoadingKey(null);
-      }
-    }
-  }, []);
+    });
+  }, [runOneClickCreate]);
 
   const selectDraft = (draft: AstroDraftRecord, opts?: { revealDetail?: boolean }) => {
     const next: TriageDossierQuery = { draft_id: draft.draft_id };
@@ -3861,8 +3847,8 @@ export function TriagePage() {
     : hasPreloadedDraft
       ? "查看/确认选中草案"
       : conflictAction === "UPDATE_PAUSED_EMPTY"
-        ? "预览原地更新暂停卡"
-        : "预览并建暂停卡";
+        ? "查看/更新暂停卡"
+        : "一键建暂停卡";
 
   // 跨所报价与指数对比卡片的大白话状态徽章
   const anchorBadge = useMemo<{ text: string; color: string } | null>(() => {
@@ -4594,6 +4580,7 @@ export function TriagePage() {
               active
               compact
               stealthMode={stealthMode}
+              createStateByKey={quickCreateStateByKey}
               onBack={() => setQueueAmbushView(false)}
               onInspectRoute={(route) => handleSnapshotJump(route, false)}
               onOpenChart={(route) => handleSnapshotJump(route, true)}
@@ -4605,6 +4592,7 @@ export function TriagePage() {
               active
               compact
               stealthMode={stealthMode}
+              createStateByKey={quickCreateStateByKey}
               onBack={() => setQueueSnapshotView(false)}
               onInspectRoute={(route) => handleSnapshotJump(route, false)}
               onOpenChart={(route) => handleSnapshotJump(route, true)}
@@ -5149,7 +5137,13 @@ export function TriagePage() {
                 const quoteStaleAgeRaw = readNumMetric(sig.metrics, "quote_stale_age_s");
                 const quoteStaleAgeS = quoteStaleAgeRaw !== null ? Math.max(0, Math.round(quoteStaleAgeRaw)) : null;
                 const mainCreateKey = `sig:${sig.signal_id}`;
-                const mainCreateBusy = quickDraftLoadingKey === mainCreateKey;
+                const mainRouteKey = buildCanonicalRouteKey(buildSignalDossierQuery(sig));
+                const mainCreateState = (routeLockVersion >= 0 && isRouteLockedUnknown(mainRouteKey))
+                  ? "unknown"
+                  : (routeLockVersion >= 0 && isRouteInFlight(mainRouteKey))
+                    ? "creating"
+                    : quickCreateStateByKey[mainCreateKey];
+                const mainCreateBusy = mainCreateState === "creating";
                 const isNewCard =
                   (queueTab === "actionable" || queueTab === "watch") &&
                   unackedNewAlerts[sig.symbol.trim().toUpperCase()]?.pool === queueTab;
@@ -5487,15 +5481,23 @@ export function TriagePage() {
                       <button
                         type="button"
                         data-testid="triage-card-create-btn"
-                        className={`triage-2a-create-btn${stealthMode ? " is-stealth" : ""}`}
+                        className={`triage-2a-create-btn${stealthMode ? " is-stealth" : ""}${mainCreateState === "created" ? " is-created" : mainCreateState === "unknown" ? " is-unknown" : ""}`}
                         disabled={mainCreateBusy}
-                        title="原地拉取该路线最新参数并打开安全暂停卡抽屉"
+                        title="原地直接创建暂停态 Astro 卡（仅硬阻断或命中同路空仓卡时刹停提示）"
                         onClick={(e) => {
                           e.stopPropagation();
                           void handleQuickCreateDraft(sig);
                         }}
                       >
-                        {mainCreateBusy ? "…" : stealthMode ? "建卡" : "＋ 建卡"}
+                        {mainCreateBusy
+                          ? "建卡中…"
+                          : mainCreateState === "created"
+                            ? "✓ 已建"
+                            : mainCreateState === "unknown"
+                              ? "待核对"
+                              : stealthMode
+                                ? "建卡"
+                                : "＋ 建卡"}
                       </button>
                       {!stealthMode ? (() => {
                         const cardBuyKey = formatVenueKey(sig.route.buy_exchange, sig.route.buy_hl_dex, sig.route.buy_raw_symbol);
@@ -5634,7 +5636,23 @@ export function TriagePage() {
                             alt.signal_key ||
                             `${sig.strategy_type}:${alt.pair_type || sig.pair_type}:${sig.symbol}:${alt.buy_exchange}:${alt.buy_market_type}->${alt.sell_exchange}:${alt.sell_market_type}`;
                           const altCreateKey = `alt:${sig.signal_id}:${alt.buy_exchange}:${alt.sell_exchange}:${alt.buy_raw_symbol ?? ""}:${alt.sell_hl_dex ?? ""}`;
-                          const altBusy = quickDraftLoadingKey === altCreateKey;
+                          const altRouteKey = buildCanonicalRouteKey({
+                            symbol: alt.symbol || sig.symbol,
+                            buy_exchange: alt.buy_exchange,
+                            buy_market_type: String(alt.buy_market_type || "future"),
+                            buy_raw_symbol: alt.buy_raw_symbol ?? null,
+                            buy_hl_dex: alt.buy_hl_dex ?? null,
+                            sell_exchange: alt.sell_exchange,
+                            sell_market_type: String(alt.sell_market_type || "future"),
+                            sell_raw_symbol: alt.sell_raw_symbol ?? null,
+                            sell_hl_dex: alt.sell_hl_dex ?? null
+                          });
+                          const altCreateState = (routeLockVersion >= 0 && isRouteLockedUnknown(altRouteKey))
+                            ? "unknown"
+                            : (routeLockVersion >= 0 && isRouteInFlight(altRouteKey))
+                              ? "creating"
+                              : quickCreateStateByKey[altCreateKey];
+                          const altBusy = altCreateState === "creating";
                           const altLabel = alt.pareto_uncertain
                             ? `${alt.style_tag ? `${alt.style_tag} · ` : ""}${alt.buy_exchange}→${alt.sell_exchange}${
                                 isFiniteNum(alt.executable_open_pct)
@@ -5679,15 +5697,21 @@ export function TriagePage() {
                                 <button
                                   type="button"
                                   data-testid="triage-alt-create-btn"
-                                  className="triage-2a-create-btn is-alt"
+                                  className={`triage-2a-create-btn is-alt${altCreateState === "created" ? " is-created" : altCreateState === "unknown" ? " is-unknown" : ""}`}
                                   disabled={altBusy}
-                                  title="原地为这条备选路线打开安全暂停卡抽屉"
+                                  title="原地直接为这条备选路线创建暂停态 Astro 卡"
                                   onClick={(e) => {
                                     e.stopPropagation();
                                     void handleQuickCreateDraft(sig, alt);
                                   }}
                                 >
-                                  {altBusy ? "…" : "＋ 建备选卡"}
+                                  {altBusy
+                                    ? "建卡中…"
+                                    : altCreateState === "created"
+                                      ? "✓ 已建"
+                                      : altCreateState === "unknown"
+                                        ? "待核对"
+                                        : "＋ 建备选卡"}
                                 </button>
                                 {(() => {
                                   const altBuyKey = formatVenueKey(alt.buy_exchange, alt.buy_hl_dex, alt.buy_raw_symbol);
@@ -5915,22 +5939,80 @@ export function TriagePage() {
 
                   {/* 操作按钮与标题合并为同行，释放首屏纵深 */}
                   <Space wrap size={6} className="triage-hero-actions">
-                    <Button
-                      size="small"
-                      type="primary"
-                      icon={<SafetyCertificateOutlined />}
-                      disabled={primaryCtaDisabled}
-                      onClick={() => {
-                        quickDraftSeqRef.current += 1;
-                        quickDraftAbortRef.current?.abort();
-                        setQuickDraftLoadingKey(null);
-                        setQuickDraftOpen(false);
-                        setQuickDraftDossier(null);
-                        setDrawerOpen(true);
-                      }}
-                    >
-                      {primaryCtaLabel}
-                    </Button>
+                    {(() => {
+                      const heroRouteKey = buildCanonicalRouteKey(dossier.route);
+                      const heroUiKey = `hero:${heroRouteKey}`;
+                      const heroState = (routeLockVersion >= 0 && isRouteLockedUnknown(heroRouteKey))
+                        ? "unknown"
+                        : (routeLockVersion >= 0 && isRouteInFlight(heroRouteKey))
+                          ? "creating"
+                          : quickCreateStateByKey[heroUiKey];
+                      const heroBusy = heroState === "creating";
+                      return (
+                        <>
+                          <Button
+                            size="small"
+                            type="primary"
+                            icon={<SafetyCertificateOutlined />}
+                            loading={heroBusy}
+                            disabled={primaryCtaDisabled || heroBusy}
+                            data-testid="triage-hero-create-btn"
+                            onClick={() => {
+                              if (hasPreloadedDraft) {
+                                setQuickDraftOpen(false);
+                                setQuickDraftDossier(null);
+                                setQuickDraftInitialDraft(null);
+                                setQuickDraftBrakeReasons([]);
+                                setDrawerOpen(true);
+                                return;
+                              }
+                              const heroQuery: TriageDossierQuery = {
+                                signal_id: dossier.signal_id,
+                                draft_id: null,
+                                symbol: dossier.route.symbol,
+                                pair_type: dossier.route.pair_type,
+                                buy_exchange: dossier.route.buy_exchange,
+                                buy_market_type: String(dossier.route.buy_market_type || "future"),
+                                sell_exchange: dossier.route.sell_exchange,
+                                sell_market_type: String(dossier.route.sell_market_type || "future"),
+                                buy_raw_symbol: dossier.route.buy_raw_symbol ?? null,
+                                sell_raw_symbol: dossier.route.sell_raw_symbol ?? null,
+                                buy_hl_dex: dossier.route.buy_hl_dex ?? null,
+                                sell_hl_dex: dossier.route.sell_hl_dex ?? null,
+                                strategy_type: activeQuery?.strategy_type ?? dossier.verdict.strategy_type,
+                                trigger_mode: activeQuery?.trigger_mode ?? null
+                              };
+                              void runOneClickCreate(heroQuery, heroUiKey);
+                            }}
+                          >
+                            {heroBusy
+                              ? "建卡中…"
+                              : heroState === "created"
+                                ? "✓ 已建"
+                                : heroState === "unknown"
+                                  ? "待核对"
+                                  : primaryCtaLabel}
+                          </Button>
+                          {!hasPreloadedDraft ? (
+                            <Button
+                              size="small"
+                              data-testid="triage-hero-open-drawer-btn"
+                              disabled={primaryCtaDisabled}
+                              title="打开预览抽屉微调参数或执行 dry_run 演练"
+                              onClick={() => {
+                                setQuickDraftOpen(false);
+                                setQuickDraftDossier(null);
+                                setQuickDraftInitialDraft(null);
+                                setQuickDraftBrakeReasons([]);
+                                setDrawerOpen(true);
+                              }}
+                            >
+                              调参抽屉
+                            </Button>
+                          ) : null}
+                        </>
+                      );
+                    })()}
                     <Button
                       size="small"
                       icon={<LineChartOutlined />}
@@ -7184,6 +7266,7 @@ export function TriagePage() {
         <TriageAmbushPanel
           active={ambushDrawerOpen}
           stealthMode={stealthMode}
+          createStateByKey={quickCreateStateByKey}
           onInspectRoute={(route) => handleSnapshotJump(route, false)}
           onOpenChart={(route) => handleSnapshotJump(route, true)}
           onOpenDraft={(sel) => void handleAmbushOpenDraft(sel)}
@@ -7200,6 +7283,7 @@ export function TriagePage() {
         <TriageSnapshotReplayPanel
           active={snapshotDrawerOpen}
           stealthMode={stealthMode}
+          createStateByKey={quickCreateStateByKey}
           onInspectRoute={(route) => handleSnapshotJump(route, false)}
           onOpenChart={(route) => handleSnapshotJump(route, true)}
           onQuickCreate={(route, occ) => handleSnapshotQuickCreate(route, occ)}
@@ -7689,16 +7773,16 @@ export function TriagePage() {
         open={drawerOpen}
         compact={queueOnlyMode}
         dossier={quickDraftOpen ? quickDraftDossier : dossier}
-        initialDraft={quickDraftOpen ? null : (hasPreloadedDraft ? selectedDraft : null)}
+        initialDraft={quickDraftOpen ? quickDraftInitialDraft : (hasPreloadedDraft ? selectedDraft : null)}
+        initialBrakeReasons={quickDraftOpen ? quickDraftBrakeReasons : undefined}
         deadlineMs={quickDraftOpen ? null : (activeQuery?.deadline_ms ?? null)}
         presetOverride={quickDraftOpen ? draftPresetOverride : null}
         onClose={() => {
-          quickDraftSeqRef.current += 1;
-          quickDraftAbortRef.current?.abort();
-          setQuickDraftLoadingKey(null);
           setDrawerOpen(false);
           setQuickDraftOpen(false);
           setQuickDraftDossier(null);
+          setQuickDraftInitialDraft(null);
+          setQuickDraftBrakeReasons([]);
           setDraftPresetOverride(null);
         }}
         onConfirmed={(result: AstroDraftConfirmResponse) => {

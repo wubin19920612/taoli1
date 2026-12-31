@@ -16,6 +16,7 @@ export interface TriageSnapshotReplayPanelProps {
   active?: boolean;
   compact?: boolean;
   stealthMode?: boolean;
+  createStateByKey?: Record<string, "creating" | "created" | "unknown">;
   onBack?: () => void;
   onInspectRoute: (route: TriageSignalRoute) => void;
   onOpenChart: (route: TriageSignalRoute) => void;
@@ -126,6 +127,7 @@ export function TriageSnapshotReplayPanel({
   active = true,
   compact = false,
   stealthMode = false,
+  createStateByKey,
   onBack,
   onInspectRoute,
   onOpenChart,
@@ -417,15 +419,26 @@ export function TriageSnapshotReplayPanel({
                             >
                               价差图
                             </button>
-                            {g.now.in_queue && onQuickCreate ? (
-                              <button
-                                type="button"
-                                className="triage-snap-action-btn is-primary"
-                                onClick={() => onQuickCreate(g.route, g.occurrences[0])}
-                              >
-                                + 建卡
-                              </button>
-                            ) : null}
+                            {g.now.in_queue && onQuickCreate ? (() => {
+                              const snapKey = `snap:${g.occurrences[0]?.snapshot_id ?? g.route.symbol}`;
+                              const snapState = createStateByKey?.[snapKey];
+                              return (
+                                <button
+                                  type="button"
+                                  className={`triage-snap-action-btn is-primary${snapState === "created" ? " is-created" : snapState === "unknown" ? " is-unknown" : ""}`}
+                                  disabled={snapState === "creating"}
+                                  onClick={() => onQuickCreate(g.route, g.occurrences[0])}
+                                >
+                                  {snapState === "creating"
+                                    ? "建卡中…"
+                                    : snapState === "created"
+                                      ? "✓ 已建"
+                                      : snapState === "unknown"
+                                        ? "待核对"
+                                        : "+ 建卡"}
+                                </button>
+                              );
+                            })() : null}
                           </div>
                         </div>
                       </div>

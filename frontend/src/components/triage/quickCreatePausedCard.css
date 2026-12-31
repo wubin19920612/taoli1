@@ -1,0 +1,144 @@
+/* 全站 Web 一键直建暂停卡通知条样式（适配 360px 独立小窗、亮/暗双主题及素色低调模式） */
+
+@media (max-width: 440px) {
+  .ant-notification.ant-notification-topRight,
+  .ant-notification.ant-notification-top,
+  .ant-notification.ant-notification-topLeft {
+    left: 8px !important;
+    right: 8px !important;
+    top: 8px !important;
+    width: auto !important;
+    max-width: calc(100vw - 16px) !important;
+    margin-inline: 0 !important;
+    transform: none !important;
+  }
+
+  .ant-notification .ant-notification-notice-wrapper {
+    width: 100% !important;
+    max-width: 100% !important;
+    margin-inline: 0 !important;
+  }
+
+  .ant-notification .triage-quick-create-notice.ant-notification-notice {
+    width: 100% !important;
+    max-width: 100% !important;
+    margin-inline: 0 !important;
+    padding: 10px 12px !important;
+    box-sizing: border-box !important;
+  }
+}
+
+.ant-notification .triage-quick-create-notice.ant-notification-notice {
+  width: min(360px, calc(100vw - 24px));
+  max-width: calc(100vw - 24px);
+  padding: 11px 14px;
+  box-sizing: border-box;
+  border-radius: 8px;
+}
+
+.triage-quick-create-notice .ant-notification-notice-message {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.4;
+  margin-bottom: 4px;
+  padding-inline-end: 20px;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.triage-quick-create-notice .ant-notification-notice-description {
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.triage-qc-notice-body {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.triage-qc-notice-line {
+  font-size: 12px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.triage-qc-notice-sub {
+  font-size: 11px;
+  line-height: 1.38;
+  opacity: 0.82;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.triage-qc-notice-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+/* 素色低调模式（Monitor Queue 独立小窗默认）：克制灰底细边，降低视觉张力 */
+.ant-notification .triage-quick-create-notice.is-stealth.ant-notification-notice {
+  background: #f7f9f8;
+  color: #1e293b;
+  border: 1px solid rgba(30, 41, 59, 0.18);
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.1);
+}
+
+/* 暗夜主题适配（静态 notification Portal 位于 ConfigProvider 外，显式联动 body.taoli-theme-dark） */
+body.taoli-theme-dark .ant-notification .triage-quick-create-notice.ant-notification-notice {
+  background: #131d2e;
+  color: #e2e8f0;
+  border: 1px solid #2a3a55;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+}
+
+body.taoli-theme-dark .ant-notification .triage-quick-create-notice.ant-notification-notice .ant-notification-notice-message,
+body.taoli-theme-dark .ant-notification .triage-quick-create-notice.ant-notification-notice .ant-notification-notice-description {
+  color: #e2e8f0;
+}
+
+body.taoli-theme-dark .ant-notification .triage-quick-create-notice.ant-notification-notice .ant-notification-notice-close {
+  color: #94a3b8;
+}
+
+body.taoli-theme-dark .ant-notification .triage-quick-create-notice.ant-notification-notice .ant-notification-notice-close:hover {
+  color: #f8fafc;
+}
+
+body.taoli-theme-dark .ant-notification .triage-quick-create-notice.ant-notification-notice .triage-qc-notice-actions .ant-btn-default {
+  background: rgba(148, 163, 184, 0.1);
+  border-color: #3a4c69;
+  color: #e2e8f0;
+}
+
+body.taoli-theme-dark .ant-notification .triage-quick-create-notice.is-stealth.ant-notification-notice {
+  background: #141b24;
+  color: #cbd5e1;
+  border: 1px solid rgba(148, 163, 184, 0.24);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.42);
+}
+
+.triage-quick-create-notice.is-stealth .ant-notification-notice-icon {
+  color: currentColor !important;
+  opacity: 0.72;
+}
+
+.triage-quick-create-notice.is-stealth .triage-qc-notice-actions .ant-btn-default,
+.triage-quick-create-notice.is-stealth .triage-qc-notice-actions .ant-btn-primary {
+  background: transparent;
+  color: currentColor;
+  border-color: color-mix(in srgb, currentColor 36%, transparent);
+  box-shadow: none;
+}
+
+.triage-quick-create-notice.is-stealth .triage-qc-notice-actions .ant-btn-default:hover,
+.triage-quick-create-notice.is-stealth .triage-qc-notice-actions .ant-btn-primary:hover {
+  border-color: color-mix(in srgb, currentColor 65%, transparent);
+  background: color-mix(in srgb, currentColor 8%, transparent);
+}

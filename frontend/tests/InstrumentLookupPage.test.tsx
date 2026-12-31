@@ -4,6 +4,14 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { InstrumentLookupPage } from "../src/pages/InstrumentLookupPage";
 
+async function openCustomCreateModal(index = 0, reversed = false) {
+  const customBtns = screen.getAllByRole("button", { name: /自定义调参/ });
+  await userEvent.click(customBtns[index]);
+  const menuItemText = reversed ? "自定义参数（反向 · 可选 arb）" : "自定义参数（正向 · 可选 arb）";
+  const matches = await screen.findAllByText(menuItemText);
+  await userEvent.click(matches[matches.length - 1]);
+}
+
 const lookupResult = {
   query: "BTCUSDT",
   symbol: "BTCUSDT",
@@ -403,7 +411,7 @@ describe("InstrumentLookupPage", () => {
     });
     render(<InstrumentLookupPage />);
     await screen.findByText("跨市场差价");
-    await userEvent.click(screen.getAllByRole("button", { name: /建卡/ })[0]);
+    await openCustomCreateModal(0);
     const dialog = within(await screen.findByRole("dialog"));
     const consent = { name: /确认在同路线/ };
     expect((await dialog.findByRole("radio", { name: "FR（推荐）" }) as HTMLInputElement).checked).toBe(true);
@@ -449,7 +457,7 @@ describe("InstrumentLookupPage", () => {
     });
     render(<InstrumentLookupPage />);
     await screen.findByText("跨市场差价");
-    await userEvent.click(screen.getAllByRole("button", { name: /建卡/ })[0]);
+    await openCustomCreateModal(0);
     const consent = { name: /确认在同路线/ };
     await waitFor(() => expect(screen.getByRole<HTMLButtonElement>("button", { name: "确认创建" }).disabled).toBe(false));
     await userEvent.click(screen.getByRole("button", { name: "确认创建" }));
@@ -473,7 +481,7 @@ describe("InstrumentLookupPage", () => {
       resolveLookup(Response.json({ ...lookupResult, query: "ETHUSDT", symbol: "ETHUSDT", base: "ETH" }));
     });
     await screen.findByText("ETH / USDT");
-    await userEvent.click(screen.getAllByRole("button", { name: /建卡/ })[0]);
+    await openCustomCreateModal(0);
     expect(screen.queryByRole("checkbox", consent)).toBeNull();
     await waitFor(() => expect(screen.getByRole<HTMLButtonElement>("button", { name: "确认创建" }).disabled).toBe(false));
     await userEvent.click(screen.getByRole("button", { name: "确认创建" }));
@@ -496,7 +504,7 @@ describe("InstrumentLookupPage", () => {
     });
     render(<InstrumentLookupPage />);
     await screen.findByText("跨市场差价");
-    await userEvent.click(screen.getAllByRole("button", { name: /建卡/ })[0]);
+    await openCustomCreateModal(0);
     await waitFor(() => expect(previews).toHaveLength(1));
     await screen.findByRole("dialog");
     act(() => {
@@ -511,7 +519,7 @@ describe("InstrumentLookupPage", () => {
     expect(screen.queryByText("STALE_BTC")).toBeNull();
     expect(screen.queryByRole("dialog")).toBeNull();
 
-    await userEvent.click(screen.getAllByRole("button", { name: /建卡/ })[0]);
+    await openCustomCreateModal(0);
     await waitFor(() => expect(previews).toHaveLength(2));
     expect(screen.getByRole<HTMLButtonElement>("button", { name: "确认创建" }).disabled).toBe(true);
     await act(async () => {
@@ -541,7 +549,7 @@ describe("InstrumentLookupPage", () => {
     });
     render(<InstrumentLookupPage />);
     await screen.findByText("跨市场差价");
-    await userEvent.click(screen.getAllByRole("button", {name: /建卡/})[0]);
+    await openCustomCreateModal(0);
     await waitFor(() => expect((screen.getByLabelText("单笔金额 USDT") as HTMLInputElement).value).toBe("10"));
     await userEvent.click(screen.getByRole("radio", {name: "arb-mvp 模拟盘"}));
     await waitFor(() => expect((screen.getByLabelText("最大持仓 (USD)") as HTMLInputElement).value).toBe("150"));
@@ -584,7 +592,7 @@ describe("InstrumentLookupPage", () => {
     });
     render(<InstrumentLookupPage />);
     await screen.findByText("跨市场差价");
-    await userEvent.click(screen.getAllByRole("button", { name: /建卡/ })[0]);
+    await openCustomCreateModal(0);
     await userEvent.click(await screen.findByRole("radio", {name: "arb-mvp 模拟盘"}));
     await waitFor(() => expect((screen.getByLabelText("最大持仓 (USD)") as HTMLInputElement).value).toBe("150"));
     expect(screen.queryByLabelText("创建后允许开仓")).toBeNull();
@@ -618,7 +626,7 @@ describe("InstrumentLookupPage", () => {
     });
     render(<InstrumentLookupPage />);
     await screen.findByText("跨市场差价");
-    await userEvent.click(screen.getAllByRole("button", { name: /建卡/ })[0]);
+    await openCustomCreateModal(0);
     expect((await screen.findByRole("radio", {name: "arb-mvp 模拟盘"}) as HTMLInputElement).disabled).toBe(true);
     expect((screen.getByRole("radio", {name: "arb-mvp live"}) as HTMLInputElement).disabled).toBe(true);
   });
@@ -1192,7 +1200,7 @@ describe("InstrumentLookupPage", () => {
     expect(screen.getByText(/按可成交盘口及价格倍率归一计算/)).not.toBeNull();
     expect(screen.getByText("+0.080%")).not.toBeNull();
 
-    await userEvent.click(screen.getAllByRole("button", { name: /建卡/ })[0]);
+    await openCustomCreateModal(0);
     expect(await screen.findByText("创建 Astro 卡片")).not.toBeNull();
 
     const previewCall = (fetch as ReturnType<typeof vi.fn>).mock.calls.find(([input]) =>
@@ -1311,7 +1319,7 @@ describe("InstrumentLookupPage", () => {
     });
     render(<InstrumentLookupPage />);
     await screen.findByText("跨市场差价");
-    await userEvent.click(screen.getAllByRole("button", { name: /建卡/ })[0]);
+    await openCustomCreateModal(0);
     await screen.findByText("创建 Astro 卡片");
     expect(screen.queryByText(/未开放 Astro 建卡或交易执行/)).toBeNull();
     expect(screen.getByRole("switch", { name: "创建后允许开仓" }).getAttribute("aria-checked")).toBe("false");
@@ -1365,7 +1373,7 @@ describe("InstrumentLookupPage", () => {
 
     await screen.findByText("跨市场差价");
     expect(screen.getAllByRole("button", { name: /反向/ })).toHaveLength(3);
-    await userEvent.click(screen.getAllByRole("button", { name: /反向/ })[0]);
+    await openCustomCreateModal(0, true);
 
     expect(await screen.findByText("反向创建 Astro 卡片")).not.toBeNull();
     expect(screen.getByText("FS")).not.toBeNull();
@@ -1924,10 +1932,9 @@ describe("InstrumentLookupPage", () => {
     render(<InstrumentLookupPage />);
     await screen.findByText("跨市场差价");
 
-    const cardButtons = screen.getAllByRole("button", { name: /建卡/ });
-    await userEvent.click(cardButtons[0]);
+    await openCustomCreateModal(0);
     await waitFor(() => expect(pendingPreviews).toHaveLength(1));
-    await userEvent.click(cardButtons[1]);
+    await openCustomCreateModal(1);
     await waitFor(() => expect(pendingPreviews).toHaveLength(2));
 
     pendingPreviews[1](Response.json({
@@ -1958,7 +1965,7 @@ describe("InstrumentLookupPage", () => {
     });
     render(<InstrumentLookupPage />);
     await screen.findByText("跨市场差价");
-    await userEvent.click(screen.getAllByRole("button", { name: /建卡/ })[0]);
+    await openCustomCreateModal(0);
     await screen.findByText("BTC");
 
     await userEvent.click(screen.getByRole("button", { name: "确认创建" }));

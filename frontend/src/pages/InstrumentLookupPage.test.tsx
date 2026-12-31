@@ -815,4 +815,175 @@ describe("InstrumentLookupPage hiddenSpreadTypes persistence (#T072)", () => {
     expect(screen.getByRole<HTMLInputElement>("checkbox", { name: "反向 SF 合约-现货" }).checked).toBe(false);
     filtered.unmount();
   });
+
+  it("supports true one-click paused card create (forward & reverse) without modal (#T075)", async () => {
+    const spreads = [
+      makeSpread({ id: "ff-1", opportunity_type: "FF", buy_market_type: "future", sell_market_type: "future" })
+    ];
+    const lookupSpy = vi.spyOn(clientApi, "lookupInstrument").mockResolvedValue({
+      ...makeLookupResult(spreads),
+      exchanges: [
+        {
+          exchange: "binance",
+          spot: null,
+          future: {
+            symbol: "INITUSDT",
+            base: "INIT",
+            quote: "USDT",
+            exchange: "binance",
+            market_type: "future",
+            bid: 0.1781,
+            ask: 0.1782,
+            volume_24h_usdt: 864_000_000,
+            timestamp: "2026-12-23T00:24:00Z",
+            raw_symbol: "INITUSDT"
+          },
+          error: null
+        },
+        {
+          exchange: "bybit",
+          spot: null,
+          future: {
+            symbol: "INITUSDT",
+            base: "INIT",
+            quote: "USDT",
+            exchange: "bybit",
+            market_type: "future",
+            bid: 0.19383,
+            ask: 0.1939,
+            volume_24h_usdt: 234_000_000,
+            timestamp: "2026-12-23T00:24:00Z",
+            raw_symbol: "INITUSDT"
+          },
+          error: null
+        }
+      ]
+    } as never);
+    const statusSpy = vi.spyOn(clientApi, "getAstroStatus").mockResolvedValue({
+      enabled: true,
+      dry_run_only: false
+    } as never);
+    const dossierSpy = vi.spyOn(triageApi, "getTriageDossier").mockImplementation(async (q) => ({
+      generated_at_ms: Date.now(),
+      quote_age_ms: 100,
+      signal_id: null,
+      draft_id: null,
+      route: {
+        symbol: q.symbol || "INITUSDT",
+        pair_type: q.pair_type || "FF",
+        buy_exchange: q.buy_exchange || "binance",
+        buy_market_type: q.buy_market_type || "future",
+        buy_raw_symbol: q.buy_raw_symbol || "INITUSDT",
+        buy_hl_dex: q.buy_hl_dex ?? null,
+        sell_exchange: q.sell_exchange || "bybit",
+        sell_market_type: q.sell_market_type || "future",
+        sell_raw_symbol: q.sell_raw_symbol || "INITUSDT",
+        sell_hl_dex: q.sell_hl_dex ?? null,
+        open_spread_pct: 2.5,
+        close_spread_pct: 0.2
+      },
+      verdict: { status: "ok", fetched_at_ms: Date.now(), strategy_type: "SPREAD_REVERSION", level: "GREEN_FOCUS", label: "ok", muted: false, hard_flags: [], soft_warnings: [] },
+      depth_ladder: { status: "ok", fetched_at_ms: Date.now(), error: "", buy_depth_usdt: 8000, sell_depth_usdt: 8000, min_depth_usdt: 8000, buy_book_age_ms: 100, sell_book_age_ms: 100, max_positive_edge_usdt: 2000, tiers: [] },
+      venue_anchor: { status: "ok", fetched_at_ms: Date.now(), healthy_venue_count: 3, reference_median_price: 0.18, outlier_leg: null, buy_dev_bps: 0, sell_dev_bps: 0, ladder: [] },
+      spread_history: { status: "ok", fetched_at_ms: Date.now(), source: "history", hours: 24, points: [] },
+      funding_and_events: { status: "ok", fetched_at_ms: Date.now(), buy_funding_rate_pct: 0, sell_funding_rate_pct: 0, buy_next_funding_pct: 0, sell_next_funding_pct: 0, buy_interval_hours: 8, sell_interval_hours: 8, current_cycle_edge_pct: 0, next_cycle_edge_pct: 0, immediate_settlement: null, event_intel: { symbol: "INIT", available: true, stale: false, age_seconds: 1, writer_healthy: true, downgrade_to_watch: false, red_flags: [], active_events: [] }, recent_announcements: [], news_status: "ok", news_error: "" },
+      astro_context: {
+        status: "ok",
+        fetched_at_ms: Date.now(),
+        error: "",
+        same_symbol_cards: [],
+        conflict_preview: { action: "CREATE_PAUSED", existing_card_id: null, existing_card_name: null, reason: "无同路线现存卡片，将新建暂停态卡片" },
+        recommended_params: {
+          strategy_type: "SPREAD_REVERSION",
+          strategy_intent: "SPREAD_REVERSION",
+          pair_type: "FR",
+          pair_name: "INIT-INIT",
+          card_variant: "non_gc",
+          available_variants: ["non_gc", "gc"],
+          open_spread_pct: 2.5,
+          close_spread_pct: 0.2,
+          disable_close: false,
+          max_trade_usdt: 200,
+          min_notional: 20,
+          max_notional: 50,
+          leverage: 2,
+          regression_value: "1",
+          can_create_paused: true,
+          rationale: [],
+          warnings: []
+        }
+      }
+    } as never));
+    const previewSpy = vi.spyOn(triageApi, "previewWebAstroDraft").mockImplementation(async (p) => ({
+      draft_id: `lk-${p.buy_exchange}`,
+      source: "web_session",
+      pair_name: p.pair_name,
+      pair_type: p.pair_type,
+      expected_action: "CREATE_PAUSED",
+      expected_card_id: null,
+      open_spread_pct: String(p.open_spread_pct),
+      close_spread_pct: String(p.close_spread_pct),
+      authoritative_pair: { name: p.pair_name, type: p.pair_type, buyEx: p.buy_exchange, sellEx: p.sell_exchange, status: false, disableOpen: true },
+      diff: [],
+      warnings: [],
+      created_at_ms: Date.now(),
+      expires_at_ms: Date.now() + 120_000,
+      remaining_sec: 120,
+      expired: false,
+      status: "pending",
+      result_message: "",
+      confirmed_at_ms: null,
+      conflict_reason: "无同路线现存卡片，将新建暂停态卡片"
+    }));
+    const confirmSpy = vi.spyOn(triageApi, "confirmWebAstroDraft").mockImplementation(async (id, body) => ({
+      ok: true,
+      dry_run: false,
+      action: "CREATE_PAUSED",
+      card_id: id === "lk-binance" ? "LK_FWD_1" : "LK_REV_2",
+      pair_type: "FR",
+      pair_name: body.confirm_pair_name,
+      buy_ex: id === "lk-binance" ? "binance" : "bybit",
+      sell_ex: id === "lk-binance" ? "bybit" : "binance",
+      message: "ok",
+      draft: {
+        draft_id: id,
+        source: "web_session",
+        pair_name: body.confirm_pair_name,
+        pair_type: "FR",
+        expected_action: "CREATE_PAUSED",
+        expected_card_id: id === "lk-binance" ? "LK_FWD_1" : "LK_REV_2",
+        open_spread_pct: "2.5",
+        close_spread_pct: "0.2",
+        authoritative_pair: { status: false, disableOpen: true },
+        diff: [],
+        warnings: [],
+        created_at_ms: Date.now(),
+        expires_at_ms: Date.now() + 120_000,
+        remaining_sec: 120,
+        expired: false,
+        status: "confirmed",
+        result_message: "ok",
+        confirmed_at_ms: Date.now()
+      }
+    }));
+
+    render(<InstrumentLookupPage />);
+    await screen.findByText("跨市场差价");
+    const spreadId = "ff-1";
+    fireEvent.click(screen.getByTestId(`instrument-spread-create-${spreadId}`));
+    expect(await screen.findByText(/LK_FWD_1/)).toBeTruthy();
+    expect(screen.queryByText("创建 Astro 卡片")).toBeNull();
+
+    fireEvent.click(screen.getByTestId(`instrument-spread-reverse-create-${spreadId}`));
+    expect(await screen.findByText(/LK_REV_2/)).toBeTruthy();
+    expect(confirmSpy).toHaveBeenCalledTimes(2);
+    expect(dossierSpy).toHaveBeenCalledTimes(2);
+    expect(previewSpy).toHaveBeenCalledTimes(2);
+
+    lookupSpy.mockRestore();
+    statusSpy.mockRestore();
+    dossierSpy.mockRestore();
+    previewSpy.mockRestore();
+    confirmSpy.mockRestore();
+  });
 });

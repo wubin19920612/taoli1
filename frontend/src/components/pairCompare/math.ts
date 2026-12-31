@@ -1,4 +1,5 @@
 import type { WebAstroCard } from "../../api/astroCards";
+import type { TriageDossierQuery } from "../../api/triage";
 import { isPairSpreadLegSupported, splitLegSymbolAndDex } from "../astro/AstroCardFormatters";
 import type {
   MarketType,
@@ -625,23 +626,42 @@ export function buildSinglePairUrlFromCompareItem(item: CompareItem, hours: numb
   return `/?${params.toString()}`;
 }
 
-export function buildTriageUrlFromCompareItem(item: CompareItem): string {
+export function buildTriageQueryFromCompareItem(item: CompareItem): TriageDossierQuery {
   const left = item.reversed ? item.leg2 : item.leg1;
   const right = item.reversed ? item.leg1 : item.leg2;
-  const params = new URLSearchParams();
-  params.set("page", "triage");
-  params.set("symbol", shortCompareSymbol(left.symbol) ? `${shortCompareSymbol(left.symbol)}USDT` : left.symbol);
-  params.set("pair_type", `${left.market_type === "spot" ? "S" : "F"}${right.market_type === "spot" ? "S" : "F"}`);
-  params.set("buy_exchange", left.exchange);
-  params.set("buy_market_type", left.market_type);
-  params.set("sell_exchange", right.exchange);
-  params.set("sell_market_type", right.market_type);
   const leftRaw = item.reversed ? item.leg2_raw_symbol : item.leg1_raw_symbol;
   const rightRaw = item.reversed ? item.leg1_raw_symbol : item.leg2_raw_symbol;
-  if (leftRaw) params.set("buy_raw_symbol", leftRaw);
-  if (rightRaw) params.set("sell_raw_symbol", rightRaw);
-  if (normalizeLegDex(left)) params.set("buy_hl_dex", normalizeLegDex(left)!);
-  if (normalizeLegDex(right)) params.set("sell_hl_dex", normalizeLegDex(right)!);
+  return {
+    signal_id: null,
+    draft_id: null,
+    symbol: shortCompareSymbol(left.symbol) ? `${shortCompareSymbol(left.symbol)}USDT` : left.symbol,
+    pair_type: `${left.market_type === "spot" ? "S" : "F"}${right.market_type === "spot" ? "S" : "F"}`,
+    buy_exchange: left.exchange,
+    buy_market_type: left.market_type,
+    sell_exchange: right.exchange,
+    sell_market_type: right.market_type,
+    buy_raw_symbol: leftRaw ?? null,
+    sell_raw_symbol: rightRaw ?? null,
+    buy_hl_dex: normalizeLegDex(left) ?? null,
+    sell_hl_dex: normalizeLegDex(right) ?? null,
+    strategy_type: "SPREAD_REVERSION",
+  };
+}
+
+export function buildTriageUrlFromCompareItem(item: CompareItem): string {
+  const q = buildTriageQueryFromCompareItem(item);
+  const params = new URLSearchParams();
+  params.set("page", "triage");
+  if (q.symbol) params.set("symbol", q.symbol);
+  if (q.pair_type) params.set("pair_type", q.pair_type);
+  if (q.buy_exchange) params.set("buy_exchange", q.buy_exchange);
+  if (q.buy_market_type) params.set("buy_market_type", q.buy_market_type);
+  if (q.sell_exchange) params.set("sell_exchange", q.sell_exchange);
+  if (q.sell_market_type) params.set("sell_market_type", q.sell_market_type);
+  if (q.buy_raw_symbol) params.set("buy_raw_symbol", q.buy_raw_symbol);
+  if (q.sell_raw_symbol) params.set("sell_raw_symbol", q.sell_raw_symbol);
+  if (q.buy_hl_dex) params.set("buy_hl_dex", q.buy_hl_dex);
+  if (q.sell_hl_dex) params.set("sell_hl_dex", q.sell_hl_dex);
   return `/?${params.toString()}`;
 }
 

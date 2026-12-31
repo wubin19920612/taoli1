@@ -22,7 +22,7 @@ import {
   theme,
 } from "antd";
 import type { CSSProperties } from "react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { fetchWebAstroCards, type WebAstroCard } from "../../api/astroCards";
 import {
   deletePairSpreadCompareGroup,
@@ -37,13 +37,24 @@ import type {
   PairSpreadCompareGroup,
   PairSpreadLegQuery,
 } from "../../api/types";
+import type { AstroDraftRecord, TriageDossierResponse } from "../../api/triage";
+import { AstroDraftDrawer } from "../triage/AstroDraftDrawer";
+import {
+  buildCanonicalRouteKey,
+  getRouteLockVersion,
+  isRouteInFlight,
+  isRouteLockedUnknown,
+  notifyQuickCreateOutcome,
+  quickCreatePausedCard,
+  subscribeRouteLocks,
+} from "../triage/quickCreatePausedCard";
 import { PairCompareCharts } from "./PairCompareCharts";
 import {
   assignCompareColors,
   astroCardToCompareItem,
   buildCompareItemId,
   buildSinglePairUrlFromCompareItem,
-  buildTriageUrlFromCompareItem,
+  buildTriageQueryFromCompareItem,
   clampCompareHours,
   compareItemToPayload,
   computeSeriesStats,
@@ -152,6 +163,77 @@ export function PairComparePanel({
   const [holdingCards, setHoldingCards] = useState<WebAstroCard[]>([]);
   const [holdingSelectedIds, setHoldingSelectedIds] = useState<string[]>([]);
   const [holdingError, setHoldingError] = useState("");
+
+  // 一键直建暂停卡状态与按需展开抽屉
+  const [qcStateById, setQcStateById] = useState<Record<string, "creating" | "created" | "unknown">>({});
+  const qcTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const routeLockVersion = useSyncExternalStore(
+    subscribeRouteLocks,
+    getRouteLockVersion,
+    getRouteLockVersion
+  );
+  const [qcDrawer, setQcDrawer] = useState<{
+    open: boolean;
+    dossier: TriageDossierResponse | null;
+    initialDraft: AstroDraftRecord | null;
+    brakeReasons: string[];
+  }>({ open: false, dossier: null, initialDraft: null, brakeReasons: [] });
+
+  useEffect(() => {
+    const timers = qcTimersRef.current;
+    return () => {
+      timers.forEach((t) => clearTimeout(t));
+      timers.clear();
+    };
+  }, []);
+
+  const handleQuickCreateFromCompare = useCallback(async (item: CompareItem) => {
+    const query = buildTriageQueryFromCompareItem(item);
+    const routeKey = buildCanonicalRouteKey(query);
+    if (isRouteLockedUnknown(routeKey)) {
+      notifyQuickCreateOutcome({
+        status: "unknown_locked",
+        routeKey,
+        message: "提交结果未明，请先去卡片配置核对，切勿盲目连点重提",
+      });
+      setQcStateById((prev) => ({ ...prev, [routeKey]: "unknown" }));
+      return;
+    }
+    const prevTimer = qcTimersRef.current.get(routeKey);
+    if (prevTimer) {
+      clearTimeout(prevTimer);
+      qcTimersRef.current.delete(routeKey);
+    }
+    setQcStateById((prev) => ({ ...prev, [routeKey]: "creating" }));
+    const outcome = await quickCreatePausedCard(query);
+    if (outcome.status === "created") {
+      setQcStateById((prev) => ({ ...prev, [routeKey]: "created" }));
+      const timer = setTimeout(() => {
+        qcTimersRef.current.delete(routeKey);
+        setQcStateById((prev) => {
+          if (prev[routeKey] !== "created") return prev;
+          const next = { ...prev };
+          delete next[routeKey];
+          return next;
+        });
+      }, 6000);
+      qcTimersRef.current.set(routeKey, timer);
+    } else if (outcome.status === "unknown_locked") {
+      setQcStateById((prev) => ({ ...prev, [routeKey]: "unknown" }));
+    } else if (outcome.status !== "locked_in_flight") {
+      setQcStateById((prev) => {
+        if (!prev[routeKey]) return prev;
+        const next = { ...prev };
+        delete next[routeKey];
+        return next;
+      });
+    }
+    notifyQuickCreateOutcome(outcome, {
+      onExpandDrawer: (dos, draft, brakeReasons) => {
+        setQcDrawer({ open: true, dossier: dos, initialDraft: draft, brakeReasons });
+      },
+    });
+  }, []);
 
   const requestSeqRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
@@ -806,7 +888,12 @@ export function PairComparePanel({
                       ? "pair-compare-tone-neg"
                       : "pair-compare-tone-muted";
                 const singleUrl = buildSinglePairUrlFromCompareItem(item, hours, intervalSeconds);
-                const triageUrl = buildTriageUrlFromCompareItem(item);
+                const rowRouteKey = buildCanonicalRouteKey(buildTriageQueryFromCompareItem(item));
+                const rowQcState = (routeLockVersion >= 0 && isRouteLockedUnknown(rowRouteKey))
+                  ? "unknown"
+                  : (routeLockVersion >= 0 && isRouteInFlight(rowRouteKey))
+                    ? "creating"
+                    : qcStateById[rowRouteKey];
                 return (
                   <tr key={item.id} className={item.visible ? "" : "is-hidden"}>
                     <td>
@@ -877,9 +964,19 @@ export function PairComparePanel({
                         </Button>
                         <Button
                           size="small"
-                          onClick={() => window.open(triageUrl, "_blank", "noopener,noreferrer")}
+                          type="primary"
+                          loading={rowQcState === "creating"}
+                          disabled={rowQcState === "creating"}
+                          data-testid={`pair-compare-create-${item.id}`}
+                          onClick={() => void handleQuickCreateFromCompare(item)}
                         >
-                          + 建卡
+                          {rowQcState === "creating"
+                            ? "建卡中…"
+                            : rowQcState === "created"
+                              ? "✓ 已建"
+                              : rowQcState === "unknown"
+                                ? "待核对"
+                                : "+ 建卡"}
                         </Button>
                       </span>
                     </td>
@@ -1065,6 +1162,14 @@ export function PairComparePanel({
           </Typography.Text>
         </Space>
       </Modal>
+
+      <AstroDraftDrawer
+        open={qcDrawer.open}
+        dossier={qcDrawer.dossier}
+        initialDraft={qcDrawer.initialDraft}
+        initialBrakeReasons={qcDrawer.brakeReasons}
+        onClose={() => setQcDrawer({ open: false, dossier: null, initialDraft: null, brakeReasons: [] })}
+      />
     </div>
   );
 }
