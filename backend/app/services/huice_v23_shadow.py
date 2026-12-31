@@ -24,6 +24,7 @@ from app.services.dividend_context import (
     DIVIDEND_FLAG_CODE,
     DIVIDEND_PREPRICE_FLAG_CODE,
 )
+from app.services.exchange_open_gate import check_cached_route_delist_block
 from app.services.instrument_spreads import classify_scale_factor, is_price_scale_anomaly
 from app.services.huice_v23.bundle_loader import (
     get_astro_presets,
@@ -185,6 +186,30 @@ def _estimate_depth_slip_bp(m: MarketSnapshot, target_notional_u: float = 1500.0
     else:
         liq_slip = 6.0
     return round(min(45.0, max(0.5, bbo_half + liq_slip)), 2)
+
+
+def _estimate_leg_depth_u(leg: MarketSnapshot, *, side: Literal["buy", "sell"]) -> float:
+    """估算单腿可执行顶档深度（USDT）：优先真实 bid/ask 顶档名义额，缺省按 24h 成交额保守折算，绝不硬写 25k/30k 假深。"""
+    px = leg.ask if side == "buy" else leg.bid
+    sz = leg.ask_size if side == "buy" else leg.bid_size
+    if px and px > 0 and sz and sz > 0:
+        val = float(px * sz)
+        if isfinite(val) and val > 0:
+            return val
+    vol = _safe_float(leg.volume_24h_usdt)
+    if vol is not None and vol > 0:
+        return min(15_000.0, vol * 0.0005)
+    return 0.0
+
+
+def _estimate_pair_depth_u(buy_leg: MarketSnapshot, sell_leg: MarketSnapshot) -> float:
+    return round(
+        min(
+            _estimate_leg_depth_u(buy_leg, side="buy"),
+            _estimate_leg_depth_u(sell_leg, side="sell"),
+        ),
+        2,
+    )
 
 
 def _leg_premium_pct(leg: MarketSnapshot) -> float | None:
@@ -559,8 +584,6 @@ def _pick_core_preset_id(
     if sub_track == "SAME_EXCHANGE_USDC_CARRY":
         return "ASTRO_SAME_EXCHANGE_USDC_CARRY_V23"
     if sub_track == "CROSS_USDC_ZERO_FX":
-        if "RESOLVPERP" in {buy_raw.upper(), sell_raw.upper()}:
-            return "ASTRO_RESOLVPERP_ACE_V23"
         return "ASTRO_CROSS_VENUE_DUAL_USDC_ZERO_FX_V23"
     if sub_track == "DEX_ZERO_FEE_PULSE":
         if {buy_ex.lower(), sell_ex.lower()} == {"hyperliquid", "lighter"}:
@@ -1210,6 +1233,8 @@ class HuiceV23ShadowEvaluator:
         interval_transition_tracker: Any = None,
         allow_core45_recall: bool = True,
         tick_vel_cache: dict[str, float] | None = None,
+        open_gate_index: Any = None,
+        astro_card_gate_monitor: Any = None,
     ) -> dict[str, Any]:
         """按 Huice v2.3 m01–m06 评估标准跨所 FF/SF 路线，返回完整通过/拦截诊断。"""
         route = _route_dict_from_legs(buy_leg, sell_leg)
@@ -1303,6 +1328,26 @@ class HuiceV23ShadowEvaluator:
             except Exception:  # noqa: BLE001
                 pass
 
+        if open_gate_index is not None or astro_card_gate_monitor is not None:
+            contract_delist_blocked, contract_delist_reason = check_cached_route_delist_block(
+                buy_exchange=buy_ex,
+                buy_market_type=buy_leg.market_type,
+                buy_raw_symbol=buy_leg.raw_symbol,
+                sell_exchange=sell_ex,
+                sell_market_type=sell_leg.market_type,
+                sell_raw_symbol=sell_leg.raw_symbol,
+                symbol=symbol,
+                buy_original_quote_currency=buy_leg.original_quote_currency,
+                sell_original_quote_currency=sell_leg.original_quote_currency,
+                buy_dex=buy_leg.dex,
+                sell_dex=sell_leg.dex,
+                open_gate_index=open_gate_index,
+                astro_card_gate_monitor=astro_card_gate_monitor,
+                now=now_utc,
+            )
+            if contract_delist_blocked and contract_delist_reason:
+                _reject("V23_BLACKLIST_DELIST", contract_delist_reason)
+
         # 1b) #T052: TradFi 股票/ETF 跨所派息窗口 / 无公告疑似派息抢跑硬拦
         dividend_eval_dict: dict[str, Any] | None = None
         if dividend_context is not None:
@@ -1385,14 +1430,8 @@ class HuiceV23ShadowEvaluator:
                         break
 
         # 4) m02: 四时段缩仓 + 整点 :58~:01 防踩踏软提醒（不硬拦截、不向常态 V* 注入临时负惩罚）
-        is_longtail = min_vol_24h < 3_000_000.0
-        est_depth_u = max(
-            5_000.0,
-            min(
-                (buy_leg.ask * buy_leg.ask_size) if (buy_leg.ask_size and buy_leg.ask_size > 0) else 25_000.0,
-                (sell_leg.bid * sell_leg.bid_size) if (sell_leg.bid_size and sell_leg.bid_size > 0) else 25_000.0,
-            ),
-        )
+        is_longtail = len(vols) < 2 or min_vol_24h < 3_000_000.0
+        est_depth_u = _estimate_pair_depth_u(buy_leg, sell_leg)
         sess_guard = evaluate_session_and_reset_guard(
             ts_utc=now_utc,
             buy_exchange=buy_ex,
@@ -1411,8 +1450,10 @@ class HuiceV23ShadowEvaluator:
                 "detail": f"当前处于整点结算窗 ({sess_guard.block_open_reason}, {sess_guard.session}/{sess_guard.settle_tier})，建议避开 :58~:01 市价追单或改挂 Maker",
             })
 
-        # 5) 流动性与 BBO 硬底线
-        if vols and min_vol_24h < 200_000.0:
+        # 5) 流动性与 BBO 硬底线（单/双腿缺量严禁绕过 20万U 红线）
+        if len(vols) < 2:
+            _reject("V23_LOW_LIQ", "单腿或双腿缺少 24h 成交额数据，禁止绕过 20万U 硬底线")
+        elif min_vol_24h < 200_000.0:
             _reject("V23_LOW_LIQ", f"较薄腿 24h 成交额 {min_vol_24h/10_000:.1f}万U < 20万U 硬底线")
         if max_bbo_bp > 45.0:
             _reject("V23_WIDE_BBO", f"最宽腿盘口点差 {max_bbo_bp:.1f}bp > 45bp 红线")
@@ -1595,7 +1636,7 @@ class HuiceV23ShadowEvaluator:
                         cost_mt_pct=cost_mt_pct,
                         is_sf=(pair_type == "SF"),
                         has_gate=("gate" in {buy_ex, sell_ex}),
-                        vol_min_24h_usdt=min_vol_24h if vols else 1_000_000.0,
+                        vol_min_24h_usdt=min_vol_24h if len(vols) == 2 else 0.0,
                         minutes_to_next_settle=min_to_settle,
                         now_utc=now_utc,
                     )
@@ -1698,8 +1739,10 @@ class HuiceV23ShadowEvaluator:
         delisting_context: Any,
         excluded_exchanges: frozenset[str],
         tick_vel_cache: dict[str, float] | None = None,
+        open_gate_index: Any = None,
+        astro_card_gate_monitor: Any = None,
     ) -> list[dict[str, Any]]:
-        """直接扫描全量 markets 挖掘 Huice v2.3 四大新武器（同所 UTA / 跨所双 USDC+RESOLVPERP / 0-Fee DEX / 拍前锁息）。"""
+        """直接扫描全量 markets 挖掘 Huice v2.3 四大新武器（同所 UTA / 跨所双 USDC / 0-Fee DEX / 拍前锁息）。"""
         findings: list[dict[str, Any]] = []
         seen_keys: set[str] = set()
 
@@ -1721,22 +1764,42 @@ class HuiceV23ShadowEvaluator:
             futures_by_sym[m.symbol.upper()].append(m)
 
         def _is_delist_hard_blocked(bl: MarketSnapshot, sl: MarketSnapshot) -> bool:
-            if delisting_context is None:
-                return False
-            try:
-                dflag = delisting_context.build_red_flag(
-                    bl.symbol,
+            if delisting_context is not None:
+                try:
+                    dflag = delisting_context.build_red_flag(
+                        bl.symbol,
+                        buy_exchange=bl.exchange.lower(),
+                        buy_market_type=bl.market_type.value,
+                        sell_exchange=sl.exchange.lower(),
+                        sell_market_type=sl.market_type.value,
+                        buy_raw_symbol=bl.raw_symbol,
+                        sell_raw_symbol=sl.raw_symbol,
+                        now=now_utc,
+                    )
+                    if isinstance(dflag, dict) and str(dflag.get("severity") or "").lower() == "hard":
+                        return True
+                except Exception:  # noqa: BLE001
+                    pass
+            if open_gate_index is not None or astro_card_gate_monitor is not None:
+                blocked, _ = check_cached_route_delist_block(
                     buy_exchange=bl.exchange.lower(),
-                    buy_market_type=bl.market_type.value,
-                    sell_exchange=sl.exchange.lower(),
-                    sell_market_type=sl.market_type.value,
+                    buy_market_type=bl.market_type,
                     buy_raw_symbol=bl.raw_symbol,
+                    sell_exchange=sl.exchange.lower(),
+                    sell_market_type=sl.market_type,
                     sell_raw_symbol=sl.raw_symbol,
+                    symbol=bl.symbol,
+                    buy_original_quote_currency=bl.original_quote_currency,
+                    sell_original_quote_currency=sl.original_quote_currency,
+                    buy_dex=bl.dex,
+                    sell_dex=sl.dex,
+                    open_gate_index=open_gate_index,
+                    astro_card_gate_monitor=astro_card_gate_monitor,
                     now=now_utc,
                 )
-                return isinstance(dflag, dict) and str(dflag.get("severity") or "").lower() == "hard"
-            except Exception:  # noqa: BLE001
-                return False
+                if blocked:
+                    return True
+            return False
 
         def _emit(item: dict[str, Any]) -> None:
             rk = item["route_key"]
@@ -1801,8 +1864,9 @@ class HuiceV23ShadowEvaluator:
                     vel_bp = self._track_velocity_1m_bp(rk, open_sp, now_s, tick_vel_cache=tick_vel_cache)
                     sess_guard = evaluate_session_and_reset_guard(
                         ts_utc=now_utc, buy_exchange=ex_name, sell_exchange=ex_name,
-                        min_depth20_u=30_000.0, target_notional_u=1500.0,
+                        min_depth20_u=_estimate_pair_depth_u(buy_l, sell_l), target_notional_u=1500.0,
                         any_leg_settling_this_hour=_is_any_leg_settling_this_hour((buy_l, sell_l), now_utc),
+                        is_longtail=(min_vol < 3_000_000.0),
                     )
                     pulse_warnings = list(uta_soft_warnings)
                     pulse_rb = bool(sess_guard.block_open_reason)
@@ -1896,8 +1960,9 @@ class HuiceV23ShadowEvaluator:
                             rk = _route_key_from_legs(cb, cs)
                             sess_guard_c = evaluate_session_and_reset_guard(
                                 ts_utc=now_utc, buy_exchange=ex_name, sell_exchange=ex_name,
-                                min_depth20_u=30_000.0, target_notional_u=1500.0,
+                                min_depth20_u=_estimate_pair_depth_u(cb, cs), target_notional_u=1500.0,
                                 any_leg_settling_this_hour=_is_any_leg_settling_this_hour((cb, cs), now_utc),
+                                is_longtail=(min_vol < 3_000_000.0),
                             )
                             carry_rb = bool(sess_guard_c.block_open_reason)
                             carry_warnings = list(uta_soft_warnings)
@@ -1957,25 +2022,30 @@ class HuiceV23ShadowEvaluator:
                                 **preset,
                             })
 
-            # 武器①-C：跨所双 USDC 零 FX & 复活独苗 RESOLVPERP
-            usdc_cross = [m for m in legs if _leg_quote(m) == "USDC" or (canon == "RESOLV" and m.exchange.lower() in {"binance", "okx", "hyperliquid", "bybit"})]
-            if len(usdc_cross) >= 2 and (canon in self.pools.cross_usdc_evergreen or canon == "RESOLV"):
+            # 武器①-C：跨所双 USDC 零 FX（严格双腿 USDC + 流动性 >=20万U + BBO <=45bp + 真实深度评估）
+            usdc_cross = [m for m in legs if _leg_quote(m) == "USDC"]
+            if len(usdc_cross) >= 2 and canon in self.pools.cross_usdc_evergreen:
                 for i in range(len(usdc_cross)):
                     for j in range(i + 1, len(usdc_cross)):
                         a, b = usdc_cross[i], usdc_cross[j]
                         if a.exchange.lower() == b.exchange.lower():
                             continue
-                        is_resolv_ace = (
-                            canon == "RESOLV"
-                            and ("RESOLVPERP" in {a.raw_symbol.upper(), b.raw_symbol.upper()})
-                            and ({a.exchange.lower(), b.exchange.lower()} <= {"bybit", "binance", "okx", "hyperliquid"})
-                        )
-                        both_usdc = _leg_quote(a) == "USDC" and _leg_quote(b) == "USDC"
-                        if not (both_usdc or is_resolv_ace):
+                        if not (_leg_quote(a) == "USDC" and _leg_quote(b) == "USDC"):
                             continue
                         sp1 = midpoint_spread_pct(a.ask, b.bid)
                         sp2 = midpoint_spread_pct(b.ask, a.bid)
                         bl, sl, osp = (a, b, sp1) if sp1 >= sp2 else (b, a, sp2)
+                        cu_vols = [
+                            v
+                            for v in (_safe_float(bl.volume_24h_usdt), _safe_float(sl.volume_24h_usdt))
+                            if v is not None and v >= 0.0
+                        ]
+                        if len(cu_vols) < 2:
+                            continue
+                        cu_min_vol = min(cu_vols)
+                        cu_max_bbo = max(_leg_bbo_full_bp(bl), _leg_bbo_full_bp(sl))
+                        if cu_min_vol < 200_000.0 or cu_max_bbo > 45.0:
+                            continue
                         csp = midpoint_spread_pct(bl.bid, sl.ask)
                         obp = osp * 100.0
                         cbp = csp * 100.0
@@ -1988,10 +2058,12 @@ class HuiceV23ShadowEvaluator:
                         if _is_delist_hard_blocked(bl, sl):
                             continue
                         rk = _route_key_from_legs(bl, sl)
+                        cu_est_depth_u = _estimate_pair_depth_u(bl, sl)
                         sess_guard = evaluate_session_and_reset_guard(
                             ts_utc=now_utc, buy_exchange=bl.exchange, sell_exchange=sl.exchange,
-                            min_depth20_u=25_000.0, target_notional_u=1500.0,
+                            min_depth20_u=cu_est_depth_u, target_notional_u=1500.0,
                             any_leg_settling_this_hour=_is_any_leg_settling_this_hour((bl, sl), now_utc, min_to_settle=cu_fprof["min_to_settle"]),
+                            is_longtail=(cu_min_vol < 3_000_000.0),
                         )
                         cu_rb = bool(sess_guard.block_open_reason)
                         cu_warnings = (
@@ -2003,8 +2075,7 @@ class HuiceV23ShadowEvaluator:
                             if cu_rb
                             else []
                         )
-                        preset_id = "ASTRO_RESOLVPERP_ACE_V23" if is_resolv_ace else "ASTRO_CROSS_VENUE_DUAL_USDC_ZERO_FX_V23"
-                        preset = _preset_params_for_card(preset_id)
+                        preset = _preset_params_for_card("ASTRO_CROSS_VENUE_DUAL_USDC_ZERO_FX_V23")
                         cu_open_term = osp * 0.85 if osp >= 0.0 else osp
                         v_star = round(max(cu_open_term, (c8_bp / 100.0 * 0.6 + min(0.0, osp))) - 0.12, 4)
                         if v_star < 0.20:
@@ -2018,10 +2089,10 @@ class HuiceV23ShadowEvaluator:
                             "pair_type": "FF",
                             "route": _route_dict_from_legs(bl, sl),
                             "passed": True,
-                            "tier": "S" if (is_resolv_ace or obp >= 50.0 or c8_bp >= 45.0) else "J",
+                            "tier": "S" if (obp >= 50.0 or c8_bp >= 45.0) else "J",
                             "sub_track": "CROSS_USDC_ZERO_FX",
                             "sub_track_badge": SUB_TRACK_BADGES["CROSS_USDC_ZERO_FX"],
-                            "trigger_mode": "RESOLVPERP_ACE" if is_resolv_ace else "CROSS_USDC_ZERO_FX",
+                            "trigger_mode": "CROSS_USDC_ZERO_FX",
                             "v_star": v_star,
                             "h_star": "1h" if obp >= 30.0 else "8h",
                             "hold_min": 60 if obp >= 30.0 else 480,
@@ -2036,8 +2107,8 @@ class HuiceV23ShadowEvaluator:
                             "limit_pricing": "POST_ONLY_BBO_0BP",
                             "maker_ttl_sec": 75,
                             "eff_cost_pct": 0.12,
-                            "min_vol_24h_usdt": round(min(filter(None, (_safe_float(bl.volume_24h_usdt), _safe_float(sl.volume_24h_usdt))), default=0.0), 2),
-                            "max_bbo_bp": round(max(_leg_bbo_full_bp(bl), _leg_bbo_full_bp(sl)), 2),
+                            "min_vol_24h_usdt": round(cu_min_vol, 2),
+                            "max_bbo_bp": round(cu_max_bbo, 2),
                             "session": sess_guard.session,
                             "settle_tier": sess_guard.settle_tier,
                             "session_size_mult": sess_guard.size_multiplier,
@@ -2045,7 +2116,7 @@ class HuiceV23ShadowEvaluator:
                             "reset_blackout_reason": sess_guard.block_open_reason,
                             "soft_warnings": cu_warnings,
                             "reasons": [
-                                "复活独苗 RESOLVPERP 王牌路由（仅永续，禁现货吃息）" if is_resolv_ace else f"跨所双 USDC 零 FX（{bl.exchange}↔{sl.exchange}, 0bp 换汇）",
+                                f"跨所双 USDC 零 FX（{bl.exchange}↔{sl.exchange}, 0bp 换汇）",
                                 f"当前开仓价差 {obp:+.1f}bp / 8h 净息 {c8_bp:+.1f}bp",
                             ],
                             "rejects": [],
@@ -2077,19 +2148,20 @@ class HuiceV23ShadowEvaluator:
                             sp1 = midpoint_spread_pct(lt.ask, peer.bid)
                             sp2 = midpoint_spread_pct(peer.ask, lt.bid)
                             bl, sl, osp = (lt, peer, sp1) if sp1 >= sp2 else (peer, lt, sp2)
+                            dex_vols = [
+                                v
+                                for v in (_safe_float(bl.volume_24h_usdt), _safe_float(sl.volume_24h_usdt))
+                                if v is not None and v >= 0.0
+                            ]
+                            if len(dex_vols) < 2 or min(dex_vols) < 200_000.0:
+                                continue
                             if _is_delist_hard_blocked(bl, sl):
                                 continue
                             csp = midpoint_spread_pct(bl.bid, sl.ask)
                             rk = _route_key_from_legs(bl, sl)
                             vel_bp = self._track_velocity_1m_bp(rk, osp, now_s, tick_vel_cache=tick_vel_cache)
                             max_bbo = max(_leg_bbo_full_bp(bl), _leg_bbo_full_bp(sl))
-                            est_d20 = max(
-                                20_000.0 if (min(_safe_float(bl.volume_24h_usdt, 0.0) or 0.0, _safe_float(sl.volume_24h_usdt, 0.0) or 0.0) >= 5_000_000.0) else 10_000.0,
-                                min(
-                                    (bl.ask * bl.ask_size) if (bl.ask_size and bl.ask_size > 0) else 0.0,
-                                    (sl.bid * sl.bid_size) if (sl.bid_size and sl.bid_size > 0) else 0.0,
-                                ),
-                            )
+                            est_d20 = _estimate_pair_depth_u(bl, sl)
                             p50_pct, _ = self._baseline_p50(
                                 baseline, pair_type="FF", symbol=sym,
                                 buy_ex=bl.exchange, buy_mt="future", sell_ex=sl.exchange, sell_mt="future",
@@ -2242,10 +2314,17 @@ class HuiceV23ShadowEvaluator:
                             net_pred_bp = abs(dom_pred_bp) - (abs(opp_pred_bp) if (opp_pred_bp < 0 and opp_iv <= dom_iv) else 0.0)
                         osp = midpoint_spread_pct(bl.ask, sl.bid)
                         csp = midpoint_spread_pct(bl.bid, sl.ask)
-                        min_vol = min(
-                            filter(None, (_safe_float(bl.volume_24h_usdt), _safe_float(sl.volume_24h_usdt))),
-                            default=0.0,
-                        )
+                        twap_vols = [
+                            v
+                            for v in (_safe_float(bl.volume_24h_usdt), _safe_float(sl.volume_24h_usdt))
+                            if v is not None and v >= 0.0
+                        ]
+                        if len(twap_vols) < 2:
+                            continue
+                        min_vol = min(twap_vols)
+                        twap_max_bbo = max(_leg_bbo_full_bp(bl), _leg_bbo_full_bp(sl))
+                        if min_vol < 200_000.0 or twap_max_bbo > 45.0:
+                            continue
                         f_rt_bp = 2.0 * (
                             _leg_fee_bp(bl.exchange, MarketType.FUTURE, _leg_quote(bl))[1]
                             + _leg_fee_bp(sl.exchange, MarketType.FUTURE, _leg_quote(sl))[0]
@@ -2406,6 +2485,8 @@ class HuiceV23ShadowEvaluator:
         interval_transition_tracker: Any = None,
         excluded_exchanges: Sequence[str] = (),
         risk_settings: Any | None = None,
+        open_gate_index: Any = None,
+        astro_card_gate_monitor: Any = None,
         now: datetime | None = None,
     ) -> dict[str, Any]:
         """对同一拍快照执行 Huice v2.3 全量影子/接管评估，生成三类可视化实时对照。"""
@@ -2468,6 +2549,8 @@ class HuiceV23ShadowEvaluator:
             delisting_context=delisting_context,
             excluded_exchanges=excl,
             tick_vel_cache=tick_vel_cache,
+            open_gate_index=open_gate_index,
+            astro_card_gate_monitor=astro_card_gate_monitor,
         )
         weapon_hits: list[dict[str, Any]] = []
         for hit in raw_weapon_hits:
@@ -2695,6 +2778,8 @@ class HuiceV23ShadowEvaluator:
                     excluded_exchanges=excl,
                     interval_transition_tracker=interval_transition_tracker,
                     tick_vel_cache=tick_vel_cache,
+                    open_gate_index=open_gate_index,
+                    astro_card_gate_monitor=astro_card_gate_monitor,
                 )
                 evaluated_this_tick[rk] = v23_eval
                 self._put_eval_cache(rk, v23_eval)
@@ -2795,6 +2880,8 @@ class HuiceV23ShadowEvaluator:
                     excluded_exchanges=excl,
                     interval_transition_tracker=interval_transition_tracker,
                     tick_vel_cache=tick_vel_cache,
+                    open_gate_index=open_gate_index,
+                    astro_card_gate_monitor=astro_card_gate_monitor,
                 )
                 evaluated_this_tick[rk] = ev
                 self._put_eval_cache(rk, ev)

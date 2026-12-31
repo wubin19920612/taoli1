@@ -66,6 +66,7 @@ from app.services.exchange_open_gate import (
     LivePriceLimitSnapshot,
     RouteMaxLeverage,
     RouteOpenGateReport,
+    check_cached_route_delist_block,
 )
 from app.services.fake_opportunity import FakeOpportunityScorer, opportunity_keys
 from app.services.funding_arbitrage import (
@@ -591,6 +592,7 @@ class _DossierBaseEvidence:
     route_max_leverage: RouteMaxLeverage | None = None
     price_performance: dict[str, Any] | None = None
     validation_mode: str = "shadow"
+    contract_delist_block_reason: str | None = None
 
 
 @dataclass
@@ -2213,6 +2215,27 @@ class TriageDossierService:
             if (open_gate_idx is not None and opp is not None)
             else None
         )
+        gate_monitor = getattr(app_state, "astro_card_gate_monitor", None)
+        contract_delist_block_reason: str | None = None
+        if opp is not None and (open_gate_idx is not None or gate_monitor is not None):
+            c_delist_blocked, c_delist_reason = check_cached_route_delist_block(
+                buy_exchange=opp.buy_exchange,
+                buy_market_type=opp.buy_market_type,
+                buy_raw_symbol=opp.buy_raw_symbol or (buy_leg.raw_symbol if buy_leg is not None else None),
+                sell_exchange=opp.sell_exchange,
+                sell_market_type=opp.sell_market_type,
+                sell_raw_symbol=opp.sell_raw_symbol or (sell_leg.raw_symbol if sell_leg is not None else None),
+                symbol=opp.symbol,
+                buy_original_quote_currency=buy_leg.original_quote_currency if buy_leg is not None else None,
+                sell_original_quote_currency=sell_leg.original_quote_currency if sell_leg is not None else None,
+                buy_dex=opp.buy_dex or (buy_leg.dex if buy_leg is not None else None),
+                sell_dex=opp.sell_dex or (sell_leg.dex if sell_leg is not None else None),
+                open_gate_index=open_gate_idx,
+                astro_card_gate_monitor=gate_monitor,
+                now=now,
+            )
+            if c_delist_blocked and c_delist_reason:
+                contract_delist_block_reason = c_delist_reason
         if opp is not None:
             base_rec = recommend_astro_params(
                 opp,
@@ -2225,6 +2248,8 @@ class TriageDossierService:
                 trigger_mode=spec.trigger_mode,
                 route_max_leverage=route_max_lev,
                 validation_mode=validation_mode,
+                delist_block_reason=contract_delist_block_reason,
+                now=now,
             )
             eq_bases = build_equivalent_bases(
                 base_rec.pair_name,
@@ -2710,6 +2735,7 @@ class TriageDossierService:
             route_max_leverage=route_max_lev,
             price_performance=price_performance_dict,
             validation_mode=validation_mode,
+            contract_delist_block_reason=contract_delist_block_reason,
         )
 
     def _project_dossier(
@@ -2876,6 +2902,8 @@ class TriageDossierService:
                 history_unbiased=history_unbiased,
                 route_max_leverage=ev.route_max_leverage,
                 validation_mode=ev.validation_mode,
+                delist_block_reason=ev.contract_delist_block_reason,
+                now=ev.now,
             )
 
         quote_age_ms = max(0, int((ev.now - opp.last_seen_at).total_seconds() * 1000)) if opp else None

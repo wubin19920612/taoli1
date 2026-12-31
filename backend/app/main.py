@@ -392,10 +392,17 @@ def _format_order_book_validation_failure(result: DepthValidationResult) -> str:
 def _astro_plan_validation_failure(
     opportunity,
     card_settings: AstroCardSettings | None,
+    *,
+    open_gate_index=None,
+    astro_card_gate_monitor=None,
 ) -> str | None:
     plan = AstroPairPlanner(
         AstroPlannerConfig.from_card_settings(card_settings or AstroCardSettings())
-    ).plan(opportunity)
+    ).plan(
+        opportunity,
+        open_gate_index=open_gate_index,
+        astro_card_gate_monitor=astro_card_gate_monitor,
+    )
     if plan.can_submit:
         return None
     return "; ".join(plan.blockers) if plan.blockers else "Astro pair cannot be submitted"
@@ -775,6 +782,8 @@ async def _process_alert_match(
                 plan_failure = _astro_plan_validation_failure(
                     latest_opportunity,
                     card_settings,
+                    open_gate_index=getattr(app.state, "exchange_open_gate", None),
+                    astro_card_gate_monitor=getattr(app.state, "astro_card_gate_monitor", None),
                 )
                 if plan_failure is not None:
                     card_condition_failure = True
@@ -877,6 +886,8 @@ async def _process_alert_match(
                             recheck_plan_failure = _astro_plan_validation_failure(
                                 refreshed_opportunity,
                                 card_settings,
+                                open_gate_index=getattr(app.state, "exchange_open_gate", None),
+                                astro_card_gate_monitor=getattr(app.state, "astro_card_gate_monitor", None),
                             )
                             if recheck_plan_failure is not None:
                                 card_condition_failure = True
@@ -2156,6 +2167,8 @@ def create_app(
                                                 getattr(app.state.semi_signal_engine, "excluded_signal_exchanges", ()) or ()
                                             ),
                                             risk_settings=risk,
+                                            open_gate_index=getattr(app.state, "exchange_open_gate", None),
+                                            astro_card_gate_monitor=getattr(app.state, "astro_card_gate_monitor", None),
                                             now=now,
                                         )
                                         await app.state.huice_v23_shadow.sync_actionable_snapshots(

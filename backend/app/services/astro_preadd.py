@@ -20,8 +20,13 @@ from app.models.astro_preadd import (
 from app.models.market import MarketSnapshot, MarketType
 from app.models.opportunity import Opportunity, OpportunityType
 from app.services.astro_alerts import AstroAlertService
-from app.services.astro_planner import _base_name, _raw_base_name
+from app.services.astro_planner import (
+    _base_name,
+    _raw_base_name,
+    is_unsupported_astro_cex_non_usdt_perp,
+)
 from app.services.data_filters import filter_markets, ignored_exchange_set
+from app.services.exchange_open_gate import check_cached_leg_delist_block
 from app.services.market_labels import astro_exchange_route_variants
 
 logger = logging.getLogger(__name__)
@@ -161,17 +166,40 @@ def find_preadd_candidates(
     settings: AstroPreaddSettings,
     *,
     now: datetime | None = None,
+    open_gate_index=None,
+    astro_card_gate_monitor=None,
 ) -> AstroPreaddPreview:
     current = _utc_timestamp(now or datetime.now(UTC))
     grouped: dict[str, dict[tuple[str, str | None, str | None], MarketSnapshot]] = defaultdict(dict)
     for market in markets:
         if market.market_type != MarketType.FUTURE or market.exchange not in settings.exchanges:
             continue
+        if is_unsupported_astro_cex_non_usdt_perp(
+            market.exchange,
+            market.market_type,
+            market.raw_symbol,
+            original_quote_currency=market.original_quote_currency,
+        ):
+            continue
         observed = _utc_timestamp(market.timestamp)
         if (current - observed).total_seconds() > settings.stale_after_seconds:
             continue
         if market.bid >= market.ask:
             continue
+        if open_gate_index is not None or astro_card_gate_monitor is not None:
+            delist_blocked, _ = check_cached_leg_delist_block(
+                exchange=market.exchange,
+                market_type=market.market_type,
+                raw_symbol=market.raw_symbol,
+                symbol=market.symbol,
+                original_quote_currency=market.original_quote_currency,
+                dex=_effective_dex(market),
+                open_gate_index=open_gate_index,
+                astro_card_gate_monitor=astro_card_gate_monitor,
+                now=current,
+            )
+            if delist_blocked:
+                continue
         key = _market_key(market)
         previous = grouped[market.symbol].get(key)
         if previous is None or observed > _utc_timestamp(previous.timestamp):
@@ -315,7 +343,10 @@ class AstroPreaddService:
         config = settings or await self.settings_repo.get_astro_preadd_settings()
         risk = await self.settings_repo.get_risk_settings()
         preview = find_preadd_candidates(
-            filter_markets(self.store.get_all_markets(), risk), config
+            filter_markets(self.store.get_all_markets(), risk),
+            config,
+            open_gate_index=getattr(self.astro_service, "open_gate_index", None),
+            astro_card_gate_monitor=getattr(self.astro_service, "gate_monitor", None),
         )
         ignored = sorted(set(config.exchanges) & ignored_exchange_set(risk))
         if ignored:

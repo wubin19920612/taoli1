@@ -26,6 +26,7 @@ from app.services.astro_fr import (
     compute_fr_positions,
     verify_upstream_fr_cards,
 )
+from app.services.astro_planner import find_unsupported_astro_cex_non_usdt_perp_blockers
 
 
 def compute_draft_hash(plan: dict[str, Any]) -> str:
@@ -122,7 +123,26 @@ def validate_and_recompute_plan(
             if prefix and dex != prefix:
                 errors.append(f"{side_label}侧 Hyperliquid 原始市场 {raw_sym} 缺少匹配的 DEX 绑定（期望 {prefix}，实际 {dex or '空'}）")
 
+    # 拦截 Astro 暂不支持的 CEX USDC / *PERP 永续死卡（兼容缺失 raw_symbol 时按 pair_name 左右段兜底）
+    raw_pair_name = str(plan.get("pair_name") or "").strip().upper()
+    name_left, name_right = (
+        tuple(p.strip() for p in raw_pair_name.split("-", 1))
+        if "-" in raw_pair_name
+        else (raw_pair_name, raw_pair_name)
+    )
     pair_type = str(plan.get("pair_type") or "").upper()
+    plan_buy_mt = "spot" if pair_type == "SF" else "future"
+    errors.extend(
+        find_unsupported_astro_cex_non_usdt_perp_blockers(
+            buy_exchange=str(plan.get("buy_exchange") or ""),
+            buy_market_type=plan_buy_mt,
+            buy_raw_symbol=str(plan.get("buy_raw_symbol") or "").strip() or name_left or None,
+            sell_exchange=str(plan.get("sell_exchange") or ""),
+            sell_market_type="future",
+            sell_raw_symbol=str(plan.get("sell_raw_symbol") or "").strip() or name_right or None,
+        )
+    )
+
     intent = str(plan.get("strategy_intent") or "SPREAD_REVERSION")
     if pair_type == "FR":
         try:

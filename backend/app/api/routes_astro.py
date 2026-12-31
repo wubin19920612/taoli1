@@ -63,6 +63,7 @@ from app.services.astro_fr import verify_upstream_fr_cards
 from app.services.exchange_open_gate import (
     _normalize_leverage_exchange,
     _normalize_okx_spot_inst_id,
+    check_cached_route_delist_block,
 )
 from app.services.astro_planner import (
     AstroPairPlanner,
@@ -72,6 +73,7 @@ from app.services.astro_planner import (
     _future_pair_bases,
     _raw_base_name,
     _requires_fr,
+    find_unsupported_astro_cex_non_usdt_perp_blockers,
 )
 from app.tools.astro_pause_card import (
     _card_matches_exact_params,
@@ -406,6 +408,7 @@ async def _build_astro_preview_reviewed(
         settings = settings.model_copy(update={"futures_card_type": futures_card_type})
     planner = AstroPairPlanner(AstroPlannerConfig.from_card_settings(settings))
     open_gate = getattr(request.app.state, "exchange_open_gate", None)
+    gate_mon = getattr(request.app.state, "astro_card_gate_monitor", None)
     route_max_lev = (
         open_gate.resolve_opportunity_max_leverage(opportunity)
         if open_gate is not None
@@ -416,9 +419,10 @@ async def _build_astro_preview_reviewed(
         allow_manual_override=True,
         thresholds=thresholds,
         route_max_leverage=route_max_lev,
+        open_gate_index=open_gate,
+        astro_card_gate_monitor=gate_mon,
     )
     # Huice v2.3 m07：若预览卡片处于自动开仓态，前置核验母池 20%E 热备并发锁与 8 所净空悬崖
-    gate_mon = getattr(request.app.state, "astro_card_gate_monitor", None)
     if (
         plan.pair
         and bool(plan.pair.get("status"))
@@ -920,8 +924,53 @@ async def _create_astro_card_reviewed(
             message=review_error,
             warnings=_unique_warnings(warnings),
         )
+    # #T071: 无论 identity_enforced 与否，先做 O(1) 只读死卡与 72h 退市阻断，避免先触发实时探针 REST 或 save_as_default 写库
+    early_open_gate = getattr(request.app.state, "exchange_open_gate", None)
+    early_gate_mon = getattr(request.app.state, "astro_card_gate_monitor", None)
+    early_cex_blockers = find_unsupported_astro_cex_non_usdt_perp_blockers(
+        buy_exchange=opportunity.buy_exchange,
+        buy_market_type=opportunity.buy_market_type,
+        buy_raw_symbol=opportunity.buy_raw_symbol,
+        sell_exchange=opportunity.sell_exchange,
+        sell_market_type=opportunity.sell_market_type,
+        sell_raw_symbol=opportunity.sell_raw_symbol,
+    )
+    if early_cex_blockers:
+        return AstroAlertActionResult(
+            enabled=request.app.state.settings.astro_manual_card_create,
+            status="skipped",
+            action="blocked",
+            message="；".join(early_cex_blockers),
+            warnings=_unique_warnings(warnings),
+        )
+    early_delist_blocked, early_delist_reason = check_cached_route_delist_block(
+        buy_exchange=opportunity.buy_exchange,
+        buy_market_type=opportunity.buy_market_type,
+        buy_raw_symbol=opportunity.buy_raw_symbol,
+        sell_exchange=opportunity.sell_exchange,
+        sell_market_type=opportunity.sell_market_type,
+        sell_raw_symbol=opportunity.sell_raw_symbol,
+        symbol=opportunity.symbol,
+        buy_dex=opportunity.buy_dex,
+        sell_dex=opportunity.sell_dex,
+        open_gate_index=early_open_gate,
+        astro_card_gate_monitor=early_gate_mon,
+    )
+    if early_delist_blocked and early_delist_reason:
+        return AstroAlertActionResult(
+            enabled=request.app.state.settings.astro_manual_card_create,
+            status="skipped",
+            action="blocked",
+            message=f"合约临近下架/交割，已阻断建卡：{early_delist_reason}",
+            warnings=_unique_warnings(warnings),
+        )
     if opportunity.identity_enforced:
-        validation_plan = AstroPairPlanner().plan(opportunity, allow_manual_override=True)
+        validation_plan = AstroPairPlanner().plan(
+            opportunity,
+            allow_manual_override=True,
+            open_gate_index=early_open_gate,
+            astro_card_gate_monitor=early_gate_mon,
+        )
         if not validation_plan.can_submit:
             return AstroAlertActionResult(
                 enabled=request.app.state.settings.astro_manual_card_create,
@@ -1668,38 +1717,80 @@ async def preview_paused_draft(
         )
 
     open_gate = getattr(request.app.state, "exchange_open_gate", None)
+    gate_mon = getattr(request.app.state, "astro_card_gate_monitor", None)
+    eff_buy_raw = (
+        body.buy_raw_symbol
+        or (matched_opp.buy_raw_symbol if matched_opp is not None else None)
+        or (buy_mkt.raw_symbol if buy_mkt is not None else None)
+    )
+    eff_sell_raw = (
+        body.sell_raw_symbol
+        or (matched_opp.sell_raw_symbol if matched_opp is not None else None)
+        or (sell_mkt.raw_symbol if sell_mkt is not None else None)
+    )
+    eff_buy_dex = (
+        body.buy_hl_dex
+        or (matched_opp.buy_dex if matched_opp is not None else None)
+        or (buy_mkt.dex if buy_mkt is not None else None)
+        or (
+            eff_buy_raw.split(":", 1)[0].strip().lower()
+            if isinstance(eff_buy_raw, str) and ":" in eff_buy_raw
+            else None
+        )
+    )
+    eff_sell_dex = (
+        body.sell_hl_dex
+        or (matched_opp.sell_dex if matched_opp is not None else None)
+        or (sell_mkt.dex if sell_mkt is not None else None)
+        or (
+            eff_sell_raw.split(":", 1)[0].strip().lower()
+            if isinstance(eff_sell_raw, str) and ":" in eff_sell_raw
+            else None
+        )
+    )
+
+    # #T071: 前置拦截 Astro 暂不支持的 CEX USDC / *PERP 死卡与 72h 合约退市保护窗（零额外 REST）
+    raw_pair_name_up = str(body.pair_name or "").strip().upper()
+    pair_name_left, pair_name_right = (
+        tuple(p.strip() for p in raw_pair_name_up.split("-", 1))
+        if "-" in raw_pair_name_up
+        else (raw_pair_name_up, raw_pair_name_up)
+    )
+    eff_buy_orig_q = buy_mkt.original_quote_currency if buy_mkt is not None else None
+    eff_sell_orig_q = sell_mkt.original_quote_currency if sell_mkt is not None else None
+    cex_perp_blockers = find_unsupported_astro_cex_non_usdt_perp_blockers(
+        buy_exchange=body.buy_exchange,
+        buy_market_type=expected_buy_mt,
+        buy_raw_symbol=eff_buy_raw or pair_name_left or None,
+        sell_exchange=body.sell_exchange,
+        sell_market_type=expected_sell_mt,
+        sell_raw_symbol=eff_sell_raw or pair_name_right or None,
+        buy_original_quote_currency=eff_buy_orig_q,
+        sell_original_quote_currency=eff_sell_orig_q,
+    )
+    if cex_perp_blockers:
+        raise HTTPException(status_code=422, detail="；".join(cex_perp_blockers))
+
+    delist_blocked, delist_reason = check_cached_route_delist_block(
+        buy_exchange=buy_ex_norm,
+        buy_market_type=expected_buy_mt,
+        buy_raw_symbol=eff_buy_raw,
+        sell_exchange=sell_ex_norm,
+        sell_market_type=expected_sell_mt,
+        sell_raw_symbol=eff_sell_raw,
+        symbol=body.symbol,
+        buy_original_quote_currency=eff_buy_orig_q,
+        sell_original_quote_currency=eff_sell_orig_q,
+        buy_dex=eff_buy_dex,
+        sell_dex=eff_sell_dex,
+        open_gate_index=open_gate,
+        astro_card_gate_monitor=gate_mon,
+    )
+    if delist_blocked and delist_reason:
+        raise HTTPException(status_code=422, detail=f"合约临近下架/交割，已阻断建卡：{delist_reason}")
+
     route_max_lev = None
     if open_gate is not None:
-        eff_buy_raw = (
-            body.buy_raw_symbol
-            or (matched_opp.buy_raw_symbol if matched_opp is not None else None)
-            or (buy_mkt.raw_symbol if buy_mkt is not None else None)
-        )
-        eff_sell_raw = (
-            body.sell_raw_symbol
-            or (matched_opp.sell_raw_symbol if matched_opp is not None else None)
-            or (sell_mkt.raw_symbol if sell_mkt is not None else None)
-        )
-        eff_buy_dex = (
-            body.buy_hl_dex
-            or (matched_opp.buy_dex if matched_opp is not None else None)
-            or (buy_mkt.dex if buy_mkt is not None else None)
-            or (
-                eff_buy_raw.split(":", 1)[0].strip().lower()
-                if isinstance(eff_buy_raw, str) and ":" in eff_buy_raw
-                else None
-            )
-        )
-        eff_sell_dex = (
-            body.sell_hl_dex
-            or (matched_opp.sell_dex if matched_opp is not None else None)
-            or (sell_mkt.dex if sell_mkt is not None else None)
-            or (
-                eff_sell_raw.split(":", 1)[0].strip().lower()
-                if isinstance(eff_sell_raw, str) and ":" in eff_sell_raw
-                else None
-            )
-        )
         route_max_lev = open_gate.resolve_route_max_leverage(
             buy_exchange=buy_ex_norm,
             buy_market_type=expected_buy_mt,
@@ -1737,10 +1828,10 @@ async def preview_paused_draft(
         leverage=applied_leverage,
         disable_close=body.disable_close,
         strategy_intent=body.strategy_intent,
-        buy_raw_symbol=body.buy_raw_symbol,
-        sell_raw_symbol=body.sell_raw_symbol,
-        buy_hl_dex=body.buy_hl_dex,
-        sell_hl_dex=body.sell_hl_dex,
+        buy_raw_symbol=eff_buy_raw,
+        sell_raw_symbol=eff_sell_raw,
+        buy_hl_dex=eff_buy_dex,
+        sell_hl_dex=eff_sell_dex,
         regression_value=initial_reg or "1",
         rate_multiply=body.rate_multiply or "1",
         max_leverage=max_lev,
@@ -1758,8 +1849,8 @@ async def preview_paused_draft(
     eq_bases = build_equivalent_bases(
         pair["name"],
         symbol=body.symbol,
-        buy_raw_symbol=body.buy_raw_symbol,
-        sell_raw_symbol=body.sell_raw_symbol,
+        buy_raw_symbol=eff_buy_raw,
+        sell_raw_symbol=eff_sell_raw,
     )
     conflict = classify_route_conflict(existing_pairs, pair, equivalent_bases=eq_bases)
     if conflict.action == "BLOCKED_ACTIVE_OR_HOLDING":
@@ -1784,7 +1875,7 @@ async def preview_paused_draft(
         and body.pair_type == "FR"
         and live_reg is None
         and body.regression_value in (None, "")
-        and _has_multiplier_prefix_mismatch(pair["name"], body.buy_raw_symbol, body.sell_raw_symbol)
+        and _has_multiplier_prefix_mismatch(pair["name"], eff_buy_raw, eff_sell_raw)
     ):
         raise HTTPException(
             status_code=422,
@@ -1810,10 +1901,10 @@ async def preview_paused_draft(
                 leverage=applied_leverage,
                 disable_close=body.disable_close,
                 strategy_intent=body.strategy_intent,
-                buy_raw_symbol=body.buy_raw_symbol,
-                sell_raw_symbol=body.sell_raw_symbol,
-                buy_hl_dex=body.buy_hl_dex,
-                sell_hl_dex=body.sell_hl_dex,
+                buy_raw_symbol=eff_buy_raw,
+                sell_raw_symbol=eff_sell_raw,
+                buy_hl_dex=eff_buy_dex,
+                sell_hl_dex=eff_sell_dex,
                 regression_value=effective_reg,
                 rate_multiply=effective_mult,
                 max_leverage=max_lev,
@@ -1868,11 +1959,13 @@ async def preview_paused_draft(
         "pair_name": pair["name"],
         "strategy_intent": body.strategy_intent,
         "buy_exchange": body.buy_exchange.lower(),
-        "buy_raw_symbol": body.buy_raw_symbol,
+        "buy_raw_symbol": eff_buy_raw,
         "sell_exchange": body.sell_exchange.lower(),
-        "sell_raw_symbol": body.sell_raw_symbol,
-        "buy_hl_dex": body.buy_hl_dex,
-        "sell_hl_dex": body.sell_hl_dex,
+        "sell_raw_symbol": eff_sell_raw,
+        "buy_hl_dex": eff_buy_dex,
+        "sell_hl_dex": eff_sell_dex,
+        "buy_original_quote_currency": eff_buy_orig_q,
+        "sell_original_quote_currency": eff_sell_orig_q,
         "card_variant": body.card_variant,
         "open_spread_pct": str(body.open_spread_pct),
         "close_spread_pct": str(body.close_spread_pct),
@@ -2094,8 +2187,23 @@ async def execute_confirm_paused_draft(
 
             # #T055: 确认暂停卡前再次按实时快照拦截 >= 2.0× 量级/面值异常，杜绝旧草案绕过建卡
             snapshot_store_confirm = getattr(request.app.state, "snapshot_store", None)
+            c_buy_mkt: MarketSnapshot | None = None
+            c_sell_mkt: MarketSnapshot | None = None
+            raw_plan_sym = str(rec.plan.get("symbol") or "").strip().upper()
+            exp_name_up = str(expected_name or "").strip().upper()
+            exp_name_left, exp_name_right = (
+                tuple(p.strip() for p in exp_name_up.split("-", 1))
+                if "-" in exp_name_up
+                else (exp_name_up, exp_name_up)
+            )
+            fallback_base = _raw_base_name(exp_name_left) or _base_name(exp_name_left)
+            confirm_sym = raw_plan_sym or (
+                f"{fallback_base}USDT"
+                if fallback_base and not fallback_base.endswith(("USDT", "USDC", "USD"))
+                else fallback_base
+            )
             if snapshot_store_confirm is not None:
-                c_sym = str(rec.plan.get("symbol") or expected_name).strip().upper()
+                c_sym = confirm_sym
                 c_buy_ex = str(rec.plan.get("buy_exchange") or authoritative_pair.get("buyEx") or "").strip().lower().removeprefix("gc-")
                 c_sell_ex = str(rec.plan.get("sell_exchange") or authoritative_pair.get("sellEx") or "").strip().lower().removeprefix("gc-")
                 c_buy_raw = rec.plan.get("buy_raw_symbol")
@@ -2138,6 +2246,57 @@ async def execute_confirm_paused_draft(
                             status_code=422,
                             detail=f"实时双腿归一化价格差 {c_ratio:.2f}×（{diag}），已拦截提交暂停卡防错仓",
                         )
+
+            # #T071: 确认暂停卡前再次按纯内存只读缓存拦截 CEX USDC / *PERP 死卡与 72h 合约退市保护窗
+            confirm_buy_ex = str(rec.plan.get("buy_exchange") or authoritative_pair.get("buyEx") or "")
+            confirm_sell_ex = str(rec.plan.get("sell_exchange") or authoritative_pair.get("sellEx") or "")
+            confirm_buy_raw = rec.plan.get("buy_raw_symbol") or (c_buy_mkt.raw_symbol if c_buy_mkt is not None else None)
+            confirm_sell_raw = rec.plan.get("sell_raw_symbol") or (c_sell_mkt.raw_symbol if c_sell_mkt is not None else None)
+            confirm_buy_dex = (
+                str(rec.plan.get("buy_hl_dex") or "").strip().lower()
+                or (c_buy_mkt.dex.strip().lower() if (c_buy_mkt is not None and c_buy_mkt.dex) else "")
+                or None
+            )
+            confirm_sell_dex = (
+                str(rec.plan.get("sell_hl_dex") or "").strip().lower()
+                or (c_sell_mkt.dex.strip().lower() if (c_sell_mkt is not None and c_sell_mkt.dex) else "")
+                or None
+            )
+            confirm_buy_orig_q = rec.plan.get("buy_original_quote_currency") or (
+                c_buy_mkt.original_quote_currency if c_buy_mkt is not None else None
+            )
+            confirm_sell_orig_q = rec.plan.get("sell_original_quote_currency") or (
+                c_sell_mkt.original_quote_currency if c_sell_mkt is not None else None
+            )
+            confirm_cex_blockers = find_unsupported_astro_cex_non_usdt_perp_blockers(
+                buy_exchange=confirm_buy_ex,
+                buy_market_type=draft_buy_mt,
+                buy_raw_symbol=confirm_buy_raw or exp_name_left or None,
+                sell_exchange=confirm_sell_ex,
+                sell_market_type=draft_sell_mt,
+                sell_raw_symbol=confirm_sell_raw or exp_name_right or None,
+                buy_original_quote_currency=confirm_buy_orig_q,
+                sell_original_quote_currency=confirm_sell_orig_q,
+            )
+            if confirm_cex_blockers:
+                raise HTTPException(status_code=422, detail="；".join(confirm_cex_blockers))
+            confirm_delist_blocked, confirm_delist_reason = check_cached_route_delist_block(
+                buy_exchange=confirm_buy_ex,
+                buy_market_type=draft_buy_mt,
+                buy_raw_symbol=confirm_buy_raw,
+                sell_exchange=confirm_sell_ex,
+                sell_market_type=draft_sell_mt,
+                sell_raw_symbol=confirm_sell_raw,
+                symbol=confirm_sym or None,
+                buy_original_quote_currency=confirm_buy_orig_q,
+                sell_original_quote_currency=confirm_sell_orig_q,
+                buy_dex=confirm_buy_dex,
+                sell_dex=confirm_sell_dex,
+                open_gate_index=getattr(request.app.state, "exchange_open_gate", None),
+                astro_card_gate_monitor=getattr(request.app.state, "astro_card_gate_monitor", None),
+            )
+            if confirm_delist_blocked and confirm_delist_reason:
+                raise HTTPException(status_code=422, detail=f"合约临近下架/交割，已拦截提交暂停卡：{confirm_delist_reason}")
 
             if body.dry_run:
                 draft_public = rec.to_public_dict(now_ms=now_ms)
@@ -2536,17 +2695,43 @@ async def create_astro_draft(payload: AstroDraftCreateRequest, request: Request)
     if rec is None:
         raise HTTPException(status_code=422, detail={"errors": list(errors)})
     open_gate = getattr(request.app.state, "exchange_open_gate", None)
+    gate_mon = getattr(request.app.state, "astro_card_gate_monitor", None)
+    ptype_u = str(rec.plan.get("pair_type") or rec.authoritative_pair.get("type") or "FR").upper()
+    buy_mt = MarketType.SPOT if ptype_u == "SF" else MarketType.FUTURE
+
+    def _opt_str(val: Any) -> str | None:
+        return val.strip() if isinstance(val, str) and val.strip() else None
+
+    draft_pname = str(rec.authoritative_pair.get("name") or rec.plan.get("pair_name") or "").strip().upper()
+    draft_left = draft_pname.split("-", 1)[0].strip() if "-" in draft_pname else draft_pname
+    draft_base = _raw_base_name(draft_left) or _base_name(draft_left)
+    draft_sym = _opt_str(rec.plan.get("symbol")) or (
+        f"{draft_base}USDT"
+        if draft_base and not draft_base.endswith(("USDT", "USDC", "USD"))
+        else draft_base
+    )
+    ingest_delist_blocked, ingest_delist_reason = check_cached_route_delist_block(
+        buy_exchange=str(rec.plan.get("buy_exchange") or rec.authoritative_pair.get("buyEx") or ""),
+        buy_market_type=buy_mt,
+        buy_raw_symbol=_opt_str(rec.plan.get("buy_raw_symbol")),
+        sell_exchange=str(rec.plan.get("sell_exchange") or rec.authoritative_pair.get("sellEx") or ""),
+        sell_market_type=MarketType.FUTURE,
+        sell_raw_symbol=_opt_str(rec.plan.get("sell_raw_symbol")),
+        symbol=draft_sym or None,
+        buy_dex=_opt_str(rec.plan.get("buy_hl_dex")),
+        sell_dex=_opt_str(rec.plan.get("sell_hl_dex")),
+        open_gate_index=open_gate,
+        astro_card_gate_monitor=gate_mon,
+    )
+    if ingest_delist_blocked and ingest_delist_reason:
+        store._items.pop(rec.draft_id, None)
+        raise HTTPException(status_code=422, detail=f"合约临近下架/交割，已拒绝接收草案：{ingest_delist_reason}")
     if open_gate is not None:
         req_lev_raw = rec.authoritative_pair.get("leverage")
         try:
             req_lev = int(float(req_lev_raw)) if req_lev_raw is not None else 1
         except (TypeError, ValueError):
             req_lev = 1
-        ptype_u = str(rec.plan.get("pair_type") or rec.authoritative_pair.get("type") or "FR").upper()
-        buy_mt = MarketType.SPOT if ptype_u == "SF" else MarketType.FUTURE
-        def _opt_str(val: Any) -> str | None:
-            return val.strip() if isinstance(val, str) and val.strip() else None
-
         route_max_lev = open_gate.resolve_route_max_leverage(
             buy_exchange=str(rec.plan.get("buy_exchange") or rec.authoritative_pair.get("buyEx") or ""),
             buy_market_type=buy_mt,

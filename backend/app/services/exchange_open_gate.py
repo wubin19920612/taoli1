@@ -63,6 +63,7 @@ LIGHTER_UNLIMITED_OI_SENTINEL: float = 1e15
 # 下架/停开仓窗口
 OPEN_GATE_DELIST_BLOCK_WINDOW_MS: int = 60 * 60 * 1000  # 60 分钟
 OPEN_GATE_DELIST_WARN_WINDOW_MS: int = 24 * 60 * 60 * 1000  # 24 小时
+CONTRACT_DELIST_HARD_BLOCK_WINDOW_MS: int = 72 * 60 * 60 * 1000  # 72 小时（v2.3 入队与建卡退市保护窗）
 
 # 缓存上限与过期守卫（适配首尔 1.9 GiB 内存）
 OPEN_GATE_RULE_MAX_AGE_MS: int = 600_000  # 10 分钟单向超龄降级
@@ -2215,6 +2216,35 @@ class ExchangeOpenGateIndex:
         key = _rule_key(ex_low, market_type, raw_symbol, dex=dex)
         return self._rules.get(key)
 
+    def get_cached_delist_cutoff_ms(
+        self,
+        exchange: str,
+        market_type: MarketType | str,
+        raw_symbol: str | None,
+        *,
+        dex: str | None = None,
+        now: datetime | None = None,
+        max_age_ms: int = OPEN_GATE_MAX_LEVERAGE_MAX_AGE_MS,
+    ) -> tuple[int | None, str]:
+        """只读复用已缓存规则中的合约下架/停开仓截止时间戳（毫秒），零额外 REST 请求。"""
+        ex_low = _normalize_leverage_exchange(exchange)
+        if ex_low not in SUPPORTED_OPEN_GATE_EXCHANGES or not isinstance(raw_symbol, str) or not raw_symbol.strip():
+            return None, ""
+        rule = self.get_rule(ex_low, market_type, raw_symbol, dex=dex)
+        if rule is None:
+            return None, ""
+        ts = _now_ms(now)
+        if rule.observed_at_ms > 0 and (ts - rule.observed_at_ms) > max_age_ms:
+            return None, ""
+        cutoffs = [
+            c
+            for c in (rule.delist_cutoff_ms, rule.open_cutoff_ms)
+            if isinstance(c, int) and not isinstance(c, bool) and c > 0
+        ]
+        if not cutoffs:
+            return None, ""
+        return min(cutoffs), rule.source or f"{ex_low} open_gate"
+
     def get_max_leverage(
         self,
         exchange: str,
@@ -2876,3 +2906,148 @@ class ExchangeOpenGateIndex:
         buy_probe = results[0] if isinstance(results[0], LivePriceLimitSnapshot) else None
         sell_probe = results[1] if isinstance(results[1], LivePriceLimitSnapshot) else None
         return buy_probe, sell_probe
+
+
+def _format_delist_remain(remain_ms: int) -> str:
+    if remain_ms <= 0:
+        return "已到期"
+    if remain_ms < 3_600_000:
+        mins = max(1, int(remain_ms // 60_000))
+        return f"余 {mins}m"
+    return f"余 {remain_ms / 3_600_000.0:.1f}h"
+
+
+def check_cached_leg_delist_block(
+    *,
+    exchange: str,
+    market_type: MarketType | str,
+    raw_symbol: str | None,
+    symbol: str | None = None,
+    original_quote_currency: str | None = None,
+    dex: str | None = None,
+    open_gate_index: Any = None,
+    astro_card_gate_monitor: Any = None,
+    now: datetime | None = None,
+    window_ms: int = CONTRACT_DELIST_HARD_BLOCK_WINDOW_MS,
+) -> tuple[bool, str | None]:
+    """只读复用已缓存的 exchange_open_gate 与 astro_card_gate_monitor 退市/交割时间戳执行硬拦（零额外 REST）。"""
+    ex_norm = _normalize_leverage_exchange(exchange or "")
+    if not ex_norm:
+        return False, None
+    lookup_raw = (raw_symbol or "").strip() or (symbol or "").strip() or None
+    ts = _now_ms(now)
+    hits: list[tuple[int, str]] = []
+
+    if open_gate_index is not None and lookup_raw:
+        try:
+            cutoff_ms: int | None = None
+            src = ""
+            getter = getattr(open_gate_index, "get_cached_delist_cutoff_ms", None)
+            if callable(getter):
+                cutoff_ms, src = getter(ex_norm, market_type, lookup_raw, dex=dex, now=now)
+            else:
+                rule_getter = getattr(open_gate_index, "get_rule", None)
+                if callable(rule_getter):
+                    rule = rule_getter(ex_norm, market_type, lookup_raw, dex=dex)
+                    if rule is not None:
+                        obs = int(getattr(rule, "observed_at_ms", 0) or 0)
+                        if obs <= 0 or (ts - obs) <= OPEN_GATE_MAX_LEVERAGE_MAX_AGE_MS:
+                            cutoffs = [
+                                c
+                                for c in (
+                                    getattr(rule, "delist_cutoff_ms", None),
+                                    getattr(rule, "open_cutoff_ms", None),
+                                )
+                                if isinstance(c, int) and not isinstance(c, bool) and c > 0
+                            ]
+                            if cutoffs:
+                                cutoff_ms = min(cutoffs)
+                                src = str(getattr(rule, "source", "") or f"{ex_norm} open_gate")
+            if isinstance(cutoff_ms, int) and not isinstance(cutoff_ms, bool) and cutoff_ms > 0:
+                remain_ms = cutoff_ms - ts
+                if remain_ms <= window_ms:
+                    win_h = max(1, int(round(window_ms / 3_600_000.0)))
+                    hits.append(
+                        (
+                            remain_ms,
+                            f"{ex_norm} {lookup_raw} 临近交割/退市（{_format_delist_remain(remain_ms)}，命中 <= {win_h}h 保护窗，来源: {src or 'open_gate'}）",
+                        )
+                    )
+        except Exception:  # noqa: BLE001 - 只读缓存异常不阻断主循环
+            pass
+
+    if astro_card_gate_monitor is not None:
+        try:
+            gc_getter = getattr(astro_card_gate_monitor, "get_cached_delist_time_ms", None)
+            if callable(gc_getter):
+                gc_delist_ms, gc_sym = gc_getter(
+                    ex_norm,
+                    market_type,
+                    raw_symbol,
+                    symbol=symbol,
+                    original_quote_currency=original_quote_currency,
+                    dex=dex,
+                )
+                if isinstance(gc_delist_ms, int) and not isinstance(gc_delist_ms, bool) and gc_delist_ms > 0:
+                    remain_ms = gc_delist_ms - ts
+                    if remain_ms <= window_ms:
+                        win_h = max(1, int(round(window_ms / 3_600_000.0)))
+                        label = gc_sym or lookup_raw or ex_norm
+                        hits.append(
+                            (
+                                remain_ms,
+                                f"Gate CrossEx {label} 临近下架（{_format_delist_remain(remain_ms)}，命中 <= {win_h}h 保护窗）",
+                            )
+                        )
+        except Exception:  # noqa: BLE001
+            pass
+
+    if not hits:
+        return False, None
+    hits.sort(key=lambda item: item[0])
+    return True, hits[0][1]
+
+
+def check_cached_route_delist_block(
+    *,
+    buy_exchange: str,
+    buy_market_type: MarketType | str,
+    buy_raw_symbol: str | None,
+    sell_exchange: str,
+    sell_market_type: MarketType | str,
+    sell_raw_symbol: str | None,
+    symbol: str | None = None,
+    buy_original_quote_currency: str | None = None,
+    sell_original_quote_currency: str | None = None,
+    buy_dex: str | None = None,
+    sell_dex: str | None = None,
+    open_gate_index: Any = None,
+    astro_card_gate_monitor: Any = None,
+    now: datetime | None = None,
+    window_ms: int = CONTRACT_DELIST_HARD_BLOCK_WINDOW_MS,
+) -> tuple[bool, str | None]:
+    """只读检查双腿路线任一合约是否命中 72h 退市/交割保护窗（零额外 REST）。"""
+    if open_gate_index is None and astro_card_gate_monitor is None:
+        return False, None
+    reasons: list[str] = []
+    for side_label, ex, mt, rsym, orig_q, dex in (
+        ("买腿", buy_exchange, buy_market_type, buy_raw_symbol, buy_original_quote_currency, buy_dex),
+        ("卖腿", sell_exchange, sell_market_type, sell_raw_symbol, sell_original_quote_currency, sell_dex),
+    ):
+        blocked, reason = check_cached_leg_delist_block(
+            exchange=ex,
+            market_type=mt,
+            raw_symbol=rsym,
+            symbol=symbol,
+            original_quote_currency=orig_q,
+            dex=dex,
+            open_gate_index=open_gate_index,
+            astro_card_gate_monitor=astro_card_gate_monitor,
+            now=now,
+            window_ms=window_ms,
+        )
+        if blocked and reason:
+            reasons.append(f"{side_label} {reason}")
+    if not reasons:
+        return False, None
+    return True, "；".join(reasons)

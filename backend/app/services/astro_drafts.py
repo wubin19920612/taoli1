@@ -32,6 +32,10 @@ from app.services.astro_alerts import (
 )
 from app.services.astro_card_attempts import route_key as attempt_route_key
 from app.services.astro_fr import FORMULA_VERSION, compute_fr_positions_dynamic, format_fr_position
+from app.services.astro_planner import (
+    _raw_base_name,
+    find_unsupported_astro_cex_non_usdt_perp_blockers,
+)
 from app.services.astro_thresholds import (
     ASTRO_POSITION_QUANTUM,
     canonical_pair_lock_key,
@@ -58,6 +62,7 @@ DraftSource = Literal["event_intel_hmac", "web_session", "mobile_p256", "mobile_
 DraftAction = Literal["CREATE_PAUSED", "UPDATE_PAUSED_EMPTY", "BLOCKED_ACTIVE_OR_HOLDING"]
 
 _WHITELIST_PLAN_KEYS = frozenset({
+    "symbol",
     "event_id",
     "revision",
     "pair_type",
@@ -194,8 +199,15 @@ def build_equivalent_bases(
             bases.add((left, right))
             if left == right:
                 bases.add((left, left))
+            c_left = _raw_base_name(left) or left
+            c_right = _raw_base_name(right) or right
+            if c_left and c_right:
+                bases.add((c_left, c_right))
     elif clean_name:
         bases.add((clean_name, clean_name))
+        c_single = _raw_base_name(clean_name)
+        if c_single:
+            bases.add((c_single, c_single))
     if symbol:
         sym_base = symbol.strip().upper()
         for suffix in ("USDT", "USDC", "USD"):
@@ -206,17 +218,7 @@ def build_equivalent_bases(
             bases.add((sym_base, sym_base))
     if buy_raw_symbol and sell_raw_symbol:
         def _clean_raw(raw: str) -> str:
-            t = raw.strip().upper().split(":", 1)[-1]
-            for suf in ("-SWAP", "_SWAP", "/SWAP", "-PERP", "_PERP", "/PERP", "_UMCBL"):
-                if t.endswith(suf):
-                    t = t[: -len(suf)]
-                    break
-            t = t.replace("-", "").replace("_", "").replace("/", "")
-            for suf in ("USDT", "USDC", "USD"):
-                if t.endswith(suf) and len(t) > len(suf):
-                    t = t[: -len(suf)]
-                    break
-            return t
+            return _raw_base_name(raw) or ""
 
         b1, b2 = _clean_raw(buy_raw_symbol), _clean_raw(sell_raw_symbol)
         if b1 and b2:
@@ -409,6 +411,19 @@ def build_authoritative_paused_pair(
     # 校验并规范交易所代码（支持原始名 binance/hyperliquid 或已编码名 gc-binance/hl，100% 复用 astro_pair_route_variants）
     buy_mt = "spot" if ptype == "SF" else "future"
     sell_mt = "future"
+    name_left, name_right = (
+        tuple(p.strip() for p in name.split("-", 1)) if "-" in name else (name, name)
+    )
+    errors.extend(
+        find_unsupported_astro_cex_non_usdt_perp_blockers(
+            buy_exchange=buy_exchange,
+            buy_market_type=buy_mt,
+            buy_raw_symbol=buy_raw_symbol or name_left,
+            sell_exchange=sell_exchange,
+            sell_market_type=sell_mt,
+            sell_raw_symbol=sell_raw_symbol or name_right,
+        )
+    )
 
     def _base_ex(raw_ex: str, side: str, mt: str, raw_sym: str | None) -> str:
         low = str(raw_ex or "").strip().lower()

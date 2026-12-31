@@ -260,56 +260,56 @@ def _strip_quote_suffix(raw: str, preferred_quote: str = "") -> tuple[str, str]:
     return up, (pref if pref in _QUOTE_SUFFIXES else "USDT")
 
 
-def resolve_crossex_symbol_candidates(
-    leg: Leg,
-    market: MarketSnapshot | None,
+def _resolve_crossex_symbol_candidates_from_parts(
+    *,
+    exchange: str,
+    market_type: MarketType | str,
+    raw_symbol: str | None = None,
+    symbol: str | None = None,
+    original_quote_currency: str | None = None,
+    dex: str | None = None,
 ) -> tuple[Literal["ok", "unsupported_venue"], list[str], str | None]:
-    """按单所异构规则精确推导 Gate CrossEx 合约符号候选列表与 HL 期望 tag。
-
-    返回 `(status, candidates, expected_hl_dex)`：
-    - 严禁直接把带 `-USDT-SWAP` / `_USDT` / `USDT` 后缀的 `raw_symbol` 原样拼接；
-    - 保留 `1000PEPE` / `kPEPE` 等原生交易所 base；
-    - Hyperliquid 区分 `main` 与 HIP-3 子 DEX，并输出 `expected_hl_dex` 供匹配 `row["tag"]`。
-    """
-    ex = leg.exchange.strip().lower()
+    ex = exchange.strip().lower().removeprefix("gc-")
+    if ex in {"hl", "hyper"}:
+        ex = "hyperliquid"
     prefix = CROSSEX_EXCHANGE_PREFIX.get(ex)
     if prefix is None:
         return "unsupported_venue", [], None
 
-    biz = "SPOT" if leg.market_type == MarketType.SPOT else "FUTURE"
-    raw_sym = (market.raw_symbol.strip() if (market is not None and market.raw_symbol) else "")
-    orig_quote = (
-        str(getattr(market, "original_quote_currency", "") or getattr(market, "quote", "") or "").strip().upper()
-        if market is not None
-        else ""
-    )
+    mt_val = market_type.value if isinstance(market_type, MarketType) else str(market_type or "future").strip().lower()
+    biz = "SPOT" if mt_val == MarketType.SPOT.value else "FUTURE"
+    raw_sym = (raw_symbol or "").strip()
+    sym_str = (symbol or "").strip()
+    orig_quote = (original_quote_currency or "").strip().upper()
 
     if ex == "hyperliquid":
-        dex_hint = (leg.dex or (market.dex if market is not None else None) or "").strip().lower()
+        dex_hint = (dex or "").strip().lower()
         if ":" in raw_sym:
             dex_part, coin_part = raw_sym.split(":", 1)
-            dex = dex_part.strip().lower() or dex_hint or "main"
+            eff_dex = dex_part.strip().lower() or dex_hint or "main"
             coin = coin_part.strip()
         elif raw_sym:
-            dex = dex_hint or "main"
+            eff_dex = dex_hint or "main"
             coin = raw_sym
-        else:
-            dex = dex_hint or "main"
+        elif sym_str:
+            eff_dex = dex_hint or "main"
             # legs_for(pair) 生成的 leg.symbol 带 USDT/USDC 后缀，须先剥离计价币防双后缀
-            coin, _ = _strip_quote_suffix(leg.symbol, "USDC")
+            coin, _ = _strip_quote_suffix(sym_str, "USDC")
+        else:
+            return "ok", [], dex_hint or "main"
         if not coin:
-            return "ok", [], dex
+            return "ok", [], eff_dex
         coin_variants = list(dict.fromkeys([coin, coin.upper()]))
         candidates: list[str] = []
-        if dex != "main":
+        if eff_dex != "main":
             for cv in coin_variants:
-                candidates.append(f"HYPERLIQUID_{biz}_{dex}:{cv}_USDC")
+                candidates.append(f"HYPERLIQUID_{biz}_{eff_dex}:{cv}_USDC")
         for cv in coin_variants:
             candidates.append(f"HYPERLIQUID_{biz}_{cv}_USDC")
-        return "ok", list(dict.fromkeys(candidates)), dex
+        return "ok", list(dict.fromkeys(candidates)), eff_dex
 
     if ex == "lighter":
-        src = raw_sym or leg.symbol.strip()
+        src = raw_sym or sym_str
         base = src.strip().upper()
         for sep_q in ("-USDC", "_USDC", "/USDC", "-USD", "_USD", "/USD"):
             if base.endswith(sep_q) and len(base) > len(sep_q):
@@ -334,8 +334,10 @@ def resolve_crossex_symbol_candidates(
                 raw_base, quote = parts[0], parts[1]
             else:
                 raw_base, quote = _strip_quote_suffix(cleaned, orig_quote)
+        elif sym_str:
+            raw_base, quote = _strip_quote_suffix(sym_str, orig_quote)
         else:
-            raw_base, quote = _strip_quote_suffix(leg.symbol, orig_quote)
+            return "ok", [], None
         if not raw_base:
             return "ok", [], None
         return "ok", [f"OKX_{biz}_{raw_base}_{quote}"], None
@@ -348,20 +350,58 @@ def resolve_crossex_symbol_candidates(
                 raw_base, quote = parts[0], parts[1]
             else:
                 raw_base, quote = _strip_quote_suffix(cleaned, orig_quote)
+        elif sym_str:
+            raw_base, quote = _strip_quote_suffix(sym_str, orig_quote)
         else:
-            raw_base, quote = _strip_quote_suffix(leg.symbol, orig_quote)
+            return "ok", [], None
         if not raw_base:
             return "ok", [], None
         return "ok", [f"GATE_{biz}_{raw_base}_{quote}"], None
 
-    # binance / bybit / aster
+    # binance / bybit / aster：Bybit 无分隔符 *PERP 为 USDC 永续，对应 CrossEx BYBIT_FUTURE_{BASE}_USDC
     if raw_sym:
-        raw_base, quote = _strip_quote_suffix(raw_sym, orig_quote)
+        raw_up = raw_sym.upper().replace("/", "").replace("-", "").replace("_", "")
+        if ex == "bybit" and biz == "FUTURE" and raw_up.endswith("PERP") and len(raw_up) > 4:
+            raw_base, quote = raw_up[:-4], "USDC"
+        else:
+            raw_base, quote = _strip_quote_suffix(raw_sym, orig_quote)
+    elif sym_str:
+        raw_base, quote = _strip_quote_suffix(sym_str, orig_quote)
+        if orig_quote in _QUOTE_SUFFIXES:
+            quote = orig_quote
     else:
-        raw_base, quote = _strip_quote_suffix(leg.symbol, orig_quote)
+        return "ok", [], None
     if not raw_base:
         return "ok", [], None
     return "ok", [f"{prefix}_{biz}_{raw_base}_{quote}"], None
+
+
+def resolve_crossex_symbol_candidates(
+    leg: Leg,
+    market: MarketSnapshot | None,
+) -> tuple[Literal["ok", "unsupported_venue"], list[str], str | None]:
+    """按单所异构规则精确推导 Gate CrossEx 合约符号候选列表与 HL 期望 tag。
+
+    返回 `(status, candidates, expected_hl_dex)`：
+    - 严禁直接把带 `-USDT-SWAP` / `_USDT` / `USDT` 后缀的 `raw_symbol` 原样拼接；
+    - 保留 `1000PEPE` / `kPEPE` 等原生交易所 base，并将 Bybit `*PERP` 规范映射至 `BYBIT_FUTURE_{BASE}_USDC`；
+    - Hyperliquid 区分 `main` 与 HIP-3 子 DEX，并输出 `expected_hl_dex` 供匹配 `row["tag"]`。
+    """
+    raw_sym = market.raw_symbol.strip() if (market is not None and market.raw_symbol) else ""
+    orig_quote = (
+        str(getattr(market, "original_quote_currency", "") or getattr(market, "quote", "") or "").strip().upper()
+        if market is not None
+        else ""
+    )
+    dex_hint = (leg.dex or (market.dex if market is not None else None) or "").strip().lower()
+    return _resolve_crossex_symbol_candidates_from_parts(
+        exchange=leg.exchange,
+        market_type=leg.market_type,
+        raw_symbol=raw_sym,
+        symbol=leg.symbol,
+        original_quote_currency=orig_quote,
+        dex=dex_hint,
+    )
 
 
 def _hl_tag_matches(row: dict[str, Any], expected_hl_dex: str | None) -> bool:
@@ -1397,6 +1437,40 @@ class AstroCardGateMonitor:
 
     def get_monitor_status(self) -> WebAstroGateMonitorStatus:
         return self._monitor_status.model_copy(deep=True)
+
+    def get_cached_delist_time_ms(
+        self,
+        exchange: str,
+        market_type: MarketType | str,
+        raw_symbol: str | None = None,
+        *,
+        symbol: str | None = None,
+        original_quote_currency: str | None = None,
+        dex: str | None = None,
+        max_age_seconds: float = 3600.0,
+    ) -> tuple[int | None, str | None]:
+        """O(1) 纯内存只读读取已缓存 Gate CrossEx 合约规则中的 delist_time_ms（零网络 IO，带单调时钟超龄淘汰防复牌误杀）。"""
+        status, candidates, expected_hl_dex = _resolve_crossex_symbol_candidates_from_parts(
+            exchange=exchange,
+            market_type=market_type,
+            raw_symbol=raw_symbol,
+            symbol=symbol,
+            original_quote_currency=original_quote_currency,
+            dex=dex,
+        )
+        if status != "ok" or not candidates:
+            return None, None
+        now_m = self._clock()
+        for cand in candidates:
+            entry = self._gc_symbol_cache.get(cand)
+            if entry is None:
+                continue
+            if max_age_seconds > 0.0 and (now_m - entry.fetched_mono) > max_age_seconds:
+                continue
+            matched = entry.match_rule(expected_hl_dex)
+            if matched is not None and matched.delist_time_ms is not None and matched.delist_time_ms > 0:
+                return matched.delist_time_ms, matched.symbol or cand
+        return None, None
 
     def get_projected_open_gate(
         self,

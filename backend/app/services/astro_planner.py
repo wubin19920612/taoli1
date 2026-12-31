@@ -21,12 +21,14 @@ from app.services.astro_thresholds import (
     ratio_position,
     strict_close_position,
 )
+from app.services.exchange_open_gate import check_cached_route_delist_block
 from app.services.funding_edge import current_cycle_funding_edge_pct, next_cycle_funding_edge_pct
 from app.services.instrument_spreads import classify_scale_factor, is_price_scale_anomaly
 from app.services.market_labels import astro_exchange_id, astro_exchange_route_variants
 from app.services.market_sessions import is_opportunity_tradable
 
 SUPPORTED_ASTRO_TYPES = {OpportunityType.SF, OpportunityType.FF}
+_ASTRO_NATIVE_USDC_DEX_EXCHANGES = frozenset({"hyperliquid", "hl", "gc-hl", "lighter", "gc-lighter", "rh-lighter"})
 
 
 @dataclass(frozen=True)
@@ -88,7 +90,82 @@ def _raw_base_name(symbol: str | None) -> str | None:
             normalized = normalized[: -len(suffix)]
             break
     normalized = normalized.replace("-", "").replace("_", "").replace("/", "")
+    # 剥离 Bybit 无分隔符 *PERP 后缀（如 RESOLVPERP -> RESOLV），同时保留原生代币 PERP / PERPUSDT
+    if normalized.endswith("PERP") and len(normalized) > len("PERP"):
+        normalized = normalized[: -len("PERP")]
     return _base_name(normalized) or None
+
+
+def is_unsupported_astro_cex_non_usdt_perp(
+    exchange: str | None,
+    market_type: MarketType | str | None,
+    raw_symbol: str | None,
+    *,
+    original_quote_currency: str | None = None,
+) -> bool:
+    """判定是否为 Astro 暂不支持的 CEX 非 USDT（USDC / *PERP）永续合约。
+
+    Astro Pair Schema 仅包含 name/type/buyEx/sellEx/(a|b)HlDex，不含 CEX 结算币或原始合约名字段；
+    CEX 腿在 Astro 内按 USDT 永续拼接，强行下发 Bybit *PERP 或 Binance/OKX/Gate *USDC 会建出断连死卡。
+    原生 USDC DEX（Hyperliquid / Lighter）不受此限。
+    """
+    mt_val = market_type.value if isinstance(market_type, MarketType) else str(market_type or "future").strip().lower()
+    if mt_val != MarketType.FUTURE.value:
+        return False
+    ex_low = str(exchange or "").strip().lower()
+    if not ex_low:
+        return False
+    if ex_low in _ASTRO_NATIVE_USDC_DEX_EXCHANGES or ex_low.removeprefix("gc-") in _ASTRO_NATIVE_USDC_DEX_EXCHANGES:
+        return False
+    orig_q = str(original_quote_currency or "").strip().upper()
+    if orig_q and orig_q != "USDT":
+        return True
+    raw_up = str(raw_symbol or "").strip().upper().split(":", 1)[-1]
+    if not raw_up:
+        return False
+    cleaned = raw_up
+    for suffix in ("-SWAP", "_SWAP", "/SWAP", "_UMCBL"):
+        if cleaned.endswith(suffix):
+            cleaned = cleaned[: -len(suffix)]
+            break
+    if cleaned.endswith(("-USDC", "_USDC", "/USDC", "-USDC-PERP", "_USDC_PERP")):
+        return True
+    compact = cleaned.replace("-", "").replace("_", "").replace("/", "")
+    if compact.endswith("USDC") and len(compact) > 4:
+        return True
+    if ex_low.removeprefix("gc-") == "bybit" and compact.endswith("PERP") and len(compact) > 4:
+        return True
+    return False
+
+
+def find_unsupported_astro_cex_non_usdt_perp_blockers(
+    *,
+    buy_exchange: str | None,
+    buy_market_type: MarketType | str | None,
+    buy_raw_symbol: str | None,
+    sell_exchange: str | None,
+    sell_market_type: MarketType | str | None,
+    sell_raw_symbol: str | None,
+    buy_original_quote_currency: str | None = None,
+    sell_original_quote_currency: str | None = None,
+) -> list[str]:
+    """返回阻断 CEX USDC / *PERP 永续自动建卡的明确中文 blocker 列表。"""
+    blockers: list[str] = []
+    for side_label, ex, mt, rsym, orig_q in (
+        ("买腿", buy_exchange, buy_market_type, buy_raw_symbol, buy_original_quote_currency),
+        ("卖腿", sell_exchange, sell_market_type, sell_raw_symbol, sell_original_quote_currency),
+    ):
+        if is_unsupported_astro_cex_non_usdt_perp(
+            ex,
+            mt,
+            rsym,
+            original_quote_currency=orig_q,
+        ):
+            sym_hint = (rsym or "").strip() or (orig_q or "USDC")
+            blockers.append(
+                f"Astro 暂不支持 CEX USDC 永续（{side_label} {ex} {sym_hint}）自动建卡，已阻断以防下发断连死卡。"
+            )
+    return blockers
 
 
 def _distinct_fr_pair_bases(opportunity: Opportunity) -> tuple[str, str] | None:
@@ -311,6 +388,8 @@ class AstroPairPlanner:
         thresholds: AstroThresholdOverrides | None = None,
         route_max_leverage: "RouteMaxLeverage | None" = None,
         requested_leverage: int | None = None,
+        open_gate_index: Any = None,
+        astro_card_gate_monitor: Any = None,
     ) -> AstroPairPlan:
         is_reverse_sf = (
             opportunity.type == OpportunityType.SF
@@ -396,6 +475,33 @@ class AstroPairPlanner:
             buy_astro_exchange, sell_astro_exchange
         ):
             blockers.append("Lighter 仅支持与已知 GC 交易所、Aster 或 Bitget 配对，未提交未知路由。")
+
+        blockers.extend(
+            find_unsupported_astro_cex_non_usdt_perp_blockers(
+                buy_exchange=opportunity.buy_exchange,
+                buy_market_type=opportunity.buy_market_type,
+                buy_raw_symbol=opportunity.buy_raw_symbol,
+                sell_exchange=opportunity.sell_exchange,
+                sell_market_type=opportunity.sell_market_type,
+                sell_raw_symbol=opportunity.sell_raw_symbol,
+            )
+        )
+        delist_blocked, delist_reason = check_cached_route_delist_block(
+            buy_exchange=opportunity.buy_exchange,
+            buy_market_type=opportunity.buy_market_type,
+            buy_raw_symbol=opportunity.buy_raw_symbol,
+            sell_exchange=opportunity.sell_exchange,
+            sell_market_type=opportunity.sell_market_type,
+            sell_raw_symbol=opportunity.sell_raw_symbol,
+            symbol=opportunity.symbol,
+            buy_dex=opportunity.buy_dex or _hyperliquid_dex(opportunity.buy_raw_symbol),
+            sell_dex=opportunity.sell_dex or _hyperliquid_dex(opportunity.sell_raw_symbol),
+            open_gate_index=open_gate_index,
+            astro_card_gate_monitor=astro_card_gate_monitor,
+            now=now,
+        )
+        if delist_blocked and delist_reason:
+            blockers.append(f"合约临近下架/交割，已阻断建卡：{delist_reason}")
 
         from app.services.huice_v23.m06_astro_card_tranche_and_sdk_guard import (
             resolve_effective_crossex_leverage,

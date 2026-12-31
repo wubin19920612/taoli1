@@ -19,9 +19,12 @@ from app.services.astro_planner import (
     _base_name,
     _fr_regression_value,
     _future_pair_bases,
+    _hyperliquid_dex,
     _requires_fr,
+    find_unsupported_astro_cex_non_usdt_perp_blockers,
 )
 from app.services.astro_thresholds import compact_decimal
+from app.services.exchange_open_gate import check_cached_route_delist_block
 from app.services.funding_edge import current_cycle_funding_edge_pct, next_cycle_funding_edge_pct
 from app.services.instrument_spreads import classify_scale_factor, is_price_scale_anomaly
 from app.services.huice_v23.m06_astro_card_tranche_and_sdk_guard import (
@@ -246,6 +249,10 @@ def recommend_astro_params(
     validation_mode: str = "shadow",
     gc_tier1_leverage: int | None = None,
     gc_effective_leverage: int | None = None,
+    open_gate_index: Any = None,
+    astro_card_gate_monitor: Any = None,
+    delist_block_reason: str | None = None,
+    now: datetime | None = None,
 ) -> RecommendedAstroParams:
     """结合策略类型、实时多档深度、24h 基线与资费方向计算安全合理的 Astro 起步推荐参数。"""
     settings = card_settings or AstroCardSettings()
@@ -305,6 +312,41 @@ def recommend_astro_params(
         s_mid = (opportunity.sell_bid + opportunity.sell_ask) * 0.5
         _, diag = classify_scale_factor(scale_ratio, direction="low" if b_mid < s_mid else "high")
         warnings.append(f"双腿归一化价格差 {scale_ratio:.2f}×（{diag}），已阻断半自动建暂停卡防错仓")
+
+    # #T071: 阻断 Astro 暂不支持的 CEX USDC / *PERP 死卡与 72h 合约退市保护窗
+    cex_perp_blockers = find_unsupported_astro_cex_non_usdt_perp_blockers(
+        buy_exchange=opportunity.buy_exchange,
+        buy_market_type=opportunity.buy_market_type,
+        buy_raw_symbol=opportunity.buy_raw_symbol,
+        sell_exchange=opportunity.sell_exchange,
+        sell_market_type=opportunity.sell_market_type,
+        sell_raw_symbol=opportunity.sell_raw_symbol,
+    )
+    if cex_perp_blockers:
+        can_create_paused = False
+        warnings.extend(cex_perp_blockers)
+
+    effective_delist_reason = delist_block_reason
+    if not effective_delist_reason and (open_gate_index is not None or astro_card_gate_monitor is not None):
+        delist_blocked, delist_reason = check_cached_route_delist_block(
+            buy_exchange=opportunity.buy_exchange,
+            buy_market_type=opportunity.buy_market_type,
+            buy_raw_symbol=opportunity.buy_raw_symbol,
+            sell_exchange=opportunity.sell_exchange,
+            sell_market_type=opportunity.sell_market_type,
+            sell_raw_symbol=opportunity.sell_raw_symbol,
+            symbol=opportunity.symbol,
+            buy_dex=opportunity.buy_dex or _hyperliquid_dex(opportunity.buy_raw_symbol),
+            sell_dex=opportunity.sell_dex or _hyperliquid_dex(opportunity.sell_raw_symbol),
+            open_gate_index=open_gate_index,
+            astro_card_gate_monitor=astro_card_gate_monitor,
+            now=now,
+        )
+        if delist_blocked and delist_reason:
+            effective_delist_reason = delist_reason
+    if effective_delist_reason:
+        can_create_paused = False
+        warnings.append(f"合约临近下架/交割，已阻断建卡：{effective_delist_reason}")
 
     # 2) 单一执行路线变体（禁止 both）
     pref_variant = settings.card_variant if settings.card_variant in ("non_gc", "gc") else "non_gc"

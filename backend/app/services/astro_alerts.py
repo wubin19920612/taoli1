@@ -470,6 +470,8 @@ class AstroAlertService:
             allow_negative_open=allow_reverse_entry,
             route_max_leverage=route_max_lev,
             requested_leverage=req_lev,
+            open_gate_index=self.open_gate_index,
+            astro_card_gate_monitor=getattr(self, "gate_monitor", None),
             **({"thresholds": card_request} if card_request and card_request.open_spread_pct is not None else {}),
         )
         if manual_override:
