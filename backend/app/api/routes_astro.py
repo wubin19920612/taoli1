@@ -1959,11 +1959,15 @@ async def preview_paused_draft(
         "pair_name": pair["name"],
         "strategy_intent": body.strategy_intent,
         "buy_exchange": body.buy_exchange.lower(),
-        "buy_raw_symbol": eff_buy_raw,
+        "buy_raw_symbol": body.buy_raw_symbol,
         "sell_exchange": body.sell_exchange.lower(),
-        "sell_raw_symbol": eff_sell_raw,
-        "buy_hl_dex": eff_buy_dex,
-        "sell_hl_dex": eff_sell_dex,
+        "sell_raw_symbol": body.sell_raw_symbol,
+        "buy_hl_dex": body.buy_hl_dex,
+        "sell_hl_dex": body.sell_hl_dex,
+        "resolved_buy_raw_symbol": eff_buy_raw,
+        "resolved_sell_raw_symbol": eff_sell_raw,
+        "resolved_buy_hl_dex": eff_buy_dex,
+        "resolved_sell_hl_dex": eff_sell_dex,
         "buy_original_quote_currency": eff_buy_orig_q,
         "sell_original_quote_currency": eff_sell_orig_q,
         "card_variant": body.card_variant,
@@ -2250,15 +2254,23 @@ async def execute_confirm_paused_draft(
             # #T071: 确认暂停卡前再次按纯内存只读缓存拦截 CEX USDC / *PERP 死卡与 72h 合约退市保护窗
             confirm_buy_ex = str(rec.plan.get("buy_exchange") or authoritative_pair.get("buyEx") or "")
             confirm_sell_ex = str(rec.plan.get("sell_exchange") or authoritative_pair.get("sellEx") or "")
-            confirm_buy_raw = rec.plan.get("buy_raw_symbol") or (c_buy_mkt.raw_symbol if c_buy_mkt is not None else None)
-            confirm_sell_raw = rec.plan.get("sell_raw_symbol") or (c_sell_mkt.raw_symbol if c_sell_mkt is not None else None)
+            confirm_buy_raw = (
+                rec.plan.get("buy_raw_symbol")
+                or rec.plan.get("resolved_buy_raw_symbol")
+                or (c_buy_mkt.raw_symbol if c_buy_mkt is not None else None)
+            )
+            confirm_sell_raw = (
+                rec.plan.get("sell_raw_symbol")
+                or rec.plan.get("resolved_sell_raw_symbol")
+                or (c_sell_mkt.raw_symbol if c_sell_mkt is not None else None)
+            )
             confirm_buy_dex = (
-                str(rec.plan.get("buy_hl_dex") or "").strip().lower()
+                str(rec.plan.get("buy_hl_dex") or rec.plan.get("resolved_buy_hl_dex") or "").strip().lower()
                 or (c_buy_mkt.dex.strip().lower() if (c_buy_mkt is not None and c_buy_mkt.dex) else "")
                 or None
             )
             confirm_sell_dex = (
-                str(rec.plan.get("sell_hl_dex") or "").strip().lower()
+                str(rec.plan.get("sell_hl_dex") or rec.plan.get("resolved_sell_hl_dex") or "").strip().lower()
                 or (c_sell_mkt.dex.strip().lower() if (c_sell_mkt is not None and c_sell_mkt.dex) else "")
                 or None
             )

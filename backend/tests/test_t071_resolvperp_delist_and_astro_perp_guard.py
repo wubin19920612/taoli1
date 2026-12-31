@@ -840,10 +840,12 @@ def test_t071_redteam_hardening_confirm_static_draft_stale_gc_preadd_and_missing
     )
     assert r_prev.status_code == 200, r_prev.text
     draft_body = r_prev.json()
-    assert draft_body["buy_raw_symbol"] == "WIF-USDT-SWAP"
-    assert draft_body["sell_raw_symbol"] == "WIFUSDT"
+    # 公开 API 契约保持调用方原始省略值为 None，同时内部 plan 持久化 resolved_*_raw_symbol
+    assert draft_body["buy_raw_symbol"] is None
+    assert draft_body["sell_raw_symbol"] is None
 
-    # 随后向 open_gate 注入 OKX WIF-USDT-SWAP 距退市 10h → confirm 阶段 422 拦下，零 add_pair
+    # 即使 confirm 时 snapshot_store 临时不可用，注入 OKX WIF-USDT-SWAP 距退市 10h 仍能凭内部 resolved_buy_raw_symbol 精准 422 拦下
+    app.state.snapshot_store = None
     open_gate_dyn.upsert_rules([
         ContractOpenRule(
             exchange="okx",
