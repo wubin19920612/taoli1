@@ -39,6 +39,7 @@ def test_nginx_gzip_whitelist_includes_only_astro_cards_list_endpoint():
     assert pattern.fullmatch("/api/astro/drafts")
     assert pattern.fullmatch("/api/triage/signals")
     assert pattern.fullmatch("/api/mobile/triage/signals")
+    assert pattern.fullmatch("/api/mobile/triage/drafts")
     assert pattern.fullmatch("/api/triage/snapshots")
     assert pattern.fullmatch("/api/mobile/triage/snapshots")
     assert pattern.fullmatch("/api/triage/ambush")
@@ -76,6 +77,10 @@ def test_nginx_gzip_whitelist_includes_only_astro_cards_list_endpoint():
         "/api/mobile/triage/mute",
         "/api/mobile/triage/signals/",
         "/api/mobile/triage/signals/sig-1",
+        "/api/mobile/triage/drafts/",
+        "/api/mobile/triage/drafts/draft-1",
+        "/api/mobile/triage/drafts/preview",
+        "/api/mobile/triage/drafts/draft-1/confirm",
         "/api/mobile/triage/snapshots/",
         "/api/mobile/triage/snapshots/123",
         "/api/mobile/triage/ambush/",

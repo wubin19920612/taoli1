@@ -646,6 +646,10 @@ class MobileCard(BaseModel):
     quote_age_s: float | None
     quote_stale: bool = False
     quote_stale_age_s: float | None = None
+    created_at_ms: int | None = None
+    sort_created_key_ms: int | None = None
+    last_touch_kind: str | None = None
+    upstream_order: int | None = None
 
 
 class CardParamsResult(BaseModel):

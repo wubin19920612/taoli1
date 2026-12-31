@@ -290,7 +290,9 @@ class WebAstroCardService:
         self._seen_times_loaded: bool = False
         self._time_meta_seq: int = 0
         self._time_meta_cache: tuple[float, dict[str, int], dict[str, tuple[int, str]]] | None = None
-        self._mobile_touches: OrderedDict[str, tuple[int, str]] = OrderedDict()
+        # 仅保留上一份只读 draft_created 快照供 mobile_summary 零 I/O 兜底（绝不用于 Web 写时缓存）
+        self._last_draft_created_ro: dict[str, int] = {}
+        self._mobile_touches: OrderedDict[str, tuple[Any, ...]] = OrderedDict()
         self._attempt_created_cache: OrderedDict[str, tuple[str, int | None]] = OrderedDict()
 
     def _invalidate_switch_pref_cache(self) -> None:
@@ -311,10 +313,20 @@ class WebAstroCardService:
 
     def record_mobile_touch(self, card_id: str, kind: str, now_ms: int | None = None) -> None:
         cid = str(card_id or "").strip()
-        if not cid or kind not in ("params", "control"):
+        if not cid or kind not in ("params", "control", "created"):
             return
         ts = now_ms if now_ms is not None else int(time.time() * 1000)
-        self._mobile_touches[cid] = (ts, kind)
+        prev = self._mobile_touches.get(cid)
+        prev_created_ms: int | None = None
+        if isinstance(prev, tuple):
+            if len(prev) >= 3 and prev[2]:
+                prev_created_ms = int(prev[2])
+            elif len(prev) >= 2 and prev[1] == "created" and prev[0]:
+                prev_created_ms = int(prev[0])
+        created_ms = prev_created_ms
+        if kind == "created":
+            created_ms = ts if created_ms is None else min(created_ms, ts)
+        self._mobile_touches[cid] = (ts, kind, created_ms)
         self._mobile_touches.move_to_end(cid)
         while len(self._mobile_touches) > 512:
             self._mobile_touches.popitem(last=False)
@@ -1197,10 +1209,19 @@ class WebAstroCardService:
             if cached is not None:
                 return cached[1], cached[2]
 
-        for cid, (m_ts, m_kind) in self._mobile_touches.items():
+        for cid, entry in self._mobile_touches.items():
+            if not isinstance(entry, tuple) or len(entry) < 2:
+                continue
+            m_ts, m_kind = int(entry[0] or 0), str(entry[1] or "")
             _bump_touch(cid, m_ts, m_kind)
+            if len(entry) >= 3 and entry[2]:
+                c_ms = int(entry[2])
+                prev_c = draft_created.get(cid)
+                if prev_c is None or c_ms < prev_c:
+                    draft_created[cid] = c_ms
 
         if seq == self._time_meta_seq:
+            self._last_draft_created_ro = dict(draft_created)
             self._time_meta_cache = (time.monotonic(), draft_created, latest_touch)
         return draft_created, latest_touch
 

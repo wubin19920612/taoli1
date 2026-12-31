@@ -2430,8 +2430,11 @@ async def execute_confirm_paused_draft(
                         "astro_drafts:recheck_confirmed",
                     )
                     web_svc = getattr(request.app.state, "web_astro_card_service", None)
-                    if web_svc is not None and hasattr(web_svc, "invalidate_time_meta_cache"):
-                        web_svc.invalidate_time_meta_cache()
+                    if web_svc is not None:
+                        if matched_id and hasattr(web_svc, "record_mobile_touch"):
+                            web_svc.record_mobile_touch(matched_id, "created", rec.confirmed_at_ms)
+                        elif hasattr(web_svc, "invalidate_time_meta_cache"):
+                            web_svc.invalidate_time_meta_cache()
                     await _shielded_persist(
                         attempts.mark(primary_attempt_key, "created", rec.result_message),
                         "astro_card_attempts:recheck_confirmed",
@@ -2489,8 +2492,11 @@ async def execute_confirm_paused_draft(
                     "astro_drafts:create_confirmed",
                 )
                 web_svc = getattr(request.app.state, "web_astro_card_service", None)
-                if web_svc is not None and hasattr(web_svc, "invalidate_time_meta_cache"):
-                    web_svc.invalidate_time_meta_cache()
+                if web_svc is not None:
+                    if created_card_id and hasattr(web_svc, "record_mobile_touch"):
+                        web_svc.record_mobile_touch(created_card_id, "created", rec.confirmed_at_ms)
+                    elif hasattr(web_svc, "invalidate_time_meta_cache"):
+                        web_svc.invalidate_time_meta_cache()
                 await _shielded_persist(
                     attempts.mark(primary_attempt_key, "created", rec.result_message),
                     "astro_card_attempts:create_confirmed",

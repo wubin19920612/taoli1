@@ -702,6 +702,98 @@ def build_card(pair, legs, lookup, now, stale_after, *, grace_seconds: float | N
     )
 
 
+def _attach_card_time_meta_readonly(
+    app_state,
+    cards: list[MobileCard],
+    total_pairs_count: int,
+) -> None:
+    """零 I/O 只读复用 web_astro_card_service 已有内存时间元数据与 #T032 单调后缀包络。
+
+    - 绝不触发 SQL 查询，绝不调用 move_to_end() 等可变操作；
+    - 仅在 cards 与原始 pairs 顺序一一对应时计算仅基于 created_at_ms 的单调后缀包络；
+    - 服务未初始化或单卡无记录时优雅保持 None，确保主链路零阻塞。
+    """
+    web_svc = getattr(app_state, "web_astro_card_service", None)
+    seen_times = getattr(web_svc, "_seen_times", None) if web_svc is not None else None
+    time_cache = getattr(web_svc, "_time_meta_cache", None) if web_svc is not None else None
+    mobile_touches = getattr(web_svc, "_mobile_touches", None) if web_svc is not None else None
+
+    draft_created = (
+        time_cache[1]
+        if isinstance(time_cache, tuple) and len(time_cache) >= 3 and isinstance(time_cache[1], dict)
+        else (
+            getattr(web_svc, "_last_draft_created_ro", None)
+            if isinstance(getattr(web_svc, "_last_draft_created_ro", None), dict)
+            else {}
+        )
+    )
+    latest_touch = (
+        time_cache[2]
+        if isinstance(time_cache, tuple) and len(time_cache) >= 3 and isinstance(time_cache[2], dict)
+        else {}
+    )
+    has_seen = isinstance(seen_times, dict)
+    has_touches = isinstance(mobile_touches, dict)
+
+    for idx, card in enumerate(cards):
+        card.upstream_order = idx
+        cid = (card.id or "").strip()
+        if not cid or web_svc is None:
+            continue
+        seen_entry = seen_times.get(cid) if has_seen else None
+        first_seen_ms = (
+            int(seen_entry[0])
+            if isinstance(seen_entry, tuple) and len(seen_entry) >= 2 and seen_entry[0] is not None
+            else None
+        )
+        is_bootstrap = (
+            int(seen_entry[1])
+            if isinstance(seen_entry, tuple) and len(seen_entry) >= 2 and seen_entry[1] is not None
+            else 1
+        )
+        touch_mem = mobile_touches.get(cid) if has_touches else None
+        mem_created_ms: int | None = None
+        if isinstance(touch_mem, tuple):
+            if len(touch_mem) >= 3 and touch_mem[2]:
+                mem_created_ms = int(touch_mem[2])
+            elif len(touch_mem) >= 2 and touch_mem[1] == "created" and touch_mem[0]:
+                mem_created_ms = int(touch_mem[0])
+
+        raw_created = draft_created.get(cid)
+        created_ms: int | None = int(raw_created) if raw_created else None
+        claimed_created = created_ms is not None
+        if created_ms is None and mem_created_ms is not None:
+            created_ms = mem_created_ms
+            claimed_created = True
+        if created_ms is None and is_bootstrap == 0 and first_seen_ms is not None and first_seen_ms > 0:
+            created_ms = first_seen_ms
+
+        touch = latest_touch.get(cid)
+        last_touched_ms = int(touch[0]) if isinstance(touch, tuple) and len(touch) >= 2 and touch[0] else None
+        last_touch_kind = str(touch[1]) if isinstance(touch, tuple) and len(touch) >= 2 and touch[1] else None
+        if isinstance(touch_mem, tuple) and len(touch_mem) >= 2 and touch_mem[0]:
+            m_ts = int(touch_mem[0])
+            if last_touched_ms is None or m_ts >= last_touched_ms:
+                last_touched_ms = m_ts
+                last_touch_kind = str(touch_mem[1]) if touch_mem[1] else last_touch_kind
+
+        if created_ms is not None and (last_touched_ms is None or created_ms > last_touched_ms):
+            last_touch_kind = "created" if claimed_created else "seen"
+        if last_touch_kind is None and is_bootstrap == 0 and first_seen_ms is not None and first_seen_ms > 0:
+            last_touch_kind = "seen"
+
+        card.created_at_ms = created_ms
+        card.last_touch_kind = last_touch_kind
+
+    if len(cards) == total_pairs_count:
+        env_created = 0
+        for idx in range(len(cards) - 1, -1, -1):
+            c_ms = cards[idx].created_at_ms or 0
+            if c_ms > env_created:
+                env_created = c_ms
+            cards[idx].sort_created_key_ms = env_created if env_created > 0 else None
+
+
 def _card_order(card):
     if card.holding:
         return (0 if card.leg_imbalance else 1, card.state == "running", 0)
@@ -764,6 +856,8 @@ async def summary(request, pairs):
             card.metric_error = "卡片数据格式异常"
         card.pinned_at = pins.get(card.id)
         cards.append(card)
+    # 必须在 _card_order 重排之前赋值 upstream_order 并计算 #T032 单调后缀包络
+    _attach_card_time_meta_readonly(app_state, cards, len(pairs))
     cards.sort(key=_card_order)
     _touch_mobile_holding_bbo_sources(app_state, cards)
     stale = (

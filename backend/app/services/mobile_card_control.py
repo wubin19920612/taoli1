@@ -770,14 +770,14 @@ class MobileCardControl:
                     )
                     anomaly_response = JSONResponse(status_code=409, content=payload_out)
                 else:
+                    web_svc = getattr(self.state, "web_astro_card_service", None)
+                    if web_svc is not None and hasattr(web_svc, "record_mobile_touch"):
+                        web_svc.record_mobile_touch(change.card_id, "params")
                     try:
                         remote_projected_card, = (await summary(request, [remote_pair])).cards
                         result = CardParamsResult(card_id=change.card_id, changed=changed, card=remote_projected_card)
                     except Exception:
                         logger.warning("手机改参写后快照构建失败，回退写前投影并继续记录审计", exc_info=True)
-                    web_svc = getattr(self.state, "web_astro_card_service", None)
-                    if web_svc is not None and hasattr(web_svc, "record_mobile_touch"):
-                        web_svc.record_mobile_touch(change.card_id, "params")
                     card_update_logger.info("astro_card_params pair=%s changes=%s auth=%s", " ".join(name.splitlines()), audit, method)
                     recorded = await self._record_change(change.card_id, name, title, body)
         if anomaly_response is not None:
