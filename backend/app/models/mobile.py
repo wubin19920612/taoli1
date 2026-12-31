@@ -71,6 +71,7 @@ class PushKinds(BaseModel):
     spread: bool = False
     general: bool = False
     app_update: bool = True
+    new_paused_card: bool = True
 
 
 MAX_MOBILE_APK_SIZE = 60 * 1024 * 1024

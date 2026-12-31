@@ -31,6 +31,7 @@ class PushMessage:
     channel: str = "normal"
     identity: str = ""
     symbol: str = ""
+    open_params: bool = False
 
     @property
     def tag(self):
@@ -42,7 +43,8 @@ class PushMessage:
                 "token": token,
                 "notification": {"title": self.title, "body": self.body},
                 "data": {"kind": self.kind, "card_id": self.card_id, "card_name": self.card_name}
-                | ({"symbol": self.symbol} if self.symbol else {}),
+                | ({"symbol": self.symbol} if self.symbol else {})
+                | ({"open_params": "1"} if self.open_params else {}),
                 "android": {
                     "priority": "high",
                     "notification": {

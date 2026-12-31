@@ -184,6 +184,7 @@ class MobilePushService:
         self._queue = PushQueue(maxsize=QUEUE_LIMIT)
         self._price_watch_queue: asyncio.Queue[PriceWatchBatch] = asyncio.Queue(PRICE_WATCH_BATCH_LIMIT)
         self._send_slots = asyncio.Semaphore(SEND_CONCURRENCY)
+        self._bg_tasks: set[asyncio.Task[object]] = set()
 
     def queue_big_spread(self, title, body, symbol):
         if not self.fcm.enabled or self.previous is None:
@@ -322,6 +323,59 @@ class MobilePushService:
         if sent != len(results):
             logger.warning("手机更新推送有 %d 台设备发送失败", len(results) - sent)
         return sent
+
+    async def send_new_paused_card(self, *, card_id: str, pair_name: str, route: str = "") -> int:
+        if not self.fcm.enabled:
+            return 0
+        try:
+            body = (
+                f"电脑端刚建暂停卡 · {route} · 点击直接配参开跑"
+                if route
+                else "电脑端刚建暂停卡 · 点击直接配参开跑"
+            )
+            message = PushMessage(
+                "new_paused_card",
+                f"新建暂停卡：{pair_name}",
+                body[:200],
+                card_id=card_id,
+                card_name=pair_name,
+                channel="normal",
+                identity=card_id or uuid4().hex,
+                open_params=True,
+            )
+            devices = await self.repo.scan()
+            targets = [d for d in devices if d["kinds"].get("new_paused_card", True)]
+            if not targets:
+                return 0
+            results = await asyncio.gather(
+                *(self._send(device["token"], message, device) for device in targets),
+                return_exceptions=True,
+            )
+            sent = sum(
+                result.sent for result in results if not isinstance(result, BaseException)
+            )
+            if sent != len(results):
+                logger.warning("新建暂停卡轻推送有 %d 台设备发送失败", len(results) - sent)
+            return sent
+        except Exception:  # noqa: BLE001 - 轻推送异常绝不向外抛穿或泄露设备凭据
+            logger.warning("新建暂停卡轻推送执行失败")
+            return 0
+
+    def schedule_new_paused_card(self, *, card_id: str, pair_name: str, route: str = "") -> None:
+        if not self.fcm.enabled:
+            return
+        if len(self._bg_tasks) >= QUEUE_LIMIT:
+            logger.warning("手机后台轻推送任务已达上限，跳过本次新建暂停卡提醒")
+            return
+        try:
+            loop = asyncio.get_running_loop()
+            task = loop.create_task(
+                self.send_new_paused_card(card_id=card_id, pair_name=pair_name, route=route)
+            )
+            self._bg_tasks.add(task)
+            task.add_done_callback(self._bg_tasks.discard)
+        except Exception:  # noqa: BLE001 - 无事件循环或调度失败均不得阻塞建卡响应
+            logger.warning("新建暂停卡轻推送调度失败")
 
     async def price_watch_devices(self):
         if not self.fcm.enabled:

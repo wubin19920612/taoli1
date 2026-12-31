@@ -1975,6 +1975,33 @@ def _build_draft_confirm_payload(
     }
 
 
+def _schedule_new_paused_card_push(
+    request: Request,
+    rec: AstroDraftRecord,
+    card_id: str | None,
+) -> None:
+    """仅 Web 端新建暂停卡成功落定后异步轻推手机 App（fire-and-forget，绝不阻塞建卡响应）。"""
+    if rec.source != "web_session" or rec.expected_action != "CREATE_PAUSED":
+        return
+    mobile_push = getattr(request.app.state, "mobile_push", None)
+    if mobile_push is None:
+        return
+    pair = rec.authoritative_pair
+    pair_name = str(pair.get("name") or "").strip()
+    buy_ex = str(pair.get("buyEx") or "").strip()
+    sell_ex = str(pair.get("sellEx") or "").strip()
+    route = f"{buy_ex}→{sell_ex}" if (buy_ex and sell_ex) else ""
+    resolved_id = (str(card_id).strip() if card_id else "") or (
+        str(rec.expected_card_id).strip() if rec.expected_card_id else ""
+    )
+    try:
+        schedule = getattr(mobile_push, "schedule_new_paused_card", None)
+        if callable(schedule):
+            schedule(card_id=resolved_id, pair_name=pair_name, route=route)
+    except Exception:  # noqa: BLE001 - 轻推送异常绝不影响建卡成功返回
+        logger.warning("Schedule new_paused_card push failed pair=%s", pair_name)
+
+
 async def execute_confirm_paused_draft(
     request: Request,
     draft_id: str,
@@ -2409,6 +2436,7 @@ async def execute_confirm_paused_draft(
                         attempts.mark(primary_attempt_key, "created", rec.result_message),
                         "astro_card_attempts:recheck_confirmed",
                     )
+                    _schedule_new_paused_card_push(request, rec, matched_id)
                     return _build_draft_confirm_payload(
                         rec, already_confirmed=False, now_ms=rec.confirmed_at_ms, card_id=matched_id
                     )
@@ -2467,6 +2495,7 @@ async def execute_confirm_paused_draft(
                     attempts.mark(primary_attempt_key, "created", rec.result_message),
                     "astro_card_attempts:create_confirmed",
                 )
+            _schedule_new_paused_card_push(request, rec, created_card_id)
             return _build_draft_confirm_payload(
                 rec, already_confirmed=False, now_ms=rec.confirmed_at_ms, card_id=created_card_id
             )
