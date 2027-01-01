@@ -27,15 +27,21 @@ from app.services.astro_trade_journal import (
 )
 from app.services.astro_trade_reconciler import (
     AstroTradeReconcilerService,
+    BitgetReconcilerAdapter,
     GateCrossExApiError,
     GateCrossExReconcilerAdapter,
     ReconcileBundle,
+    ResolvedBitgetCreds,
     ResolvedCrossExCreds,
+    _parse_bitget_uta_book_rows,
+    _parse_bitget_uta_pos_history,
+    _parse_bitget_uta_trades,
     _parse_book_rows,
     _parse_pos_history,
     _parse_trades,
     match_crossex_backfill_pairs,
     reconcile_rounds_from_bundle,
+    resolve_bitget_credentials,
     resolve_gate_crossex_credentials,
 )
 
@@ -1249,5 +1255,361 @@ async def test_v2_redteam_partial_beats_shared_backfill_partial_closed_and_peer_
         # r-early 独占自己的早期平仓 +100 U；r-long 绝不吞并 r-early 的 +100 U！
         assert by_id["r-early"]["actual_trade_pnl_usdt"] == pytest.approx(100.0)
         assert by_id["r-long"]["actual_trade_pnl_usdt"] is None or by_id["r-long"]["actual_trade_pnl_usdt"] == pytest.approx(0.0)
+    finally:
+        await db.close()
+
+
+async def test_v2_direct_bitget_uta_reconcile_venue_isolation_and_cross_source_backfill(tmp_path):
+    """验证直连 Bitget UTA v3 完整对账（gc-okx -> bitget）、gc-bitget 与直连 bitget 严格隔离、
+    Bitget UTA 资金费零手续费双扣、单源容错以及 CrossEx + Bitget 跨源 90 天历史回溯。"""
+    t0 = 1_798_109_580_000
+
+    # 1) 测试 BitgetReconcilerAdapter 签名、cursor 分页、fills/bills/pos_history 解析与费用防双扣
+    seen_bg_paths: list[str] = []
+
+    def bg_handler(request: httpx.Request) -> httpx.Response:
+        assert "ACCESS-KEY" in request.headers and "ACCESS-SIGN" in request.headers and "ACCESS-PASSPHRASE" in request.headers
+        seen_bg_paths.append(request.url.path)
+        path = request.url.path
+        cat = request.url.params.get("category")
+        if path == "/api/v3/trade/fills" and cat == "USDT-FUTURES":
+            return httpx.Response(200, json={
+                "code": "00000", "msg": "success",
+                "data": {
+                    "cursor": None,
+                    "list": [
+                        {
+                            "execId": "bg-e1", "orderId": "o1", "category": "USDT-FUTURES",
+                            "symbol": "NVDUSDT", "side": "sell", "tradeSide": "open_short", "posSide": "short",
+                            "execPrice": "4.747", "execQty": "157.79",
+                            "feeDetail": [{"feeCoin": "USDT", "fee": "0.4495"}],
+                            "createdTime": str(t0 + 1000), "execPnl": "0",
+                        },
+                        {
+                            "execId": "bg-e2", "orderId": "o2", "category": "USDT-FUTURES",
+                            "symbol": "NVDUSDT", "side": "buy", "tradeSide": "close_short", "posSide": "short",
+                            "execPrice": "4.579", "execQty": "157.79",
+                            "feeDetail": [{"feeCoin": "USDT", "fee": "0.4336"}],
+                            "createdTime": str(t0 + 1_000_000), "execPnl": "26.5100",
+                        },
+                    ],
+                },
+            })
+        if path == "/api/v3/account/financial-records" and cat == "USDT-FUTURES":
+            return httpx.Response(200, json={
+                "code": "00000", "msg": "success",
+                "data": {
+                    "cursor": None,
+                    "list": [
+                        # 交易流水（必须忽略，防止重复计费）
+                        {"id": "b-skip", "symbol": "NVDUSDT", "coin": "USDT", "type": "CLOSE_SHORT", "amount": "26.0", "fee": "-0.4336", "ts": str(t0 + 1_000_000)},
+                        # 真实 UTA 资金费收入
+                        {"id": "b-fund", "symbol": "NVDUSDT", "coin": "USDT", "type": "CONTRACT_MAIN_SETTLE_FEE_USER_IN", "amount": "1.25", "fee": "0", "ts": str(t0 + 500_000)},
+                    ],
+                },
+            })
+        if path == "/api/v3/position/history-position":
+            if cat == "USDT-FUTURES":
+                return httpx.Response(200, json={
+                    "code": "00000", "msg": "success",
+                    "data": {
+                        "cursor": None,
+                        "list": [
+                            {
+                                "positionId": "bg-pos-nvd", "category": "USDT-FUTURES", "symbol": "NVDUSDT",
+                                "posSide": "short", "openPriceAvg": "4.747", "closePriceAvg": "4.579",
+                                "openTotalPos": "157.79", "closeTotalPos": "157.79",
+                                "cumRealisedPnl": "26.51", "netProfit": "26.8769", "totalFunding": "1.25",
+                                "openFeeTotal": "-0.4495", "closeFeeTotal": "-0.4336",
+                                "createdTime": str(t0 + 1000), "updatedTime": str(t0 + 1_000_000),
+                            },
+                            {
+                                "positionId": "bg-pos-dia", "category": "USDT-FUTURES", "symbol": "DIAUSDT",
+                                "posSide": "long", "openPriceAvg": "0.2028", "closePriceAvg": "0.1894",
+                                "openTotalPos": "153212", "closeTotalPos": "153212",
+                                "cumRealisedPnl": "-2047.57", "netProfit": "-1623.54", "totalFunding": "460.09",
+                                "openFeeTotal": "-18.65", "closeFeeTotal": "-17.42",
+                                "createdTime": str(t0 - 10_000_000), "updatedTime": str(t0 - 6_000_000),
+                            },
+                        ],
+                    },
+                })
+            return httpx.Response(200, json={"code": "00000", "msg": "success", "data": {"cursor": None, "list": []}})
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(bg_handler)) as client:
+        bg_adapter = BitgetReconcilerAdapter(http_client=client)
+        bg_creds = ResolvedBitgetCreds(status="ok", message="ok", account_label="BG主", api_key="k", api_secret="s", passphrase="p")
+        bg_bundle = await bg_adapter.fetch_bundle(start_ms=t0 - 100_000, end_ms=t0 + 2_000_000, creds=bg_creds)
+        bg_pos_only = await bg_adapter.fetch_pos_history_only(start_ms=t0 - 20_000_000, end_ms=t0 + 2_000_000, creds=bg_creds)
+
+    assert len(bg_bundle.trades) == 2
+    assert len(bg_bundle.book_rows) == 1 and bg_bundle.book_rows[0].statement_type == "FUNDING_FEE"
+    assert bg_bundle.trades[0].venue_source == "direct_bitget"
+    assert len(bg_pos_only) == 2
+    # Bitget openFeeTotal + closeFeeTotal 负支出转正成本：-(-18.65 - 17.42) = +36.07
+    dia_pos = next(p for p in bg_pos_only if p.canonical_base == "DIA")
+    assert dia_pos.fee == pytest.approx(36.07)
+
+    # 2) 混合对账：gc-okx -> bitget (NVD) 双腿均核验为 VERIFIED；同时另一轮 gc-okx -> gc-bitget 绝不串入直连 bitget 成交！
+    r_nvd_mix = _round(
+        "nvd-mix", card_id="c-nvd", card_name="NVD-NVD", pair_type="FR",
+        buy_ex="gc-okx", sell_ex="bitget", symbol_a="NVDUSDT", symbol_b="NVDUSDT",
+        opened_at_ms=t0, closed_at_ms=t0 + 1_010_000, peak_notional_usdt=1500.0,
+    )
+    r_nvd_gcbg = _round(
+        "nvd-gcbg", card_id="c-gcbg", card_name="NVD-NVD", pair_type="FR",
+        buy_ex="gc-okx", sell_ex="gc-bitget", symbol_a="NVDUSDT", symbol_b="NVDUSDT",
+        opened_at_ms=t0, closed_at_ms=t0 + 1_010_000, peak_notional_usdt=1500.0,
+    )
+    gc_trades = _parse_trades([
+        {"transaction_id": "okx-1", "symbol": "OKX_FUTURE_NVD_USDT", "exchange_type": "OKX", "side": "BUY", "position_side": "LONG", "qty": "157.79", "price": "4.71", "fee": "0.35", "fee_coin": "USDT", "rpnl": "0", "create_time": str(t0 + 1000)},
+        {"transaction_id": "okx-2", "symbol": "OKX_FUTURE_NVD_USDT", "exchange_type": "OKX", "side": "SELL", "position_side": "LONG", "qty": "157.79", "price": "4.5788", "fee": "0.36", "fee_coin": "USDT", "rpnl": "-20.70", "create_time": str(t0 + 1_000_000)},
+    ])
+    merged_bundle = ReconcileBundle(
+        trades=sorted([*gc_trades, *bg_bundle.trades], key=lambda t: (t.create_time_ms, t.transaction_id)),
+        book_rows=bg_bundle.book_rows,
+        pos_history=bg_bundle.pos_history,
+    )
+    out_mix, out_gcbg = reconcile_rounds_from_bundle(
+        target_rounds=[r_nvd_mix, r_nvd_gcbg],
+        all_overlap_rounds=[r_nvd_mix, r_nvd_gcbg],
+        events_by_round={},
+        bundle=merged_bundle,
+        now_ms=t0 + 2_000_000,
+    )
+    # r_nvd_mix 双腿均核验（A 腿与 r_nvd_gcbg 共享 gc-okx 故 SHARED_LEG，关键是 B 腿直连 Bitget 已被核验而非 PARTIAL！）
+    assert out_mix.reconcile_status == "SHARED_LEG"
+    assert out_mix.reconcile_meta["leg_breakdown"]["B"]["verified"] is True
+    assert out_mix.reconcile_meta["leg_breakdown"]["B"]["trade_pnl"] == pytest.approx(26.51)
+    assert out_mix.reconcile_meta["leg_breakdown"]["B"]["funding"] == pytest.approx(1.25)
+    assert out_mix.reconcile_meta["leg_breakdown"]["B"]["fee"] == pytest.approx(0.8831)
+    # r_nvd_gcbg 的 B 腿是 gc-bitget（venue_source="crossex"），绝不能串入直连 Bitget 成交 -> 必须仍为 PARTIAL！
+    assert out_gcbg.reconcile_status == "PARTIAL"
+    assert out_gcbg.reconcile_meta["leg_breakdown"]["B"]["verified"] is False
+
+    # 3) 跨源 90 天历史回溯：CrossEx DIA SHORT + 直连 Bitget DIA LONG 自动配对；而实时已存在的 NVD 单腿被自动剔除不双计！
+    gc_dia_pos = _parse_pos_history([
+        {
+            "position_id": "gc-pos-dia", "symbol": "BINANCE_FUTURE_DIA_USDT",
+            "business_type": "FUTURE", "closed_type": "COMPLETE_CLOSED", "position_side": "SHORT",
+            "open_avg_price": "0.2050", "closed_avg_price": "0.1890", "closed_qty": "153212",
+            "closed_value": "28957.0", "closed_pnl": "2451.39", "funding_fee": "-120.00", "fee": "15.00", "liq_fee": "0",
+            "create_time": str(t0 - 10_000_000 + 2_000), "update_time": str(t0 - 6_000_000 + 2_000),
+        },
+        {
+            "position_id": "gc-pos-nvd", "symbol": "OKX_FUTURE_NVD_USDT",
+            "business_type": "FUTURE", "closed_type": "COMPLETE_CLOSED", "position_side": "LONG",
+            "open_avg_price": "4.71", "closed_avg_price": "4.58", "closed_qty": "157.79",
+            "closed_value": "722.6", "closed_pnl": "-20.70", "funding_fee": "0", "fee": "0.71", "liq_fee": "0",
+            "create_time": str(t0 + 1000), "update_time": str(t0 + 1_000_000),
+        },
+    ])
+    bf_cross = match_crossex_backfill_pairs(
+        pos_history=[*gc_dia_pos, *bg_pos_only],
+        existing_non_backfill_rounds=[r_nvd_mix],
+        now_ms=t0 + 2_000_000,
+        account_label="CrossEx(main) + Bitget(main)",
+    )
+    # NVD 的两条单腿（gc-okx 与 direct bitget）均被实时轮次 r_nvd_mix 剔除
+    assert bf_cross["excluded_live_overlap_count"] == 2
+    assert bf_cross["matched_pairs_count"] == 1
+    dia_row = bf_cross["rows"][0]
+    assert dia_row["card_name"] == "DIA"
+    assert dia_row["buy_ex"] == "bitget" and dia_row["sell_ex"] == "gc-binance"
+    assert dia_row["actual_trade_pnl_usdt"] == pytest.approx(-2047.57 + 2451.39)
+    assert dia_row["actual_funding_usdt"] == pytest.approx(460.09 - 120.00)
+    assert dia_row["actual_fee_usdt"] == pytest.approx(36.07 + 15.00)
+    assert dia_row["actual_net_pnl_usdt"] == pytest.approx(
+        dia_row["actual_trade_pnl_usdt"] + dia_row["actual_funding_usdt"] - dia_row["actual_fee_usdt"]
+    )
+
+    # 4) 端到端 Service：单源故障隔离（Bitget 429 时不影响纯 CrossEx 轮次，且含 Bitget 腿轮次绝不覆写既有真账）
+    db = await connect_database(str(tmp_path / "bg_iso.db"))
+    try:
+        await initialize_schema(db)
+        await _seed_round_sql(db, _round("r-gc-only", card_id="cg", buy_ex="gc-okx", sell_ex="gc-binance", symbol_a="NVDUSDT", symbol_b="NVDUSDT", opened_at_ms=t0, closed_at_ms=t0 + 1_010_000))
+        await _seed_round_sql(db, r_nvd_mix)
+        await db.execute("UPDATE astro_trade_rounds SET reconcile_status='VERIFIED', actual_net_pnl_usdt=8.88 WHERE round_id='nvd-mix'")
+        await db.commit()
+        repo = AstroTradeJournalRepository(db)
+        gc_conn = SimpleNamespace(id="1", enabled=True, exchange=AccountConnectionExchange.GATE_CROSSEX, account_label="GC主")
+        bg_conn = SimpleNamespace(id="2", enabled=True, exchange=AccountConnectionExchange.BITGET, account_label="BG主")
+        conn_svc = SimpleNamespace(
+            storage_ready=True,
+            list_enabled_connections_with_credentials=AsyncMock(return_value=[
+                (gc_conn, AccountConnectionSecretPayload(api_key="k1", api_secret="s1")),
+                (bg_conn, AccountConnectionSecretPayload(api_key="k2", api_secret="s2", passphrase="p2")),
+            ]),
+        )
+        fake_gc_adapter = SimpleNamespace(
+            fetch_bundle=AsyncMock(return_value=ReconcileBundle(
+                trades=_parse_trades([
+                    {"transaction_id": "g1", "symbol": "OKX_FUTURE_NVD_USDT", "exchange_type": "OKX", "side": "BUY", "position_side": "LONG", "qty": "10", "price": "4.7", "fee": "0.1", "fee_coin": "USDT", "rpnl": "0", "create_time": str(t0 + 1000)},
+                    {"transaction_id": "g2", "symbol": "BINANCE_FUTURE_NVD_USDT", "exchange_type": "BINANCE", "side": "SELL", "position_side": "SHORT", "qty": "10", "price": "4.8", "fee": "0.1", "fee_coin": "USDT", "rpnl": "0", "create_time": str(t0 + 1000)},
+                ]),
+                book_rows=[],
+                pos_history=[],
+            )),
+            fetch_pos_history_only=AsyncMock(return_value=gc_dia_pos),
+        )
+        fake_bg_fail_adapter = SimpleNamespace(
+            fetch_bundle=AsyncMock(side_effect=GateCrossExApiError("Bitget 限频", error_kind="rate_limited", retryable=True)),
+            fetch_pos_history_only=AsyncMock(return_value=bg_pos_only),
+        )
+        rec_svc = AstroTradeReconcilerService(
+            repo,
+            account_connection_service=conn_svc,
+            adapter=fake_gc_adapter,
+            bitget_adapter=fake_bg_fail_adapter,
+            min_batch_interval_s=0.0,
+        )
+        assert await rec_svc.is_key_configured() is True
+        res = await rec_svc.reconcile(mode="all", force=True, respect_cooldown=False)
+        assert res["ok"] is True
+        assert res["failed_count"] == 1
+        q = await repo.query_journal()
+        by_id = {it["round_id"]: it for it in q["items"]}
+        # nvd-mix 依赖 Bitget，Bitget 失败时严格保留原 VERIFIED +8.88 绝不降级覆写
+        assert by_id["nvd-mix"]["reconcile_status"] == "VERIFIED"
+        assert by_id["nvd-mix"]["actual_net_pnl_usdt"] == pytest.approx(8.88)
+        assert by_id["nvd-mix"]["reconcile_error"] and "Bitget" in by_id["nvd-mix"]["reconcile_error"]
+        # 纯 CrossEx 轮次正常落库
+        assert by_id["r-gc-only"]["reconcile_status"] == "SHARED_LEG"
+    finally:
+        await db.close()
+
+
+async def test_v2_bitget_redteam_multicoin_fee_usdc_pagination_and_no_verified_downgrade(tmp_path):
+    """红队 P1/P2 回归：
+    1) Bitget 多币种 feeDetail（BGB + USDT）逐币折算，绝不按 1:1 冒充 USDT；tradeSide='open'/'close' 推导 LONG/SHORT；
+    2) Bitget 分页超上限 fail-closed 抛异常防截断；Classic 模式(40085)归类 unsupported_account_mode 放行混合轮次落 PARTIAL；
+    3) 既有 VERIFIED 混合轮次在 Bitget 凭据停用/超留存期重算降级为 PARTIAL 时强制 preserve_existing_actuals=True；
+    4) Bitget USDC-FUTURES 腿在 fetch_bundle 中同步拉取。
+    """
+    t0 = 1_798_200_000_000
+
+    # 1) 多币种 feeDetail + tradeSide='open'/'close' 推导 + 未定价币种 BGB 走 price_lookup 或记 unpriced
+    parsed_bg = _parse_bitget_uta_trades(
+        [
+            {
+                "execId": "e-open", "orderId": "o1", "symbol": "BTCUSDC", "side": "sell",
+                "tradeSide": "open", "execPrice": "90000", "execQty": "0.1", "execTime": str(t0 + 1000),
+                "feeDetail": [{"feeCoin": "BGB", "fee": "0.5"}, {"feeCoin": "USDT", "fee": "0.2"}],
+                "execPnl": "0",
+            },
+            {
+                "execId": "e-close", "orderId": "o2", "symbol": "BTCUSDC", "side": "buy",
+                "tradeSide": "close", "execPrice": "89000", "execQty": "0.1", "execTime": str(t0 + 2000),
+                "feeDetail": [{"feeCoin": "USDT", "fee": "0.3"}],
+                "execPnl": "100.0",
+            },
+        ],
+        market_type="future",
+    )
+    assert parsed_bg[0].position_side == "SHORT"
+    assert parsed_bg[1].position_side == "SHORT"
+    assert parsed_bg[0].fee_items == (("BGB", 0.5), ("USDT", 0.2))
+
+    r_usdc = _round(
+        "bg-usdc", card_id="cu", buy_ex="gc-binance", sell_ex="bitget",
+        symbol_a="BTCUSDC", symbol_b="BTCUSDC", opened_at_ms=t0, closed_at_ms=t0 + 10_000,
+    )
+    gc_tr = _parse_trades([
+        {"transaction_id": "g1", "symbol": "BINANCE_FUTURE_BTC_USDC", "exchange_type": "BINANCE", "side": "BUY", "position_side": "LONG", "qty": "0.1", "price": "89900", "fee": "0.1", "fee_coin": "USDC", "rpnl": "0", "create_time": str(t0 + 1000)},
+        {"transaction_id": "g2", "symbol": "BINANCE_FUTURE_BTC_USDC", "exchange_type": "BINANCE", "side": "SELL", "position_side": "LONG", "qty": "0.1", "price": "89000", "fee": "0.1", "fee_coin": "USDC", "rpnl": "-90.0", "create_time": str(t0 + 2000)},
+    ])
+    [out_usdc] = reconcile_rounds_from_bundle(
+        target_rounds=[r_usdc],
+        all_overlap_rounds=[r_usdc],
+        events_by_round={},
+        bundle=ReconcileBundle(trades=[*gc_tr, *parsed_bg], book_rows=[], pos_history=[]),
+        now_ms=t0 + 20_000,
+        price_lookup=lambda c: 4.0 if c == "BGB" else None,
+    )
+    # 0.5 BGB * 4.0 = 2.0 U + 0.2 + 0.3 (BG) + 0.1 + 0.1 (GC) = 2.70 U
+    assert out_usdc.reconcile_status == "VERIFIED"
+    assert out_usdc.actual_fee_usdt == pytest.approx(2.70)
+
+    # 2) 既有 VERIFIED 混合轮次单边命中（模拟 Bitget 超 90 天留存期）不得降级覆盖为 PARTIAL
+    r_old_ver = _round(
+        "old-ver", card_id="cov", buy_ex="gc-binance", sell_ex="bitget",
+        symbol_a="BTCUSDC", symbol_b="BTCUSDC", opened_at_ms=t0, closed_at_ms=t0 + 10_000,
+        reconcile_status="VERIFIED",
+    )
+    [out_pres] = reconcile_rounds_from_bundle(
+        target_rounds=[r_old_ver],
+        all_overlap_rounds=[r_old_ver],
+        events_by_round={},
+        bundle=ReconcileBundle(trades=gc_tr, book_rows=[], pos_history=[]),
+        now_ms=t0 + 20_000,
+    )
+    assert out_pres.preserve_existing_actuals is True
+    assert out_pres.reconcile_status == "VERIFIED"
+
+    # 3) Bitget 分页超上限 fail-closed + USDC-FUTURES 拉取 + Classic 40085 归类
+    seen_cats: list[str] = []
+
+    def cap_handler(request: httpx.Request) -> httpx.Response:
+        seen_cats.append(request.url.params.get("category") or "")
+        if request.url.params.get("category") == "USDC-FUTURES":
+            return httpx.Response(200, json={"code": "00000", "data": {"cursor": None, "list": []}})
+        # 返回满页 100 条 + 新 cursor 触发 max_pages=1 熔断
+        cur = request.url.params.get("cursor") or "0"
+        return httpx.Response(
+            200,
+            json={
+                "code": "00000",
+                "data": {
+                    "cursor": f"next-{cur}",
+                    "list": [{"execId": f"id-{cur}-{i}", "symbol": "NVDUSDT", "side": "buy", "execPrice": "1", "execQty": "1", "createdTime": str(t0 + i)} for i in range(100)],
+                },
+            },
+        )
+
+    bg_creds = ResolvedBitgetCreds(status="ok", message="ok", account_label="BG", api_key="k", api_secret="s", passphrase="p")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(cap_handler)) as client:
+        adp = BitgetReconcilerAdapter(http_client=client, max_pages=1)
+        with pytest.raises(GateCrossExApiError, match="分页超过上限"):
+            await adp.fetch_bundle(start_ms=t0, end_ms=t0 + 1000, creds=bg_creds, include_usdc_futures=True)
+    assert "USDC-FUTURES" in seen_cats
+
+    # 4) Classic 40085 归类 unsupported_account_mode，放行 ESTIMATED 混合轮次先落 PARTIAL 不死循环
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(400, json={"code": "40085", "msg": "Classic Account API"})
+        )
+    ) as client:
+        adp_c = BitgetReconcilerAdapter(http_client=client)
+        with pytest.raises(GateCrossExApiError) as ei:
+            await adp_c.fetch_bundle(start_ms=t0, end_ms=t0 + 1000, creds=bg_creds)
+        assert ei.value.error_kind == "unsupported_account_mode" and ei.value.retryable is False
+
+    db = await connect_database(str(tmp_path / "classic_mix.db"))
+    try:
+        await initialize_schema(db)
+        await _seed_round_sql(db, r_usdc)
+        repo = AstroTradeJournalRepository(db)
+        gc_conn = SimpleNamespace(id="1", enabled=True, exchange=AccountConnectionExchange.GATE_CROSSEX, account_label="GC主")
+        bg_conn = SimpleNamespace(id="2", enabled=True, exchange=AccountConnectionExchange.BITGET, account_label="BG旧")
+        conn_svc = SimpleNamespace(
+            storage_ready=True,
+            list_enabled_connections_with_credentials=AsyncMock(return_value=[
+                (gc_conn, AccountConnectionSecretPayload(api_key="k1", api_secret="s1")),
+                (bg_conn, AccountConnectionSecretPayload(api_key="k2", api_secret="s2", passphrase="p2")),
+            ]),
+        )
+        rec_c = AstroTradeReconcilerService(
+            repo,
+            account_connection_service=conn_svc,
+            adapter=SimpleNamespace(fetch_bundle=AsyncMock(return_value=ReconcileBundle(trades=gc_tr, book_rows=[], pos_history=[]))),
+            bitget_adapter=SimpleNamespace(fetch_bundle=AsyncMock(side_effect=GateCrossExApiError("Classic", error_kind="unsupported_account_mode", retryable=False))),
+            min_batch_interval_s=0.0,
+        )
+        res_c = await rec_c.reconcile(mode="unreconciled", respect_cooldown=False)
+        assert res_c["ok"] is True and res_c["partial_count"] == 1
+        q_c = await repo.query_journal()
+        assert q_c["items"][0]["reconcile_status"] == "PARTIAL"
+        assert q_c["items"][0]["reconcile_error"] is None
     finally:
         await db.close()

@@ -746,7 +746,7 @@ export function AstroJournalPage() {
               ) : null}
             </div>
             <p className="aj-hero-sub">
-              单腿本金口径 · 共享腿移动均价隔离合仓 rpnl · 支持 Gate CrossEx 90 天只读回溯（东八区 UTC+8 分日）
+              单腿本金口径 · 共享腿移动均价隔离合仓 rpnl · 支持 Gate CrossEx 与直连 Bitget 双源真账对账及 90 天回溯（东八区 UTC+8 分日）
             </p>
           </div>
         </div>
@@ -1505,9 +1505,9 @@ export function AstroJournalPage() {
                                         : r.reconcile_status === "SHARED_LEG" && peers.length > 0
                                           ? `与 ${peers.map((p) => `${p.card_name}(${p.leg}腿)`).join("、")} 共享同所合约，已启用非对称因果窗与时间序移动均价子账本核算。`
                                           : r.reconcile_status === "PARTIAL"
-                                            ? "存在非 Gate CrossEx 直连腿未接入真账，该单边半真账已自动从顶部 KPI 与曲线统计中隔离。"
+                                            ? "存在未接入或未配置只读 Key 的交易所腿，该单边半真账已自动从顶部 KPI 与曲线统计中隔离。"
                                             : actualReady
-                                              ? "双腿均由 Gate CrossEx 真账流水精确核对，满足 净盈亏 = 价差 + 资费 - 手续费。"
+                                              ? "双腿均由交易所真账流水（Gate CrossEx / 直连 Bitget）精确核对，满足 净盈亏 = 价差 + 资费 - 手续费。"
                                               : "当前为估算态（未含手续费与资金费），点击顶栏「同步真账」即可回填交易所实盘账单。"}
                                     </p>
                                     {r.reconcile_error ? (

@@ -45,9 +45,13 @@ from app.models.account_connection import AccountConnectionExchange, AccountConn
 from app.services.astro_thresholds import is_ratio_pair_type
 from app.services.liq_stress_model import extract_canonical_base_and_multiplier
 from app.services.position_liq_fetchers import (
+    BITGET_API_BASE,
     DEFAULT_REQUEST_TIMEOUT,
     GATE_API_BASE,
     STABLE_COINS,
+    _BITGET_AUTH_CODES,
+    _BITGET_RATE_LIMIT_CODES,
+    _bitget_sign_headers,
     _parse_crossex_sub_exchange_and_dex,
     gate_v4_sign_headers,
 )
@@ -101,6 +105,11 @@ _RECONCILE_EXTRA_ALIASES: dict[tuple[str, str, str], tuple[str, float]] = {
 _USDT_CEX_SUB_EXCHANGES = frozenset({"binance", "okx", "gate", "bybit", "bitget", "aster"})
 _FUNDING_STATEMENT_TYPES = frozenset({"FUNDING_FEE", "INTEREST_ISOLATED", "SECURITY_DIVIDEND"})
 _FEE_ONLY_STATEMENT_TYPES = frozenset({"LIQUIDATION_FEE"})
+VenueSource = Literal["crossex", "direct_bitget", "unsupported"]
+_BITGET_UTA_PAGE_LIMIT = 100
+_BITGET_UTA_MAX_PAGES = 200  # 200 * 100 = 20,000 条/30天窗，与 CrossEx 单窗容量对齐
+_BITGET_CLASSIC_UNSUPPORTED_CODES = frozenset({"40084", "40085"})
+_BITGET_DIRECT_VENUES = frozenset({"bitget", "bitgetr"})
 
 _SUB_EX_ALIASES = {
     "bn": "binance",
@@ -165,6 +174,16 @@ class ResolvedCrossExCreds:
     api_secret: str = field(default="", repr=False)
 
 
+@dataclass(slots=True)
+class ResolvedBitgetCreds:
+    status: Literal["ok", "unconfigured", "ambiguous_account", "misconfigured", "error"]
+    message: str
+    account_label: str = ""
+    api_key: str = field(default="", repr=False)
+    api_secret: str = field(default="", repr=False)
+    passphrase: str = field(default="", repr=False)
+
+
 @dataclass(frozen=True, slots=True)
 class _LegSpec:
     leg: Literal["A", "B"]
@@ -179,10 +198,15 @@ class _LegSpec:
     price_multiplier: float  # 将原始成交价乘以该系数对齐到 canonical 单币价
     open_side: str  # "BUY" (A腿做多) | "SELL" (B腿做空)
     position_side: str  # "LONG" | "SHORT"
+    venue_source: VenueSource = "crossex"
 
     @property
-    def match_key(self) -> tuple[str, str, str, str]:
-        return (self.sub_exchange, self.dex, self.market_type, self.canonical_base)
+    def is_supported(self) -> bool:
+        return self.venue_source in ("crossex", "direct_bitget")
+
+    @property
+    def match_key(self) -> tuple[str, str, str, str, str]:
+        return (self.venue_source, self.sub_exchange, self.dex, self.market_type, self.canonical_base)
 
 
 @dataclass(slots=True)
@@ -205,6 +229,8 @@ class _ParsedTrade:
     rpnl: float | None
     create_time_ms: int
     explicit_dex: bool = False
+    venue_source: VenueSource = "crossex"
+    fee_items: tuple[tuple[str, float], ...] = ()
 
 
 @dataclass(slots=True)
@@ -221,6 +247,8 @@ class _ParsedBookRow:
     change: float
     create_time_ms: int
     explicit_dex: bool = False
+    venue_source: VenueSource = "crossex"
+    fee_items: tuple[tuple[str, float], ...] = ()
 
 
 @dataclass(slots=True)
@@ -249,6 +277,7 @@ class _ParsedPosHistory:
     quote_coin: str = ""
     raw_mult: float = 1.0
     price_multiplier: float = 1.0
+    venue_source: VenueSource = "crossex"
 
 
 @dataclass(slots=True)
@@ -546,6 +575,12 @@ def _build_leg_spec(round_row: Mapping[str, Any], leg: Literal["A", "B"]) -> _Le
     if raw_mult >= 10.0 and abs(eff_mult - 1.0) < 1e-9:
         eff_mult = alias_mult / raw_mult
 
+    venue_source: VenueSource = (
+        "crossex"
+        if is_gc
+        else ("direct_bitget" if cleaned_ex in _BITGET_DIRECT_VENUES else "unsupported")
+    )
+
     return _LegSpec(
         leg=leg,
         raw_ex=raw_ex,
@@ -559,6 +594,7 @@ def _build_leg_spec(round_row: Mapping[str, Any], leg: Literal["A", "B"]) -> _Le
         price_multiplier=eff_mult,
         open_side="BUY" if is_a else "SELL",
         position_side="LONG" if is_a else "SHORT",
+        venue_source=venue_source,
     )
 
 
@@ -571,7 +607,10 @@ def _item_matches_leg(
     explicit_dex: bool,
     spec: _LegSpec,
     item_position_side: str = "",
+    item_venue_source: VenueSource = "crossex",
 ) -> bool:
+    if item_venue_source != spec.venue_source:
+        return False
     if sub_exchange != spec.sub_exchange:
         return False
     if market_type != spec.market_type:
@@ -1054,6 +1093,59 @@ async def resolve_gate_crossex_credentials(
     )
 
 
+async def resolve_bitget_credentials(
+    account_connection_service: Any,
+) -> ResolvedBitgetCreds:
+    """严格仅从 account_connections 读取已启用的 exchange='bitget' 只读凭据（零 env 混用、防串账）。"""
+    if account_connection_service is None or not getattr(account_connection_service, "storage_ready", False):
+        return ResolvedBitgetCreds(
+            status="unconfigured",
+            message="未配置已启用的 Bitget 纯只读 API Key",
+        )
+    list_fn = getattr(account_connection_service, "list_enabled_connections_with_credentials", None)
+    if not callable(list_fn):
+        return ResolvedBitgetCreds(
+            status="unconfigured",
+            message="账户连接服务不支持凭据读取",
+        )
+    try:
+        pairs = list(await list_fn())
+    except Exception:  # noqa: BLE001
+        return ResolvedBitgetCreds(
+            status="error",
+            message="读取 Bitget 账户连接失败",
+        )
+
+    bg_pairs: list[tuple[Any, AccountConnectionSecretPayload]] = [
+        (conn, creds)
+        for conn, creds in pairs
+        if getattr(conn, "enabled", False)
+        and getattr(conn, "exchange", None) == AccountConnectionExchange.BITGET
+        and creds.api_key
+        and creds.api_secret
+        and creds.passphrase
+    ]
+    if not bg_pairs:
+        return ResolvedBitgetCreds(
+            status="unconfigured",
+            message="未配置已启用的 Bitget 纯只读 API Key",
+        )
+    if len(bg_pairs) >= 2:
+        return ResolvedBitgetCreds(
+            status="ambiguous_account",
+            message=f"检测到 {len(bg_pairs)} 个启用的 Bitget 连接，为防串账已停止自动猜测",
+        )
+    conn, creds = bg_pairs[0]
+    return ResolvedBitgetCreds(
+        status="ok",
+        message="ok",
+        account_label=str(getattr(conn, "account_label", "") or "Bitget"),
+        api_key=creds.api_key,
+        api_secret=creds.api_secret,
+        passphrase=creds.passphrase,
+    )
+
+
 class GateCrossExReconcilerAdapter:
     """Gate CrossEx v4 纯只读历史对账适配器（复用 position_liq_fetchers 同款 HMAC-SHA512）。"""
 
@@ -1265,6 +1357,598 @@ class GateCrossExReconcilerAdapter:
         return _parse_pos_history(raw_pos)
 
 
+def _extract_quote_coin_from_bitget_symbol(raw_symbol: str, category: str = "") -> str:
+    upper = raw_symbol.strip().upper()
+    for quote in ("USDT", "USDC", "USD"):
+        if upper.endswith(quote) and len(upper) > len(quote):
+            return quote
+    cat_u = category.strip().upper()
+    if "USDT" in cat_u:
+        return "USDT"
+    if "USDC" in cat_u:
+        return "USDC"
+    return ""
+
+
+def _parse_bitget_uta_trades(raw_rows: list[dict[str, Any]], *, market_type: str) -> list[_ParsedTrade]:
+    out: list[_ParsedTrade] = []
+    for row in raw_rows:
+        raw_sym = str(row.get("symbol") or "").strip().upper()
+        if not raw_sym:
+            continue
+        base, _raw_mult = extract_canonical_base_and_multiplier(raw_sym)
+        if not base:
+            continue
+        canon_base, _alias_mult = _canonicalize_with_aliases(base, "bitget", "", market_type)
+        qty = _to_float(row.get("execQty"))
+        price = _to_float(row.get("execPrice"))
+        ts = _to_ms(row.get("createdTime")) or _to_ms(row.get("execTime")) or _to_ms(row.get("updatedTime"))
+        side = str(row.get("side") or "").strip().upper()
+        if qty is None or qty <= 0 or price is None or price <= 0 or ts is None or side not in ("BUY", "SELL"):
+            continue
+        pos_side = str(row.get("posSide") or row.get("holdSide") or "").strip().upper()
+        if pos_side not in ("LONG", "SHORT"):
+            tside = str(row.get("tradeSide") or "").strip().lower()
+            if "long" in tside:
+                pos_side = "LONG"
+            elif "short" in tside:
+                pos_side = "SHORT"
+            elif tside == "open":
+                pos_side = "LONG" if side == "BUY" else "SHORT"
+            elif tside == "close":
+                pos_side = "LONG" if side == "SELL" else "SHORT"
+            else:
+                pos_side = ""
+
+        # Bitget UTA v3 feeDetail: 按币种逐项保留（严禁异币种直接相加冒充 USDT）
+        fee_items_list: list[tuple[str, float]] = []
+        fee_detail = row.get("feeDetail")
+        if isinstance(fee_detail, list) and fee_detail:
+            for fd in fee_detail:
+                if not isinstance(fd, dict):
+                    continue
+                fv = _to_float(fd.get("fee"))
+                if fv is None:
+                    continue
+                fc = str(fd.get("feeCoin") or "USDT").strip().upper() or "USDT"
+                fee_items_list.append((fc, fv))
+        else:
+            fv = _to_float(row.get("fee"))
+            fc = str(row.get("feeCoin") or "USDT").strip().upper() or "USDT"
+            if fv is not None:
+                fee_items_list.append((fc, fv))
+
+        first_coin = fee_items_list[0][0] if fee_items_list else "USDT"
+        first_fee = fee_items_list[0][1] if len(fee_items_list) == 1 else sum(v for _, v in fee_items_list)
+
+        rpnl = _to_float(row.get("execPnl"))
+        out.append(
+            _ParsedTrade(
+                transaction_id=f"bg:{row.get('execId') or ''}",
+                order_id=str(row.get("orderId") or ""),
+                symbol=raw_sym,
+                sub_exchange="bitget",
+                dex="",
+                market_type=market_type,
+                canonical_base=canon_base,
+                business_type="SPOT" if market_type == "spot" else "FUTURE",
+                side=side,
+                position_side=pos_side,
+                qty=qty,
+                price=price,
+                fx_rate=1.0,
+                fee=first_fee,
+                fee_coin=first_coin,
+                rpnl=rpnl,
+                create_time_ms=ts,
+                explicit_dex=False,
+                venue_source="direct_bitget",
+                fee_items=tuple(fee_items_list),
+            )
+        )
+    out.sort(key=lambda t: (t.create_time_ms, t.transaction_id))
+    return out
+
+
+def _parse_bitget_uta_book_rows(raw_rows: list[dict[str, Any]], *, market_type: str = "future") -> list[_ParsedBookRow]:
+    """解析 Bitget UTA v3 financial-records（仅归集资金费 SETTLE_FEE/FUNDING_FEE 与强平费，绝不双计成交手续费）。"""
+    out: list[_ParsedBookRow] = []
+    for row in raw_rows:
+        raw_type = str(row.get("type") or "").strip().upper()
+        if not raw_type:
+            continue
+        if "SETTLE_FEE" in raw_type or "FUNDING_FEE" in raw_type or "DIVIDEND" in raw_type:
+            stmt_type = "FUNDING_FEE"
+        elif "LIQUIDATION_FEE" in raw_type or "LIQ_FEE" in raw_type:
+            stmt_type = "LIQUIDATION_FEE"
+        else:
+            # OPEN_LONG / CLOSE_LONG / OPEN_SHORT / CLOSE_SHORT / TRANSFER 等绝不混入
+            continue
+        raw_sym = str(row.get("symbol") or "").strip().upper()
+        if not raw_sym:
+            continue
+        base, _raw_mult = extract_canonical_base_and_multiplier(raw_sym)
+        if not base:
+            continue
+        canon_base, _alias_mult = _canonicalize_with_aliases(base, "bitget", "", market_type)
+        amount = _to_float(row.get("amount"))
+        ts = _to_ms(row.get("ts")) or _to_ms(row.get("createdTime"))
+        if amount is None or ts is None:
+            continue
+        out.append(
+            _ParsedBookRow(
+                record_id=f"bg:{row.get('id') or ''}",
+                statement_type=stmt_type,
+                exchange_type="BITGET",
+                coin=str(row.get("coin") or "USDT").strip().upper() or "USDT",
+                symbol=raw_sym,
+                sub_exchange="bitget",
+                dex="",
+                market_type=market_type,
+                canonical_base=canon_base,
+                change=amount,
+                create_time_ms=ts,
+                explicit_dex=False,
+                venue_source="direct_bitget",
+            )
+        )
+    out.sort(key=lambda b: (b.create_time_ms, b.record_id))
+    return out
+
+
+def _parse_bitget_uta_pos_history(raw_rows: list[dict[str, Any]]) -> list[_ParsedPosHistory]:
+    """解析 Bitget UTA v3 /api/v3/position/history-position（openFeeTotal/closeFeeTotal 负为支出，取反对齐系统正支出/负返佣符号）。"""
+    out: list[_ParsedPosHistory] = []
+    for row in raw_rows:
+        raw_sym = str(row.get("symbol") or "").strip().upper()
+        if not raw_sym:
+            continue
+        cat = str(row.get("category") or "").strip().upper()
+        market_type = "spot" if cat == "SPOT" else "future"
+        base, raw_mult = extract_canonical_base_and_multiplier(raw_sym)
+        if not base:
+            continue
+        raw_mult = raw_mult if raw_mult > 0 else 1.0
+        canon_base, alias_mult = _canonicalize_with_aliases(base, "bitget", "", market_type)
+        eff_mult = alias_mult / raw_mult if raw_mult > 0 else alias_mult
+
+        c_ts = _to_ms(row.get("createdTime")) or _to_ms(row.get("updatedTime"))
+        u_ts = _to_ms(row.get("updatedTime")) or c_ts
+        if c_ts is None or u_ts is None:
+            continue
+        pos_side = str(row.get("posSide") or "").strip().upper()
+        if pos_side not in ("LONG", "SHORT"):
+            pos_side = ""
+
+        open_avg = _to_float(row.get("openPriceAvg"))
+        close_avg = _to_float(row.get("closePriceAvg"))
+        close_qty = _to_float(row.get("closeTotalPos"))
+        open_qty = _to_float(row.get("openTotalPos"))
+        closed_value = (
+            close_qty * close_avg
+            if (close_qty is not None and close_avg is not None and close_qty > 0 and close_avg > 0)
+            else None
+        )
+        # Bitget UTA 实盘实锤：openFeeTotal / closeFeeTotal 负数为手续费支出，正数为返佣 -> 取反转为系统正支出/负返佣
+        ofee = _to_float(row.get("openFeeTotal")) or 0.0
+        cfee = _to_float(row.get("closeFeeTotal")) or 0.0
+        fee_cost = -(ofee + cfee)
+        quote_coin = _extract_quote_coin_from_bitget_symbol(raw_sym, cat)
+
+        out.append(
+            _ParsedPosHistory(
+                position_id=str(row.get("positionId") or ""),
+                symbol=raw_sym,
+                sub_exchange="bitget",
+                dex="",
+                market_type=market_type,
+                canonical_base=canon_base,
+                closed_type="COMPLETE_CLOSED",
+                closed_pnl=_to_float(row.get("cumRealisedPnl")),
+                open_avg_price=open_avg,
+                closed_avg_price=close_avg,
+                closed_qty=close_qty,
+                fee=fee_cost,
+                liq_fee=0.0,
+                funding_fee=_to_float(row.get("totalFunding")) or 0.0,
+                position_side=pos_side,
+                create_time_ms=c_ts,
+                update_time_ms=u_ts,
+                explicit_dex=False,
+                closed_value=closed_value,
+                max_position_qty=open_qty if open_qty is not None else close_qty,
+                business_type="FUTURE" if market_type == "future" else "SPOT",
+                quote_coin=quote_coin,
+                raw_mult=raw_mult,
+                price_multiplier=eff_mult,
+                venue_source="direct_bitget",
+            )
+        )
+    return out
+
+
+class BitgetReconcilerAdapter:
+    """Bitget UTA v3 纯只读历史对账适配器（复用 position_liq_fetchers 同款 HMAC-SHA256 签名）。"""
+
+    def __init__(
+        self,
+        *,
+        http_client: httpx.AsyncClient | None = None,
+        timeout: float = DEFAULT_REQUEST_TIMEOUT,
+        base_url: str = BITGET_API_BASE,
+        max_pages: int = _BITGET_UTA_MAX_PAGES,
+        sleep_fn: Callable[[float], Any] = asyncio.sleep,
+    ) -> None:
+        self._http_client = http_client
+        self._timeout = timeout
+        self._base_url = base_url.rstrip("/")
+        self._max_pages = max(1, int(max_pages))
+        self._sleep_fn = sleep_fn
+
+    async def _signed_get_page(
+        self,
+        client: httpx.AsyncClient,
+        *,
+        path: str,
+        endpoint_label: str,
+        params: dict[str, Any],
+        creds: ResolvedBitgetCreds,
+    ) -> tuple[list[dict[str, Any]], str | None]:
+        qs = urlencode([(k, v) for k, v in params.items() if v is not None])
+        req_path = f"{path}?{qs}" if qs else path
+        url = f"{self._base_url}{req_path}"
+        secret_payload = AccountConnectionSecretPayload(
+            api_key=creds.api_key,
+            api_secret=creds.api_secret,
+            passphrase=creds.passphrase,
+        )
+
+        for attempt in range(2):
+            headers = _bitget_sign_headers(secret_payload, "GET", req_path)
+            try:
+                resp = await client.get(url, headers=headers, timeout=self._timeout)
+            except (httpx.HTTPError, TimeoutError) as exc:
+                if attempt == 0:
+                    await self._sleep_fn(0.8)
+                    continue
+                raise GateCrossExApiError(
+                    f"Bitget {endpoint_label} 网络异常: {type(exc).__name__}",
+                    error_kind="error",
+                    retryable=True,
+                ) from None
+
+            if resp.status_code == 429 and attempt == 0:
+                await self._sleep_fn(1.0)
+                continue
+            if resp.status_code in (401, 403):
+                raise GateCrossExApiError(
+                    f"Bitget {endpoint_label} 鉴权失败或缺少只读权限 (HTTP {resp.status_code})",
+                    status_code=resp.status_code,
+                    error_kind="auth_error",
+                    retryable=False,
+                )
+            try:
+                payload = resp.json()
+            except ValueError:
+                raise GateCrossExApiError(
+                    f"Bitget {endpoint_label} 响应 JSON 无效 (HTTP {resp.status_code})",
+                    status_code=resp.status_code,
+                    error_kind="error",
+                    retryable=resp.status_code >= 500,
+                ) from None
+
+            if not isinstance(payload, dict):
+                raise GateCrossExApiError(
+                    f"Bitget {endpoint_label} 响应格式无效",
+                    status_code=resp.status_code,
+                    error_kind="error",
+                    retryable=False,
+                )
+            code = str(payload.get("code") or "")
+            if code in _BITGET_RATE_LIMIT_CODES and attempt == 0:
+                await self._sleep_fn(1.0)
+                continue
+            if code in _BITGET_AUTH_CODES:
+                raise GateCrossExApiError(
+                    f"Bitget {endpoint_label} 鉴权失败 (code={code})",
+                    status_code=resp.status_code,
+                    error_kind="auth_error",
+                    retryable=False,
+                )
+            if code in _BITGET_RATE_LIMIT_CODES:
+                raise GateCrossExApiError(
+                    f"Bitget {endpoint_label} 触发限频 (code={code})",
+                    status_code=resp.status_code,
+                    error_kind="rate_limited",
+                    retryable=True,
+                )
+            msg_text = str(payload.get("msg") or "")
+            if code in _BITGET_CLASSIC_UNSUPPORTED_CODES or (
+                resp.status_code == 400 and ("classic" in msg_text.lower() or "unified account" in msg_text.lower())
+            ):
+                raise GateCrossExApiError(
+                    f"Bitget {endpoint_label} 不支持当前经典账户模式（仅支持 UTA 统一账户 v3）",
+                    status_code=resp.status_code,
+                    error_kind="unsupported_account_mode",
+                    retryable=False,
+                )
+            if resp.status_code != 200 or code != "00000":
+                raise GateCrossExApiError(
+                    f"Bitget {endpoint_label} 接口异常 (HTTP {resp.status_code}, code={code or 'unknown'})",
+                    status_code=resp.status_code,
+                    error_kind="error",
+                    retryable=resp.status_code >= 500,
+                )
+            data = payload.get("data")
+            if isinstance(data, dict):
+                raw_list = data.get("list")
+                rows = [r for r in raw_list if isinstance(r, dict)] if isinstance(raw_list, list) else []
+                cursor = str(data.get("cursor") or "").strip() or None
+                return rows, cursor
+            if isinstance(data, list):
+                return [r for r in data if isinstance(r, dict)], None
+            return [], None
+        raise GateCrossExApiError(f"Bitget {endpoint_label} 重试耗尽", retryable=True)
+
+    async def _fetch_windowed_cursor(
+        self,
+        client: httpx.AsyncClient,
+        *,
+        path: str,
+        endpoint_label: str,
+        category: str,
+        start_ms: int,
+        end_ms: int,
+        creds: ResolvedBitgetCreds,
+        dedup_key: Callable[[dict[str, Any]], str | None],
+    ) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        left = max(0, int(start_ms))
+        final_end = max(left, int(end_ms))
+
+        while left <= final_end:
+            right = min(final_end, left + MAX_HISTORY_WINDOW_MS)
+            cursor: str | None = None
+            seen_cursors: set[str] = set()
+            for _page in range(self._max_pages):
+                params: dict[str, Any] = {
+                    "category": category,
+                    "startTime": left,
+                    "endTime": right,
+                    "limit": _BITGET_UTA_PAGE_LIMIT,
+                }
+                if cursor:
+                    params["cursor"] = cursor
+                batch, next_cursor = await self._signed_get_page(
+                    client,
+                    path=path,
+                    endpoint_label=endpoint_label,
+                    params=params,
+                    creds=creds,
+                )
+                added_in_page = 0
+                for row in batch:
+                    key = dedup_key(row)
+                    if key is not None:
+                        if key in seen_ids:
+                            continue
+                        seen_ids.add(key)
+                    out.append(row)
+                    added_in_page += 1
+                if len(batch) < _BITGET_UTA_PAGE_LIMIT or not next_cursor or next_cursor in seen_cursors:
+                    break
+                if added_in_page == 0:
+                    break
+                seen_cursors.add(next_cursor)
+                cursor = next_cursor
+            else:
+                raise GateCrossExApiError(
+                    f"Bitget {endpoint_label} 分页超过上限({self._max_pages}页)，为防截断已中止",
+                    error_kind="error",
+                    retryable=False,
+                )
+            left = right + 1
+        return out
+
+    async def fetch_bundle(
+        self,
+        *,
+        start_ms: int,
+        end_ms: int,
+        creds: ResolvedBitgetCreds,
+        include_spot: bool = False,
+        include_usdc_futures: bool = False,
+    ) -> ReconcileBundle:
+        owns_client = self._http_client is None
+        client = self._http_client or httpx.AsyncClient(timeout=self._timeout)
+        try:
+            task_meta: list[tuple[str, str, Any]] = [
+                (
+                    "fills",
+                    "future",
+                    self._fetch_windowed_cursor(
+                        client,
+                        path="/api/v3/trade/fills",
+                        endpoint_label="UTA USDT 合约成交",
+                        category="USDT-FUTURES",
+                        start_ms=start_ms,
+                        end_ms=end_ms,
+                        creds=creds,
+                        dedup_key=lambda r: str(r.get("execId") or "") or None,
+                    ),
+                ),
+                (
+                    "bills",
+                    "future",
+                    self._fetch_windowed_cursor(
+                        client,
+                        path="/api/v3/account/financial-records",
+                        endpoint_label="UTA USDT 合约账本",
+                        category="USDT-FUTURES",
+                        start_ms=start_ms,
+                        end_ms=end_ms,
+                        creds=creds,
+                        dedup_key=lambda r: str(r.get("id") or "") or None,
+                    ),
+                ),
+                (
+                    "pos",
+                    "future",
+                    self._fetch_windowed_cursor(
+                        client,
+                        path="/api/v3/position/history-position",
+                        endpoint_label="UTA USDT 历史仓位",
+                        category="USDT-FUTURES",
+                        start_ms=start_ms,
+                        end_ms=end_ms,
+                        creds=creds,
+                        dedup_key=lambda r: (
+                            f"{r.get('positionId')}|{r.get('updatedTime')}"
+                            if r.get("positionId") is not None
+                            else None
+                        ),
+                    ),
+                ),
+            ]
+            if include_usdc_futures:
+                task_meta.extend(
+                    [
+                        (
+                            "fills",
+                            "future",
+                            self._fetch_windowed_cursor(
+                                client,
+                                path="/api/v3/trade/fills",
+                                endpoint_label="UTA USDC 合约成交",
+                                category="USDC-FUTURES",
+                                start_ms=start_ms,
+                                end_ms=end_ms,
+                                creds=creds,
+                                dedup_key=lambda r: str(r.get("execId") or "") or None,
+                            ),
+                        ),
+                        (
+                            "bills",
+                            "future",
+                            self._fetch_windowed_cursor(
+                                client,
+                                path="/api/v3/account/financial-records",
+                                endpoint_label="UTA USDC 合约账本",
+                                category="USDC-FUTURES",
+                                start_ms=start_ms,
+                                end_ms=end_ms,
+                                creds=creds,
+                                dedup_key=lambda r: str(r.get("id") or "") or None,
+                            ),
+                        ),
+                        (
+                            "pos",
+                            "future",
+                            self._fetch_windowed_cursor(
+                                client,
+                                path="/api/v3/position/history-position",
+                                endpoint_label="UTA USDC 历史仓位",
+                                category="USDC-FUTURES",
+                                start_ms=start_ms,
+                                end_ms=end_ms,
+                                creds=creds,
+                                dedup_key=lambda r: (
+                                    f"{r.get('positionId')}|{r.get('updatedTime')}"
+                                    if r.get("positionId") is not None
+                                    else None
+                                ),
+                            ),
+                        ),
+                    ]
+                )
+            if include_spot:
+                task_meta.append(
+                    (
+                        "fills",
+                        "spot",
+                        self._fetch_windowed_cursor(
+                            client,
+                            path="/api/v3/trade/fills",
+                            endpoint_label="UTA 现货成交",
+                            category="SPOT",
+                            start_ms=start_ms,
+                            end_ms=end_ms,
+                            creds=creds,
+                            dedup_key=lambda r: str(r.get("execId") or "") or None,
+                        ),
+                    )
+                )
+            results = await asyncio.gather(*(t[2] for t in task_meta))
+        finally:
+            if owns_client:
+                await client.aclose()
+
+        trades: list[_ParsedTrade] = []
+        book_rows: list[_ParsedBookRow] = []
+        pos_rows: list[_ParsedPosHistory] = []
+        for (kind, mtype, _coro), rows in zip(task_meta, results, strict=True):
+            if kind == "fills":
+                trades.extend(_parse_bitget_uta_trades(rows, market_type=mtype))
+            elif kind == "bills":
+                book_rows.extend(_parse_bitget_uta_book_rows(rows, market_type=mtype))
+            elif kind == "pos":
+                pos_rows.extend(_parse_bitget_uta_pos_history(rows))
+        trades.sort(key=lambda t: (t.create_time_ms, t.transaction_id))
+        book_rows.sort(key=lambda b: (b.create_time_ms, b.record_id))
+        return ReconcileBundle(
+            trades=trades,
+            book_rows=book_rows,
+            pos_history=pos_rows,
+        )
+
+    async def fetch_pos_history_only(
+        self,
+        *,
+        start_ms: int,
+        end_ms: int,
+        creds: ResolvedBitgetCreds,
+    ) -> list[_ParsedPosHistory]:
+        """仅单端点分段只读拉取 Bitget UTA /api/v3/position/history-position（USDT-FUTURES + USDC-FUTURES）。"""
+        owns_client = self._http_client is None
+        client = self._http_client or httpx.AsyncClient(timeout=self._timeout)
+        try:
+            usdt_rows, usdc_rows = await asyncio.gather(
+                self._fetch_windowed_cursor(
+                    client,
+                    path="/api/v3/position/history-position",
+                    endpoint_label="UTA USDT 历史仓位",
+                    category="USDT-FUTURES",
+                    start_ms=start_ms,
+                    end_ms=end_ms,
+                    creds=creds,
+                    dedup_key=lambda r: (
+                        f"{r.get('positionId')}|{r.get('updatedTime')}"
+                        if r.get("positionId") is not None
+                        else None
+                    ),
+                ),
+                self._fetch_windowed_cursor(
+                    client,
+                    path="/api/v3/position/history-position",
+                    endpoint_label="UTA USDC 历史仓位",
+                    category="USDC-FUTURES",
+                    start_ms=start_ms,
+                    end_ms=end_ms,
+                    creds=creds,
+                    dedup_key=lambda r: (
+                        f"{r.get('positionId')}|{r.get('updatedTime')}"
+                        if r.get("positionId") is not None
+                        else None
+                    ),
+                ),
+            )
+        finally:
+            if owns_client:
+                await client.aclose()
+        return _parse_bitget_uta_pos_history([*usdt_rows, *usdc_rows])
+
+
 def _parse_trades(raw_rows: list[dict[str, Any]]) -> list[_ParsedTrade]:
     out: list[_ParsedTrade] = []
     for row in raw_rows:
@@ -1447,16 +2131,16 @@ def reconcile_rounds_from_bundle(
                 leg_map[lg] = sp
         specs_by_round[rid] = leg_map
 
-    # 2) 按 (match_key) 索引所有 gc-* 腿，严格按未扩窗原始生命周期判定真实并发 SHARED_LEG，
+    # 2) 按 (match_key) 索引所有已支持对账腿（CrossEx gc-* 与直连 Bitget），严格按未扩窗原始生命周期判定真实并发 SHARED_LEG，
     #    并对串行相邻轮次（prev_raw_end <= next_raw_start）在分界中点截断扩窗，绝不误标 SHARED_LEG 或跨轮串账
-    key_entries: dict[tuple[str, str, str, str], list[tuple[str, _LegSpec, tuple[int, int], tuple[int, int]]]] = {}
+    key_entries: dict[tuple[str, str, str, str, str], list[tuple[str, _LegSpec, tuple[int, int], tuple[int, int]]]] = {}
     leg_win_by_round: dict[tuple[str, Literal["A", "B"]], tuple[int, int]] = {}
     for rid, leg_map in specs_by_round.items():
         rw = raw_win_by_round[rid]
         pw = win_by_round[rid]
         for lg, sp in leg_map.items():
             leg_win_by_round[(rid, lg)] = pw
-            if sp.is_gc:
+            if sp.is_supported:
                 key_entries.setdefault(sp.match_key, []).append((rid, sp, rw, pw))
 
     for entries in key_entries.values():
@@ -1481,13 +2165,13 @@ def reconcile_rounds_from_bundle(
                     cur_e = min(cur_e, max(cur_s, mid - 1))
             leg_win_by_round[(rid_a, sp_a.leg)] = (cur_s, max(cur_s, cur_e))
 
-    # 3) 对每个目标轮次每个 gc-* 腿计算其真实重叠 peer 列表（仅未扩窗原始生命周期相交）
+    # 3) 对每个目标轮次每个已支持对账腿计算其真实重叠 peer 列表（仅未扩窗原始生命周期相交）
     shared_peers_by_round_leg: dict[tuple[str, Literal["A", "B"]], list[tuple[str, _LegSpec]]] = {}
     for row in target_rounds:
         rid = str(row["round_id"])
         rw = raw_win_by_round[rid]
         for lg, sp in specs_by_round.get(rid, {}).items():
-            if not sp.is_gc:
+            if not sp.is_supported:
                 continue
             peers: list[tuple[str, _LegSpec]] = []
             for other_rid, other_sp, other_rw, _other_pw in key_entries.get(sp.match_key, []):
@@ -1532,7 +2216,7 @@ def reconcile_rounds_from_bundle(
         active: list[tuple[str, _LegSpec]] = []
         for rid, leg_map in specs_by_round.items():
             for lg, sp in leg_map.items():
-                if not sp.is_gc:
+                if not sp.is_supported:
                     continue
                 w = leg_win_by_round.get((rid, lg), win_by_round[rid])
                 if not (w[0] <= trade.create_time_ms <= w[1]):
@@ -1545,6 +2229,7 @@ def reconcile_rounds_from_bundle(
                     explicit_dex=trade.explicit_dex,
                     spec=sp,
                     item_position_side=trade.position_side,
+                    item_venue_source=trade.venue_source,
                 ):
                     active.append((rid, sp))
         if not active:
@@ -1570,7 +2255,15 @@ def reconcile_rounds_from_bundle(
                 for rid, sp in active
             }
 
-        fee_usd, fee_unpriced = _convert_coin_to_usdt(trade.fee, trade.fee_coin, price_lookup=price_lookup)
+        fee_pairs = trade.fee_items if trade.fee_items else ((trade.fee_coin, trade.fee),)
+        fee_usd_total = 0.0
+        unpriced_fee_coins: list[str] = []
+        for f_coin, f_amt in fee_pairs:
+            conv_usd, conv_unpriced = _convert_coin_to_usdt(f_amt, f_coin, price_lookup=price_lookup)
+            if conv_unpriced:
+                unpriced_fee_coins.append(f_coin)
+            elif conv_usd is not None:
+                fee_usd_total += conv_usd
         eff_price = trade.price * trade.fx_rate
         for rid, sp in active:
             acc = leg_acc.get((rid, sp.leg))
@@ -1603,10 +2296,9 @@ def reconcile_rounds_from_bundle(
                     acc["rpnl_sum"] += trade.rpnl * share
                 else:
                     acc["all_close_have_rpnl"] = False
-            if fee_unpriced:
-                acc["unpriced_coins"].add(trade.fee_coin)
-            elif fee_usd is not None:
-                acc["fee_usdt"] += fee_usd * share
+            for uc in unpriced_fee_coins:
+                acc["unpriced_coins"].add(uc)
+            acc["fee_usdt"] += fee_usd_total * share
             acc["trade_count"] += share
             acc["raw_trade_hits"] += 1
             if len(active) > 1:
@@ -1623,7 +2315,7 @@ def reconcile_rounds_from_bundle(
             raw_s, raw_e = raw_win_by_round[rid]
             r_status = str(row_by_id[rid].get("status") or "OPEN").upper()
             for lg, sp in leg_map.items():
-                if not sp.is_gc:
+                if not sp.is_supported:
                     continue
                 trunc_s, trunc_e = leg_win_by_round.get((rid, lg), win_by_round[rid])
                 f_lo = max(trunc_s, raw_s - _FUNDING_OPEN_PAD_BEFORE_MS)
@@ -1640,6 +2332,7 @@ def reconcile_rounds_from_bundle(
                     canonical_base=brow.canonical_base,
                     explicit_dex=brow.explicit_dex,
                     spec=sp,
+                    item_venue_source=brow.venue_source,
                 ):
                     active.append((rid, sp))
         if not active:
@@ -1686,7 +2379,7 @@ def reconcile_rounds_from_bundle(
         for row in target_rounds:
             rid = str(row["round_id"])
             for lg, sp in specs_by_round.get(rid, {}).items():
-                if not sp.is_gc:
+                if not sp.is_supported:
                     continue
                 w = leg_win_by_round.get((rid, lg), win_by_round[rid])
                 if not (w[0] <= prow.update_time_ms <= w[1]):
@@ -1699,10 +2392,12 @@ def reconcile_rounds_from_bundle(
                     explicit_dex=prow.explicit_dex,
                     spec=sp,
                     item_position_side=prow.position_side,
+                    item_venue_source=prow.venue_source,
                 ):
                     leg_acc[(rid, lg)]["pos_checks"].append(
                         {
                             "position_id": prow.position_id,
+                            "venue_source": prow.venue_source,
                             "closed_type": prow.closed_type,
                             "closed_pnl": _round_opt(prow.closed_pnl, 4),
                             "fee": _round_opt(prow.fee, 4),
@@ -1742,7 +2437,7 @@ def reconcile_rounds_from_bundle(
             leg_sym = sp.raw_symbol if sp is not None else str(row.get("symbol_a" if lg == "A" else "symbol_b") or "")
             leg_pos_side = "LONG" if lg == "A" else "SHORT"
 
-            if sp is None or not sp.is_gc:
+            if sp is None or not sp.is_supported:
                 estimated_legs.append(lg)
                 leg_breakdown[lg] = {
                     "exchange": leg_ex,
@@ -1883,13 +2578,30 @@ def reconcile_rounds_from_bundle(
             )
             continue
 
-        # 决定四态徽标（严格诚实：任一腿缺真账或触发成本门禁均优先标 PARTIAL 隔离，防单边盈亏穿透 KPI）
+        # 决定四态徽标（严格诚实：任一腿缺真账或触发成本门禁均优先标 PARTIAL 隔离，防单边盈亏穿透 KPI；
+        # 若既有已落库真账为 VERIFIED/SHARED_LEG 而本次因单源超出留存期/单腿缺数据退化为 PARTIAL，则保留原真账防降级覆写）
         if estimated_legs:
             status: Literal["ESTIMATED", "PARTIAL", "SHARED_LEG", "VERIFIED"] = "PARTIAL"
         elif shared_legs:
             status = "SHARED_LEG"
         else:
             status = "VERIFIED"
+
+        existing_status = str(row.get("reconcile_status") or "").upper()
+        if status == "PARTIAL" and existing_status in ("VERIFIED", "SHARED_LEG"):
+            outcomes.append(
+                RoundReconcileOutcome(
+                    round_id=rid,
+                    reconcile_status=existing_status,  # type: ignore[arg-type]
+                    reconciled_at_ms=now_ms,
+                    reconcile_error=(
+                        f"重算缺失 {'/'.join(estimated_legs)} 腿流水（可能超出交易所留存期或单源未就绪），已保留既有完整真账"
+                    ),
+                    preserve_existing_actuals=True,
+                    retryable=False,
+                )
+            )
+            continue
 
         sp_a = leg_map.get("A")
         sp_b = leg_map.get("B")
@@ -2016,8 +2728,8 @@ def match_crossex_backfill_pairs(
     account_label: str = "",
 ) -> dict[str, Any]:
     """纯函数：从 CrossEx history_positions 只读配对同步开平仓完整对冲单，单腿级剔除与实时账本重叠项。"""
-    # 1) 收集所有非回溯轮次已引用的 position_id 与单腿占用时间区间
-    claimed_pos_ids: set[str] = set()
+    # 1) 收集所有非回溯轮次已引用的 position_id 与单腿占用时间区间（支持 CrossEx + 直连 Bitget）
+    claimed_pos_ids: set[tuple[str, str]] = set()
     occupied_leg_windows: list[tuple[_LegSpec, int, int]] = []
     for row in existing_non_backfill_rounds:
         if str(row.get("close_reason") or "").upper() == BACKFILL_CLOSE_REASON:
@@ -2025,11 +2737,14 @@ def match_crossex_backfill_pairs(
         meta = _safe_json_loads(row.get("reconcile_meta_json"))
         pos_chk = meta.get("pos_history_check")
         if isinstance(pos_chk, dict):
-            for leg_list in pos_chk.values():
+            for leg_key, leg_list in pos_chk.items():
+                leg_sp = _build_leg_spec(row, "A" if str(leg_key).upper() == "A" else "B")
+                default_vs = leg_sp.venue_source if leg_sp is not None else "crossex"
                 if isinstance(leg_list, list):
                     for item in leg_list:
                         if isinstance(item, dict) and item.get("position_id"):
-                            claimed_pos_ids.add(str(item["position_id"]))
+                            vs = str(item.get("venue_source") or default_vs)
+                            claimed_pos_ids.add((vs, str(item["position_id"])))
         opened_ms = int(row.get("opened_at_ms") or 0)
         closed_ms = row.get("closed_at_ms")
         end_ms = int(closed_ms) if closed_ms is not None else now_ms
@@ -2037,14 +2752,14 @@ def match_crossex_backfill_pairs(
         occ_end = max(occ_start, end_ms + BACKFILL_LIVE_OVERLAP_PAD_MS)
         for lg in ("A", "B"):
             sp = _build_leg_spec(row, lg)
-            if sp is not None and sp.is_gc:
+            if sp is not None and sp.is_supported:
                 occupied_leg_windows.append((sp, occ_start, occ_end))
 
-    # 2) 过滤有效线性永续完整平仓单，并执行单腿级实时重叠剔除（先校验 COMPLETE_CLOSED 等再按 (position_id, update_time_ms) 去重）
+    # 2) 过滤有效线性永续完整平仓单，并执行单腿级实时重叠剔除（先校验 COMPLETE_CLOSED 等再按 (venue_source, position_id, update_time_ms) 去重）
     scanned_count = len(pos_history)
     excluded_live_overlap_count = 0
     eligible: list[_ParsedPosHistory] = []
-    seen_pos_keys: set[tuple[str, int]] = set()
+    seen_pos_keys: set[tuple[str, str, int]] = set()
 
     for pos in pos_history:
         if not pos.position_id:
@@ -2063,12 +2778,12 @@ def match_crossex_backfill_pairs(
         if pos.closed_pnl is None:
             continue
 
-        pos_key = (pos.position_id, pos.update_time_ms)
+        pos_key = (pos.venue_source, pos.position_id, pos.update_time_ms)
         if pos_key in seen_pos_keys:
             continue
         seen_pos_keys.add(pos_key)
 
-        overlaps_live = pos.position_id in claimed_pos_ids
+        overlaps_live = (pos.venue_source, pos.position_id) in claimed_pos_ids
         if not overlaps_live:
             for sp, occ_s, occ_e in occupied_leg_windows:
                 if max(pos.create_time_ms, occ_s) > min(pos.update_time_ms, occ_e):
@@ -2081,6 +2796,7 @@ def match_crossex_backfill_pairs(
                     explicit_dex=pos.explicit_dex,
                     spec=sp,
                     item_position_side=pos.position_side,
+                    item_venue_source=pos.venue_source,
                 ):
                     overlaps_live = True
                     break
@@ -2089,7 +2805,7 @@ def match_crossex_backfill_pairs(
             continue
         eligible.append(pos)
 
-    # 3) 仅按同一 canonical_base 分桶，异所 1:1 贪心匹配（取消跨币盲配）
+    # 3) 仅按同一 canonical_base 分桶，异所（含 CrossEx <-> 直连 Bitget）1:1 贪心匹配
     buckets: dict[str, tuple[list[_ParsedPosHistory], list[_ParsedPosHistory]]] = {}
     for pos in eligible:
         longs, shorts = buckets.setdefault(pos.canonical_base, ([], []))
@@ -2099,19 +2815,19 @@ def match_crossex_backfill_pairs(
             shorts.append(pos)
 
     matched_pairs: list[tuple[_ParsedPosHistory, _ParsedPosHistory]] = []
-    matched_pos_keys: set[tuple[str, int]] = set()
+    matched_pos_keys: set[tuple[str, str, int]] = set()
 
     for _canon_base, (longs, shorts) in sorted(buckets.items()):
         if not longs or not shorts:
             continue
         candidates: list[
-            tuple[int, float, tuple[str, int], tuple[str, int], _ParsedPosHistory, _ParsedPosHistory]
+            tuple[int, float, tuple[str, str, int], tuple[str, str, int], _ParsedPosHistory, _ParsedPosHistory]
         ] = []
         for lp in longs:
             l_val = float(lp.closed_value or 0.0)
-            l_key = (lp.position_id, lp.update_time_ms)
+            l_key = (lp.venue_source, lp.position_id, lp.update_time_ms)
             for sp in shorts:
-                if lp.sub_exchange == sp.sub_exchange:
+                if (lp.venue_source, lp.sub_exchange) == (sp.venue_source, sp.sub_exchange):
                     continue
                 d_open = abs(lp.create_time_ms - sp.create_time_ms)
                 d_close = abs(lp.update_time_ms - sp.update_time_ms)
@@ -2121,7 +2837,7 @@ def match_crossex_backfill_pairs(
                 max_val = max(l_val, s_val)
                 if max_val <= 0 or (min(l_val, s_val) / max_val) < BACKFILL_MIN_VALUE_RATIO:
                     continue
-                s_key = (sp.position_id, sp.update_time_ms)
+                s_key = (sp.venue_source, sp.position_id, sp.update_time_ms)
                 candidates.append((d_open + d_close, abs(l_val - s_val), l_key, s_key, lp, sp))
         candidates.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
         for _score, _val_diff, l_key, s_key, lp, sp in candidates:
@@ -2133,16 +2849,18 @@ def match_crossex_backfill_pairs(
 
     unmatched_count = len(eligible) - len(matched_pos_keys)
 
-    # 4) 组装零破坏性幂等入库行（严守实盘恒等式，禁用 abs() 保留 Maker 返佣符号）
+    # 4) 组装零破坏性幂等入库行（严守实盘恒等式，禁用 abs() 保留 Maker 返佣符号；双腿均 CrossEx 时保持原哈希输入 100% 幂等）
     backfill_rows: list[dict[str, Any]] = []
     for lp, sp in matched_pairs:
         canon = lp.canonical_base
+        l_pfx = "" if lp.venue_source == "crossex" else f"{lp.venue_source}:"
+        s_pfx = "" if sp.venue_source == "crossex" else f"{sp.venue_source}:"
         digest = hashlib.sha256(
-            f"{lp.position_id}:{lp.update_time_ms}|{sp.position_id}:{sp.update_time_ms}".encode("utf-8")
+            f"{l_pfx}{lp.position_id}:{lp.update_time_ms}|{s_pfx}{sp.position_id}:{sp.update_time_ms}".encode("utf-8")
         ).hexdigest()[:29]
         round_id = f"bf_{digest}"
-        buy_ex = f"gc-{lp.sub_exchange}"
-        sell_ex = f"gc-{sp.sub_exchange}"
+        buy_ex = f"gc-{lp.sub_exchange}" if lp.venue_source == "crossex" else lp.sub_exchange
+        sell_ex = f"gc-{sp.sub_exchange}" if sp.venue_source == "crossex" else sp.sub_exchange
         opened_at_ms = min(lp.create_time_ms, sp.create_time_ms)
         closed_at_ms = max(lp.update_time_ms, sp.update_time_ms)
 
@@ -2295,8 +3013,46 @@ def match_crossex_backfill_pairs(
     }
 
 
+def _round_supported_sources(row: Mapping[str, Any]) -> tuple[set[str], bool, bool]:
+    """返回该轮次涉及的已支持对账数据源集合、是否含 Bitget 现货腿、是否含 Bitget USDC 永续腿。"""
+    sources: set[str] = set()
+    has_bg_spot = False
+    has_bg_usdc = False
+    for lg in ("A", "B"):
+        sp = _build_leg_spec(row, lg)
+        if sp is not None and sp.is_supported:
+            sources.add(sp.venue_source)
+            if sp.venue_source == "direct_bitget":
+                if sp.market_type == "spot":
+                    has_bg_spot = True
+                else:
+                    sym_u = sp.raw_symbol.upper()
+                    if "USDC" in sym_u or (not sym_u.endswith("USDT") and not sym_u.endswith("USD")):
+                        has_bg_usdc = True
+    return sources, has_bg_spot, has_bg_usdc
+
+
+def _first_non_unconfigured_cred_error(
+    gc_creds: ResolvedCrossExCreds,
+    bg_creds: ResolvedBitgetCreds,
+) -> tuple[str, str]:
+    for c in (gc_creds, bg_creds):
+        if c.status not in ("ok", "unconfigured"):
+            return c.status, c.message
+    return gc_creds.status, gc_creds.message
+
+
+def _combine_account_labels(gc_creds: ResolvedCrossExCreds, bg_creds: ResolvedBitgetCreds) -> str:
+    parts: list[str] = []
+    if gc_creds.status == "ok":
+        parts.append(f"CrossEx({gc_creds.account_label})" if bg_creds.status == "ok" else gc_creds.account_label)
+    if bg_creds.status == "ok":
+        parts.append(f"Bitget({bg_creds.account_label})" if gc_creds.status == "ok" else bg_creds.account_label)
+    return " + ".join(parts)
+
+
 class AstroTradeReconcilerService:
-    """单飞、限频、只读的实盘留档真账对账协调器。"""
+    """单飞、限频、只读的实盘留档真账对账协调器（支持 Gate CrossEx 与直连 Bitget UTA 双源融合）。"""
 
     def __init__(
         self,
@@ -2305,6 +3061,7 @@ class AstroTradeReconcilerService:
         account_connection_service: Any = None,
         settings: Any = None,
         adapter: VenueTradeReconcilerAdapter | None = None,
+        bitget_adapter: BitgetReconcilerAdapter | None = None,
         http_client: httpx.AsyncClient | None = None,
         price_lookup: PriceLookupFn | None = None,
         now_fn: Callable[[], datetime] | None = None,
@@ -2318,6 +3075,9 @@ class AstroTradeReconcilerService:
         self.adapter: VenueTradeReconcilerAdapter = adapter or GateCrossExReconcilerAdapter(
             http_client=http_client
         )
+        self.bitget_adapter: BitgetReconcilerAdapter = bitget_adapter or BitgetReconcilerAdapter(
+            http_client=http_client
+        )
         self._price_lookup = price_lookup
         self._now_fn = now_fn or (lambda: datetime.now(UTC))
         self._mono_fn = mono_fn
@@ -2328,11 +3088,14 @@ class AstroTradeReconcilerService:
         self._last_single_mono = -1e9
 
     async def is_key_configured(self) -> bool:
-        creds = await resolve_gate_crossex_credentials(
+        gc_creds = await resolve_gate_crossex_credentials(
             self.account_connection_service,
             self.settings,
         )
-        return creds.status == "ok"
+        if gc_creds.status == "ok":
+            return True
+        bg_creds = await resolve_bitget_credentials(self.account_connection_service)
+        return bg_creds.status == "ok"
 
     async def reconcile(
         self,
@@ -2373,18 +3136,19 @@ class AstroTradeReconcilerService:
                 force=force,
             )
 
-            # 回溯真账由 CrossEx history_positions 权威写入，单轮重算幂等返回不覆写
+            # 回溯真账由历史仓位接口权威写入，单轮重算幂等返回不覆写
             if round_id and target_rounds and str(target_rounds[0].get("close_reason") or "").upper() == BACKFILL_CLOSE_REASON:
-                creds_check = await resolve_gate_crossex_credentials(
+                gc_chk = await resolve_gate_crossex_credentials(
                     self.account_connection_service,
                     self.settings,
                 )
+                bg_chk = await resolve_bitget_credentials(self.account_connection_service)
                 return {
                     "ok": True,
-                    "key_configured": creds_check.status == "ok",
-                    "account_label": creds_check.account_label,
+                    "key_configured": gc_chk.status == "ok" or bg_chk.status == "ok",
+                    "account_label": _combine_account_labels(gc_chk, bg_chk),
                     "status": "ok",
-                    "message": "该轮为 Gate CrossEx 历史回溯真账，无需重算",
+                    "message": "该轮为历史仓位回溯真账，无需重算",
                     "checked_count": 1,
                     "verified_count": 1,
                     "shared_count": 0,
@@ -2399,18 +3163,22 @@ class AstroTradeReconcilerService:
             # 1) 无论是否配 Key，先修复仍处于估算态的已平仓轮次（用 REDUCE/CLOSE 累加取代残仓浮盈）
             est_repaired_ids = await self._repair_estimated_rounds(target_rounds)
 
-            # 2) 解析纯只读 Gate CrossEx 凭据（严禁碰 crossex_exec 交易 Key）
-            creds = await resolve_gate_crossex_credentials(
+            # 2) 解析纯只读 Gate CrossEx 与直连 Bitget 凭据（严禁碰交易写 Key）
+            gc_creds = await resolve_gate_crossex_credentials(
                 self.account_connection_service,
                 self.settings,
             )
-            if creds.status != "ok":
+            bg_creds = await resolve_bitget_credentials(self.account_connection_service)
+            any_key_ok = gc_creds.status == "ok" or bg_creds.status == "ok"
+            combined_label = _combine_account_labels(gc_creds, bg_creds)
+            if not any_key_ok:
+                err_status, err_msg = _first_non_unconfigured_cred_error(gc_creds, bg_creds)
                 return {
                     "ok": False,
                     "key_configured": False,
                     "account_label": "",
-                    "status": creds.status,
-                    "message": creds.message,
+                    "status": err_status,
+                    "message": err_msg,
                     "checked_count": len(target_rounds),
                     "verified_count": 0,
                     "shared_count": 0,
@@ -2426,7 +3194,7 @@ class AstroTradeReconcilerService:
                 return {
                     "ok": True,
                     "key_configured": True,
-                    "account_label": creds.account_label,
+                    "account_label": combined_label,
                     "status": "ok",
                     "message": "没有需要核对的轮次",
                     "checked_count": 0,
@@ -2440,20 +3208,26 @@ class AstroTradeReconcilerService:
                     "retryable": False,
                 }
 
-            # 3) 仅筛选至少含一条 gc-* 腿的轮次拉取 Gate CrossEx 合并时间窗
-            gc_targets = [
-                r
-                for r in target_rounds
-                if str(r.get("buy_ex") or "").lower().startswith("gc-")
-                or str(r.get("sell_ex") or "").lower().startswith("gc-")
-            ]
-            if not gc_targets:
+            # 3) 筛选至少含一条可核对腿（CrossEx gc-* 或直连 Bitget）且对应数据源已配 Key 的轮次
+            available_sources: set[str] = set()
+            if gc_creds.status == "ok":
+                available_sources.add("crossex")
+            if bg_creds.status == "ok":
+                available_sources.add("direct_bitget")
+
+            reconcile_targets: list[Mapping[str, Any]] = []
+            for r in target_rounds:
+                srcs, _, _ = _round_supported_sources(r)
+                if srcs & available_sources:
+                    reconcile_targets.append(r)
+
+            if not reconcile_targets:
                 return {
                     "ok": True,
                     "key_configured": True,
-                    "account_label": creds.account_label,
+                    "account_label": combined_label,
                     "status": "ok",
-                    "message": "所选轮次均不含 Gate CrossEx 腿，已保留/更新估算结果",
+                    "message": "所选轮次均不含已配置只读 Key 的交易所腿，已保留/更新估算结果",
                     "checked_count": len(target_rounds),
                     "verified_count": 0,
                     "shared_count": 0,
@@ -2465,57 +3239,51 @@ class AstroTradeReconcilerService:
                     "retryable": False,
                 }
 
-            # 按邻近时间窗聚类分段拉取，避免在间隔数天/数周的空白期空扫全账户流水；
-            # 若为单轮对账且存在真实并发共享腿重叠 peer，一并纳入连通 peer 并同步扩展 all_overlap_rounds 闭环
-            # （防止并入跨日长线老仓后遗漏老仓早期的其他重叠短线轮次导致跨轮双计）
-            raw_windows = [_round_window(r, now_ms) for r in gc_targets]
+            # 按邻近时间窗聚类分段拉取，单轮重算对连通共享腿 peer 做有界闭包扩张
+            raw_windows = [_round_window(r, now_ms) for r in reconcile_targets]
             merged_windows = _merge_time_windows(raw_windows)
             all_overlap_rounds = await self.repo.list_all_rounds_for_overlap(
                 merged_windows[0][0], merged_windows[-1][1]
             )
             if round_id:
-                target_rids = {str(r["round_id"]) for r in gc_targets}
-                target_keys: dict[str, set[tuple[str, str, str, str]]] = {}
+                target_rids = {str(r["round_id"]) for r in reconcile_targets}
+                target_keys: dict[str, set[tuple[str, str, str, str, str]]] = {}
                 target_raw_wins: dict[str, tuple[int, int]] = {}
-                for r in gc_targets:
+                for r in reconcile_targets:
                     rid_k = str(r["round_id"])
                     ks = set()
                     for lg in ("A", "B"):
                         sp = _build_leg_spec(r, lg)
-                        if sp is not None and sp.is_gc:
+                        if sp is not None and sp.venue_source in available_sources:
                             ks.add(sp.match_key)
                     target_keys[rid_k] = ks
                     target_raw_wins[rid_k] = _raw_window(r, now_ms)
 
-                # 有界闭包扩张（最多 4 轮），确保并入长线 peer 后按新时间范围重查完整 overlap 集合
                 for _expand_iter in range(4):
                     added_any = False
                     for other in all_overlap_rounds:
                         orid = str(other["round_id"])
                         if orid in target_rids:
                             continue
-                        if not (
-                            str(other.get("buy_ex") or "").lower().startswith("gc-")
-                            or str(other.get("sell_ex") or "").lower().startswith("gc-")
-                        ):
-                            continue
                         o_keys = set()
                         for lg in ("A", "B"):
                             sp = _build_leg_spec(other, lg)
-                            if sp is not None and sp.is_gc:
+                            if sp is not None and sp.venue_source in available_sources:
                                 o_keys.add(sp.match_key)
+                        if not o_keys:
+                            continue
                         o_raw = _raw_window(other, now_ms)
                         for trid in list(target_rids):
                             traw = target_raw_wins[trid]
                             if (o_keys & target_keys[trid]) and max(traw[0], o_raw[0]) < min(traw[1], o_raw[1]):
-                                gc_targets.append(other)
+                                reconcile_targets.append(other)
                                 target_rids.add(orid)
                                 target_keys[orid] = o_keys
                                 target_raw_wins[orid] = o_raw
                                 added_any = True
                                 break
                     prev_span = (merged_windows[0][0], merged_windows[-1][1])
-                    merged_windows = _merge_time_windows([_round_window(r, now_ms) for r in gc_targets])
+                    merged_windows = _merge_time_windows([_round_window(r, now_ms) for r in reconcile_targets])
                     next_span = (merged_windows[0][0], merged_windows[-1][1])
                     if next_span != prev_span:
                         all_overlap_rounds = await self.repo.list_all_rounds_for_overlap(
@@ -2524,96 +3292,162 @@ class AstroTradeReconcilerService:
                     if not added_any and next_span == prev_span:
                         break
 
-            try:
-                trades_by_id: dict[str, _ParsedTrade] = {}
-                book_by_id: dict[str, _ParsedBookRow] = {}
-                pos_by_id: dict[tuple[str, int, str], _ParsedPosHistory] = {}
-                for seg_start, seg_end in merged_windows:
-                    seg_bundle = await self.adapter.fetch_bundle(
-                        start_ms=seg_start,
-                        end_ms=seg_end,
-                        creds=creds,
-                    )
-                    for tr in seg_bundle.trades:
-                        trades_by_id[tr.transaction_id or f"{tr.create_time_ms}:{tr.symbol}:{tr.qty}:{tr.price}"] = tr
-                    for br in seg_bundle.book_rows:
-                        book_by_id[br.record_id or f"{br.create_time_ms}:{br.symbol}:{br.change}"] = br
-                    for pr in seg_bundle.pos_history:
-                        pos_by_id[(pr.position_id, pr.update_time_ms, pr.closed_type)] = pr
-                bundle = ReconcileBundle(
-                    trades=sorted(trades_by_id.values(), key=lambda t: (t.create_time_ms, t.transaction_id)),
-                    book_rows=sorted(book_by_id.values(), key=lambda b: (b.create_time_ms, b.record_id)),
-                    pos_history=list(pos_by_id.values()),
-                )
-            except GateCrossExApiError as exc:
-                # 失败绝不覆盖已有 VERIFIED 真账，仅在目标轮次记录脱敏错误信息
-                for r in gc_targets:
-                    await self.repo.record_reconcile_error(
-                        str(r["round_id"]),
-                        str(exc),
-                        now_ms=now_ms,
-                    )
+            # 按数据源分别聚类时间窗拉取，隔离单源故障与凭据异常，绝不覆写受影响轮次的既有 VERIFIED 真账
+            gc_windows = _merge_time_windows(
+                [
+                    _round_window(r, now_ms)
+                    for r in reconcile_targets
+                    if "crossex" in _round_supported_sources(r)[0]
+                ]
+            )
+            bg_targets_list = [
+                r for r in reconcile_targets if "direct_bitget" in _round_supported_sources(r)[0]
+            ]
+            bg_windows = _merge_time_windows([_round_window(r, now_ms) for r in bg_targets_list])
+            bg_need_spot = any(_round_supported_sources(r)[1] for r in bg_targets_list)
+            bg_need_usdc = any(_round_supported_sources(r)[2] for r in bg_targets_list)
+
+            trades_by_id: dict[tuple[str, str], _ParsedTrade] = {}
+            book_by_id: dict[tuple[str, str], _ParsedBookRow] = {}
+            pos_by_id: dict[tuple[str, str, int, str], _ParsedPosHistory] = {}
+            failed_sources: dict[str, tuple[str, str, bool]] = {}  # source -> (err_kind, err_msg, retryable)
+
+            # 非 unconfigured 的单源凭据错误（如 ambiguous_account / misconfigured / error）先记入 failed_sources
+            if gc_creds.status not in ("ok", "unconfigured"):
+                failed_sources["crossex"] = (gc_creds.status, gc_creds.message, False)
+            if bg_creds.status not in ("ok", "unconfigured"):
+                failed_sources["direct_bitget"] = (bg_creds.status, bg_creds.message, False)
+
+            def _merge_seg(seg: ReconcileBundle) -> None:
+                for tr in seg.trades:
+                    tid = tr.transaction_id or f"{tr.create_time_ms}:{tr.symbol}:{tr.qty}:{tr.price}"
+                    trades_by_id[(tr.venue_source, tid)] = tr
+                for br in seg.book_rows:
+                    bid = br.record_id or f"{br.create_time_ms}:{br.symbol}:{br.change}"
+                    book_by_id[(br.venue_source, bid)] = br
+                for pr in seg.pos_history:
+                    pos_by_id[(pr.venue_source, pr.position_id, pr.update_time_ms, pr.closed_type)] = pr
+
+            if gc_windows and gc_creds.status == "ok":
+                try:
+                    for seg_start, seg_end in gc_windows:
+                        _merge_seg(
+                            await self.adapter.fetch_bundle(
+                                start_ms=seg_start,
+                                end_ms=seg_end,
+                                creds=gc_creds,
+                            )
+                        )
+                except GateCrossExApiError as exc:
+                    failed_sources["crossex"] = (exc.error_kind, str(exc), exc.retryable)
+                except Exception as exc:  # noqa: BLE001
+                    failed_sources["crossex"] = ("error", f"真账对账异常: {type(exc).__name__}", True)
+
+            if bg_windows and bg_creds.status == "ok":
+                try:
+                    for seg_start, seg_end in bg_windows:
+                        _merge_seg(
+                            await self.bitget_adapter.fetch_bundle(
+                                start_ms=seg_start,
+                                end_ms=seg_end,
+                                creds=bg_creds,
+                                include_spot=bg_need_spot,
+                                include_usdc_futures=bg_need_usdc,
+                            )
+                        )
+                except GateCrossExApiError as exc:
+                    failed_sources["direct_bitget"] = (exc.error_kind, str(exc), exc.retryable)
+                except Exception as exc:  # noqa: BLE001
+                    failed_sources["direct_bitget"] = ("error", f"Bitget 真账对账异常: {type(exc).__name__}", True)
+
+            ready_targets: list[Mapping[str, Any]] = []
+            source_failed_count = 0
+            source_errors: list[dict[str, str]] = []
+            source_retryable = False
+            first_err_kind = "error"
+            first_err_msg = ""
+
+            for r in reconcile_targets:
+                rid = str(r["round_id"])
+                existing_st = str(r.get("reconcile_status") or "").upper()
+                srcs, _, _ = _round_supported_sources(r)
+                # 1) 既有完整真账（VERIFIED/SHARED_LEG）若任一所需数据源未配置/不可用，严禁降级覆写为 PARTIAL
+                missing_avail = [s for s in srcs if s not in available_sources and s not in failed_sources]
+                if existing_st in ("VERIFIED", "SHARED_LEG") and missing_avail:
+                    err_msg = f"缺少 {'/'.join(missing_avail)} 只读连接，已保留既有完整真账"
+                    source_failed_count += 1
+                    await self.repo.record_reconcile_error(rid, err_msg, now_ms=now_ms)
+                    source_errors.append({"round_id": rid, "message": err_msg})
+                    continue
+
+                hit_failed = [s for s in ("crossex", "direct_bitget") if s in srcs and s in failed_sources]
+                if hit_failed:
+                    err_kind, err_msg, retryable = failed_sources[hit_failed[0]]
+                    # Bitget 经典账户不支持 UTA v3：对非既有完整真账的混合轮次（含可用 CrossEx 腿）放行落 PARTIAL，避免死循环重拉
+                    if (
+                        hit_failed == ["direct_bitget"]
+                        and err_kind == "unsupported_account_mode"
+                        and existing_st not in ("VERIFIED", "SHARED_LEG")
+                        and "crossex" in srcs
+                        and "crossex" in available_sources
+                        and "crossex" not in failed_sources
+                    ):
+                        ready_targets.append(r)
+                        continue
+                    if not first_err_msg:
+                        first_err_kind, first_err_msg = err_kind, err_msg
+                    source_retryable = source_retryable or retryable
+                    source_failed_count += 1
+                    await self.repo.record_reconcile_error(rid, err_msg, now_ms=now_ms)
+                    source_errors.append({"round_id": rid, "message": err_msg})
+                else:
+                    ready_targets.append(r)
+
+            if not ready_targets:
                 return {
                     "ok": False,
                     "key_configured": True,
-                    "account_label": creds.account_label,
-                    "status": exc.error_kind,
-                    "message": str(exc),
+                    "account_label": combined_label,
+                    "status": first_err_kind,
+                    "message": first_err_msg or "交易所历史接口请求失败",
                     "checked_count": len(target_rounds),
                     "verified_count": 0,
                     "shared_count": 0,
                     "partial_count": 0,
                     "estimated_count": len(est_repaired_ids),
-                    "failed_count": len(gc_targets),
+                    "failed_count": source_failed_count,
                     "updated_round_ids": est_repaired_ids,
-                    "errors": [{"message": str(exc)}],
-                    "retryable": exc.retryable,
+                    "errors": source_errors[:20] or [{"message": first_err_msg}],
+                    "retryable": source_retryable,
                 }
-            except Exception as exc:  # noqa: BLE001
-                err_msg = f"真账对账异常: {type(exc).__name__}"
-                for r in gc_targets:
-                    await self.repo.record_reconcile_error(
-                        str(r["round_id"]),
-                        err_msg,
-                        now_ms=now_ms,
-                    )
-                return {
-                    "ok": False,
-                    "key_configured": True,
-                    "account_label": creds.account_label,
-                    "status": "error",
-                    "message": err_msg,
-                    "checked_count": len(target_rounds),
-                    "verified_count": 0,
-                    "shared_count": 0,
-                    "partial_count": 0,
-                    "estimated_count": len(est_repaired_ids),
-                    "failed_count": len(gc_targets),
-                    "updated_round_ids": est_repaired_ids,
-                    "errors": [{"message": err_msg}],
-                    "retryable": True,
-                }
+
+            bundle = ReconcileBundle(
+                trades=sorted(trades_by_id.values(), key=lambda t: (t.create_time_ms, t.transaction_id)),
+                book_rows=sorted(book_by_id.values(), key=lambda b: (b.create_time_ms, b.record_id)),
+                pos_history=list(pos_by_id.values()),
+            )
 
             needed_rids = sorted(
                 {str(r["round_id"]) for r in all_overlap_rounds}
-                | {str(r["round_id"]) for r in gc_targets}
+                | {str(r["round_id"]) for r in ready_targets}
             )
             events_by_round = await self.repo.list_events_for_rounds(needed_rids)
 
             outcomes = reconcile_rounds_from_bundle(
-                target_rounds=gc_targets,
+                target_rounds=ready_targets,
                 all_overlap_rounds=all_overlap_rounds,
                 events_by_round=events_by_round,
                 bundle=bundle,
                 now_ms=now_ms,
-                account_label=creds.account_label,
+                account_label=combined_label,
                 price_lookup=self._price_lookup,
             )
 
-            verified_cnt = shared_cnt = partial_cnt = est_cnt = failed_cnt = 0
+            verified_cnt = shared_cnt = partial_cnt = est_cnt = 0
+            failed_cnt = source_failed_count
             updated_ids = list(est_repaired_ids)
-            errors: list[dict[str, str]] = []
-            any_retryable = False
+            errors: list[dict[str, str]] = list(source_errors)
+            any_retryable = source_retryable
             for out in outcomes:
                 await self.repo.update_round_reconcile_outcome(out)
                 if out.round_id not in updated_ids:
@@ -2636,10 +3470,11 @@ class AstroTradeReconcilerService:
             return {
                 "ok": True,
                 "key_configured": True,
-                "account_label": creds.account_label,
+                "account_label": combined_label,
                 "status": "ok",
                 "message": (
                     f"核对完成：真账 {verified_cnt} / 共享分摊 {shared_cnt} / 半真账 {partial_cnt} / 估算 {est_cnt}"
+                    + (f"（另有 {source_failed_count} 轮接口拉取失败已保留原态）" if source_failed_count else "")
                 ),
                 "checked_count": len(target_rounds),
                 "verified_count": verified_cnt,
@@ -2722,17 +3557,19 @@ class AstroTradeReconcilerService:
             retention = int(getattr(self.repo, "retention_days", 180) or 180)
             effective_days = max(1, min(int(days), max(1, retention - 1)))
 
-            creds = await resolve_gate_crossex_credentials(
+            gc_creds = await resolve_gate_crossex_credentials(
                 self.account_connection_service,
                 self.settings,
             )
-            if creds.status != "ok":
+            bg_creds = await resolve_bitget_credentials(self.account_connection_service)
+            if gc_creds.status != "ok" and bg_creds.status != "ok":
+                err_status, err_msg = _first_non_unconfigured_cred_error(gc_creds, bg_creds)
                 return {
                     "ok": False,
                     "key_configured": False,
                     "account_label": "",
-                    "status": creds.status,
-                    "message": creds.message,
+                    "status": err_status,
+                    "message": err_msg,
                     "effective_days": effective_days,
                     "scanned_count": 0,
                     "excluded_live_overlap_count": 0,
@@ -2742,23 +3579,58 @@ class AstroTradeReconcilerService:
                     "unmatched_count": 0,
                 }
 
+            combined_label = _combine_account_labels(gc_creds, bg_creds)
             now_dt = self._now_fn()
             now_ms = int(now_dt.timestamp() * 1000)
             start_ms = max(0, int((now_dt - timedelta(days=effective_days)).timestamp() * 1000))
 
-            try:
-                pos_history = await self.adapter.fetch_pos_history_only(
-                    start_ms=start_ms,
-                    end_ms=now_ms,
-                    creds=creds,
-                )
-            except GateCrossExApiError as exc:
+            pos_history: list[_ParsedPosHistory] = []
+            warnings: list[str] = []
+            gc_err: tuple[str, str] | None = None
+            bg_err: tuple[str, str] | None = None
+
+            if gc_creds.status == "ok":
+                try:
+                    pos_history.extend(
+                        await self.adapter.fetch_pos_history_only(
+                            start_ms=start_ms,
+                            end_ms=now_ms,
+                            creds=gc_creds,
+                        )
+                    )
+                except GateCrossExApiError as exc:
+                    gc_err = (exc.error_kind, str(exc))
+                except Exception as exc:  # noqa: BLE001
+                    gc_err = ("error", f"CrossEx 历史回溯异常: {type(exc).__name__}")
+
+            if bg_creds.status == "ok":
+                try:
+                    pos_history.extend(
+                        await self.bitget_adapter.fetch_pos_history_only(
+                            start_ms=start_ms,
+                            end_ms=now_ms,
+                            creds=bg_creds,
+                        )
+                    )
+                except GateCrossExApiError as exc:
+                    bg_err = (exc.error_kind, str(exc))
+                    warnings.append(str(exc))
+                except Exception as exc:  # noqa: BLE001
+                    msg = f"Bitget 历史仓位拉取异常: {type(exc).__name__}"
+                    bg_err = ("error", msg)
+                    warnings.append(msg)
+
+            # 若全部已配置数据源均失败，直接报错返回
+            gc_ok_fetched = gc_creds.status == "ok" and gc_err is None
+            bg_ok_fetched = bg_creds.status == "ok" and bg_err is None
+            if not gc_ok_fetched and not bg_ok_fetched:
+                err_kind, err_msg = gc_err or bg_err or ("error", "历史仓位拉取失败")
                 return {
                     "ok": False,
                     "key_configured": True,
-                    "account_label": creds.account_label,
-                    "status": exc.error_kind,
-                    "message": str(exc),
+                    "account_label": combined_label,
+                    "status": err_kind,
+                    "message": err_msg,
                     "effective_days": effective_days,
                     "scanned_count": 0,
                     "excluded_live_overlap_count": 0,
@@ -2767,21 +3639,8 @@ class AstroTradeReconcilerService:
                     "already_existed_count": 0,
                     "unmatched_count": 0,
                 }
-            except Exception as exc:  # noqa: BLE001
-                return {
-                    "ok": False,
-                    "key_configured": True,
-                    "account_label": creds.account_label,
-                    "status": "error",
-                    "message": f"CrossEx 历史回溯异常: {type(exc).__name__}",
-                    "effective_days": effective_days,
-                    "scanned_count": 0,
-                    "excluded_live_overlap_count": 0,
-                    "matched_pairs_count": 0,
-                    "inserted_count": 0,
-                    "already_existed_count": 0,
-                    "unmatched_count": 0,
-                }
+            if gc_err is not None:
+                warnings.insert(0, gc_err[1])
 
             existing_live_rounds = await self.repo.list_all_rounds_for_overlap(
                 max(0, start_ms - BACKFILL_LIVE_OVERLAP_PAD_MS),
@@ -2791,20 +3650,22 @@ class AstroTradeReconcilerService:
                 pos_history=pos_history,
                 existing_non_backfill_rounds=existing_live_rounds,
                 now_ms=now_ms,
-                account_label=creds.account_label,
+                account_label=combined_label,
             )
             inserted_count, already_existed_count = await self.repo.insert_backfill_rounds(
                 match_res["rows"]
             )
+            warn_suffix = f"（部分来源提示：{'; '.join(warnings)}）" if warnings else ""
             return {
                 "ok": True,
                 "key_configured": True,
-                "account_label": creds.account_label,
+                "account_label": combined_label,
                 "status": "ok",
                 "message": (
                     f"回溯完成（近 {effective_days} 天）：扫描 {match_res['scanned_count']} 条仓位，"
                     f"剔除实时重叠 {match_res['excluded_live_overlap_count']} 条，"
                     f"配对 {match_res['matched_pairs_count']} 轮（新增 {inserted_count} / 已存在 {already_existed_count}）"
+                    f"{warn_suffix}"
                 ),
                 "effective_days": effective_days,
                 "scanned_count": match_res["scanned_count"],
