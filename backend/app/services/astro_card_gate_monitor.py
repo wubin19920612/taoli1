@@ -1680,24 +1680,41 @@ class AstroCardGateMonitor:
                 backoff_key="conn:list_err",
             )
 
+        gc_enabled = [
+            c
+            for c in all_conns
+            if c.enabled and c.exchange == AccountConnectionExchange.GATE_CROSSEX
+        ]
         gate_enabled = [
             c
             for c in all_conns
             if c.enabled and c.exchange == AccountConnectionExchange.GATE
         ]
+        all_gate_enabled = [*gc_enabled, *gate_enabled]
 
         selected = None
         if target_conn_id:
-            selected = next((c for c in gate_enabled if c.id == target_conn_id), None)
+            selected = next((c for c in all_gate_enabled if c.id == target_conn_id), None)
             if selected is None:
                 return _ResolvedLayer2Creds(
                     source="account_connection",
                     state="misconfigured",
-                    message=f"指定的 Gate 账户连接({target_conn_id})不存在或未启用，已拒绝回退其他账号",
+                    message=f"指定的 Gate / CrossEx 账户连接({target_conn_id})不存在或未启用，已拒绝回退其他账号",
                     account_label="",
                     credential_hint="",
                     backoff_key=f"conn:{target_conn_id}",
                 )
+        elif gc_enabled:
+            if len(gc_enabled) >= 2:
+                return _ResolvedLayer2Creds(
+                    source="account_connection",
+                    state="ambiguous_account",
+                    message=f"检测到 {len(gc_enabled)} 个启用的 Gate CrossEx 账户连接，为防串号已停止自动猜测，请配置 GATE_CROSSEX_READONLY_API_KEY 或 GATE_CROSSEX_ACCOUNT_CONNECTION_ID",
+                    account_label="",
+                    credential_hint="",
+                    backoff_key="conn:gc_ambiguous",
+                )
+            selected = gc_enabled[0]
         else:
             if not gate_enabled:
                 return _ResolvedLayer2Creds(

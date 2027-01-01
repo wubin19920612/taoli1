@@ -1188,3 +1188,79 @@ async def test_redteam_cold_start_p1_suppression_stale_market_and_repr_redaction
         assert og.leg_a.gc_symbol == "OKX_FUTURE_INIT_USDT"
     finally:
         await client.aclose()
+
+
+async def test_layer2_prefers_unique_gate_crossex_connection_and_rejects_multi_gc():
+    """验证 GC 实盘体检识别 account_connections 中的 GATE_CROSSEX 只读连接（优先于普通 GATE），多 GC 连接仍防串号。"""
+    now = datetime.now(UTC)
+    gc1 = StoredAccountConnection(
+        id="gc-1",
+        exchange=AccountConnectionExchange.GATE_CROSSEX,
+        account_label="GC只读主号",
+        enabled=True,
+        include_spot=False,
+        include_futures=True,
+        credential_hint="****gc01",
+        encrypted_credentials="enc_gc1",
+        created_at=now,
+        updated_at=now,
+    )
+    gc2 = StoredAccountConnection(
+        id="gc-2",
+        exchange=AccountConnectionExchange.GATE_CROSSEX,
+        account_label="GC只读二号",
+        enabled=True,
+        include_spot=False,
+        include_futures=True,
+        credential_hint="****gc02",
+        encrypted_credentials="enc_gc2",
+        created_at=now,
+        updated_at=now,
+    )
+    gate_direct = StoredAccountConnection(
+        id="gate-direct",
+        exchange=AccountConnectionExchange.GATE,
+        account_label="Gate直连号",
+        enabled=True,
+        include_spot=True,
+        include_futures=True,
+        credential_hint="****gt01",
+        encrypted_credentials="enc_gate",
+        created_at=now,
+        updated_at=now,
+    )
+    secrets = {
+        "enc_gc1": AccountConnectionSecretPayload(api_key="gc_key_1", api_secret="gc_sec_1"),
+        "enc_gc2": AccountConnectionSecretPayload(api_key="gc_key_2", api_secret="gc_sec_2"),
+        "enc_gate": AccountConnectionSecretPayload(api_key="gt_key_1", api_secret="gt_sec_1"),
+    }
+
+    def _make_acct_svc(conns: list[StoredAccountConnection]):
+        return SimpleNamespace(
+            storage_ready=True,
+            repository=SimpleNamespace(list=AsyncMock(return_value=conns)),
+            cipher=SimpleNamespace(decrypt=lambda enc: secrets[enc]),
+        )
+
+    # 1) 1 个 GATE_CROSSEX + 1 个普通 GATE 并存时，优先精准命中唯一 GATE_CROSSEX 连接
+    state1 = _mk_state(pairs=[], markets=[], account_connection_service=_make_acct_svc([gate_direct, gc1]))
+    mon1 = AstroCardGateMonitor(state1)
+    creds1 = await mon1._resolve_layer2_credentials()
+    assert creds1.state == "ok"
+    assert creds1.account_label == "GC只读主号"
+    assert creds1.api_key == "gc_key_1"
+
+    # 2) 2 个 GATE_CROSSEX 且未指定 ID -> 防串号 ambiguous_account
+    state2 = _mk_state(pairs=[], markets=[], account_connection_service=_make_acct_svc([gc1, gc2]))
+    mon2 = AstroCardGateMonitor(state2)
+    creds2 = await mon2._resolve_layer2_credentials()
+    assert creds2.state == "ambiguous_account"
+
+    # 3) 显式指定 gate_crossex_account_connection_id 命中指定 GATE_CROSSEX 连接
+    settings3 = Settings(gate_crossex_account_connection_id="gc-2")
+    state3 = _mk_state(pairs=[], markets=[], settings=settings3, account_connection_service=_make_acct_svc([gc1, gc2]))
+    mon3 = AstroCardGateMonitor(state3, settings=settings3)
+    creds3 = await mon3._resolve_layer2_credentials()
+    assert creds3.state == "ok"
+    assert creds3.account_label == "GC只读二号"
+    assert creds3.api_key == "gc_key_2"
