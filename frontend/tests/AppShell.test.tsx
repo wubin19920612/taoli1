@@ -10,6 +10,7 @@ vi.mock("../src/pages/LiveExecPage", () => ({ LiveExecPage: () => <div>实盘页
 vi.mock("../src/pages/OptionsPutPage", () => ({ OptionsPutPage: () => <div>期权雷达测试</div> }));
 vi.mock("../src/pages/TriagePage", () => ({ TriagePage: () => <div>半自动研判测试</div> }));
 vi.mock("../src/pages/AstroCardsPage", () => ({ AstroCardsPage: () => <div>Astro 卡片测试</div> }));
+vi.mock("../src/pages/AstroJournalPage", () => ({ AstroJournalPage: () => <div>实盘账本测试</div> }));
 
 import { AppShell } from "../src/components/AppShell";
 
@@ -18,6 +19,7 @@ const defaultNavigationOrder = [
   "dashboard",
   "triage",
   "astro-cards",
+  "astro-journal",
   "funding",
   "options-put",
   "instrument",
@@ -119,9 +121,19 @@ describe("AppShell", () => {
     render(<AppShell />);
     const labels = visibleMenuLabels();
     expect(labels[labels.indexOf("影子账本") + 1]).toBe("实盘");
-    await userEvent.click(screen.getByRole("menuitem", { name: /实盘/ }));
+    await userEvent.click(screen.getByRole("menuitem", { name: /实盘$/ }));
     expect(await screen.findByText("实盘页面测试")).toBeTruthy();
     expect(new URLSearchParams(window.location.search).get("page")).toBe("live-exec");
+  });
+
+  it("places astro journal after astro cards for saved menus and lazy-loads it", async () => {
+    localStorage.setItem(navigationOrderStorageKey, JSON.stringify(defaultNavigationOrder.filter(key => key !== "astro-journal")));
+    render(<AppShell />);
+    const labels = visibleMenuLabels();
+    expect(labels[labels.indexOf("Astro 卡片") + 1]).toBe("实盘账本");
+    await userEvent.click(screen.getByRole("menuitem", { name: /实盘账本/ }));
+    expect(await screen.findByText("实盘账本测试")).toBeTruthy();
+    expect(new URLSearchParams(window.location.search).get("page")).toBe("astro-journal");
   });
 
   it("places options put after funding arbitrage for saved menus and lazy-loads it", async () => {
@@ -243,7 +255,7 @@ describe("AppShell", () => {
     await userEvent.click(screen.getByRole("button", { name: "保存菜单顺序" }));
 
     expect(JSON.parse(window.localStorage.getItem(navigationOrderStorageKey) ?? "[]")).toEqual(defaultNavigationOrder);
-    expect(visibleMenuLabels().slice(0, 4)).toEqual(["实时机会", "半自动研判", "Astro 卡片", "资金费率套利"]);
+    expect(visibleMenuLabels().slice(0, 5)).toEqual(["实时机会", "半自动研判", "Astro 卡片", "实盘账本", "资金费率套利"]);
     expect(visibleMenuLabels().slice(-2)).toEqual(["账户连接", "参数与告警"]);
     expect(visibleMenuLabels()).not.toContain("告警历史");
   });

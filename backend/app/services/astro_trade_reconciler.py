@@ -30,7 +30,8 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+import hashlib
 import json
 import logging
 from math import isfinite
@@ -62,6 +63,40 @@ CLOSE_PAD_AFTER_MS = 120_000
 DEFAULT_MIN_BATCH_INTERVAL_S = 10.0
 DEFAULT_MIN_SINGLE_INTERVAL_S = 3.0
 MAX_RATE_LIMIT_SLEEP_S = 5.0
+
+# 共享腿非对称因果窗（吸收 P0-1：绝不向左回看 -10 分钟抓取历史独立事件）
+_SHARED_L1_BEFORE_MS = 15_000
+_SHARED_L1_AFTER_MS = 90_000
+_SHARED_L2_BEFORE_MS = 45_000
+_SHARED_L2_AFTER_MS = 600_000
+
+# 资金费按时间戳在途窗精确分摊（吸收 P1-1）
+_FUNDING_OPEN_PAD_BEFORE_MS = 15_000
+_FUNDING_CLOSE_PAD_AFTER_MS = 5_000
+_FUNDING_EVENT_LOOKAHEAD_MS = 15_000
+
+# 共享腿底仓/溢出成本倍率门禁（防 10x / 1000x 错配强算）
+_COST_RATIO_GATE_MIN = 0.2
+_COST_RATIO_GATE_MAX = 5.0
+
+# Gate CrossEx 历史只读回溯常量（吸收 P0-3 / P0-4 / P1-2）
+BACKFILL_SYNC_WINDOW_MS = 180_000
+BACKFILL_LIVE_OVERLAP_PAD_MS = 180_000
+BACKFILL_MIN_CLOSED_VALUE_USDT = 5.0
+BACKFILL_MIN_VALUE_RATIO = 0.20
+BACKFILL_PRICE_RATIO_MIN = 0.5
+BACKFILL_PRICE_RATIO_MAX = 2.0
+BACKFILL_CLOSE_REASON = "CROSSEX_BACKFILL"
+_LINEAR_QUOTE_COINS = frozenset({"USDT", "USDC"})
+
+# 对账与回溯专用跨所简称补充表（不污染全局行情现货符号映射）
+_RECONCILE_EXTRA_ALIASES: dict[tuple[str, str, str], tuple[str, float]] = {
+    ("hyperliquid", "future", "ANT"): ("ANTHROPIC", 1.0),
+    ("hyperliquid", "future", "ANTH"): ("ANTHROPIC", 1.0),
+    ("hyperliquid", "future", "OAI"): ("OPENAI", 1.0),
+    ("hyperliquid", "future", "SMSN"): ("SAMSUNG", 1.0),
+    ("hyperliquid", "future", "SKHX"): ("SKHYNIX", 1.0),
+}
 
 _USDT_CEX_SUB_EXCHANGES = frozenset({"binance", "okx", "gate", "bybit", "bitget", "aster"})
 _FUNDING_STATEMENT_TYPES = frozenset({"FUNDING_FEE", "INTEREST_ISOLATED", "SECURITY_DIVIDEND"})
@@ -208,6 +243,12 @@ class _ParsedPosHistory:
     create_time_ms: int
     update_time_ms: int
     explicit_dex: bool = False
+    closed_value: float | None = None
+    max_position_qty: float | None = None
+    business_type: str = ""
+    quote_coin: str = ""
+    raw_mult: float = 1.0
+    price_multiplier: float = 1.0
 
 
 @dataclass(slots=True)
@@ -258,6 +299,14 @@ class VenueTradeReconcilerAdapter(Protocol):
         creds: ResolvedCrossExCreds,
     ) -> ReconcileBundle: ...
 
+    async def fetch_pos_history_only(
+        self,
+        *,
+        start_ms: int,
+        end_ms: int,
+        creds: ResolvedCrossExCreds,
+    ) -> list[_ParsedPosHistory]: ...
+
 
 def _to_float(value: Any) -> float | None:
     if value is None or isinstance(value, bool):
@@ -306,29 +355,66 @@ def _safe_json_loads(raw: Any) -> dict[str, Any]:
 
 
 def _canonicalize_with_aliases(base: str, sub_exchange: str, dex: str, market_type: str) -> tuple[str, float]:
-    """结合 symbol_aliases.KNOWN_SYMBOL_ALIASES 与 KNOWN_QUERY_SYMBOL_ALIASES 归一化 base 并返回别名价格倍率。"""
+    """结合 symbol_aliases.KNOWN_SYMBOL_ALIASES、对账补充别名表与 KNOWN_QUERY_SYMBOL_ALIASES 归一化 base 并返回倍率。"""
     upper_base = base.strip().upper()
     if not upper_base:
         return "", 1.0
-    norm_dex = dex if sub_exchange == "hyperliquid" else None
+    sub_low = sub_exchange.strip().lower()
+    mt_low = market_type.strip().lower()
+    norm_dex = (dex or "main").strip().lower() if sub_low == "hyperliquid" else None
+
+    # 1) 精确匹配 KNOWN_SYMBOL_ALIASES（注意 SymbolAlias.symbol/canonical_symbol 已含 USDT 后缀，需剥离比对 base）
+    hl_relaxed_hits: list[tuple[str, float]] = []
     for alias in KNOWN_SYMBOL_ALIASES:
-        if alias.exchange.lower() != sub_exchange:
+        if alias.exchange.lower() != sub_low:
             continue
-        if alias.market_type is not None and alias.market_type.value != market_type:
+        if alias.market_type is not None and alias.market_type.value != mt_low:
             continue
-        if sub_exchange == "hyperliquid":
+        alias_base = alias.symbol.upper().removesuffix("USDT")
+        if alias_base != upper_base:
+            continue
+        canon = alias.canonical_symbol.upper().removesuffix("USDT")
+        mult = float(alias.price_multiplier) if alias.price_multiplier and alias.price_multiplier > 0 else 1.0
+        if sub_low == "hyperliquid":
             alias_dex = (alias.dex or "main").lower()
-            if alias_dex != (norm_dex or "main"):
-                continue
-        if alias.symbol.upper() == upper_base:
-            canon = alias.canonical_symbol.upper()
-            mult = float(alias.price_multiplier) if alias.price_multiplier and alias.price_multiplier > 0 else 1.0
+            if alias_dex == norm_dex:
+                return canon, mult
+            # CrossEx 历史接口有时省略 HL HIP-3 dex 前缀（落为 main），仅在唯一指向同一规范标的时放行
+            if norm_dex == "main":
+                hl_relaxed_hits.append((canon, mult))
+        else:
             return canon, mult
+
+    if hl_relaxed_hits:
+        unique_canons = {c for c, _ in hl_relaxed_hits}
+        if len(unique_canons) == 1:
+            return hl_relaxed_hits[0]
+
+    # 2) 对账与回溯专用补充别名表（如 HL future ANT -> ANTHROPIC）
+    extra_hit = _RECONCILE_EXTRA_ALIASES.get((sub_low, mt_low, upper_base))
+    if extra_hit is not None:
+        return extra_hit
+
+    # 3) 通用查询别名兜底（如 ANTHUSDT -> ANTHROPICUSDT, OAIUSDT -> OPENAIUSDT）
     q_key = f"{upper_base}USDT"
     if q_key in KNOWN_QUERY_SYMBOL_ALIASES:
         mapped = KNOWN_QUERY_SYMBOL_ALIASES[q_key].removesuffix("USDT")
         return mapped, 1.0
     return upper_base, 1.0
+
+
+def _extract_quote_coin_from_crossex_symbol(raw_symbol: str) -> str:
+    upper = raw_symbol.strip().upper()
+    if not upper:
+        return ""
+    for quote in ("USDT", "USDC", "USD"):
+        if upper.endswith(f"_{quote}") or upper.endswith(f"-{quote}") or upper.endswith(f"/{quote}"):
+            return quote
+    if "_" in upper:
+        tail = upper.rsplit("_", 1)[-1]
+        if tail.isalpha() and 2 <= len(tail) <= 6:
+            return tail
+    return ""
 
 
 def _infer_market_type_from_symbol(raw_symbol: str, business_type: str = "") -> str:
@@ -532,69 +618,329 @@ def _merge_time_windows(
     return merged
 
 
-def _compute_leg_activity_weights(
-    rounds: list[Mapping[str, Any]],
-    events_by_round: Mapping[str, list[Mapping[str, Any]]],
-    leg_by_round: Mapping[str, _LegSpec],
-    start_ms: int,
-    end_ms: int,
+def _event_leg_delta(ev: Mapping[str, Any], *, is_a: bool) -> float:
+    """提取单条 fill_event 在指定腿上的绝对持仓量变化（>0 开/加仓，<0 减/平仓）。"""
+    qb_raw = ev.get("qty_a_before" if is_a else "qty_b_before")
+    qa_raw = ev.get("qty_a_after" if is_a else "qty_b_after")
+    if qb_raw is not None and qa_raw is not None:
+        qb = abs(_to_float(qb_raw) or 0.0)
+        qa = abs(_to_float(qa_raw) or 0.0)
+        return qa - qb
+    return float(_to_float(ev.get("delta_a" if is_a else "delta_b")) or 0.0)
+
+
+def _extract_event_directional_volumes(
+    row: Mapping[str, Any],
+    evs: list[Mapping[str, Any]],
     *,
-    for_funding: bool,
-) -> dict[str, float]:
-    """计算重叠时间窗内各轮次在指定共享腿上的同量纲分摊权重（全部统一为 USDT 名义量纲，防币数/金额混算）。"""
-    weights: dict[str, float] = {}
-    if for_funding:
-        for row in rounds:
-            rid = str(row["round_id"])
-            spec = leg_by_round[rid]
-            is_a = spec.leg == "A"
-            evs = events_by_round.get(rid, [])
-            last_notional: float | None = None
-            for ev in evs:
-                ts = int(ev["observed_at_ms"])
-                if ts <= end_ms:
-                    qty = abs(float(ev.get("qty_a_after" if is_a else "qty_b_after") or 0.0))
-                    avg = _to_float(ev.get("avg_open_a" if is_a else "avg_open_b"))
-                    if qty > 0 and avg and avg > 0:
-                        last_notional = qty * avg
-                    elif qty > 0:
-                        last_notional = max(0.0, float(ev.get("notional_after") or 0.0) * 0.5)
-            if last_notional is None or last_notional <= 0:
-                last_notional = max(0.0, float(row.get("peak_notional_usdt") or 0.0) * 0.5)
-            weights[rid] = last_notional
-    else:
-        # 统一以 USDT 名义成交额计算重叠窗活跃权重；任一轮缺有效成交额则整组统一退回 peak_notional_usdt 防量纲错配
-        vol_usdt_by_rid: dict[str, float] = {}
-        for row in rounds:
-            rid = str(row["round_id"])
-            spec = leg_by_round[rid]
-            is_a = spec.leg == "A"
-            evs = events_by_round.get(rid, [])
-            fallback_px = _to_float(row.get("open_avg_a" if is_a else "open_avg_b")) or _to_float(
-                row.get("last_avg_open_a" if is_a else "last_avg_open_b")
-            )
-            vol_usdt = 0.0
-            for ev in evs:
-                ts = int(ev["observed_at_ms"])
-                if start_ms - OPEN_PAD_BEFORE_MS <= ts <= end_ms + CLOSE_PAD_AFTER_MS:
-                    dq = abs(float(ev.get("delta_a" if is_a else "delta_b") or 0.0))
-                    if dq <= 0:
-                        continue
-                    px = _to_float(ev.get("avg_open_a" if is_a else "avg_open_b")) or fallback_px
-                    if px and px > 0:
-                        vol_usdt += dq * px
-            vol_usdt_by_rid[rid] = vol_usdt
+    is_a: bool,
+) -> list[tuple[int, bool, float]]:
+    """展开某轮指定腿的有向 USDT 成交额序列：[(observed_at_ms, is_open, vol_usdt), ...]。
 
-        if all(v > 0 for v in vol_usdt_by_rid.values()):
-            weights = vol_usdt_by_rid
+    CLOSE 事件缺 avg_open 时按 前序非空 ev.avg_open -> row.last_avg_open -> row.open_avg 回退。
+    """
+    row_fallback_px = _to_float(row.get("last_avg_open_a" if is_a else "last_avg_open_b")) or _to_float(
+        row.get("open_avg_a" if is_a else "open_avg_b")
+    )
+    last_non_null_avg: float | None = None
+    out: list[tuple[int, bool, float]] = []
+    for ev in evs:
+        ts = _to_ms(ev.get("observed_at_ms"))
+        ev_avg = _to_float(ev.get("avg_open_a" if is_a else "avg_open_b"))
+        if ev_avg is not None and ev_avg > 0:
+            last_non_null_avg = ev_avg
+        if ts is None:
+            continue
+        delta = _event_leg_delta(ev, is_a=is_a)
+        if abs(delta) <= 1e-12:
+            continue
+        px = ev_avg if (ev_avg is not None and ev_avg > 0) else (last_non_null_avg or row_fallback_px)
+        if px is not None and px > 0:
+            vol_usdt = abs(delta) * px
         else:
-            for row in rounds:
-                rid = str(row["round_id"])
-                weights[rid] = max(0.0, float(row.get("peak_notional_usdt") or 0.0))
+            vol_usdt = max(0.0, float(_to_float(ev.get("notional_after")) or 0.0) * 0.5)
+        if vol_usdt > 0:
+            out.append((ts, delta > 0, vol_usdt))
+    return out
 
-    if sum(weights.values()) <= 0:
-        return {str(r["round_id"]): 1.0 for r in rounds}
+
+def _round_lacks_events_for_direction(
+    row: Mapping[str, Any],
+    evs: list[Mapping[str, Any]],
+    *,
+    is_a: bool,
+    want_open: bool,
+    trade_ts_ms: int,
+) -> bool:
+    """判断轮次在当前成交时刻是否因重启平仓/启动恢复盲窗而缺失对应方向的 fill_events。"""
+    if not want_open and str(row.get("close_reason") or "").upper() == "FLAT_DURING_RESTART":
+        closed_ms = row.get("closed_at_ms")
+        # 仅在重启平仓前的盲窗内才可能缺平仓事件；更早的独立并发平仓仍应由 L1 精确隔离
+        if closed_ms is None or trade_ts_ms >= int(closed_ms) - _SHARED_L2_AFTER_MS:
+            return True
+    if want_open and str(row.get("open_source") or "").upper() == "RECOVERED_ON_STARTUP":
+        opened_ms = int(row.get("opened_at_ms") or 0)
+        # 仅在启动恢复登记时刻附近才可能缺初始 OPEN 事件；恢复后正常轮询期间若无 ADD 即未加仓
+        if trade_ts_ms <= opened_ms + OPEN_PAD_BEFORE_MS:
+            has_regular_open = any(
+                str(ev.get("event_type") or "").upper() in ("OPEN", "ADD")
+                and _event_leg_delta(ev, is_a=is_a) > 0
+                for ev in evs
+            )
+            if not has_regular_open:
+                return True
+    return False
+
+
+def _compute_trade_direction_weights(
+    active: list[tuple[str, _LegSpec]],
+    row_by_id: Mapping[str, Mapping[str, Any]],
+    events_by_round: Mapping[str, list[Mapping[str, Any]]],
+    *,
+    trade_ts_ms: int,
+    trade_side: str,
+    overlap_start_ms: int,
+    overlap_end_ms: int,
+) -> dict[str, float]:
+    """共享腿单笔成交的 3 级非对称因果时间窗 + 按开/平方向同量纲权重计算（吸收 P0-1）。"""
+    unique_by_rid: dict[str, _LegSpec] = {rid: sp for rid, sp in active}
+    want_open_by_rid: dict[str, bool] = {
+        rid: (trade_side == sp.open_side) for rid, sp in unique_by_rid.items()
+    }
+    dir_vols_by_rid: dict[str, list[tuple[int, bool, float]]] = {}
+    force_l3 = False
+    for rid, sp in unique_by_rid.items():
+        row = row_by_id[rid]
+        evs = events_by_round.get(rid, [])
+        is_a = sp.leg == "A"
+        dir_vols_by_rid[rid] = _extract_event_directional_volumes(row, evs, is_a=is_a)
+        if _round_lacks_events_for_direction(
+            row,
+            evs,
+            is_a=is_a,
+            want_open=want_open_by_rid[rid],
+            trade_ts_ms=trade_ts_ms,
+        ):
+            force_l3 = True
+
+    def _sum_window(lo: int, hi: int, *, same_dir_only: bool) -> dict[str, float]:
+        res: dict[str, float] = {}
+        for rid in unique_by_rid:
+            want_open = want_open_by_rid[rid]
+            total = 0.0
+            for ts, is_ev_open, vol in dir_vols_by_rid[rid]:
+                if lo <= ts <= hi and (not same_dir_only or is_ev_open == want_open):
+                    total += vol
+            res[rid] = total
+        return res
+
+    if not force_l3:
+        # L1 因果紧窗 [trade_ts - 15s, trade_ts + 90s]
+        w_l1 = _sum_window(
+            trade_ts_ms - _SHARED_L1_BEFORE_MS,
+            trade_ts_ms + _SHARED_L1_AFTER_MS,
+            same_dir_only=True,
+        )
+        if sum(w_l1.values()) > 0:
+            return w_l1
+
+        # L2 单向延迟窗 [trade_ts - 45s, trade_ts + 600s]（不向左回看历史独立事件）
+        w_l2 = _sum_window(
+            trade_ts_ms - _SHARED_L2_BEFORE_MS,
+            trade_ts_ms + _SHARED_L2_AFTER_MS,
+            same_dir_only=True,
+        )
+        if sum(w_l2.values()) > 0:
+            return w_l2
+
+    # L3 交集窗同向累计成交额回退
+    l3_lo = overlap_start_ms - OPEN_PAD_BEFORE_MS
+    l3_hi = overlap_end_ms + CLOSE_PAD_AFTER_MS
+    w_l3_dir = _sum_window(l3_lo, l3_hi, same_dir_only=True)
+    if sum(w_l3_dir.values()) > 0:
+        if not force_l3 or all(v > 0 for v in w_l3_dir.values()):
+            return w_l3_dir
+
+    # L3 兜底：交集窗双向累计成交额（任一轮缺事件且为 force_l3 时直接退 peak_notional）
+    w_l3_both = _sum_window(l3_lo, l3_hi, same_dir_only=False)
+    if sum(w_l3_both.values()) > 0 and (not force_l3 or all(v > 0 for v in w_l3_both.values())):
+        return w_l3_both
+
+    # 终极兜底：peak_notional_usdt（全 0 则均分）
+    w_peak = {
+        rid: max(0.0, float(row_by_id[rid].get("peak_notional_usdt") or 0.0))
+        for rid in unique_by_rid
+    }
+    if sum(w_peak.values()) > 0:
+        return w_peak
+    return {rid: 1.0 for rid in unique_by_rid}
+
+
+def _compute_funding_timestamp_weights(
+    active: list[tuple[str, _LegSpec]],
+    row_by_id: Mapping[str, Mapping[str, Any]],
+    events_by_round: Mapping[str, list[Mapping[str, Any]]],
+    *,
+    funding_ts_ms: int,
+) -> dict[str, float]:
+    """资金费按单笔时间戳精确查找最新持仓名义分摊（吸收 P1-1：已平归零严禁复活兜底）。"""
+    unique_by_rid: dict[str, _LegSpec] = {rid: sp for rid, sp in active}
+    weights: dict[str, float] = {}
+    cutoff_ms = funding_ts_ms + _FUNDING_EVENT_LOOKAHEAD_MS
+
+    for rid, sp in unique_by_rid.items():
+        row = row_by_id[rid]
+        is_a = sp.leg == "A"
+        evs = events_by_round.get(rid, [])
+        row_fallback_px = _to_float(row.get("last_avg_open_a" if is_a else "last_avg_open_b")) or _to_float(
+            row.get("open_avg_a" if is_a else "open_avg_b")
+        )
+        seen_event = False
+        last_notional = 0.0
+        last_non_null_avg: float | None = None
+
+        for ev in evs:
+            ts = _to_ms(ev.get("observed_at_ms"))
+            if ts is None or ts > cutoff_ms:
+                continue
+            seen_event = True
+            ev_avg = _to_float(ev.get("avg_open_a" if is_a else "avg_open_b"))
+            if ev_avg is not None and ev_avg > 0:
+                last_non_null_avg = ev_avg
+            qty = abs(float(_to_float(ev.get("qty_a_after" if is_a else "qty_b_after")) or 0.0))
+            if qty <= 1e-12:
+                # 明确已平仓归零：权重置 0.0，绝不复活
+                last_notional = 0.0
+            else:
+                px = ev_avg if (ev_avg is not None and ev_avg > 0) else (last_non_null_avg or row_fallback_px)
+                if px is not None and px > 0:
+                    last_notional = qty * px
+                else:
+                    last_notional = max(0.0, float(_to_float(ev.get("notional_after")) or 0.0) * 0.5)
+
+        if seen_event:
+            weights[rid] = last_notional
+        else:
+            # 仅在完全未见过该时刻之前的事件时，才用 peak_notional * 0.5 兜底
+            weights[rid] = max(0.0, float(row.get("peak_notional_usdt") or 0.0) * 0.5)
+
     return weights
+
+
+def _settle_shared_leg_moving_avg(
+    row: Mapping[str, Any],
+    *,
+    lg: Literal["A", "B"],
+    slices: list[dict[str, Any]],
+    events: list[Mapping[str, Any]],
+) -> tuple[float, float | None, float | None, str | None]:
+    """共享腿按时间序移动加权平均子账本（吸收 P0-2：禁用合仓 rpnl，独立推进 pos_qty/avg_cost）。
+
+    返回 (leg_trade_pnl, eff_open_avg, eff_close_avg, gate_error)。
+    """
+    is_a = lg == "A"
+    opened_at_ms = int(row.get("opened_at_ms") or 0)
+    is_recovered = str(row.get("open_source") or "").upper() == "RECOVERED_ON_STARTUP"
+
+    # 参考成交价（用于倍率门禁校验 0.2 < ref_price / fallback_avg < 5.0）
+    ref_price: float | None = next((float(s["price"]) for s in slices if float(s["price"]) > 0), None)
+
+    pos_qty = 0.0
+    avg_cost: float | None = None
+    init_avg_valid: float | None = None
+    skip_pre_open_pad = False
+
+    if is_recovered:
+        init_qty: float | None = None
+        init_avg: float | None = None
+        for ev in events:
+            if str(ev.get("event_type") or "").upper() == "RECOVERED_OPEN":
+                init_qty = abs(_to_float(ev.get("qty_a_after" if is_a else "qty_b_after")) or 0.0)
+                init_avg = _to_float(ev.get("avg_open_a" if is_a else "avg_open_b"))
+                break
+        if init_qty is None or init_qty <= 0 or init_avg is None or init_avg <= 0:
+            snap = _safe_json_loads(row.get("open_snapshot_json"))
+            card_meta = snap.get("card") if isinstance(snap.get("card"), dict) else {}
+            if init_qty is None or init_qty <= 0:
+                init_qty = abs(
+                    _to_float(card_meta.get("qty_a" if is_a else "qty_b"))
+                    or _to_float(snap.get("qty_a" if is_a else "qty_b"))
+                    or 0.0
+                )
+            if init_avg is None or init_avg <= 0:
+                init_avg = (
+                    _to_float(card_meta.get("avg_open_a" if is_a else "avg_open_b"))
+                    or _to_float(snap.get("avg_open_a" if is_a else "avg_open_b"))
+                    or _to_float(row.get("open_avg_a" if is_a else "open_avg_b"))
+                )
+        if init_qty is not None and init_qty > 0 and init_avg is not None and init_avg > 0:
+            ratio_ok = True
+            if ref_price is not None and ref_price > 0:
+                ratio = ref_price / init_avg
+                ratio_ok = _COST_RATIO_GATE_MIN < ratio < _COST_RATIO_GATE_MAX
+            if ratio_ok:
+                pos_qty = float(init_qty)
+                avg_cost = float(init_avg)
+                init_avg_valid = float(init_avg)
+                skip_pre_open_pad = True
+
+    row_fallback_avg = _to_float(row.get("open_avg_a" if is_a else "open_avg_b")) or _to_float(
+        row.get("last_avg_open_a" if is_a else "last_avg_open_b")
+    )
+
+    trade_pnl = 0.0
+    open_qty_sum = 0.0
+    open_cost_sum = 0.0
+    close_qty_sum = 0.0
+    close_cost_sum = 0.0
+    gate_error: str | None = None
+
+    if init_avg_valid is not None and pos_qty > 0:
+        open_qty_sum = pos_qty
+        open_cost_sum = pos_qty * init_avg_valid
+
+    for sl in slices:
+        ts = int(sl["ts"])
+        q = float(sl["qty"])
+        px = float(sl["price"])
+        if q <= 0 or px <= 0:
+            continue
+        # 启动恢复底仓已涵盖 opened_at_ms 之前的所有历史开/平仓，pad 窗内重启前成交一律跳过
+        if skip_pre_open_pad and ts < opened_at_ms:
+            continue
+        if sl["is_open"]:
+            if pos_qty <= 1e-12 or avg_cost is None:
+                avg_cost = px
+            else:
+                avg_cost = (pos_qty * avg_cost + q * px) / (pos_qty + q)
+            pos_qty += q
+            open_qty_sum += q
+            open_cost_sum += q * px
+        else:
+            close_qty_sum += q
+            close_cost_sum += q * px
+            cost_basis = avg_cost if (avg_cost is not None and avg_cost > 0) else None
+            if cost_basis is None:
+                if row_fallback_avg is not None and row_fallback_avg > 0:
+                    ratio = px / row_fallback_avg
+                    if _COST_RATIO_GATE_MIN < ratio < _COST_RATIO_GATE_MAX:
+                        cost_basis = row_fallback_avg
+                    else:
+                        gate_error = (
+                            f"{lg}腿共享仓缺开仓成本且兜底均价量纲异常(ratio={ratio:.2f})，已拒绝强算"
+                        )
+                        continue
+                else:
+                    gate_error = f"{lg}腿共享仓缺有效开仓成本，已拒绝强算价差盈亏"
+                    continue
+            # 溢出量继续按当前有效 avg_cost 结算不截断，且不把 avg_cost 清零
+            pnl_delta = (px - cost_basis) * q if is_a else (cost_basis - px) * q
+            trade_pnl += pnl_delta
+            pos_qty = max(0.0, pos_qty - q)
+
+    eff_open_avg = (open_cost_sum / open_qty_sum) if open_qty_sum > 0 else init_avg_valid
+    eff_close_avg = (close_cost_sum / close_qty_sum) if close_qty_sum > 0 else None
+    return trade_pnl, eff_open_avg, eff_close_avg, gate_error
 
 
 def _convert_coin_to_usdt(
@@ -889,6 +1235,35 @@ class GateCrossExReconcilerAdapter:
             pos_history=_parse_pos_history(raw_pos),
         )
 
+    async def fetch_pos_history_only(
+        self,
+        *,
+        start_ms: int,
+        end_ms: int,
+        creds: ResolvedCrossExCreds,
+    ) -> list[_ParsedPosHistory]:
+        """仅单端点分段只读拉取 /crossex/history_positions（90 天仅 3 次 GET，保护后端内存）。"""
+        owns_client = self._http_client is None
+        client = self._http_client or httpx.AsyncClient(timeout=self._timeout)
+        try:
+            raw_pos = await self._fetch_windowed(
+                client,
+                path_suffix="/crossex/history_positions",
+                endpoint_label="历史仓位",
+                start_ms=start_ms,
+                end_ms=end_ms,
+                creds=creds,
+                dedup_key=lambda r: (
+                    f"{r.get('position_id')}|{r.get('update_time')}|{r.get('closed_type')}"
+                    if r.get("position_id") is not None
+                    else None
+                ),
+            )
+        finally:
+            if owns_client:
+                await client.aclose()
+        return _parse_pos_history(raw_pos)
+
 
 def _parse_trades(raw_rows: list[dict[str, Any]]) -> list[_ParsedTrade]:
     out: list[_ParsedTrade] = []
@@ -978,7 +1353,7 @@ def _parse_pos_history(raw_rows: list[dict[str, Any]]) -> list[_ParsedPosHistory
         ident = _parse_crossex_symbol_identity(row, is_book=False)
         if ident is None:
             continue
-        sub_ex, dex, market_type, canon_base, _raw_mult, explicit_dex = ident
+        sub_ex, dex, market_type, canon_base, raw_mult, explicit_dex = ident
         c_ts = _to_ms(row.get("create_time")) or _to_ms(row.get("update_time"))
         u_ts = _to_ms(row.get("update_time")) or c_ts
         if c_ts is None or u_ts is None:
@@ -986,19 +1361,36 @@ def _parse_pos_history(raw_rows: list[dict[str, Any]]) -> list[_ParsedPosHistory
         pos_side = str(row.get("position_side") or "").strip().upper()
         if pos_side not in ("LONG", "SHORT"):
             pos_side = ""
+        raw_sym = str(row.get("symbol") or "").strip()
+        btype = str(row.get("business_type") or "").strip().upper()
+        quote_coin = _extract_quote_coin_from_crossex_symbol(raw_sym)
+        # 计算单币归一化价格倍率（如 OKX OPENAI ×10、1000PEPE ÷1000）
+        upper_sym = raw_sym.upper()
+        matched_stock_pfx = next((pfx for pfx in _STOCK_PREFIXES if upper_sym.startswith(pfx)), None)
+        extract_sym = raw_sym[len(matched_stock_pfx) :] if matched_stock_pfx is not None else raw_sym
+        base_raw, _ = extract_canonical_base_and_multiplier(extract_sym)
+        _canon, alias_mult = _canonicalize_with_aliases(base_raw or canon_base, sub_ex, dex, market_type)
+        eff_mult = alias_mult / raw_mult if raw_mult > 0 else alias_mult
+
+        closed_value = _to_float(row.get("closed_value"))
+        closed_qty = _to_float(row.get("closed_qty"))
+        closed_avg_price = _to_float(row.get("closed_avg_price"))
+        if closed_value is None and closed_qty is not None and closed_avg_price is not None and closed_qty > 0 and closed_avg_price > 0:
+            closed_value = closed_qty * closed_avg_price
+
         out.append(
             _ParsedPosHistory(
                 position_id=str(row.get("position_id") or ""),
-                symbol=str(row.get("symbol") or ""),
+                symbol=raw_sym,
                 sub_exchange=sub_ex,
                 dex=dex,
                 market_type=market_type,
                 canonical_base=canon_base,
-                closed_type=str(row.get("closed_type") or ""),
+                closed_type=str(row.get("closed_type") or "").strip().upper(),
                 closed_pnl=_to_float(row.get("closed_pnl")),
                 open_avg_price=_to_float(row.get("open_avg_price")),
-                closed_avg_price=_to_float(row.get("closed_avg_price")),
-                closed_qty=_to_float(row.get("closed_qty")),
+                closed_avg_price=closed_avg_price,
+                closed_qty=closed_qty,
                 fee=_to_float(row.get("fee")),
                 liq_fee=_to_float(row.get("liq_fee")),
                 funding_fee=_to_float(row.get("funding_fee")),
@@ -1006,6 +1398,12 @@ def _parse_pos_history(raw_rows: list[dict[str, Any]]) -> list[_ParsedPosHistory
                 create_time_ms=c_ts,
                 update_time_ms=u_ts,
                 explicit_dex=explicit_dex,
+                closed_value=closed_value,
+                max_position_qty=_to_float(row.get("max_position_qty")),
+                business_type=btype,
+                quote_coin=quote_coin,
+                raw_mult=raw_mult,
+                price_multiplier=eff_mult,
             )
         )
     return out
@@ -1121,6 +1519,7 @@ def reconcile_rounds_from_bundle(
             "unpriced_coins": set(),
             "peer_share_sum": {},  # other_rid -> (sum_share_weight, count)
             "pos_checks": [],
+            "slices": [],
         }
 
     for row in target_rounds:
@@ -1128,7 +1527,7 @@ def reconcile_rounds_from_bundle(
         for lg in ("A", "B"):
             leg_acc[(rid, lg)] = _new_acc()
 
-    # 逐笔成交归属（使用截断后 leg_win_by_round，独占时段 100%，并发重叠时段按 USDT 成交额占比分摊）
+    # 逐笔成交归属（使用截断后 leg_win_by_round，独占时段 100%，并发重叠时段按非对称因果窗+方向分摊）
     for trade in bundle.trades:
         active: list[tuple[str, _LegSpec]] = []
         for rid, leg_map in specs_by_round.items():
@@ -1153,18 +1552,17 @@ def reconcile_rounds_from_bundle(
         if len(active) == 1:
             shares = {f"{active[0][0]}|{active[0][1].leg}": 1.0}
         else:
-            active_rows = [row_by_id[rid] for rid, _ in active]
-            # 去重同一轮次极端自撞情况
-            unique_by_rid: dict[str, _LegSpec] = {rid: sp for rid, sp in active}
-            w_start = max(win_by_round[rid][0] for rid in unique_by_rid)
-            w_end = min(win_by_round[rid][1] for rid in unique_by_rid)
-            raw_weights = _compute_leg_activity_weights(
-                active_rows,
+            unique_rids = [rid for rid, _ in active]
+            w_start = max(win_by_round[rid][0] for rid in unique_rids)
+            w_end = min(win_by_round[rid][1] for rid in unique_rids)
+            raw_weights = _compute_trade_direction_weights(
+                active,
+                row_by_id,
                 events_by_round,
-                unique_by_rid,
-                w_start,
-                w_end,
-                for_funding=False,
+                trade_ts_ms=trade.create_time_ms,
+                trade_side=trade.side,
+                overlap_start_ms=w_start,
+                overlap_end_ms=w_end,
             )
             total_w = sum(raw_weights.values()) or 1.0
             shares = {
@@ -1183,6 +1581,14 @@ def reconcile_rounds_from_bundle(
                 continue
             is_open = trade.side == sp.open_side
             q = trade.qty * share
+            acc["slices"].append(
+                {
+                    "ts": trade.create_time_ms,
+                    "is_open": is_open,
+                    "qty": q,
+                    "price": eff_price,
+                }
+            )
             if is_open:
                 acc["open_qty"] += q
                 acc["open_cost_raw"] += q * eff_price
@@ -1209,16 +1615,24 @@ def reconcile_rounds_from_bundle(
                         prev_sum, prev_cnt = acc["peer_share_sum"].get(other_rid, (0.0, 0))
                         acc["peer_share_sum"][other_rid] = (prev_sum + share, prev_cnt + 1)
 
-    # 逐笔账本流水归属（使用截断后 leg_win_by_round；FUNDING_FEE / INTEREST_ISOLATED / SECURITY_DIVIDEND / LIQUIDATION_FEE）
+    # 逐笔账本流水归属（吸收 P1-1：按未扩窗在途窗 [raw_open - 15s, raw_close + 5s]，OPEN 无上界；
+    # 并发时按每笔资金费时间戳精确查找最新持仓，已平归零权重 0.0 禁止复活）
     for brow in bundle.book_rows:
         active = []
         for rid, leg_map in specs_by_round.items():
+            raw_s, raw_e = raw_win_by_round[rid]
+            r_status = str(row_by_id[rid].get("status") or "OPEN").upper()
             for lg, sp in leg_map.items():
                 if not sp.is_gc:
                     continue
-                w = leg_win_by_round.get((rid, lg), win_by_round[rid])
-                if not (w[0] <= brow.create_time_ms <= w[1]):
+                trunc_s, trunc_e = leg_win_by_round.get((rid, lg), win_by_round[rid])
+                f_lo = max(trunc_s, raw_s - _FUNDING_OPEN_PAD_BEFORE_MS)
+                if brow.create_time_ms < f_lo:
                     continue
+                if r_status != "OPEN":
+                    f_hi = min(trunc_e, raw_e + _FUNDING_CLOSE_PAD_AFTER_MS)
+                    if brow.create_time_ms > f_hi:
+                        continue
                 if _item_matches_leg(
                     sub_exchange=brow.sub_exchange,
                     dex=brow.dex,
@@ -1233,19 +1647,16 @@ def reconcile_rounds_from_bundle(
         if len(active) == 1:
             shares = {f"{active[0][0]}|{active[0][1].leg}": 1.0}
         else:
-            active_rows = [row_by_id[rid] for rid, _ in active]
-            unique_by_rid = {rid: sp for rid, sp in active}
-            w_start = max(win_by_round[rid][0] for rid in unique_by_rid)
-            w_end = min(win_by_round[rid][1] for rid in unique_by_rid)
-            raw_weights = _compute_leg_activity_weights(
-                active_rows,
+            raw_weights = _compute_funding_timestamp_weights(
+                active,
+                row_by_id,
                 events_by_round,
-                unique_by_rid,
-                w_start,
-                w_end,
-                for_funding=True,
+                funding_ts_ms=brow.create_time_ms,
             )
-            total_w = sum(raw_weights.values()) or 1.0
+            total_w = sum(raw_weights.values())
+            if total_w <= 0:
+                # 所有活跃轮均确认已平归零时不强行复活分摊（避免幽灵资金费串账）
+                continue
             shares = {
                 f"{rid}|{sp.leg}": raw_weights.get(rid, 0.0) / total_w
                 for rid, sp in active
@@ -1315,6 +1726,8 @@ def reconcile_rounds_from_bundle(
 
         open_avg_by_leg: dict[Literal["A", "B"], float | None] = {"A": None, "B": None}
         close_avg_by_leg: dict[Literal["A", "B"], float | None] = {"A": None, "B": None}
+        leg_breakdown: dict[str, dict[str, Any]] = {}
+        reconcile_errors: list[str] = []
         trade_pnl_sum = 0.0
         funding_sum = 0.0
         fee_sum = 0.0
@@ -1325,14 +1738,33 @@ def reconcile_rounds_from_bundle(
         for lg in ("A", "B"):
             sp = leg_map.get(lg)
             acc = leg_acc[(rid, lg)]
+            leg_ex = sp.raw_ex if sp is not None else str(row.get("buy_ex" if lg == "A" else "sell_ex") or "")
+            leg_sym = sp.raw_symbol if sp is not None else str(row.get("symbol_a" if lg == "A" else "symbol_b") or "")
+            leg_pos_side = "LONG" if lg == "A" else "SHORT"
+
             if sp is None or not sp.is_gc:
                 estimated_legs.append(lg)
+                leg_breakdown[lg] = {
+                    "exchange": leg_ex,
+                    "symbol": leg_sym,
+                    "position_side": leg_pos_side,
+                    "verified": False,
+                    "open_avg": _round_opt(_to_float(row.get("open_avg_a" if lg == "A" else "open_avg_b")), 8),
+                    "close_avg": None,
+                    "open_qty": None,
+                    "close_qty": None,
+                    "trade_pnl": None,
+                    "funding": None,
+                    "fee": None,
+                    "net_pnl": None,
+                }
                 continue
             unpriced_coins.update(acc["unpriced_coins"])
             if acc["pos_checks"]:
                 pos_history_check[lg] = acc["pos_checks"][:6]
             peers = shared_peers_by_round_leg.get((rid, lg), [])
-            if peers:
+            is_shared_leg = bool(peers)
+            if is_shared_leg:
                 shared_legs.append(lg)
                 for peer_rid, _peer_sp in peers:
                     peer_row = row_by_id.get(peer_rid, {})
@@ -1353,20 +1785,47 @@ def reconcile_rounds_from_bundle(
             has_leg_data = acc["raw_trade_hits"] > 0 or acc["raw_funding_hits"] > 0
             if not has_leg_data:
                 estimated_legs.append(lg)
+                leg_breakdown[lg] = {
+                    "exchange": leg_ex,
+                    "symbol": leg_sym,
+                    "position_side": leg_pos_side,
+                    "verified": False,
+                    "open_avg": _round_opt(_to_float(row.get("open_avg_a" if lg == "A" else "open_avg_b")), 8),
+                    "close_avg": None,
+                    "open_qty": None,
+                    "close_qty": None,
+                    "trade_pnl": None,
+                    "funding": None,
+                    "fee": None,
+                    "net_pnl": None,
+                }
                 continue
             any_hit = True
-            verified_legs.append(lg)
-
             o_qty = acc["open_qty"]
             c_qty = acc["close_qty"]
             o_avg = (acc["open_cost_raw"] / o_qty) if o_qty > 0 else None
             c_avg = (acc["close_cost_raw"] / c_qty) if c_qty > 0 else None
-            open_avg_by_leg[lg] = _round_opt(o_avg, 8)
-            close_avg_by_leg[lg] = _round_opt(c_avg, 8)
 
-            # 单腿已实现价差盈亏：优先采信全部平仓成交自带的 rpnl；若缺失则按 VWAP 计算
+            # 单腿已实现价差盈亏：
+            # - 共享腿（SHARED_LEG）严格禁用合仓 rpnl，按时间序移动加权平均子账本结算（吸收 P0-2）；
+            # - 独享腿优先采信全部平仓成交自带的 rpnl；若缺失或为现货则按 VWAP 计算。
             leg_trade_pnl = 0.0
-            if c_qty > 0:
+            leg_verified = True
+            if is_shared_leg:
+                leg_trade_pnl, shared_o_avg, shared_c_avg, gate_err = _settle_shared_leg_moving_avg(
+                    row,
+                    lg=lg,
+                    slices=acc["slices"],
+                    events=events_by_round.get(rid, []),
+                )
+                if shared_o_avg is not None:
+                    o_avg = shared_o_avg
+                if shared_c_avg is not None:
+                    c_avg = shared_c_avg
+                if gate_err:
+                    reconcile_errors.append(gate_err)
+                    leg_verified = False
+            elif c_qty > 0:
                 if acc["has_rpnl"] and acc["all_close_have_rpnl"]:
                     leg_trade_pnl = acc["rpnl_sum"]
                 elif o_avg is not None and c_avg is not None:
@@ -1376,6 +1835,32 @@ def reconcile_rounds_from_bundle(
                         if lg == "A"
                         else (o_avg - c_avg) * matched_qty
                     )
+
+            if leg_verified:
+                verified_legs.append(lg)
+            else:
+                estimated_legs.append(lg)
+
+            open_avg_by_leg[lg] = _round_opt(o_avg, 8)
+            close_avg_by_leg[lg] = _round_opt(c_avg, 8)
+            leg_trade_r = round(leg_trade_pnl, 4)
+            leg_fund_r = round(acc["funding_usdt"], 4)
+            leg_fee_r = round(acc["fee_usdt"], 4)
+            leg_net_r = round(leg_trade_r + leg_fund_r - leg_fee_r, 4)
+            leg_breakdown[lg] = {
+                "exchange": leg_ex,
+                "symbol": leg_sym,
+                "position_side": leg_pos_side,
+                "verified": leg_verified,
+                "open_avg": open_avg_by_leg[lg],
+                "close_avg": close_avg_by_leg[lg],
+                "open_qty": _round_opt(o_qty, 8),
+                "close_qty": _round_opt(c_qty, 8),
+                "trade_pnl": leg_trade_r,
+                "funding": leg_fund_r,
+                "fee": leg_fee_r,
+                "net_pnl": leg_net_r,
+            }
             trade_pnl_sum += leg_trade_pnl
             funding_sum += acc["funding_usdt"]
             fee_sum += acc["fee_usdt"]
@@ -1398,11 +1883,11 @@ def reconcile_rounds_from_bundle(
             )
             continue
 
-        # 决定四态徽标（严格诚实，绝不将共享或单腿伪装成精确独享真账）
-        if shared_legs:
-            status: Literal["ESTIMATED", "PARTIAL", "SHARED_LEG", "VERIFIED"] = "SHARED_LEG"
-        elif estimated_legs:
-            status = "PARTIAL"
+        # 决定四态徽标（严格诚实：任一腿缺真账或触发成本门禁均优先标 PARTIAL 隔离，防单边盈亏穿透 KPI）
+        if estimated_legs:
+            status: Literal["ESTIMATED", "PARTIAL", "SHARED_LEG", "VERIFIED"] = "PARTIAL"
+        elif shared_legs:
+            status = "SHARED_LEG"
         else:
             status = "VERIFIED"
 
@@ -1443,6 +1928,11 @@ def reconcile_rounds_from_bundle(
         fee_r = round(fee_sum, 4)
         net_r = round(trade_pnl_r + funding_r - fee_r, 4)
 
+        if unpriced_coins:
+            reconcile_errors.append(
+                f"存在未定价非稳定币手续费/流水: {','.join(sorted(unpriced_coins))}"
+            )
+
         meta: dict[str, Any] = {
             "account_label": account_label,
             "verified_legs": verified_legs,
@@ -1451,6 +1941,7 @@ def reconcile_rounds_from_bundle(
             "shared_leg_peers": shared_leg_peers,
             "fee_unpriced_coins": sorted(unpriced_coins),
             "pos_history_check": pos_history_check,
+            "leg_breakdown": leg_breakdown,
             "in_flight": round_status == "OPEN",
         }
         outcomes.append(
@@ -1458,11 +1949,7 @@ def reconcile_rounds_from_bundle(
                 round_id=rid,
                 reconcile_status=status,
                 reconciled_at_ms=now_ms,
-                reconcile_error=(
-                    f"存在未定价非稳定币手续费/流水: {','.join(sorted(unpriced_coins))}"
-                    if unpriced_coins
-                    else None
-                ),
+                reconcile_error="; ".join(reconcile_errors) if reconcile_errors else None,
                 actual_open_avg_a=open_avg_by_leg["A"],
                 actual_open_avg_b=open_avg_by_leg["B"],
                 actual_close_avg_a=close_avg_by_leg["A"],
@@ -1480,6 +1967,332 @@ def reconcile_rounds_from_bundle(
             )
         )
     return outcomes
+
+
+def _build_backfill_spreads(
+    long_pos: _ParsedPosHistory,
+    short_pos: _ParsedPosHistory,
+) -> tuple[float | None, float | None, float | None]:
+    """仅当归一化双腿开/平价格比均处于 [0.5, 2.0] 时计算开平价差与捕获，防跨倍率别名产生荒谬价差。"""
+    norm_oa = (
+        long_pos.open_avg_price * long_pos.price_multiplier
+        if (long_pos.open_avg_price is not None and long_pos.open_avg_price > 0)
+        else None
+    )
+    norm_ob = (
+        short_pos.open_avg_price * short_pos.price_multiplier
+        if (short_pos.open_avg_price is not None and short_pos.open_avg_price > 0)
+        else None
+    )
+    norm_ca = (
+        long_pos.closed_avg_price * long_pos.price_multiplier
+        if (long_pos.closed_avg_price is not None and long_pos.closed_avg_price > 0)
+        else None
+    )
+    norm_cb = (
+        short_pos.closed_avg_price * short_pos.price_multiplier
+        if (short_pos.closed_avg_price is not None and short_pos.closed_avg_price > 0)
+        else None
+    )
+    if norm_oa is None or norm_ob is None or norm_ca is None or norm_cb is None:
+        return None, None, None
+    open_ratio = norm_ob / norm_oa
+    close_ratio = norm_cb / norm_ca
+    if not (
+        BACKFILL_PRICE_RATIO_MIN <= open_ratio <= BACKFILL_PRICE_RATIO_MAX
+        and BACKFILL_PRICE_RATIO_MIN <= close_ratio <= BACKFILL_PRICE_RATIO_MAX
+    ):
+        return None, None, None
+    open_sp = round((norm_ob - norm_oa) / norm_oa * 100.0, 4)
+    close_sp = round((norm_cb - norm_ca) / norm_ca * 100.0, 4)
+    return open_sp, close_sp, round(open_sp - close_sp, 4)
+
+
+def match_crossex_backfill_pairs(
+    *,
+    pos_history: list[_ParsedPosHistory],
+    existing_non_backfill_rounds: list[Mapping[str, Any]],
+    now_ms: int,
+    account_label: str = "",
+) -> dict[str, Any]:
+    """纯函数：从 CrossEx history_positions 只读配对同步开平仓完整对冲单，单腿级剔除与实时账本重叠项。"""
+    # 1) 收集所有非回溯轮次已引用的 position_id 与单腿占用时间区间
+    claimed_pos_ids: set[str] = set()
+    occupied_leg_windows: list[tuple[_LegSpec, int, int]] = []
+    for row in existing_non_backfill_rounds:
+        if str(row.get("close_reason") or "").upper() == BACKFILL_CLOSE_REASON:
+            continue
+        meta = _safe_json_loads(row.get("reconcile_meta_json"))
+        pos_chk = meta.get("pos_history_check")
+        if isinstance(pos_chk, dict):
+            for leg_list in pos_chk.values():
+                if isinstance(leg_list, list):
+                    for item in leg_list:
+                        if isinstance(item, dict) and item.get("position_id"):
+                            claimed_pos_ids.add(str(item["position_id"]))
+        opened_ms = int(row.get("opened_at_ms") or 0)
+        closed_ms = row.get("closed_at_ms")
+        end_ms = int(closed_ms) if closed_ms is not None else now_ms
+        occ_start = max(0, opened_ms - BACKFILL_LIVE_OVERLAP_PAD_MS)
+        occ_end = max(occ_start, end_ms + BACKFILL_LIVE_OVERLAP_PAD_MS)
+        for lg in ("A", "B"):
+            sp = _build_leg_spec(row, lg)
+            if sp is not None and sp.is_gc:
+                occupied_leg_windows.append((sp, occ_start, occ_end))
+
+    # 2) 过滤有效线性永续完整平仓单，并执行单腿级实时重叠剔除（先校验 COMPLETE_CLOSED 等再按 (position_id, update_time_ms) 去重）
+    scanned_count = len(pos_history)
+    excluded_live_overlap_count = 0
+    eligible: list[_ParsedPosHistory] = []
+    seen_pos_keys: set[tuple[str, int]] = set()
+
+    for pos in pos_history:
+        if not pos.position_id:
+            continue
+        if pos.closed_type != "COMPLETE_CLOSED":
+            continue
+        btype = pos.business_type or ("FUTURE" if pos.market_type == "future" else "SPOT")
+        if btype != "FUTURE" or pos.market_type != "future":
+            continue
+        if pos.position_side not in ("LONG", "SHORT"):
+            continue
+        if pos.quote_coin not in _LINEAR_QUOTE_COINS:
+            continue
+        if pos.closed_value is None or pos.closed_value < BACKFILL_MIN_CLOSED_VALUE_USDT:
+            continue
+        if pos.closed_pnl is None:
+            continue
+
+        pos_key = (pos.position_id, pos.update_time_ms)
+        if pos_key in seen_pos_keys:
+            continue
+        seen_pos_keys.add(pos_key)
+
+        overlaps_live = pos.position_id in claimed_pos_ids
+        if not overlaps_live:
+            for sp, occ_s, occ_e in occupied_leg_windows:
+                if max(pos.create_time_ms, occ_s) > min(pos.update_time_ms, occ_e):
+                    continue
+                if _item_matches_leg(
+                    sub_exchange=pos.sub_exchange,
+                    dex=pos.dex,
+                    market_type=pos.market_type,
+                    canonical_base=pos.canonical_base,
+                    explicit_dex=pos.explicit_dex,
+                    spec=sp,
+                    item_position_side=pos.position_side,
+                ):
+                    overlaps_live = True
+                    break
+        if overlaps_live:
+            excluded_live_overlap_count += 1
+            continue
+        eligible.append(pos)
+
+    # 3) 仅按同一 canonical_base 分桶，异所 1:1 贪心匹配（取消跨币盲配）
+    buckets: dict[str, tuple[list[_ParsedPosHistory], list[_ParsedPosHistory]]] = {}
+    for pos in eligible:
+        longs, shorts = buckets.setdefault(pos.canonical_base, ([], []))
+        if pos.position_side == "LONG":
+            longs.append(pos)
+        else:
+            shorts.append(pos)
+
+    matched_pairs: list[tuple[_ParsedPosHistory, _ParsedPosHistory]] = []
+    matched_pos_keys: set[tuple[str, int]] = set()
+
+    for _canon_base, (longs, shorts) in sorted(buckets.items()):
+        if not longs or not shorts:
+            continue
+        candidates: list[
+            tuple[int, float, tuple[str, int], tuple[str, int], _ParsedPosHistory, _ParsedPosHistory]
+        ] = []
+        for lp in longs:
+            l_val = float(lp.closed_value or 0.0)
+            l_key = (lp.position_id, lp.update_time_ms)
+            for sp in shorts:
+                if lp.sub_exchange == sp.sub_exchange:
+                    continue
+                d_open = abs(lp.create_time_ms - sp.create_time_ms)
+                d_close = abs(lp.update_time_ms - sp.update_time_ms)
+                if d_open > BACKFILL_SYNC_WINDOW_MS or d_close > BACKFILL_SYNC_WINDOW_MS:
+                    continue
+                s_val = float(sp.closed_value or 0.0)
+                max_val = max(l_val, s_val)
+                if max_val <= 0 or (min(l_val, s_val) / max_val) < BACKFILL_MIN_VALUE_RATIO:
+                    continue
+                s_key = (sp.position_id, sp.update_time_ms)
+                candidates.append((d_open + d_close, abs(l_val - s_val), l_key, s_key, lp, sp))
+        candidates.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+        for _score, _val_diff, l_key, s_key, lp, sp in candidates:
+            if l_key in matched_pos_keys or s_key in matched_pos_keys:
+                continue
+            matched_pos_keys.add(l_key)
+            matched_pos_keys.add(s_key)
+            matched_pairs.append((lp, sp))
+
+    unmatched_count = len(eligible) - len(matched_pos_keys)
+
+    # 4) 组装零破坏性幂等入库行（严守实盘恒等式，禁用 abs() 保留 Maker 返佣符号）
+    backfill_rows: list[dict[str, Any]] = []
+    for lp, sp in matched_pairs:
+        canon = lp.canonical_base
+        digest = hashlib.sha256(
+            f"{lp.position_id}:{lp.update_time_ms}|{sp.position_id}:{sp.update_time_ms}".encode("utf-8")
+        ).hexdigest()[:29]
+        round_id = f"bf_{digest}"
+        buy_ex = f"gc-{lp.sub_exchange}"
+        sell_ex = f"gc-{sp.sub_exchange}"
+        opened_at_ms = min(lp.create_time_ms, sp.create_time_ms)
+        closed_at_ms = max(lp.update_time_ms, sp.update_time_ms)
+
+        l_trade = float(lp.closed_pnl or 0.0)
+        s_trade = float(sp.closed_pnl or 0.0)
+        l_fund = float(lp.funding_fee or 0.0)
+        s_fund = float(sp.funding_fee or 0.0)
+        l_fee = float(lp.fee or 0.0) + float(lp.liq_fee or 0.0)
+        s_fee = float(sp.fee or 0.0) + float(sp.liq_fee or 0.0)
+
+        actual_trade_pnl = round(l_trade + s_trade, 4)
+        actual_funding = round(l_fund + s_fund, 4)
+        actual_fee = round(l_fee + s_fee, 4)
+        actual_net = round(actual_trade_pnl + actual_funding - actual_fee, 4)
+
+        open_sp, close_sp, cap_sp = _build_backfill_spreads(lp, sp)
+        peak_notional = round(float(lp.closed_value or 0.0) + float(sp.closed_value or 0.0), 2)
+
+        l_net = round(l_trade + l_fund - l_fee, 4)
+        s_net = round(s_trade + s_fund - s_fee, 4)
+        leg_breakdown = {
+            "A": {
+                "exchange": buy_ex,
+                "symbol": lp.symbol,
+                "position_side": "LONG",
+                "verified": True,
+                "open_avg": _round_opt(lp.open_avg_price, 8),
+                "close_avg": _round_opt(lp.closed_avg_price, 8),
+                "open_qty": _round_opt(lp.max_position_qty if lp.max_position_qty is not None else lp.closed_qty, 8),
+                "close_qty": _round_opt(lp.closed_qty, 8),
+                "trade_pnl": round(l_trade, 4),
+                "funding": round(l_fund, 4),
+                "fee": round(l_fee, 4),
+                "net_pnl": l_net,
+            },
+            "B": {
+                "exchange": sell_ex,
+                "symbol": sp.symbol,
+                "position_side": "SHORT",
+                "verified": True,
+                "open_avg": _round_opt(sp.open_avg_price, 8),
+                "close_avg": _round_opt(sp.closed_avg_price, 8),
+                "open_qty": _round_opt(sp.max_position_qty if sp.max_position_qty is not None else sp.closed_qty, 8),
+                "close_qty": _round_opt(sp.closed_qty, 8),
+                "trade_pnl": round(s_trade, 4),
+                "funding": round(s_fund, 4),
+                "fee": round(s_fee, 4),
+                "net_pnl": s_net,
+            },
+        }
+        reconcile_meta = {
+            "source": BACKFILL_CLOSE_REASON,
+            "account_label": account_label,
+            "verified_legs": ["A", "B"],
+            "estimated_legs": [],
+            "shared_legs": [],
+            "shared_leg_peers": [],
+            "fee_unpriced_coins": [],
+            "open_diff_s": round(abs(lp.create_time_ms - sp.create_time_ms) / 1000.0, 2),
+            "close_diff_s": round(abs(lp.update_time_ms - sp.update_time_ms) / 1000.0, 2),
+            "leg_breakdown": leg_breakdown,
+            "pos_history_check": {
+                "A": [
+                    {
+                        "position_id": lp.position_id,
+                        "closed_type": lp.closed_type,
+                        "closed_pnl": _round_opt(lp.closed_pnl, 4),
+                        "fee": _round_opt(l_fee, 4),
+                        "funding_fee": _round_opt(lp.funding_fee, 4),
+                    }
+                ],
+                "B": [
+                    {
+                        "position_id": sp.position_id,
+                        "closed_type": sp.closed_type,
+                        "closed_pnl": _round_opt(sp.closed_pnl, 4),
+                        "fee": _round_opt(s_fee, 4),
+                        "funding_fee": _round_opt(sp.funding_fee, 4),
+                    }
+                ],
+            },
+            "in_flight": False,
+        }
+        backfill_rows.append(
+            {
+                "round_id": round_id,
+                "card_id": f"crossex_bf:{lp.sub_exchange}:{sp.sub_exchange}:{canon}",
+                "card_name": canon,
+                "pair_type": "FF",
+                "buy_ex": buy_ex,
+                "sell_ex": sell_ex,
+                "symbol_a": lp.symbol,
+                "symbol_b": sp.symbol,
+                "status": "CLOSED",
+                "open_source": "RECOVERED_ON_STARTUP",
+                "opened_at_ms": opened_at_ms,
+                "closed_at_ms": closed_at_ms,
+                "close_reason": BACKFILL_CLOSE_REASON,
+                "fill_count": 0,
+                "add_count": 0,
+                "reduce_count": 0,
+                "open_signal_id": None,
+                "open_signal_strategy": None,
+                "open_signal_trigger_mode": None,
+                "open_avg_a": _round_opt(lp.open_avg_price, 8),
+                "open_avg_b": _round_opt(sp.open_avg_price, 8),
+                "peak_notional_usdt": peak_notional,
+                "last_qty_a": 0.0,
+                "last_qty_b": 0.0,
+                "last_avg_open_a": _round_opt(lp.open_avg_price, 8),
+                "last_avg_open_b": _round_opt(sp.open_avg_price, 8),
+                "last_notional_usdt": 0.0,
+                "last_unrealized_usdt": None,
+                "max_unrealized_usdt": None,
+                "min_unrealized_usdt": None,
+                "open_spread_pct": open_sp,
+                "close_spread_pct": close_sp,
+                "close_realized_profit": None,
+                "est_pnl_usdt": None,
+                "est_spread_capture_pct": cap_sp,
+                "open_snapshot_json": "{}",
+                "close_snapshot_json": None,
+                "updated_at_ms": closed_at_ms,
+                "reconcile_status": "VERIFIED",
+                "reconciled_at_ms": now_ms,
+                "reconcile_error": None,
+                "actual_open_avg_a": _round_opt(lp.open_avg_price, 8),
+                "actual_open_avg_b": _round_opt(sp.open_avg_price, 8),
+                "actual_close_avg_a": _round_opt(lp.closed_avg_price, 8),
+                "actual_close_avg_b": _round_opt(sp.closed_avg_price, 8),
+                "actual_open_spread_pct": open_sp,
+                "actual_close_spread_pct": close_sp,
+                "actual_spread_capture_pct": cap_sp,
+                "actual_trade_pnl_usdt": actual_trade_pnl,
+                "actual_funding_usdt": actual_funding,
+                "actual_fee_usdt": actual_fee,
+                "actual_net_pnl_usdt": actual_net,
+                "actual_trade_count": 0,
+                "actual_funding_count": 0,
+                "reconcile_meta_json": json.dumps(reconcile_meta, ensure_ascii=False, separators=(",", ":"), allow_nan=False),
+            }
+        )
+
+    return {
+        "scanned_count": scanned_count,
+        "excluded_live_overlap_count": excluded_live_overlap_count,
+        "matched_pairs_count": len(backfill_rows),
+        "unmatched_count": unmatched_count,
+        "rows": backfill_rows,
+    }
 
 
 class AstroTradeReconcilerService:
@@ -1560,6 +2373,29 @@ class AstroTradeReconcilerService:
                 force=force,
             )
 
+            # 回溯真账由 CrossEx history_positions 权威写入，单轮重算幂等返回不覆写
+            if round_id and target_rounds and str(target_rounds[0].get("close_reason") or "").upper() == BACKFILL_CLOSE_REASON:
+                creds_check = await resolve_gate_crossex_credentials(
+                    self.account_connection_service,
+                    self.settings,
+                )
+                return {
+                    "ok": True,
+                    "key_configured": creds_check.status == "ok",
+                    "account_label": creds_check.account_label,
+                    "status": "ok",
+                    "message": "该轮为 Gate CrossEx 历史回溯真账，无需重算",
+                    "checked_count": 1,
+                    "verified_count": 1,
+                    "shared_count": 0,
+                    "partial_count": 0,
+                    "estimated_count": 0,
+                    "failed_count": 0,
+                    "updated_round_ids": [],
+                    "errors": [],
+                    "retryable": False,
+                }
+
             # 1) 无论是否配 Key，先修复仍处于估算态的已平仓轮次（用 REDUCE/CLOSE 累加取代残仓浮盈）
             est_repaired_ids = await self._repair_estimated_rounds(target_rounds)
 
@@ -1630,7 +2466,8 @@ class AstroTradeReconcilerService:
                 }
 
             # 按邻近时间窗聚类分段拉取，避免在间隔数天/数周的空白期空扫全账户流水；
-            # 若为单轮对账且存在真实并发共享腿重叠 peer，一并纳入连通 peer 重算落盘保障总量守恒
+            # 若为单轮对账且存在真实并发共享腿重叠 peer，一并纳入连通 peer 并同步扩展 all_overlap_rounds 闭环
+            # （防止并入跨日长线老仓后遗漏老仓早期的其他重叠短线轮次导致跨轮双计）
             raw_windows = [_round_window(r, now_ms) for r in gc_targets]
             merged_windows = _merge_time_windows(raw_windows)
             all_overlap_rounds = await self.repo.list_all_rounds_for_overlap(
@@ -1649,30 +2486,43 @@ class AstroTradeReconcilerService:
                             ks.add(sp.match_key)
                     target_keys[rid_k] = ks
                     target_raw_wins[rid_k] = _raw_window(r, now_ms)
-                for other in all_overlap_rounds:
-                    orid = str(other["round_id"])
-                    if orid in target_rids:
-                        continue
-                    if not (
-                        str(other.get("buy_ex") or "").lower().startswith("gc-")
-                        or str(other.get("sell_ex") or "").lower().startswith("gc-")
-                    ):
-                        continue
-                    o_keys = set()
-                    for lg in ("A", "B"):
-                        sp = _build_leg_spec(other, lg)
-                        if sp is not None and sp.is_gc:
-                            o_keys.add(sp.match_key)
-                    o_raw = _raw_window(other, now_ms)
-                    for trid in list(target_rids):
-                        traw = target_raw_wins[trid]
-                        if (o_keys & target_keys[trid]) and max(traw[0], o_raw[0]) < min(traw[1], o_raw[1]):
-                            gc_targets.append(other)
-                            target_rids.add(orid)
-                            target_keys[orid] = o_keys
-                            target_raw_wins[orid] = o_raw
-                            break
-                merged_windows = _merge_time_windows([_round_window(r, now_ms) for r in gc_targets])
+
+                # 有界闭包扩张（最多 4 轮），确保并入长线 peer 后按新时间范围重查完整 overlap 集合
+                for _expand_iter in range(4):
+                    added_any = False
+                    for other in all_overlap_rounds:
+                        orid = str(other["round_id"])
+                        if orid in target_rids:
+                            continue
+                        if not (
+                            str(other.get("buy_ex") or "").lower().startswith("gc-")
+                            or str(other.get("sell_ex") or "").lower().startswith("gc-")
+                        ):
+                            continue
+                        o_keys = set()
+                        for lg in ("A", "B"):
+                            sp = _build_leg_spec(other, lg)
+                            if sp is not None and sp.is_gc:
+                                o_keys.add(sp.match_key)
+                        o_raw = _raw_window(other, now_ms)
+                        for trid in list(target_rids):
+                            traw = target_raw_wins[trid]
+                            if (o_keys & target_keys[trid]) and max(traw[0], o_raw[0]) < min(traw[1], o_raw[1]):
+                                gc_targets.append(other)
+                                target_rids.add(orid)
+                                target_keys[orid] = o_keys
+                                target_raw_wins[orid] = o_raw
+                                added_any = True
+                                break
+                    prev_span = (merged_windows[0][0], merged_windows[-1][1])
+                    merged_windows = _merge_time_windows([_round_window(r, now_ms) for r in gc_targets])
+                    next_span = (merged_windows[0][0], merged_windows[-1][1])
+                    if next_span != prev_span:
+                        all_overlap_rounds = await self.repo.list_all_rounds_for_overlap(
+                            next_span[0], next_span[1]
+                        )
+                    if not added_any and next_span == prev_span:
+                        break
 
             try:
                 trades_by_id: dict[str, _ParsedTrade] = {}
@@ -1848,3 +2698,119 @@ class AstroTradeReconcilerService:
             )
             repaired.append(rid)
         return repaired
+
+    async def backfill_crossex(
+        self,
+        *,
+        days: int = 90,
+        respect_cooldown: bool = True,
+    ) -> dict[str, Any]:
+        """复用单飞锁与冷却保护，仅单端点只读回溯 Gate CrossEx 历史多空对冲完整平仓单。"""
+        if self._lock.locked():
+            raise ReconcilerBusyError("真账对账或历史回溯正在进行中，请稍候再试")
+
+        async with self._lock:
+            now_m = self._mono_fn()
+            if respect_cooldown:
+                wait = self._min_batch_interval_s - (now_m - self._last_batch_mono)
+                if wait > 0:
+                    raise ReconcilerRateLimitError(
+                        f"历史回溯冷却中，请 {wait:.1f}s 后重试", retry_after_s=wait
+                    )
+            self._last_batch_mono = now_m
+
+            retention = int(getattr(self.repo, "retention_days", 180) or 180)
+            effective_days = max(1, min(int(days), max(1, retention - 1)))
+
+            creds = await resolve_gate_crossex_credentials(
+                self.account_connection_service,
+                self.settings,
+            )
+            if creds.status != "ok":
+                return {
+                    "ok": False,
+                    "key_configured": False,
+                    "account_label": "",
+                    "status": creds.status,
+                    "message": creds.message,
+                    "effective_days": effective_days,
+                    "scanned_count": 0,
+                    "excluded_live_overlap_count": 0,
+                    "matched_pairs_count": 0,
+                    "inserted_count": 0,
+                    "already_existed_count": 0,
+                    "unmatched_count": 0,
+                }
+
+            now_dt = self._now_fn()
+            now_ms = int(now_dt.timestamp() * 1000)
+            start_ms = max(0, int((now_dt - timedelta(days=effective_days)).timestamp() * 1000))
+
+            try:
+                pos_history = await self.adapter.fetch_pos_history_only(
+                    start_ms=start_ms,
+                    end_ms=now_ms,
+                    creds=creds,
+                )
+            except GateCrossExApiError as exc:
+                return {
+                    "ok": False,
+                    "key_configured": True,
+                    "account_label": creds.account_label,
+                    "status": exc.error_kind,
+                    "message": str(exc),
+                    "effective_days": effective_days,
+                    "scanned_count": 0,
+                    "excluded_live_overlap_count": 0,
+                    "matched_pairs_count": 0,
+                    "inserted_count": 0,
+                    "already_existed_count": 0,
+                    "unmatched_count": 0,
+                }
+            except Exception as exc:  # noqa: BLE001
+                return {
+                    "ok": False,
+                    "key_configured": True,
+                    "account_label": creds.account_label,
+                    "status": "error",
+                    "message": f"CrossEx 历史回溯异常: {type(exc).__name__}",
+                    "effective_days": effective_days,
+                    "scanned_count": 0,
+                    "excluded_live_overlap_count": 0,
+                    "matched_pairs_count": 0,
+                    "inserted_count": 0,
+                    "already_existed_count": 0,
+                    "unmatched_count": 0,
+                }
+
+            existing_live_rounds = await self.repo.list_all_rounds_for_overlap(
+                max(0, start_ms - BACKFILL_LIVE_OVERLAP_PAD_MS),
+                now_ms + BACKFILL_LIVE_OVERLAP_PAD_MS,
+            )
+            match_res = match_crossex_backfill_pairs(
+                pos_history=pos_history,
+                existing_non_backfill_rounds=existing_live_rounds,
+                now_ms=now_ms,
+                account_label=creds.account_label,
+            )
+            inserted_count, already_existed_count = await self.repo.insert_backfill_rounds(
+                match_res["rows"]
+            )
+            return {
+                "ok": True,
+                "key_configured": True,
+                "account_label": creds.account_label,
+                "status": "ok",
+                "message": (
+                    f"回溯完成（近 {effective_days} 天）：扫描 {match_res['scanned_count']} 条仓位，"
+                    f"剔除实时重叠 {match_res['excluded_live_overlap_count']} 条，"
+                    f"配对 {match_res['matched_pairs_count']} 轮（新增 {inserted_count} / 已存在 {already_existed_count}）"
+                ),
+                "effective_days": effective_days,
+                "scanned_count": match_res["scanned_count"],
+                "excluded_live_overlap_count": match_res["excluded_live_overlap_count"],
+                "matched_pairs_count": match_res["matched_pairs_count"],
+                "inserted_count": inserted_count,
+                "already_existed_count": already_existed_count,
+                "unmatched_count": match_res["unmatched_count"],
+            }

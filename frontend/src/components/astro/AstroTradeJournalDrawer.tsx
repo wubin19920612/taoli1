@@ -1,4 +1,4 @@
-import { ReloadOutlined, SyncOutlined } from "@ant-design/icons";
+import { ExportOutlined, ReloadOutlined, SyncOutlined } from "@ant-design/icons";
 import {
   Alert,
   Button,
@@ -261,6 +261,12 @@ export function AstroTradeJournalDrawer({ open, onClose }: AstroTradeJournalDraw
 
   const goAccountConnections = useCallback(() => {
     window.history.pushState({}, "", "/?page=account-connections");
+    onClose();
+    window.dispatchEvent(new Event("taoli1:navigate"));
+  }, [onClose]);
+
+  const goWideJournalPage = useCallback(() => {
+    window.history.pushState({}, "", "/?page=astro-journal");
     onClose();
     window.dispatchEvent(new Event("taoli1:navigate"));
   }, [onClose]);
@@ -660,6 +666,13 @@ export function AstroTradeJournalDrawer({ open, onClose }: AstroTradeJournalDraw
       }
       extra={
         <Space size={6} wrap>
+          <Button
+            size="small"
+            icon={<ExportOutlined />}
+            onClick={goWideJournalPage}
+          >
+            宽屏复盘页
+          </Button>
           <Button
             size="small"
             type="primary"

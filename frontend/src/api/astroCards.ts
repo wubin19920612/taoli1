@@ -889,10 +889,12 @@ export interface AstroTradeJournalSummary {
   shared_count: number;
   partial_count: number;
   estimated_count: number;
+  backfill_count?: number;
   verified_net_pnl_usdt: number;
   verified_trade_pnl_usdt: number;
   verified_funding_usdt: number;
   verified_fee_usdt: number;
+  open_settled_net_pnl_usdt?: number;
   total_est_pnl_usdt: number;
   combined_pnl_usdt: number;
   last_reconciled_at_ms: number | null;
@@ -905,7 +907,23 @@ export interface AstroTradeReconcilePeer {
   share_pct: number | null;
 }
 
+export interface AstroTradeLegBreakdown {
+  exchange: string;
+  symbol: string;
+  position_side: "LONG" | "SHORT" | string;
+  verified: boolean;
+  open_avg: number | null;
+  close_avg: number | null;
+  open_qty: number | null;
+  close_qty: number | null;
+  trade_pnl: number | null;
+  funding: number | null;
+  fee: number | null;
+  net_pnl: number | null;
+}
+
 export interface AstroTradeReconcileMeta {
+  source?: string;
   account_label?: string;
   verified_legs?: string[];
   estimated_legs?: string[];
@@ -914,6 +932,12 @@ export interface AstroTradeReconcileMeta {
   fee_unpriced_coins?: string[];
   est_pnl_source?: string;
   in_flight?: boolean;
+  open_diff_s?: number;
+  close_diff_s?: number;
+  leg_breakdown?: {
+    A?: AstroTradeLegBreakdown;
+    B?: AstroTradeLegBreakdown;
+  };
   [key: string]: unknown;
 }
 
@@ -1009,6 +1033,129 @@ export interface AstroTradeJournalReconcileResponse {
   errors: Array<Record<string, unknown>>;
 }
 
+export type AstroJournalSourceFilter = "ALL" | "LIVE" | "BACKFILL";
+
+export interface AstroTradeJournalBackfillRequest {
+  days?: number;
+}
+
+export interface AstroTradeJournalBackfillResponse {
+  ok: boolean;
+  key_configured: boolean;
+  account_label: string;
+  status: string;
+  message: string;
+  effective_days: number;
+  scanned_count: number;
+  excluded_live_overlap_count: number;
+  matched_pairs_count: number;
+  inserted_count: number;
+  already_existed_count: number;
+  unmatched_count: number;
+}
+
+export interface AstroJournalAnalyticsTradeExtreme {
+  round_id: string;
+  card_name: string;
+  net_pnl_usdt: number;
+}
+
+export interface AstroJournalAnalyticsCounts {
+  total: number;
+  closed_verified_count: number;
+  closed_shared_count: number;
+  closed_clean_count: number;
+  open_count: number;
+  partial_count: number;
+  estimated_closed_count: number;
+  backfill_count: number;
+  live_count: number;
+}
+
+export interface AstroJournalAnalyticsKpi {
+  net_pnl_usdt: number;
+  trade_pnl_usdt: number;
+  funding_usdt: number;
+  fee_usdt: number;
+  open_settled_net_pnl_usdt: number;
+  open_funding_usdt: number;
+  open_fee_usdt: number;
+  partial_net_pnl_usdt: number;
+  estimated_pnl_usdt: number;
+  win_count: number;
+  loss_count: number;
+  flat_count: number;
+  win_rate_pct: number;
+  profit_factor: number | null;
+  profit_factor_infinite: boolean;
+  avg_win_usdt: number | null;
+  avg_loss_usdt: number | null;
+  best_trade: AstroJournalAnalyticsTradeExtreme | null;
+  worst_trade: AstroJournalAnalyticsTradeExtreme | null;
+  avg_roi_pct: number | null;
+  fee_drag_pct: number | null;
+  fee_bps_on_notional: number | null;
+  median_duration_h: number | null;
+  net_pnl_per_hour_usdt: number | null;
+  avg_single_leg_notional_usdt: number | null;
+  net_yield_bps_per_leg_notional: number | null;
+  avg_spread_capture_pct: number | null;
+  max_drawdown_usdt: number;
+}
+
+export interface AstroJournalAnalyticsDailyPoint {
+  day: string;
+  label: string;
+  count: number;
+  trade_pnl_usdt: number;
+  funding_usdt: number;
+  fee_usdt: number;
+  net_pnl_usdt: number;
+  cumulative_net_pnl_usdt: number;
+}
+
+export interface AstroJournalAnalyticsBreakdownItem {
+  key: string;
+  label: string;
+  count: number;
+  win_count: number;
+  win_rate_pct: number;
+  net_pnl_usdt: number;
+  trade_pnl_usdt: number;
+  funding_usdt: number;
+  fee_usdt: number;
+  avg_duration_h: number;
+}
+
+export interface AstroJournalAnalyticsBreakdowns {
+  by_strategy: AstroJournalAnalyticsBreakdownItem[];
+  by_route: AstroJournalAnalyticsBreakdownItem[];
+  by_symbol: AstroJournalAnalyticsBreakdownItem[];
+  by_duration: AstroJournalAnalyticsBreakdownItem[];
+}
+
+export interface AstroJournalAnalyticsDiagnostic {
+  key: string;
+  tone: "success" | "warning" | "info";
+  title: string;
+  body: string;
+}
+
+export interface AstroTradeJournalAnalyticsResponse {
+  timezone: string;
+  filters: {
+    days?: number | null;
+    source?: AstroJournalSourceFilter;
+    symbol?: string | null;
+    strategy?: string | null;
+  };
+  counts: AstroJournalAnalyticsCounts;
+  kpi: AstroJournalAnalyticsKpi;
+  daily_series: AstroJournalAnalyticsDailyPoint[];
+  breakdowns: AstroJournalAnalyticsBreakdowns;
+  diagnostics: AstroJournalAnalyticsDiagnostic[];
+}
+
 export async function fetchWebAstroOps(params?: {
   limit?: number;
   card_id?: string;
@@ -1029,6 +1176,8 @@ export async function fetchWebAstroTradeJournal(params?: {
   round_id?: string;
   symbol?: string;
   strategy?: string;
+  days?: number;
+  source?: AstroJournalSourceFilter;
   limit?: number;
   offset?: number;
   include_events?: boolean;
@@ -1039,6 +1188,8 @@ export async function fetchWebAstroTradeJournal(params?: {
   if (params?.round_id) sp.set("round_id", params.round_id);
   if (params?.symbol) sp.set("symbol", params.symbol.trim());
   if (params?.strategy) sp.set("strategy", params.strategy);
+  if (typeof params?.days === "number" && params.days > 0) sp.set("days", String(params.days));
+  if (params?.source && params.source !== "ALL") sp.set("source", params.source);
   if (typeof params?.limit === "number") sp.set("limit", String(params.limit));
   if (typeof params?.offset === "number") sp.set("offset", String(params.offset));
   if (typeof params?.include_events === "boolean") {
@@ -1047,6 +1198,33 @@ export async function fetchWebAstroTradeJournal(params?: {
   const qs = sp.toString();
   const res = await sessionFetch(`${API_BASE}/journal${qs ? `?${qs}` : ""}`);
   return parseJsonOrThrow<AstroTradeJournalResponse>(res);
+}
+
+export async function fetchWebAstroTradeJournalAnalytics(params?: {
+  days?: number;
+  source?: AstroJournalSourceFilter;
+  symbol?: string;
+  strategy?: string;
+}): Promise<AstroTradeJournalAnalyticsResponse> {
+  const sp = new URLSearchParams();
+  if (typeof params?.days === "number" && params.days > 0) sp.set("days", String(params.days));
+  if (params?.source && params.source !== "ALL") sp.set("source", params.source);
+  if (params?.symbol) sp.set("symbol", params.symbol.trim());
+  if (params?.strategy) sp.set("strategy", params.strategy);
+  const qs = sp.toString();
+  const res = await sessionFetch(`${API_BASE}/journal/analytics${qs ? `?${qs}` : ""}`);
+  return parseJsonOrThrow<AstroTradeJournalAnalyticsResponse>(res);
+}
+
+export async function backfillWebAstroTradeJournalCrossEx(
+  body: AstroTradeJournalBackfillRequest = { days: 90 }
+): Promise<AstroTradeJournalBackfillResponse> {
+  const res = await sessionFetch(`${API_BASE}/journal/backfill-crossex`, {
+    method: "POST",
+    headers: writeHeaders(),
+    body: JSON.stringify(body),
+  });
+  return parseJsonOrThrow<AstroTradeJournalBackfillResponse>(res);
 }
 
 export async function reconcileWebAstroTradeJournal(

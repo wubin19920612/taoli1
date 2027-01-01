@@ -34,6 +34,7 @@ from app.services.astro_trade_reconciler import (
     _parse_book_rows,
     _parse_pos_history,
     _parse_trades,
+    match_crossex_backfill_pairs,
     reconcile_rounds_from_bundle,
     resolve_gate_crossex_credentials,
 )
@@ -286,6 +287,7 @@ def test_shared_leg_detection_and_proportional_allocation():
         "r-s1", card_id="c1", card_name="OPENAI-OAI-BN",
         buy_ex="gc-binance", sell_ex="gc-hl", symbol_a="OPENAIUSDT", symbol_b="io:OAI",
         opened_at_ms=t0, closed_at_ms=t0 + 3_600_000, peak_notional_usdt=3000.0,
+        open_avg_a=100.0, open_avg_b=101.0,
         open_snapshot={"leg_b": {"dex": "io"}},
     )
     # Card 2: gc-okx OPENAI -> gc-hl:io:OAI (active 20..60m, vol 1000 U)
@@ -293,24 +295,29 @@ def test_shared_leg_detection_and_proportional_allocation():
         "r-s2", card_id="c2", card_name="OPENAI-OAI-OKX",
         buy_ex="gc-okx", sell_ex="gc-hl", symbol_a="OPENAIUSDT", symbol_b="io:OAI",
         opened_at_ms=t0 + 1_200_000, closed_at_ms=t0 + 3_600_000, peak_notional_usdt=1000.0,
+        open_avg_a=100.0, open_avg_b=101.0,
         open_snapshot={"leg_b": {"dex": "io"}},
     )
     # Fill events for volume share in overlap window: r1=3000U (75%), r2=1000U (25%)
     events_by_round = {
         "r-s1": [
-            {"observed_at_ms": t0 + 1_500_000, "delta_b": 30.0, "qty_b_after": 30.0, "avg_open_b": 100.0, "notional_after": 6000.0},
+            {"observed_at_ms": t0 + 1_500_000, "delta_b": 30.0, "qty_b_after": 30.0, "avg_open_b": 101.0, "notional_after": 6000.0},
         ],
         "r-s2": [
-            {"observed_at_ms": t0 + 1_500_000, "delta_b": 10.0, "qty_b_after": 10.0, "avg_open_b": 100.0, "notional_after": 2000.0},
+            {"observed_at_ms": t0 + 1_500_000, "delta_b": 10.0, "qty_b_after": 10.0, "avg_open_b": 101.0, "notional_after": 2000.0},
         ],
     }
     raw_trades = [
         # Exclusive trade for r1 on non-shared leg gc-binance
         {"transaction_id": "bn1", "symbol": "BINANCE_FUTURE_OPENAI_USDT", "exchange_type": "BINANCE", "side": "BUY", "position_side": "LONG", "qty": "30", "price": "100", "fee": "1.0", "fee_coin": "USDT", "rpnl": "0", "create_time": str(t0 + 10_000)},
+        # Exclusive trade for r2 on non-shared leg gc-okx (double-leg complete -> SHARED_LEG)
+        {"transaction_id": "okx2", "symbol": "OKX_FUTURE_OPENAI_USDT", "exchange_type": "OKX", "side": "BUY", "position_side": "LONG", "qty": "10", "price": "10", "fee": "0.0", "fee_coin": "USDT", "rpnl": "0", "create_time": str(t0 + 1_210_000)},
         # Exclusive HL fill BEFORE r2 opened -> 100% belongs to r1
         {"transaction_id": "hl_pre", "symbol": "HYPERLIQUID_FUTURE_io:OAI_USDC", "exchange_type": "HYPERLIQUID", "side": "SELL", "position_side": "SHORT", "qty": "10", "price": "101", "fee": "0.4", "fee_coin": "USDC", "rpnl": "0", "create_time": str(t0 + 300_000)},
-        # Shared HL fill during overlap -> 75% r1 / 25% r2
-        {"transaction_id": "hl_ov", "symbol": "HYPERLIQUID_FUTURE_io:OAI_USDC", "exchange_type": "HYPERLIQUID", "side": "BUY", "position_side": "SHORT", "qty": "40", "price": "100", "fee": "2.0", "fee_coin": "USDC", "rpnl": "40.0", "create_time": str(t0 + 2_000_000)},
+        # Shared HL open during overlap @ 101 -> 75% r1 (22.5) / 25% r2 (7.5)
+        {"transaction_id": "hl_open_ov", "symbol": "HYPERLIQUID_FUTURE_io:OAI_USDC", "exchange_type": "HYPERLIQUID", "side": "SELL", "position_side": "SHORT", "qty": "30", "price": "101", "fee": "0.0", "fee_coin": "USDC", "rpnl": "0", "create_time": str(t0 + 1_495_000)},
+        # Shared HL close during overlap @ 100 -> 75% r1 (30) / 25% r2 (10); 刻意设置失真合仓 rpnl=999 验证已被禁用
+        {"transaction_id": "hl_ov", "symbol": "HYPERLIQUID_FUTURE_io:OAI_USDC", "exchange_type": "HYPERLIQUID", "side": "BUY", "position_side": "SHORT", "qty": "40", "price": "100", "fee": "2.0", "fee_coin": "USDC", "rpnl": "999.0", "create_time": str(t0 + 2_000_000)},
     ]
     bundle = ReconcileBundle(trades=_parse_trades(raw_trades), book_rows=[], pos_history=[])
     out1, out2 = reconcile_rounds_from_bundle(
@@ -324,13 +331,15 @@ def test_shared_leg_detection_and_proportional_allocation():
     assert out2.reconcile_status == "SHARED_LEG"
     assert out1.reconcile_meta["shared_legs"] == ["B"]
     assert out1.reconcile_meta["shared_leg_peers"][0]["card_name"] == "OPENAI-OAI-OKX"
-    # Conservation check: sum of trade_pnl = 40.0, sum of fees = 1.0 + 0.4 + 2.0 = 3.40
+    # 移动均价子账本：均价 101 -> 平仓 100，r1=30*(101-100)=30.0，r2=10*(101-100)=10.0（完全不受失真 rpnl=999 污染）
     assert (out1.actual_trade_pnl_usdt or 0.0) + (out2.actual_trade_pnl_usdt or 0.0) == pytest.approx(40.0)
     assert (out1.actual_fee_usdt or 0.0) + (out2.actual_fee_usdt or 0.0) == pytest.approx(3.40)
     assert out1.actual_trade_pnl_usdt == pytest.approx(30.0)
     assert out2.actual_trade_pnl_usdt == pytest.approx(10.0)
     assert out1.actual_fee_usdt == pytest.approx(1.0 + 0.4 + 1.5)
     assert out2.actual_fee_usdt == pytest.approx(0.5)
+    assert out1.reconcile_meta["leg_breakdown"]["B"]["trade_pnl"] == pytest.approx(30.0)
+    assert out2.reconcile_meta["leg_breakdown"]["B"]["trade_pnl"] == pytest.approx(10.0)
 
 
 def test_partial_leg_non_gc_and_preserve_verified_on_miss():
@@ -658,8 +667,8 @@ async def test_redteam_single_round_expands_peers_and_unreconciled_skips_clean_p
         await initialize_schema(db)
         t0 = int((datetime.now(UTC) - timedelta(hours=2)).timestamp() * 1000)
         # Seed two overlapping rounds sharing gc-hl:io:OAI + one clean closed PARTIAL round
-        await _seed_round_sql(db, _round("p-1", card_id="c1", card_name="OAI-1", buy_ex="gc-binance", sell_ex="gc-hl", symbol_a="OPENAIUSDT", symbol_b="io:OAI", opened_at_ms=t0, closed_at_ms=t0 + 3_600_000, peak_notional_usdt=1000.0, open_snapshot={"leg_b": {"dex": "io"}}))
-        await _seed_round_sql(db, _round("p-2", card_id="c2", card_name="OAI-2", buy_ex="gc-okx", sell_ex="gc-hl", symbol_a="OPENAIUSDT", symbol_b="io:OAI", opened_at_ms=t0 + 600_000, closed_at_ms=t0 + 3_600_000, peak_notional_usdt=1000.0, open_snapshot={"leg_b": {"dex": "io"}}))
+        await _seed_round_sql(db, _round("p-1", card_id="c1", card_name="OAI-1", buy_ex="gc-binance", sell_ex="gc-hl", symbol_a="OPENAIUSDT", symbol_b="io:OAI", opened_at_ms=t0, closed_at_ms=t0 + 3_600_000, peak_notional_usdt=1000.0, open_avg_a=100.0, open_avg_b=102.0, open_snapshot={"leg_b": {"dex": "io"}}))
+        await _seed_round_sql(db, _round("p-2", card_id="c2", card_name="OAI-2", buy_ex="gc-okx", sell_ex="gc-hl", symbol_a="OPENAIUSDT", symbol_b="io:OAI", opened_at_ms=t0 + 600_000, closed_at_ms=t0 + 3_600_000, peak_notional_usdt=1000.0, open_avg_a=100.0, open_avg_b=102.0, open_snapshot={"leg_b": {"dex": "io"}}))
         await _seed_round_sql(db, _round("p-part", card_id="c3", card_name="PART", buy_ex="gc-okx", sell_ex="bitget", opened_at_ms=t0, closed_at_ms=t0 + 600_000))
         await db.execute("UPDATE astro_trade_rounds SET reconcile_status = 'PARTIAL', reconcile_error = NULL WHERE round_id = 'p-part'")
         await db.commit()
@@ -670,6 +679,9 @@ async def test_redteam_single_round_expands_peers_and_unreconciled_skips_clean_p
 
         fake_bundle = ReconcileBundle(
             trades=_parse_trades([
+                {"transaction_id": "t_open_a1", "symbol": "BINANCE_FUTURE_OPENAI_USDT", "exchange_type": "BINANCE", "side": "BUY", "position_side": "LONG", "qty": "5", "price": "100", "fee": "0.0", "fee_coin": "USDT", "rpnl": "0.0", "create_time": str(t0 + 10_000)},
+                {"transaction_id": "t_open_a2", "symbol": "OKX_FUTURE_OPENAI_USDT", "exchange_type": "OKX", "side": "BUY", "position_side": "LONG", "qty": "5", "price": "10", "fee": "0.0", "fee_coin": "USDT", "rpnl": "0.0", "create_time": str(t0 + 610_000)},
+                {"transaction_id": "t_open", "symbol": "HYPERLIQUID_FUTURE_io:OAI_USDC", "exchange_type": "HYPERLIQUID", "side": "SELL", "position_side": "SHORT", "qty": "10", "price": "102", "fee": "0.0", "fee_coin": "USDC", "rpnl": "0.0", "create_time": str(t0 + 900_000)},
                 {"transaction_id": "t_ov", "symbol": "HYPERLIQUID_FUTURE_io:OAI_USDC", "exchange_type": "HYPERLIQUID", "side": "BUY", "position_side": "SHORT", "qty": "10", "price": "100", "fee": "1.0", "fee_coin": "USDC", "rpnl": "20.0", "create_time": str(t0 + 1_200_000)},
             ]),
             book_rows=[],
@@ -691,5 +703,551 @@ async def test_redteam_single_round_expands_peers_and_unreconciled_skips_clean_p
         assert by_id["p-1"]["reconcile_status"] == "SHARED_LEG"
         assert by_id["p-2"]["reconcile_status"] == "SHARED_LEG"
         assert by_id["p-1"]["actual_trade_pnl_usdt"] + by_id["p-2"]["actual_trade_pnl_usdt"] == pytest.approx(20.0)
+    finally:
+        await db.close()
+
+
+# =====================================================================
+# v2 新增回归测试：共享腿非对称因果窗 + 移动均价子账本 + 资金费精确分摊
+#                + CrossEx 90天回溯 + Analytics 聚合与隔离
+# =====================================================================
+
+
+def test_v2_shared_leg_55860_4edd7039_a66269bc_and_moving_avg_no_cost_travel():
+    """真实线上三卡并发场景：
+    - 4edd7039（老仓 RECOVERED_ON_STARTUP，gc-gate -> gc-hl:io:OAI，底仓 20 @ 1586）
+    - #55860（短线卡，gc-binance -> gc-hl:io:OAI，开仓 7 @ 1402 / 1503，平仓 @ 1385 / 1475）
+    - a66269bc（在途并发卡，gc-binance -> gc-lighter，0 次减仓，仅开仓 2 @ 1395）
+    验证：
+    1) #55860 禁用合仓 rpnl（即使交易所返回虚高 rpnl=+555），按移动均价真实结算约 +77 U 而非 +435 U；
+    2) a66269bc（0 次减仓）平仓权重为 0.0，绝不背负 #55860 的 A 腿平仓亏损；
+    3) 4edd7039 底仓受 RECOVERED_ON_STARTUP 初始化且跳过 opened_at_ms 前 pad 窗防重计，老仓不被短线平仓错算。
+    """
+    t0 = 1_767_100_000_000
+    r_old = {
+        **_round(
+            "4edd7039", card_id="c-old", card_name="OPENAI-OAI-OLD",
+            buy_ex="gc-gate", sell_ex="gc-hl", symbol_a="OPENAIUSDT", symbol_b="io:OAI",
+            status="OPEN", opened_at_ms=t0, closed_at_ms=None, peak_notional_usdt=60000.0,
+            open_avg_a=1490.0, open_avg_b=1586.0, open_snapshot={"leg_b": {"dex": "io"}},
+        ),
+        "open_source": "RECOVERED_ON_STARTUP",
+    }
+    r_55860 = _round(
+        "acf3b84d", card_id="c-55860", card_name="OPENAI-OAI",
+        buy_ex="gc-binance", sell_ex="gc-hl", symbol_a="OPENAIUSDT", symbol_b="io:OAI",
+        status="CLOSED", opened_at_ms=t0 + 3_600_000, closed_at_ms=t0 + 7_200_000,
+        peak_notional_usdt=20000.0, open_avg_a=1402.0, open_avg_b=1503.0,
+        open_snapshot={"leg_b": {"dex": "io"}},
+    )
+    r_open = _round(
+        "a66269bc", card_id="c-open", card_name="OPENAI-OPENAI",
+        buy_ex="gc-binance", sell_ex="gc-lighter", symbol_a="OPENAIUSDT", symbol_b="OPENAIUSDT",
+        status="OPEN", opened_at_ms=t0 + 4_000_000, closed_at_ms=None,
+        peak_notional_usdt=6000.0, open_avg_a=1395.0, open_avg_b=1564.0,
+    )
+
+    events_by_round = {
+        "4edd7039": [
+            {"event_type": "RECOVERED_OPEN", "observed_at_ms": t0, "qty_a_before": 0, "qty_a_after": 20.0, "qty_b_before": 0, "qty_b_after": 20.0, "avg_open_a": 1490.0, "avg_open_b": 1586.0, "notional_after": 60000.0},
+        ],
+        "acf3b84d": [
+            {"event_type": "OPEN", "observed_at_ms": t0 + 3_605_000, "qty_a_before": 0, "qty_a_after": 7.0, "qty_b_before": 0, "qty_b_after": 7.0, "avg_open_a": 1402.0, "avg_open_b": 1503.0, "notional_after": 20335.0},
+            {"event_type": "CLOSE", "observed_at_ms": t0 + 7_205_000, "qty_a_before": 7.0, "qty_a_after": 0.0, "qty_b_before": 7.0, "qty_b_after": 0.0, "avg_open_a": None, "avg_open_b": None, "notional_after": 0.0},
+        ],
+        "a66269bc": [
+            {"event_type": "OPEN", "observed_at_ms": t0 + 4_005_000, "qty_a_before": 0, "qty_a_after": 2.0, "qty_b_before": 0, "qty_b_after": 2.0, "avg_open_a": 1395.0, "avg_open_b": 1564.0, "notional_after": 5918.0},
+        ],
+    }
+
+    raw_trades = [
+        # pad 窗早于 4edd7039 opened_at_ms 的开仓（应被 RECOVERED_ON_STARTUP 跳过防重计）
+        {"transaction_id": "old_pad", "symbol": "HYPERLIQUID_FUTURE_io:OAI_USDC", "exchange_type": "HYPERLIQUID", "side": "SELL", "position_side": "SHORT", "qty": "20", "price": "1586", "fee": "0", "fee_coin": "USDC", "rpnl": "0", "create_time": str(t0 - 10_000)},
+        # #55860 开仓（t0+3600s）
+        {"transaction_id": "s_oa", "symbol": "BINANCE_FUTURE_OPENAI_USDT", "exchange_type": "BINANCE", "side": "BUY", "position_side": "LONG", "qty": "7", "price": "1402", "fee": "2.0", "fee_coin": "USDT", "rpnl": "0", "create_time": str(t0 + 3_600_000)},
+        {"transaction_id": "s_ob", "symbol": "HYPERLIQUID_FUTURE_io:OAI_USDC", "exchange_type": "HYPERLIQUID", "side": "SELL", "position_side": "SHORT", "qty": "7", "price": "1503", "fee": "1.5", "fee_coin": "USDC", "rpnl": "0", "create_time": str(t0 + 3_601_000)},
+        # a66269bc 开仓（t0+4000s，与 #55860 相隔 400s > 90s，L1 窗 100% 隔离）
+        {"transaction_id": "o_oa", "symbol": "BINANCE_FUTURE_OPENAI_USDT", "exchange_type": "BINANCE", "side": "BUY", "position_side": "LONG", "qty": "2", "price": "1395", "fee": "1.0", "fee_coin": "USDT", "rpnl": "0", "create_time": str(t0 + 4_000_000)},
+        # #55860 平仓（t0+7200s）：BN 合仓 rpnl 正常约 -119，HL 合仓 rpnl 被老仓 1586 污染虚高至 +555！
+        {"transaction_id": "s_ca", "symbol": "BINANCE_FUTURE_OPENAI_USDT", "exchange_type": "BINANCE", "side": "SELL", "position_side": "LONG", "qty": "7", "price": "1385", "fee": "2.0", "fee_coin": "USDT", "rpnl": "-119.0", "create_time": str(t0 + 7_200_000)},
+        {"transaction_id": "s_cb", "symbol": "HYPERLIQUID_FUTURE_io:OAI_USDC", "exchange_type": "HYPERLIQUID", "side": "BUY", "position_side": "SHORT", "qty": "7", "price": "1475", "fee": "1.5", "fee_coin": "USDC", "rpnl": "555.0", "create_time": str(t0 + 7_201_000)},
+    ]
+
+    bundle = ReconcileBundle(trades=_parse_trades(raw_trades), book_rows=[], pos_history=[])
+    out_old, out_55860, out_open = reconcile_rounds_from_bundle(
+        target_rounds=[r_old, r_55860, r_open],
+        all_overlap_rounds=[r_old, r_55860, r_open],
+        events_by_round=events_by_round,
+        bundle=bundle,
+        now_ms=t0 + 8_000_000,
+    )
+
+    # #55860：A 腿 7*(1385-1402)=-119，B 腿 7*(1503-1475)=+196 -> 真实价差 +77.0 U，扣手续费 7.0 U -> 净 +70.0 U（绝非 +436 U！）
+    assert out_55860.reconcile_status == "SHARED_LEG"
+    assert out_55860.actual_trade_pnl_usdt == pytest.approx(77.0)
+    assert out_55860.actual_fee_usdt == pytest.approx(7.0)
+    assert out_55860.actual_net_pnl_usdt == pytest.approx(70.0)
+    assert out_55860.reconcile_meta["leg_breakdown"]["A"]["trade_pnl"] == pytest.approx(-119.0)
+    assert out_55860.reconcile_meta["leg_breakdown"]["B"]["trade_pnl"] == pytest.approx(196.0)
+
+    # a66269bc：0 次减仓，绝不背负 #55860 的平仓亏损（价差盈亏严格为 0.0，只含自身开仓手续费 1.0 U）
+    assert out_open.actual_trade_pnl_usdt == pytest.approx(0.0)
+    assert out_open.actual_fee_usdt == pytest.approx(1.0)
+    assert out_open.actual_net_pnl_usdt == pytest.approx(-1.0)
+
+    # 4edd7039：未平仓且未被 pad 窗重复加仓，价差盈亏为 0.0
+    assert out_old.actual_trade_pnl_usdt == pytest.approx(0.0)
+
+
+def test_v2_shared_leg_moving_avg_sequence_and_cost_ratio_gate():
+    """验证移动加权平均子账本：加仓-部分减仓-再加仓不穿越历史减仓成本；量纲倍率异常拒绝强算。"""
+    t0 = 1_767_200_000_000
+    r1 = _round("m1", card_id="cm1", buy_ex="gc-binance", sell_ex="gc-okx", opened_at_ms=t0, closed_at_ms=t0 + 600_000, open_avg_a=100.0, open_avg_b=102.0)
+    r2 = _round("m2", card_id="cm2", buy_ex="gc-binance", sell_ex="gc-bybit", opened_at_ms=t0, closed_at_ms=t0 + 600_000, open_avg_a=1.0, open_avg_b=1.02)
+    events = {
+        "m1": [
+            {"event_type": "OPEN", "observed_at_ms": t0 + 10_000, "qty_a_before": 0, "qty_a_after": 10, "avg_open_a": 100.0},
+            {"event_type": "REDUCE", "observed_at_ms": t0 + 100_000, "qty_a_before": 10, "qty_a_after": 5, "avg_open_a": 100.0},
+            {"event_type": "ADD", "observed_at_ms": t0 + 200_000, "qty_a_before": 5, "qty_a_after": 10, "avg_open_a": 110.0},
+            {"event_type": "CLOSE", "observed_at_ms": t0 + 300_000, "qty_a_before": 10, "qty_a_after": 0, "avg_open_a": None},
+        ],
+        "m2": [
+            # m2 在 t0+400s 有一笔平仓，无开仓成交，且 row.open_avg_a=1.0 vs price=100.0 (ratio=100 > 5.0)
+            {"event_type": "CLOSE", "observed_at_ms": t0 + 400_000, "qty_a_before": 5, "qty_a_after": 0, "avg_open_a": None},
+        ],
+    }
+    raw_trades = [
+        {"transaction_id": "a1", "symbol": "BINANCE_FUTURE_ACU_USDT", "exchange_type": "BINANCE", "side": "BUY", "position_side": "LONG", "qty": "10", "price": "100", "fee": "0", "fee_coin": "USDT", "rpnl": "0", "create_time": str(t0 + 5_000)},
+        {"transaction_id": "a2", "symbol": "BINANCE_FUTURE_ACU_USDT", "exchange_type": "BINANCE", "side": "SELL", "position_side": "LONG", "qty": "5", "price": "110", "fee": "0", "fee_coin": "USDT", "rpnl": "999", "create_time": str(t0 + 95_000)},
+        {"transaction_id": "a3", "symbol": "BINANCE_FUTURE_ACU_USDT", "exchange_type": "BINANCE", "side": "BUY", "position_side": "LONG", "qty": "5", "price": "120", "fee": "0", "fee_coin": "USDT", "rpnl": "0", "create_time": str(t0 + 195_000)},
+        {"transaction_id": "a4", "symbol": "BINANCE_FUTURE_ACU_USDT", "exchange_type": "BINANCE", "side": "SELL", "position_side": "LONG", "qty": "10", "price": "115", "fee": "0", "fee_coin": "USDT", "rpnl": "999", "create_time": str(t0 + 295_000)},
+        {"transaction_id": "b_gate", "symbol": "BINANCE_FUTURE_ACU_USDT", "exchange_type": "BINANCE", "side": "SELL", "position_side": "LONG", "qty": "5", "price": "100", "fee": "0", "fee_coin": "USDT", "rpnl": "999", "create_time": str(t0 + 395_000)},
+    ]
+    out1, out2 = reconcile_rounds_from_bundle(
+        target_rounds=[r1, r2],
+        all_overlap_rounds=[r1, r2],
+        events_by_round=events,
+        bundle=ReconcileBundle(trades=_parse_trades(raw_trades), book_rows=[], pos_history=[]),
+        now_ms=t0 + 700_000,
+    )
+    # 第一笔减仓 5*(110-100)=+50；再加仓 5@120 -> avg=110；全平 10*(115-110)=+50 -> 合计 +100.0
+    assert out1.actual_trade_pnl_usdt == pytest.approx(100.0)
+    # m2 触发倍率门禁，拒绝强算且写入 reconcile_error，并降级为 PARTIAL 隔离（绝不穿透为 SHARED_LEG）
+    assert out2.reconcile_status == "PARTIAL"
+    assert out2.reconcile_meta["leg_breakdown"]["A"]["verified"] is False
+    assert out2.actual_trade_pnl_usdt == pytest.approx(0.0)
+    assert out2.reconcile_error and "量纲异常" in out2.reconcile_error
+
+
+def test_v2_funding_zero_qty_never_resurrects_and_window_bounds():
+    """验证资金费按时间戳在途窗精确分摊：已平归零轮次权重严格为 0.0 不触发 peak_notional 复活。"""
+    t0 = 1_767_300_000_000
+    r_closed_early = _round(
+        "f-closed", card_id="cf1", buy_ex="gc-binance", sell_ex="gc-hl",
+        symbol_a="OPENAIUSDT", symbol_b="io:OAI", status="CLOSED",
+        opened_at_ms=t0, closed_at_ms=t0 + 1_800_000, peak_notional_usdt=20000.0,
+        open_avg_b=1500.0, open_snapshot={"leg_b": {"dex": "io"}},
+    )
+    r_still_open = _round(
+        "f-open", card_id="cf2", buy_ex="gc-gate", sell_ex="gc-hl",
+        symbol_a="OPENAIUSDT", symbol_b="io:OAI", status="OPEN",
+        opened_at_ms=t0, closed_at_ms=None, peak_notional_usdt=20000.0,
+        open_avg_b=1500.0, open_snapshot={"leg_b": {"dex": "io"}},
+    )
+    events = {
+        "f-closed": [
+            {"event_type": "OPEN", "observed_at_ms": t0, "qty_b_after": 10.0, "avg_open_b": 1500.0, "notional_after": 30000.0},
+            {"event_type": "CLOSE", "observed_at_ms": t0 + 1_700_000, "qty_b_after": 0.0, "avg_open_b": None, "notional_after": 0.0},
+        ],
+        "f-open": [
+            {"event_type": "OPEN", "observed_at_ms": t0, "qty_b_after": 10.0, "avg_open_b": 1500.0, "notional_after": 30000.0},
+        ],
+    }
+    raw_book = [
+        # t0+1750s：f-closed 在 t0+1700s 已经 qty_b_after=0.0（虽在 raw_close+5s 前），必须权重 0.0 不复活！
+        {"id": "bf1", "statement_type": "FUNDING_FEE", "exchange_type": "CROSSEX", "coin": "USDC", "symbol": "HYPERLIQUID_FUTURE_io:OAI_USDC", "change": "12.0", "create_time": str(t0 + 1_750_000)},
+        # t0+2000s：超过 f-closed raw_close+5s，仅 f-open 在途获得 100%
+        {"id": "bf2", "statement_type": "FUNDING_FEE", "exchange_type": "CROSSEX", "coin": "USDC", "symbol": "HYPERLIQUID_FUTURE_io:OAI_USDC", "change": "8.0", "create_time": str(t0 + 2_000_000)},
+    ]
+    out_c, out_o = reconcile_rounds_from_bundle(
+        target_rounds=[r_closed_early, r_still_open],
+        all_overlap_rounds=[r_closed_early, r_still_open],
+        events_by_round=events,
+        bundle=ReconcileBundle(trades=[], book_rows=_parse_book_rows(raw_book), pos_history=[]),
+        now_ms=t0 + 3_000_000,
+    )
+    # f-closed 一分钱资金费都不应拿到
+    assert out_c.actual_funding_usdt is None or out_c.actual_funding_usdt == pytest.approx(0.0)
+    assert out_o.actual_funding_usdt == pytest.approx(20.0)
+
+
+def test_v2_backfill_matching_ant_alias_maker_rebate_and_live_overlap_dedup():
+    """验证 CrossEx 历史回溯：ANT->ANTHROPIC 别名、Maker 负返佣保留、单腿级实时重叠剔除、拒绝币本位与跨币盲配。"""
+    t0 = 1_765_000_000_000
+    raw_pos = [
+        # Pair 1: BINANCE ANTHROPIC (LONG) + HL ANT (SHORT) + Maker 负返佣 (-0.30)
+        {
+            "position_id": "pos-anth-bn", "symbol": "BINANCE_FUTURE_ANTHROPIC_USDT",
+            "business_type": "FUTURE", "closed_type": "COMPLETE_CLOSED", "position_side": "LONG",
+            "open_avg_price": "600.0", "closed_avg_price": "612.0", "closed_qty": "10",
+            "max_position_qty": "10", "closed_value": "6120.0",
+            "closed_pnl": "120.0", "funding_fee": "4.5", "fee": "3.0", "liq_fee": "0",
+            "create_time": str(t0), "update_time": str(t0 + 3_600_000),
+        },
+        {
+            "position_id": "pos-anth-hl", "symbol": "HYPERLIQUID_FUTURE_ANT_USDC",
+            "business_type": "FUTURE", "closed_type": "COMPLETE_CLOSED", "position_side": "SHORT",
+            "open_avg_price": "618.0", "closed_avg_price": "614.0", "closed_qty": "10",
+            "max_position_qty": "10", "closed_value": "6140.0",
+            "closed_pnl": "40.0", "funding_fee": "-1.5", "fee": "-0.3", "liq_fee": "0",
+            "create_time": str(t0 + 2_000), "update_time": str(t0 + 3_603_000),
+        },
+        # Pair 2: 与实时 PARTIAL 轮次共享 BINANCE BULLA LONG 腿 -> 该单腿必须被剔除，禁止配对双计
+        {
+            "position_id": "pos-bulla-live", "symbol": "BINANCE_FUTURE_BULLA_USDT",
+            "business_type": "FUTURE", "closed_type": "COMPLETE_CLOSED", "position_side": "LONG",
+            "open_avg_price": "0.10", "closed_avg_price": "0.11", "closed_qty": "10000",
+            "closed_value": "1100.0", "closed_pnl": "100.0", "funding_fee": "0", "fee": "1.0", "liq_fee": "0",
+            "create_time": str(t0 + 7_200_000), "update_time": str(t0 + 10_800_000),
+        },
+        {
+            "position_id": "pos-bulla-gate", "symbol": "GATE_FUTURE_BULLA_USDT",
+            "business_type": "FUTURE", "closed_type": "COMPLETE_CLOSED", "position_side": "SHORT",
+            "open_avg_price": "0.11", "closed_avg_price": "0.11", "closed_qty": "10000",
+            "closed_value": "1100.0", "closed_pnl": "0.0", "funding_fee": "0", "fee": "1.0", "liq_fee": "0",
+            "create_time": str(t0 + 7_201_000), "update_time": str(t0 + 10_801_000),
+        },
+        # 拒绝币本位 _USD 反向合约与异币同时段盲配
+        {
+            "position_id": "pos-inv", "symbol": "BINANCE_FUTURE_BTC_USD",
+            "business_type": "FUTURE", "closed_type": "COMPLETE_CLOSED", "position_side": "LONG",
+            "open_avg_price": "90000", "closed_avg_price": "91000", "closed_qty": "1",
+            "closed_value": "91000", "closed_pnl": "1000", "funding_fee": "0", "fee": "1", "liq_fee": "0",
+            "create_time": str(t0 + 20_000_000), "update_time": str(t0 + 21_000_000),
+        },
+        {
+            "position_id": "pos-diff-a", "symbol": "BINANCE_FUTURE_AAA_USDT",
+            "business_type": "FUTURE", "closed_type": "COMPLETE_CLOSED", "position_side": "LONG",
+            "open_avg_price": "1", "closed_avg_price": "1.1", "closed_qty": "100",
+            "closed_value": "110", "closed_pnl": "10", "funding_fee": "0", "fee": "0.1", "liq_fee": "0",
+            "create_time": str(t0 + 30_000_000), "update_time": str(t0 + 31_000_000),
+        },
+        {
+            "position_id": "pos-diff-b", "symbol": "GATE_FUTURE_BBB_USDT",
+            "business_type": "FUTURE", "closed_type": "COMPLETE_CLOSED", "position_side": "SHORT",
+            "open_avg_price": "1", "closed_avg_price": "1.0", "closed_qty": "100",
+            "closed_value": "100", "closed_pnl": "0", "funding_fee": "0", "fee": "0.1", "liq_fee": "0",
+            "create_time": str(t0 + 30_001_000), "update_time": str(t0 + 31_001_000),
+        },
+    ]
+    existing_live = [
+        _round(
+            "live-bulla", buy_ex="gc-binance", sell_ex="bitget",
+            symbol_a="BULLAUSDT", symbol_b="BULLAUSDT",
+            opened_at_ms=t0 + 7_190_000, closed_at_ms=t0 + 10_810_000,
+            reconcile_status="PARTIAL",
+        )
+    ]
+
+    res = match_crossex_backfill_pairs(
+        pos_history=_parse_pos_history(raw_pos),
+        existing_non_backfill_rounds=existing_live,
+        now_ms=t0 + 40_000_000,
+        account_label="GC只读",
+    )
+    assert res["excluded_live_overlap_count"] == 1
+    assert res["matched_pairs_count"] == 1
+    row = res["rows"][0]
+    assert row["round_id"].startswith("bf_")
+    assert row["close_reason"] == "CROSSEX_BACKFILL"
+    assert row["buy_ex"] == "gc-binance" and row["sell_ex"] == "gc-hyperliquid"
+    # 实盘恒等式（Maker 返佣 -0.3 保留符号：fee = 3.0 + (-0.3) = 2.7）
+    assert row["actual_trade_pnl_usdt"] == pytest.approx(160.0)
+    assert row["actual_funding_usdt"] == pytest.approx(3.0)
+    assert row["actual_fee_usdt"] == pytest.approx(2.7)
+    assert row["actual_net_pnl_usdt"] == pytest.approx(160.0 + 3.0 - 2.7)
+    assert row["actual_open_spread_pct"] == pytest.approx(3.0)
+    meta = json.loads(row["reconcile_meta_json"])
+    assert meta["leg_breakdown"]["A"]["fee"] == pytest.approx(3.0)
+    assert meta["leg_breakdown"]["B"]["fee"] == pytest.approx(-0.3)
+
+
+async def test_v2_backfill_idempotent_isolation_and_analytics_endpoint(tmp_path):
+    """验证回溯幂等入库、单端点只读、reconcile 隔离，以及 /analytics 隔离 PARTIAL/OPEN、无 inf 500、UTC+8 分日。"""
+    settings = Settings(
+        environment="production",
+        dashboard_password="fixture",
+        dashboard_totp_secret=TEST_TOTP_SECRET,
+        database_url=f"sqlite:///{tmp_path / 'v2_journal.db'}",
+    )
+    app = create_app(settings=settings, start_background_workers=False)
+    async with app.router.lifespan_context(app):
+        repo: AstroTradeJournalRepository = app.state.astro_trade_journal.repo
+        rec: AstroTradeReconcilerService = app.state.astro_trade_reconciler
+        rec._min_batch_interval_s = 0.0
+        rec._min_single_interval_s = 0.0
+
+        now_dt = datetime(2027, 1, 1, 12, 0, tzinfo=UTC)
+        rec._now_fn = lambda: now_dt
+        t_bf = int((now_dt - timedelta(days=40)).timestamp() * 1000)
+
+        # 构造一条仅 history_positions 单端点的假 Adapter
+        pos_items = _parse_pos_history([
+            {
+                "position_id": "bf-p1-l", "symbol": "BINANCE_FUTURE_MAGIC_USDT",
+                "business_type": "FUTURE", "closed_type": "COMPLETE_CLOSED", "position_side": "LONG",
+                "open_avg_price": "0.50", "closed_avg_price": "0.51", "closed_qty": "1000",
+                "closed_value": "510.0", "closed_pnl": "10.0", "funding_fee": "1.0", "fee": "0.5", "liq_fee": "0",
+                "create_time": str(t_bf), "update_time": str(t_bf + 3_600_000),
+            },
+            {
+                "position_id": "bf-p1-s", "symbol": "GATE_FUTURE_MAGIC_USDT",
+                "business_type": "FUTURE", "closed_type": "COMPLETE_CLOSED", "position_side": "SHORT",
+                "open_avg_price": "0.52", "closed_avg_price": "0.515", "closed_qty": "1000",
+                "closed_value": "515.0", "closed_pnl": "5.0", "funding_fee": "0.5", "fee": "0.5", "liq_fee": "0",
+                "create_time": str(t_bf + 1_000), "update_time": str(t_bf + 3_601_000),
+            },
+        ])
+        fake_adapter = SimpleNamespace(
+            fetch_bundle=AsyncMock(side_effect=AssertionError("backfill must NOT call fetch_bundle")),
+            fetch_pos_history_only=AsyncMock(return_value=pos_items),
+        )
+        rec.adapter = fake_adapter
+        rec.account_connection_service = SimpleNamespace(
+            storage_ready=True,
+            list_enabled_connections_with_credentials=AsyncMock(
+                return_value=[(SimpleNamespace(id="1", enabled=True, exchange=AccountConnectionExchange.GATE_CROSSEX, account_label="GC主"), AccountConnectionSecretPayload(api_key="k", api_secret="s"))]
+            ),
+        )
+
+        # 写入 1 轮已平全胜 VERIFIED、1 轮 PARTIAL 单边大亏（必须隔离）、1 轮 OPEN 在途（必须隔离）
+        # 其中已平 VERIFIED 设在 2026-12-31 17:00 UTC -> 东八区 2027-01-01 01:00 (UTC+8)
+        t_utc8_next = int(datetime(2026, 12, 31, 17, 0, tzinfo=UTC).timestamp() * 1000)
+        await _seed_round_sql(repo.db, _round("live-win", card_id="cw", card_name="ACU-ACU", opened_at_ms=t_utc8_next - 1_800_000, closed_at_ms=t_utc8_next, peak_notional_usdt=2000.0))
+        await repo.db.execute(
+            "UPDATE astro_trade_rounds SET reconcile_status='VERIFIED', actual_trade_pnl_usdt=30.0, actual_funding_usdt=2.0, actual_fee_usdt=2.0, actual_net_pnl_usdt=30.0, actual_spread_capture_pct=1.5 WHERE round_id='live-win'"
+        )
+        await _seed_round_sql(repo.db, _round("live-part", card_id="cp", card_name="NVD-NVD", buy_ex="gc-okx", sell_ex="bitget", opened_at_ms=t_utc8_next - 3_600_000, closed_at_ms=t_utc8_next, peak_notional_usdt=1500.0))
+        await repo.db.execute(
+            "UPDATE astro_trade_rounds SET reconcile_status='PARTIAL', actual_trade_pnl_usdt=-200.0, actual_funding_usdt=0.0, actual_fee_usdt=1.0, actual_net_pnl_usdt=-201.0 WHERE round_id='live-part'"
+        )
+        await _seed_round_sql(repo.db, _round("live-open", card_id="co", card_name="OAI-OPEN", status="OPEN", opened_at_ms=t_utc8_next - 7_200_000, closed_at_ms=None, peak_notional_usdt=4000.0))
+        await repo.db.execute(
+            "UPDATE astro_trade_rounds SET reconcile_status='VERIFIED', actual_trade_pnl_usdt=0.0, actual_funding_usdt=50.0, actual_fee_usdt=5.0, actual_net_pnl_usdt=45.0 WHERE round_id='live-open'"
+        )
+        await repo.db.commit()
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="https://test") as client:
+            step = int(time.time()) // 30
+            login = await client.post(
+                "/api/auth/login",
+                json={"password": "fixture", "scope": "full", "code": totp_at(TEST_TOTP_SECRET, step)},
+            )
+            assert login.status_code == 200
+
+            # 1) 首次回溯 -> inserted=1, already_existed=0；超 retention_days 自动钳制
+            r_bf1 = await client.post(
+                "/api/astro/cards/journal/backfill-crossex",
+                json={"days": 180},
+                headers={"X-Taoli-Intent": "astro-card-write"},
+            )
+            assert r_bf1.status_code == 200
+            bf1 = r_bf1.json()
+            assert bf1["ok"] is True
+            assert bf1["effective_days"] == repo.retention_days - 1
+            assert bf1["inserted_count"] == 1
+            assert bf1["already_existed_count"] == 0
+
+            # 2) 二次回溯幂等 -> inserted=0, already_existed=1
+            r_bf2 = await client.post(
+                "/api/astro/cards/journal/backfill-crossex",
+                json={"days": 90},
+                headers={"X-Taoli-Intent": "astro-card-write"},
+            )
+            assert r_bf2.status_code == 200
+            assert r_bf2.json()["inserted_count"] == 0
+            assert r_bf2.json()["already_existed_count"] == 1
+
+            # 3) 回溯轮次被 list_rounds_for_reconcile / list_all_rounds_for_overlap 隔离；单轮重算幂等返回
+            all_rec = await repo.list_rounds_for_reconcile(mode="all", force=True)
+            assert all(r["close_reason"] != "CROSSEX_BACKFILL" for r in all_rec)
+            bf_list = (await client.get("/api/astro/cards/journal?source=BACKFILL")).json()
+            assert bf_list["total"] == 1
+            bf_rid = bf_list["items"][0]["round_id"]
+            r_single = await client.post(
+                "/api/astro/cards/journal/reconcile",
+                json={"round_id": bf_rid, "force": True},
+                headers={"X-Taoli-Intent": "astro-card-write"},
+            )
+            assert r_single.status_code == 200
+            assert "无需重算" in r_single.json()["message"]
+
+            # 4) GET /analytics：全胜无亏损（无 inf 500）、严格隔离 PARTIAL(-201) 与 OPEN(+45)、UTC+8 分日
+            r_an = await client.get("/api/astro/cards/journal/analytics")
+            assert r_an.status_code == 200
+            an = r_an.json()
+            assert an["timezone"] == "Asia/Shanghai"
+            # 已平干净真账 = live-win (+30.0) + bf-p1 (+15.5) = +45.5（不含 PARTIAL -201，不含 OPEN +45）
+            assert an["counts"]["closed_clean_count"] == 2
+            assert an["counts"]["partial_count"] == 1
+            assert an["counts"]["open_count"] == 1
+            assert an["kpi"]["net_pnl_usdt"] == pytest.approx(45.5)
+            assert an["kpi"]["open_settled_net_pnl_usdt"] == pytest.approx(45.0)
+            assert an["kpi"]["partial_net_pnl_usdt"] == pytest.approx(-201.0)
+            assert an["kpi"]["profit_factor"] is None
+            assert an["kpi"]["profit_factor_infinite"] is True
+            assert an["kpi"]["win_rate_pct"] == pytest.approx(100.0)
+            # live-win 2026-12-31 17:00 UTC 在东八区应归入 2027-01-01
+            days_in_series = [pt["day"] for pt in an["daily_series"]]
+            assert "2027-01-01" in days_in_series
+
+            # 5) days=7 过滤：保留在途老仓，排除 40 天前的回溯单
+            r_7d = await client.get("/api/astro/cards/journal?days=7")
+            assert r_7d.status_code == 200
+            j7 = r_7d.json()
+            rids_7d = {it["round_id"] for it in j7["items"]}
+            assert "live-open" in rids_7d
+            assert bf_rid not in rids_7d
+            # summary 口径与 analytics 完全一致：不含 PARTIAL(-201) 和 OPEN(+45)
+            assert j7["summary"]["verified_net_pnl_usdt"] == pytest.approx(30.0)
+            assert j7["summary"]["open_settled_net_pnl_usdt"] == pytest.approx(45.0)
+
+
+async def test_v2_redteam_partial_beats_shared_backfill_partial_closed_and_peer_closure(tmp_path):
+    """红队 P1/P2 回归：
+    1) 含非 CrossEx 腿的共享腿轮次优先标 PARTIAL（防单边穿透 analytics）；
+    2) RECOVERED_ON_STARTUP 跳过 pad 窗重启前平仓且加仓保留底仓均价权重；
+    3) CrossEx 回溯先过滤 COMPLETE_CLOSED 再去重，同一 position_id 先出现 PARTIAL_CLOSED 不吞后续 COMPLETE_CLOSED；
+    4) 单轮重算并入长线老仓后闭环重查 all_overlap_rounds，不让老仓吞并早期独立短线轮次成交。
+    """
+    t0 = 1_767_400_000_000
+    # 1) 共享腿 + 非 CrossEx 腿 -> 必须标 PARTIAL 而非 SHARED_LEG
+    r_mix = _round(
+        "mix-1", card_id="cmix1", buy_ex="gc-binance", sell_ex="bitget",
+        symbol_a="OPENAIUSDT", symbol_b="OPENAIUSDT",
+        opened_at_ms=t0, closed_at_ms=t0 + 600_000, open_avg_a=100.0,
+    )
+    r_peer = _round(
+        "mix-2", card_id="cmix2", buy_ex="gc-binance", sell_ex="gc-okx",
+        symbol_a="OPENAIUSDT", symbol_b="OPENAIUSDT",
+        opened_at_ms=t0, closed_at_ms=t0 + 600_000, open_avg_a=100.0, open_avg_b=101.0,
+    )
+    mix_trades = [
+        {"transaction_id": "m_oa", "symbol": "BINANCE_FUTURE_OPENAI_USDT", "exchange_type": "BINANCE", "side": "BUY", "position_side": "LONG", "qty": "2", "price": "100", "fee": "0.1", "fee_coin": "USDT", "rpnl": "0", "create_time": str(t0 + 5_000)},
+        {"transaction_id": "m_ca", "symbol": "BINANCE_FUTURE_OPENAI_USDT", "exchange_type": "BINANCE", "side": "SELL", "position_side": "LONG", "qty": "2", "price": "105", "fee": "0.1", "fee_coin": "USDT", "rpnl": "10", "create_time": str(t0 + 300_000)},
+    ]
+    out_mix, _out_peer = reconcile_rounds_from_bundle(
+        target_rounds=[r_mix, r_peer],
+        all_overlap_rounds=[r_mix, r_peer],
+        events_by_round={},
+        bundle=ReconcileBundle(trades=_parse_trades(mix_trades), book_rows=[], pos_history=[]),
+        now_ms=t0 + 700_000,
+    )
+    assert out_mix.reconcile_status == "PARTIAL"
+    assert "A" in out_mix.reconcile_meta["shared_legs"]
+    assert "B" in out_mix.reconcile_meta["estimated_legs"]
+
+    # 2) RECOVERED_ON_STARTUP：跳过 opened_at_ms 前 pad 窗平仓，且后续加仓保留底仓均价权重
+    r_rec_old = {
+        **_round(
+            "rec-old", card_id="cro1", buy_ex="gc-binance", sell_ex="gc-okx",
+            symbol_a="ACUUSDT", symbol_b="ACUUSDT", status="OPEN",
+            opened_at_ms=t0, closed_at_ms=None, open_avg_a=100.0, open_avg_b=102.0,
+        ),
+        "open_source": "RECOVERED_ON_STARTUP",
+    }
+    r_rec_peer = _round(
+        "rec-peer", card_id="cro2", buy_ex="gc-binance", sell_ex="gc-bybit",
+        symbol_a="ACUUSDT", symbol_b="ACUUSDT", status="OPEN",
+        opened_at_ms=t0 + 60_000, closed_at_ms=None, open_avg_a=120.0, open_avg_b=122.0,
+    )
+    rec_events = {
+        "rec-old": [
+            {"event_type": "RECOVERED_OPEN", "observed_at_ms": t0, "qty_a_before": 0, "qty_a_after": 10.0, "avg_open_a": 100.0},
+            {"event_type": "ADD", "observed_at_ms": t0 + 120_000, "qty_a_before": 10.0, "qty_a_after": 20.0, "avg_open_a": 110.0},
+        ],
+        "rec-peer": [],
+    }
+    rec_trades = [
+        # pad 窗重启前平仓 -> 必须跳过不计入本轮 PnL
+        {"transaction_id": "pre_close", "symbol": "BINANCE_FUTURE_ACU_USDT", "exchange_type": "BINANCE", "side": "SELL", "position_side": "LONG", "qty": "5", "price": "150", "fee": "0", "fee_coin": "USDT", "rpnl": "250", "create_time": str(t0 - 10_000)},
+        # 恢复后加仓 10 @ 120 -> 加权开仓均价应为 (10*100 + 10*120) / 20 = 110.0（而非只看加仓价 120.0）
+        {"transaction_id": "post_add", "symbol": "BINANCE_FUTURE_ACU_USDT", "exchange_type": "BINANCE", "side": "BUY", "position_side": "LONG", "qty": "10", "price": "120", "fee": "0", "fee_coin": "USDT", "rpnl": "0", "create_time": str(t0 + 115_000)},
+    ]
+    out_rec_old, _ = reconcile_rounds_from_bundle(
+        target_rounds=[r_rec_old, r_rec_peer],
+        all_overlap_rounds=[r_rec_old, r_rec_peer],
+        events_by_round=rec_events,
+        bundle=ReconcileBundle(trades=_parse_trades(rec_trades), book_rows=[], pos_history=[]),
+        now_ms=t0 + 200_000,
+    )
+    assert out_rec_old.actual_trade_pnl_usdt == pytest.approx(0.0)
+    assert out_rec_old.actual_open_avg_a == pytest.approx(110.0)
+
+    # 3) Backfill：同 position_id 先出现 PARTIAL_CLOSED 再出现 COMPLETE_CLOSED，不得提前拉黑丢单
+    bf_res = match_crossex_backfill_pairs(
+        pos_history=_parse_pos_history([
+            {"position_id": "same-id", "symbol": "BINANCE_FUTURE_PROVE_USDT", "business_type": "FUTURE", "closed_type": "PARTIAL_CLOSED", "position_side": "LONG", "open_avg_price": "1.0", "closed_avg_price": "1.01", "closed_qty": "50", "closed_value": "50.5", "closed_pnl": "0.5", "funding_fee": "0", "fee": "0.05", "liq_fee": "0", "create_time": str(t0), "update_time": str(t0 + 100_000)},
+            {"position_id": "same-id", "symbol": "BINANCE_FUTURE_PROVE_USDT", "business_type": "FUTURE", "closed_type": "COMPLETE_CLOSED", "position_side": "LONG", "open_avg_price": "1.0", "closed_avg_price": "1.02", "closed_qty": "100", "closed_value": "102.0", "closed_pnl": "2.0", "funding_fee": "0", "fee": "0.1", "liq_fee": "0", "create_time": str(t0), "update_time": str(t0 + 300_000)},
+            {"position_id": "short-id", "symbol": "GATE_FUTURE_PROVE_USDT", "business_type": "FUTURE", "closed_type": "COMPLETE_CLOSED", "position_side": "SHORT", "open_avg_price": "1.03", "closed_avg_price": "1.025", "closed_qty": "100", "closed_value": "102.5", "closed_pnl": "0.5", "funding_fee": "0", "fee": "0.1", "liq_fee": "0", "create_time": str(t0 + 1_000), "update_time": str(t0 + 301_000)},
+        ]),
+        existing_non_backfill_rounds=[],
+        now_ms=t0 + 500_000,
+    )
+    assert bf_res["matched_pairs_count"] == 1
+    assert bf_res["rows"][0]["actual_trade_pnl_usdt"] == pytest.approx(2.5)
+
+    # 4) 单轮重算闭包：r_late 与长线 r_long 重叠，r_long 早期还与 r_early 重叠；
+    #    对 r_late 触发单轮重算时必须把 r_early 也纳入 overlap 集合，绝不让 r_long 独占吞并 r_early 的成交！
+    db = await connect_database(str(tmp_path / "closure.db"))
+    try:
+        await initialize_schema(db)
+        await _seed_round_sql(db, _round("r-long", card_id="cl", buy_ex="gc-gate", sell_ex="gc-hl", symbol_a="OPENAIUSDT", symbol_b="io:OAI", status="OPEN", opened_at_ms=t0, closed_at_ms=None, peak_notional_usdt=10000.0, open_avg_b=1500.0, open_snapshot={"leg_b": {"dex": "io"}}))
+        await _seed_round_sql(db, _round("r-early", card_id="ce", buy_ex="gc-binance", sell_ex="gc-hl", symbol_a="OPENAIUSDT", symbol_b="io:OAI", status="CLOSED", opened_at_ms=t0 + 300_000, closed_at_ms=t0 + 600_000, peak_notional_usdt=5000.0, open_avg_b=1500.0, open_snapshot={"leg_b": {"dex": "io"}}))
+        await _seed_round_sql(db, _round("r-late", card_id="ct", buy_ex="gc-okx", sell_ex="gc-hl", symbol_a="OPENAIUSDT", symbol_b="io:OAI", status="CLOSED", opened_at_ms=t0 + 7_200_000, closed_at_ms=t0 + 7_800_000, peak_notional_usdt=5000.0, open_avg_b=1480.0, open_snapshot={"leg_b": {"dex": "io"}}))
+        # 给 r-early 写明确开/平事件，证明 t0+305s/t0+595s 成交 100% 属于 r-early
+        await db.execute(
+            "INSERT INTO astro_fill_events (event_id, round_id, card_id, event_type, observed_at_ms, qty_a_before, qty_b_before, qty_a_after, qty_b_after, delta_a, delta_b, avg_open_a, avg_open_b, notional_after) VALUES ('e1','r-early','ce','OPEN',?,0,0,5,5,5,5,1400,1500,14500)",
+            (t0 + 305_000,),
+        )
+        await db.execute(
+            "INSERT INTO astro_fill_events (event_id, round_id, card_id, event_type, observed_at_ms, qty_a_before, qty_b_before, qty_a_after, qty_b_after, delta_a, delta_b, avg_open_a, avg_open_b, notional_after) VALUES ('e2','r-early','ce','CLOSE',?,5,5,0,0,-5,-5,NULL,NULL,0)",
+            (t0 + 595_000,),
+        )
+        await db.commit()
+
+        repo = AstroTradeJournalRepository(db)
+        fake_bundle = ReconcileBundle(
+            trades=_parse_trades([
+                {"transaction_id": "early_open", "symbol": "HYPERLIQUID_FUTURE_io:OAI_USDC", "exchange_type": "HYPERLIQUID", "side": "SELL", "position_side": "SHORT", "qty": "5", "price": "1500", "fee": "1.0", "fee_coin": "USDC", "rpnl": "0", "create_time": str(t0 + 300_000)},
+                {"transaction_id": "early_close", "symbol": "HYPERLIQUID_FUTURE_io:OAI_USDC", "exchange_type": "HYPERLIQUID", "side": "BUY", "position_side": "SHORT", "qty": "5", "price": "1480", "fee": "1.0", "fee_coin": "USDC", "rpnl": "100", "create_time": str(t0 + 590_000)},
+                {"transaction_id": "late_open", "symbol": "HYPERLIQUID_FUTURE_io:OAI_USDC", "exchange_type": "HYPERLIQUID", "side": "SELL", "position_side": "SHORT", "qty": "2", "price": "1480", "fee": "0.5", "fee_coin": "USDC", "rpnl": "0", "create_time": str(t0 + 7_205_000)},
+            ]),
+            book_rows=[],
+            pos_history=[],
+        )
+        fake_adapter = SimpleNamespace(fetch_bundle=AsyncMock(return_value=fake_bundle))
+        conn_svc = SimpleNamespace(
+            storage_ready=True,
+            list_enabled_connections_with_credentials=AsyncMock(
+                return_value=[(SimpleNamespace(id="1", enabled=True, exchange=AccountConnectionExchange.GATE_CROSSEX, account_label="GC"), AccountConnectionSecretPayload(api_key="k", api_secret="s"))]
+            ),
+        )
+        rec = AstroTradeReconcilerService(
+            repo,
+            account_connection_service=conn_svc,
+            adapter=fake_adapter,
+            now_fn=lambda: datetime.fromtimestamp((t0 + 8_000_000) / 1000.0, tz=UTC),
+            min_single_interval_s=0.0,
+        )
+        res = await rec.reconcile(round_id="r-late", force=True, respect_cooldown=False)
+        assert res["ok"] is True
+        assert {"r-late", "r-long", "r-early"}.issubset(set(res["updated_round_ids"]))
+        q = await repo.query_journal()
+        by_id = {it["round_id"]: it for it in q["items"]}
+        # r-early 独占自己的早期平仓 +100 U；r-long 绝不吞并 r-early 的 +100 U！
+        assert by_id["r-early"]["actual_trade_pnl_usdt"] == pytest.approx(100.0)
+        assert by_id["r-long"]["actual_trade_pnl_usdt"] is None or by_id["r-long"]["actual_trade_pnl_usdt"] == pytest.approx(0.0)
     finally:
         await db.close()

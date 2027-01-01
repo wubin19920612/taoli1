@@ -15,6 +15,9 @@ from fastapi.responses import JSONResponse
 from app.core.security import client_ip, require_authentication
 from app.models.position_guardian import WebAstroGuardianDossier
 from app.models.web_astro_cards import (
+    AstroTradeJournalAnalyticsResponse,
+    AstroTradeJournalBackfillRequest,
+    AstroTradeJournalBackfillResponse,
     AstroTradeJournalReconcileRequest,
     AstroTradeJournalReconcileResponse,
     AstroTradeJournalResponse,
@@ -224,6 +227,8 @@ async def list_astro_trade_journal(
     round_id: str | None = Query(default=None, max_length=64),
     symbol: str | None = Query(default=None, max_length=40),
     strategy: str | None = Query(default=None, max_length=48),
+    days: int | None = Query(default=None, ge=1, le=365),
+    source: Literal["ALL", "LIVE", "BACKFILL"] = Query(default="ALL"),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0, le=10_000),
     include_events: bool = Query(default=False),
@@ -249,10 +254,85 @@ async def list_astro_trade_journal(
         round_id=round_id,
         symbol=symbol,
         strategy=strategy,
+        days=days,
+        source=source,
         limit=limit,
         offset=offset,
         include_events=include_events,
         key_configured=key_configured,
+    )
+
+
+@router.get("/journal/analytics", response_model=AstroTradeJournalAnalyticsResponse)
+async def get_astro_trade_journal_analytics(
+    request: Request,
+    days: int | None = Query(default=None, ge=1, le=365),
+    source: Literal["ALL", "LIVE", "BACKFILL"] = Query(default="ALL"),
+    symbol: str | None = Query(default=None, max_length=40),
+    strategy: str | None = Query(default=None, max_length=48),
+):
+    """实盘账本全量数据分析聚合（严格隔离 PARTIAL 与 OPEN，东八区 UTC+8 分日）。"""
+    journal = getattr(request.app.state, "astro_trade_journal", None)
+    repo = getattr(journal, "repo", None) or getattr(
+        request.app.state, "astro_trade_journal_repo", None
+    )
+    if repo is None:
+        raise HTTPException(503, "Astro 实盘留档服务未初始化")
+    return await repo.query_analytics(
+        days=days,
+        source=source,
+        symbol=symbol,
+        strategy=strategy,
+    )
+
+
+@router.post(
+    "/journal/backfill-crossex",
+    response_model=AstroTradeJournalBackfillResponse,
+    dependencies=[Depends(_verify_same_origin_intent)],
+)
+async def backfill_astro_trade_journal_crossex(
+    request: Request,
+    body: AstroTradeJournalBackfillRequest,
+):
+    """单端点只读回溯 Gate CrossEx 历史多空对冲完整平仓单（复用单飞锁与冷却保护）。"""
+    from app.services.astro_trade_reconciler import (
+        ReconcilerBusyError,
+        ReconcilerRateLimitError,
+    )
+
+    journal = getattr(request.app.state, "astro_trade_journal", None)
+    reconciler = getattr(request.app.state, "astro_trade_reconciler", None) or getattr(
+        journal, "reconciler", None
+    )
+    if reconciler is None:
+        raise HTTPException(503, "Astro 实盘真账对账服务未初始化")
+    try:
+        result = await reconciler.backfill_crossex(
+            days=body.days,
+            respect_cooldown=True,
+        )
+    except ReconcilerBusyError as exc:
+        raise HTTPException(409, str(exc)) from None
+    except ReconcilerRateLimitError as exc:
+        return JSONResponse(
+            status_code=429,
+            content={"detail": str(exc), "retry_after_s": round(exc.retry_after_s, 1)},
+            headers={"Retry-After": str(max(1, int(round(exc.retry_after_s))))},
+        )
+    return AstroTradeJournalBackfillResponse(
+        ok=bool(result.get("ok")),
+        key_configured=bool(result.get("key_configured")),
+        account_label=str(result.get("account_label") or ""),
+        status=str(result.get("status") or "error"),
+        message=str(result.get("message") or ""),
+        effective_days=int(result.get("effective_days") or body.days),
+        scanned_count=int(result.get("scanned_count") or 0),
+        excluded_live_overlap_count=int(result.get("excluded_live_overlap_count") or 0),
+        matched_pairs_count=int(result.get("matched_pairs_count") or 0),
+        inserted_count=int(result.get("inserted_count") or 0),
+        already_existed_count=int(result.get("already_existed_count") or 0),
+        unmatched_count=int(result.get("unmatched_count") or 0),
     )
 
 

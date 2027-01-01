@@ -15,10 +15,11 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 import json
 import logging
 from math import isfinite
+from statistics import median
 from typing import Any
 from uuid import uuid4
 
@@ -36,6 +37,7 @@ from app.services.astro_card_projection import (
     load_risk_settings_from_state,
 )
 from app.services.astro_trade_reconciler import (
+    BACKFILL_CLOSE_REASON,
     _build_leg_spec,
     _compute_spread_pct,
     _is_cross_asset_ratio,
@@ -62,6 +64,28 @@ MALFORMED_CARD_ERROR = "卡片数据格式异常"
 AUTO_RECONCILE_DELAY_S = 30.0
 AUTO_RECONCILE_RETRY_DELAY_S = 60.0
 MAX_RECONCILE_TASKS = 64
+_SHANGHAI_TZ = timezone(timedelta(hours=8))
+_JOURNAL_SYMBOL_SEARCH_ALIASES: dict[str, tuple[str, ...]] = {
+    "OAI": ("OPENAI",),
+    "OPENAI": ("OAI",),
+    "ANTH": ("ANTHROPIC", "ANT"),
+    "ANT": ("ANTHROPIC", "ANTH"),
+    "ANTHROPIC": ("ANTH", "ANT"),
+    "SMSN": ("SAMSUNG",),
+    "SAMSUNG": ("SMSN",),
+    "SKHX": ("SKHYNIX",),
+    "SKHYNIX": ("SKHX",),
+}
+_STRATEGY_DISPLAY_LABELS: dict[str, str] = {
+    "SPREAD_REVERSION": "价差脉冲",
+    "FUNDING_CARRY": "资费套利",
+    "EVENT_DRIVEN": "事件驱动",
+    "BASIS_FUNDING_CONFLUENCE": "双正共振",
+    "INTERVAL_ACCEL_ARB": "周期加速",
+    "INTERVAL_REVERT_ARB": "周期恢复",
+    "MANUAL": "手工单",
+    "CROSSEX_BACKFILL": "CrossEx 回溯",
+}
 
 
 def estimate_round_from_events(
@@ -284,23 +308,97 @@ def build_symbol_filter_candidates(query: str) -> tuple[str, ...]:
         return ()
     base = _canonical_base(raw)
     cands: list[str] = [raw]
+    bases: list[str] = []
     if base:
+        bases.append(base)
+        for alias_base in _JOURNAL_SYMBOL_SEARCH_ALIASES.get(base, ()):
+            if alias_base not in bases:
+                bases.append(alias_base)
+    for b in bases:
         for item in (
-            base,
-            f"{base}USDT",
-            f"{base}USDC",
-            f"{base}USD",
-            f"1000{base}",
-            f"1000{base}USDT",
-            f"1000{base}USDC",
-            f"10000{base}",
-            f"10000{base}USDT",
-            f"1000000{base}",
-            f"1000000{base}USDT",
+            b,
+            f"{b}USDT",
+            f"{b}USDC",
+            f"{b}USD",
+            f"1000{b}",
+            f"1000{b}USDT",
+            f"1000{b}USDC",
+            f"10000{b}",
+            f"10000{b}USDT",
+            f"1000000{b}",
+            f"1000000{b}USDT",
         ):
             if item not in cands:
                 cands.append(item)
     return tuple(cands)
+
+
+def _build_journal_where_clause(
+    *,
+    status: str = "ALL",
+    card_id: str | None = None,
+    round_id: str | None = None,
+    symbol: str | None = None,
+    strategy: str | None = None,
+    days: int | None = None,
+    source: str = "ALL",
+    now_ms: int | None = None,
+) -> tuple[str, list[Any]]:
+    """journal 列表、summary 与 /analytics 共享的统一过滤子句，保证上下半区口径 100% 一致。"""
+    clauses: list[str] = []
+    params: list[Any] = []
+
+    if status and status != "ALL":
+        clauses.append("status = ?")
+        params.append(status)
+    if card_id and card_id.strip():
+        clauses.append("card_id = ?")
+        params.append(card_id.strip())
+    if round_id and round_id.strip():
+        clauses.append("round_id = ?")
+        params.append(round_id.strip())
+    if symbol and symbol.strip():
+        candidates = build_symbol_filter_candidates(symbol)
+        if candidates:
+            ph = ",".join("?" for _ in candidates)
+            clauses.append(
+                f"(UPPER(card_name) IN ({ph}) OR UPPER(COALESCE(symbol_a,'')) IN ({ph}) OR UPPER(COALESCE(symbol_b,'')) IN ({ph}))"
+            )
+            params.extend(candidates)
+            params.extend(candidates)
+            params.extend(candidates)
+    if strategy and strategy.strip():
+        strat_u = strategy.strip().upper()
+        if strat_u == BACKFILL_CLOSE_REASON:
+            clauses.append("COALESCE(close_reason, '') = ?")
+            params.append(BACKFILL_CLOSE_REASON)
+        elif strat_u == "MANUAL":
+            clauses.append(
+                "(COALESCE(open_signal_strategy, '') = '' AND COALESCE(close_reason, '') != ?)"
+            )
+            params.append(BACKFILL_CLOSE_REASON)
+        else:
+            clauses.append(
+                "(UPPER(COALESCE(open_signal_strategy,'')) = ? OR UPPER(COALESCE(open_signal_trigger_mode,'')) = ?)"
+            )
+            params.extend((strat_u, strat_u))
+    if source:
+        src_u = source.strip().upper()
+        if src_u == "LIVE":
+            clauses.append("COALESCE(close_reason, '') != ?")
+            params.append(BACKFILL_CLOSE_REASON)
+        elif src_u == "BACKFILL":
+            clauses.append("COALESCE(close_reason, '') = ?")
+            params.append(BACKFILL_CLOSE_REASON)
+    if days is not None and int(days) > 0:
+        ref_ms = int(now_ms) if now_ms is not None else int(datetime.now(UTC).timestamp() * 1000)
+        cutoff_ms = ref_ms - int(days) * 86_400_000
+        # 保留全部在途老仓（避免 >7d 持仓消失），已平仓按平仓结算时间过滤
+        clauses.append("(status = 'OPEN' OR COALESCE(closed_at_ms, updated_at_ms) >= ?)")
+        params.append(cutoff_ms)
+
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    return where_sql, params
 
 
 def _card_market_types(pair_type: str | None) -> tuple[MarketType, MarketType]:
@@ -720,30 +818,43 @@ class AstroTradeJournalRepository:
                 return [dict(row) for row in rows]
             if mode == "all" or force:
                 rows = await self.db.execute_fetchall(
-                    "SELECT * FROM astro_trade_rounds ORDER BY opened_at_ms ASC LIMIT 500"
+                    """
+                    SELECT * FROM astro_trade_rounds
+                    WHERE COALESCE(close_reason, '') != ?
+                    ORDER BY opened_at_ms ASC LIMIT 500
+                    """,
+                    (BACKFILL_CLOSE_REASON,),
                 )
             elif mode == "open":
                 rows = await self.db.execute_fetchall(
-                    "SELECT * FROM astro_trade_rounds WHERE status = 'OPEN' ORDER BY opened_at_ms ASC LIMIT 200"
+                    """
+                    SELECT * FROM astro_trade_rounds
+                    WHERE status = 'OPEN' AND COALESCE(close_reason, '') != ?
+                    ORDER BY opened_at_ms ASC LIMIT 200
+                    """,
+                    (BACKFILL_CLOSE_REASON,),
                 )
             else:
                 cutoff_ms = int((datetime.now(UTC) - timedelta(days=self.retention_days)).timestamp() * 1000)
                 rows = await self.db.execute_fetchall(
                     """
                     SELECT * FROM astro_trade_rounds
-                    WHERE status = 'OPEN'
-                       OR (
+                    WHERE COALESCE(close_reason, '') != ?
+                      AND (
+                        status = 'OPEN'
+                        OR (
                             opened_at_ms >= ?
                             AND (
                               reconcile_status IS NULL
                               OR reconcile_status = 'ESTIMATED'
                               OR (reconcile_error IS NOT NULL AND reconcile_error != '')
                             )
-                       )
+                        )
+                      )
                     ORDER BY opened_at_ms ASC
                     LIMIT 500
                     """,
-                    (cutoff_ms,),
+                    (BACKFILL_CLOSE_REASON, cutoff_ms),
                 )
             return [dict(row) for row in rows]
 
@@ -752,13 +863,50 @@ class AstroTradeJournalRepository:
             rows = await self.db.execute_fetchall(
                 """
                 SELECT * FROM astro_trade_rounds
-                WHERE opened_at_ms <= ?
+                WHERE COALESCE(close_reason, '') != ?
+                  AND opened_at_ms <= ?
                   AND (closed_at_ms IS NULL OR closed_at_ms >= ?)
                 ORDER BY opened_at_ms ASC
                 """,
-                (int(max_ms), int(min_ms)),
+                (BACKFILL_CLOSE_REASON, int(max_ms), int(min_ms)),
             )
             return [dict(row) for row in rows]
+
+    async def insert_backfill_rounds(self, rows: list[dict[str, Any]]) -> tuple[int, int]:
+        """幂等写入 CrossEx 历史回溯真账轮次（单条 INSERT OR IGNORE，零重建表，零跨语句事务）。"""
+        if not rows:
+            return 0, 0
+        cols = (
+            "round_id", "card_id", "card_name", "pair_type", "buy_ex", "sell_ex",
+            "symbol_a", "symbol_b", "status", "open_source", "opened_at_ms",
+            "closed_at_ms", "close_reason", "fill_count", "add_count", "reduce_count",
+            "open_signal_id", "open_signal_strategy", "open_signal_trigger_mode",
+            "open_avg_a", "open_avg_b", "peak_notional_usdt",
+            "last_qty_a", "last_qty_b", "last_avg_open_a", "last_avg_open_b",
+            "last_notional_usdt", "last_unrealized_usdt", "max_unrealized_usdt",
+            "min_unrealized_usdt", "open_spread_pct", "close_spread_pct",
+            "close_realized_profit", "est_pnl_usdt", "est_spread_capture_pct",
+            "open_snapshot_json", "close_snapshot_json", "updated_at_ms",
+            "reconcile_status", "reconciled_at_ms", "reconcile_error",
+            "actual_open_avg_a", "actual_open_avg_b", "actual_close_avg_a", "actual_close_avg_b",
+            "actual_open_spread_pct", "actual_close_spread_pct", "actual_spread_capture_pct",
+            "actual_trade_pnl_usdt", "actual_funding_usdt", "actual_fee_usdt",
+            "actual_net_pnl_usdt", "actual_trade_count", "actual_funding_count",
+            "reconcile_meta_json",
+        )
+        ph = ",".join("?" for _ in cols)
+        sql = f"INSERT OR IGNORE INTO astro_trade_rounds ({','.join(cols)}) VALUES ({ph})"
+        inserted = 0
+        existed = 0
+        async with self._lock:
+            for row in rows:
+                async with self.db.execute(sql, [row.get(c) for c in cols]) as cur:
+                    if (cur.rowcount or 0) > 0:
+                        inserted += 1
+                    else:
+                        existed += 1
+                await self._commit_if_needed()
+        return inserted, existed
 
     async def record_reconcile_error(self, round_id: str, error_msg: str, *, now_ms: int) -> None:
         """仅更新 reconcile_error 与检查时间，绝不覆盖已有 VERIFIED / SHARED_LEG / PARTIAL 真账列。"""
@@ -1310,42 +1458,25 @@ class AstroTradeJournalRepository:
         round_id: str | None = None,
         symbol: str | None = None,
         strategy: str | None = None,
+        days: int | None = None,
+        source: str = "ALL",
         limit: int = 50,
         offset: int = 0,
         include_events: bool = False,
         key_configured: bool = False,
+        now_ms: int | None = None,
     ) -> dict[str, Any]:
         """只读分页查询轮次、三态闭合计数、全量筛选范围真账汇总及按需批量展开流水（零 N+1）。"""
-        clauses: list[str] = []
-        params: list[Any] = []
-
-        if status and status != "ALL":
-            clauses.append("status = ?")
-            params.append(status)
-        if card_id and card_id.strip():
-            clauses.append("card_id = ?")
-            params.append(card_id.strip())
-        if round_id and round_id.strip():
-            clauses.append("round_id = ?")
-            params.append(round_id.strip())
-        if symbol and symbol.strip():
-            candidates = build_symbol_filter_candidates(symbol)
-            if candidates:
-                ph = ",".join("?" for _ in candidates)
-                clauses.append(
-                    f"(UPPER(card_name) IN ({ph}) OR UPPER(COALESCE(symbol_a,'')) IN ({ph}) OR UPPER(COALESCE(symbol_b,'')) IN ({ph}))"
-                )
-                params.extend(candidates)
-                params.extend(candidates)
-                params.extend(candidates)
-        if strategy and strategy.strip():
-            strat_u = strategy.strip().upper()
-            clauses.append(
-                "(UPPER(COALESCE(open_signal_strategy,'')) = ? OR UPPER(COALESCE(open_signal_trigger_mode,'')) = ?)"
-            )
-            params.extend((strat_u, strat_u))
-
-        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        where_sql, params = _build_journal_where_clause(
+            status=status,
+            card_id=card_id,
+            round_id=round_id,
+            symbol=symbol,
+            strategy=strategy,
+            days=days,
+            source=source,
+            now_ms=now_ms,
+        )
         safe_limit = max(1, min(int(limit), 200))
         safe_offset = max(0, min(int(offset), 10_000))
 
@@ -1361,10 +1492,12 @@ class AstroTradeJournalRepository:
                     COALESCE(SUM(CASE WHEN reconcile_status = 'SHARED_LEG' THEN 1 ELSE 0 END), 0) AS shared_count,
                     COALESCE(SUM(CASE WHEN reconcile_status = 'PARTIAL' THEN 1 ELSE 0 END), 0) AS partial_count,
                     COALESCE(SUM(CASE WHEN COALESCE(reconcile_status, 'ESTIMATED') = 'ESTIMATED' THEN 1 ELSE 0 END), 0) AS estimated_count,
-                    COALESCE(SUM(CASE WHEN reconcile_status IN ('VERIFIED', 'SHARED_LEG', 'PARTIAL') THEN COALESCE(actual_net_pnl_usdt, 0.0) ELSE 0.0 END), 0.0) AS verified_net_pnl_usdt,
-                    COALESCE(SUM(CASE WHEN reconcile_status IN ('VERIFIED', 'SHARED_LEG', 'PARTIAL') THEN COALESCE(actual_trade_pnl_usdt, 0.0) ELSE 0.0 END), 0.0) AS verified_trade_pnl_usdt,
-                    COALESCE(SUM(CASE WHEN reconcile_status IN ('VERIFIED', 'SHARED_LEG', 'PARTIAL') THEN COALESCE(actual_funding_usdt, 0.0) ELSE 0.0 END), 0.0) AS verified_funding_usdt,
-                    COALESCE(SUM(CASE WHEN reconcile_status IN ('VERIFIED', 'SHARED_LEG', 'PARTIAL') THEN COALESCE(actual_fee_usdt, 0.0) ELSE 0.0 END), 0.0) AS verified_fee_usdt,
+                    COALESCE(SUM(CASE WHEN COALESCE(close_reason, '') = '{BACKFILL_CLOSE_REASON}' THEN 1 ELSE 0 END), 0) AS backfill_count,
+                    COALESCE(SUM(CASE WHEN status IN ('CLOSED', 'CLOSED_DISAPPEARED') AND reconcile_status IN ('VERIFIED', 'SHARED_LEG') THEN COALESCE(actual_net_pnl_usdt, 0.0) ELSE 0.0 END), 0.0) AS verified_net_pnl_usdt,
+                    COALESCE(SUM(CASE WHEN status IN ('CLOSED', 'CLOSED_DISAPPEARED') AND reconcile_status IN ('VERIFIED', 'SHARED_LEG') THEN COALESCE(actual_trade_pnl_usdt, 0.0) ELSE 0.0 END), 0.0) AS verified_trade_pnl_usdt,
+                    COALESCE(SUM(CASE WHEN status IN ('CLOSED', 'CLOSED_DISAPPEARED') AND reconcile_status IN ('VERIFIED', 'SHARED_LEG') THEN COALESCE(actual_funding_usdt, 0.0) ELSE 0.0 END), 0.0) AS verified_funding_usdt,
+                    COALESCE(SUM(CASE WHEN status IN ('CLOSED', 'CLOSED_DISAPPEARED') AND reconcile_status IN ('VERIFIED', 'SHARED_LEG') THEN COALESCE(actual_fee_usdt, 0.0) ELSE 0.0 END), 0.0) AS verified_fee_usdt,
+                    COALESCE(SUM(CASE WHEN status = 'OPEN' AND reconcile_status IN ('VERIFIED', 'SHARED_LEG') THEN COALESCE(actual_net_pnl_usdt, 0.0) ELSE 0.0 END), 0.0) AS open_settled_net_pnl_usdt,
                     COALESCE(SUM(CASE WHEN COALESCE(reconcile_status, 'ESTIMATED') = 'ESTIMATED' AND status != 'OPEN' THEN COALESCE(est_pnl_usdt, 0.0) ELSE 0.0 END), 0.0) AS total_est_pnl_usdt,
                     MAX(reconciled_at_ms) AS last_reconciled_at_ms
                 FROM astro_trade_rounds
@@ -1530,6 +1663,7 @@ class AstroTradeJournalRepository:
         v_trade = round(float(agg["verified_trade_pnl_usdt"] or 0.0), 4) if agg is not None else 0.0
         v_fund = round(float(agg["verified_funding_usdt"] or 0.0), 4) if agg is not None else 0.0
         v_fee = round(float(agg["verified_fee_usdt"] or 0.0), 4) if agg is not None else 0.0
+        open_settled = round(float(agg["open_settled_net_pnl_usdt"] or 0.0), 4) if agg is not None else 0.0
         est_sum = round(float(agg["total_est_pnl_usdt"] or 0.0), 4) if agg is not None else 0.0
         return {
             "total": int(agg["total"]) if agg is not None else 0,
@@ -1542,10 +1676,12 @@ class AstroTradeJournalRepository:
                 "shared_count": int(agg["shared_count"]) if agg is not None else 0,
                 "partial_count": int(agg["partial_count"]) if agg is not None else 0,
                 "estimated_count": int(agg["estimated_count"]) if agg is not None else 0,
+                "backfill_count": int(agg["backfill_count"]) if agg is not None else 0,
                 "verified_net_pnl_usdt": v_net,
                 "verified_trade_pnl_usdt": v_trade,
                 "verified_funding_usdt": v_fund,
                 "verified_fee_usdt": v_fee,
+                "open_settled_net_pnl_usdt": open_settled,
                 "total_est_pnl_usdt": est_sum,
                 "combined_pnl_usdt": round(v_net + est_sum, 4),
                 "last_reconciled_at_ms": (
@@ -1555,6 +1691,471 @@ class AstroTradeJournalRepository:
                 ),
             },
             "items": items,
+        }
+
+    async def query_analytics(
+        self,
+        *,
+        days: int | None = None,
+        source: str = "ALL",
+        symbol: str | None = None,
+        strategy: str | None = None,
+        now_ms: int | None = None,
+    ) -> dict[str, Any]:
+        """全量数据分析聚合（严格隔离 PARTIAL 与 OPEN，东八区 UTC+8 分日，零 inf/NaN 溢出）。"""
+        where_sql, params = _build_journal_where_clause(
+            status="ALL",
+            symbol=symbol,
+            strategy=strategy,
+            days=days,
+            source=source,
+            now_ms=now_ms,
+        )
+        async with self._lock:
+            rows = await self.db.execute_fetchall(
+                f"""
+                SELECT
+                    round_id, card_name, buy_ex, sell_ex, status, close_reason,
+                    opened_at_ms, closed_at_ms, updated_at_ms,
+                    open_signal_strategy, peak_notional_usdt,
+                    est_pnl_usdt, reconcile_status,
+                    actual_spread_capture_pct, actual_trade_pnl_usdt,
+                    actual_funding_usdt, actual_fee_usdt, actual_net_pnl_usdt
+                FROM astro_trade_rounds
+                {where_sql}
+                ORDER BY COALESCE(closed_at_ms, updated_at_ms) ASC, opened_at_ms ASC
+                """,
+                params,
+            )
+
+        total_rows = len(rows)
+        open_count = 0
+        partial_count = 0
+        estimated_closed_count = 0
+        closed_verified_count = 0
+        closed_shared_count = 0
+        backfill_count = 0
+        live_count = 0
+
+        open_settled_net = 0.0
+        open_funding = 0.0
+        open_fee = 0.0
+        partial_net = 0.0
+        estimated_pnl = 0.0
+
+        closed_clean: list[dict[str, Any]] = []
+
+        for row in rows:
+            st = str(row["status"] or "OPEN").upper()
+            rec_st = str(row["reconcile_status"] or "ESTIMATED").upper()
+            close_reason = str(row["close_reason"] or "").upper()
+            is_bf = close_reason == BACKFILL_CLOSE_REASON
+            if is_bf:
+                backfill_count += 1
+            else:
+                live_count += 1
+
+            net_val = _finite(row["actual_net_pnl_usdt"])
+            trade_val = _finite(row["actual_trade_pnl_usdt"]) or 0.0
+            fund_val = _finite(row["actual_funding_usdt"]) or 0.0
+            fee_val = _finite(row["actual_fee_usdt"]) or 0.0
+
+            if st == "OPEN":
+                open_count += 1
+                if rec_st in ("VERIFIED", "SHARED_LEG") and net_val is not None:
+                    open_settled_net += net_val
+                    open_funding += fund_val
+                    open_fee += fee_val
+                elif rec_st == "PARTIAL":
+                    partial_count += 1
+                    if net_val is not None:
+                        partial_net += net_val
+                continue
+
+            if rec_st == "PARTIAL":
+                partial_count += 1
+                if net_val is not None:
+                    partial_net += net_val
+                continue
+
+            if rec_st in ("VERIFIED", "SHARED_LEG") and net_val is not None:
+                if rec_st == "VERIFIED":
+                    closed_verified_count += 1
+                else:
+                    closed_shared_count += 1
+                opened_ms = int(row["opened_at_ms"])
+                settle_ms = int(row["closed_at_ms"]) if row["closed_at_ms"] is not None else int(row["updated_at_ms"])
+                dur_h = max(0.0, (settle_ms - opened_ms) / 3_600_000.0)
+                peak_notional = max(0.0, float(row["peak_notional_usdt"] or 0.0))
+                single_leg_notional = peak_notional * 0.5
+                strat_key = (
+                    BACKFILL_CLOSE_REASON
+                    if is_bf
+                    else (str(row["open_signal_strategy"] or "").strip().upper() or "MANUAL")
+                )
+                route_key = f"{str(row['buy_ex'] or '').strip()} -> {str(row['sell_ex'] or '').strip()}"
+                closed_clean.append(
+                    {
+                        "round_id": str(row["round_id"]),
+                        "card_name": str(row["card_name"] or ""),
+                        "route_key": route_key,
+                        "route_label": route_key.replace("gc-", ""),
+                        "strategy_key": strat_key,
+                        "settle_ms": settle_ms,
+                        "dur_h": dur_h,
+                        "peak_notional": peak_notional,
+                        "single_leg_notional": single_leg_notional,
+                        "capture_pct": _finite(row["actual_spread_capture_pct"]),
+                        "trade_pnl": trade_val,
+                        "funding": fund_val,
+                        "fee": fee_val,
+                        "net_pnl": net_val,
+                    }
+                )
+            else:
+                estimated_closed_count += 1
+                est_val = _finite(row["est_pnl_usdt"])
+                if est_val is not None:
+                    estimated_pnl += est_val
+
+        clean_cnt = len(closed_clean)
+        net_sum = round(sum(r["net_pnl"] for r in closed_clean), 4)
+        trade_sum = round(sum(r["trade_pnl"] for r in closed_clean), 4)
+        fund_sum = round(sum(r["funding"] for r in closed_clean), 4)
+        fee_sum = round(sum(r["fee"] for r in closed_clean), 4)
+
+        wins = [r for r in closed_clean if r["net_pnl"] > 0]
+        losses = [r for r in closed_clean if r["net_pnl"] < 0]
+        flat_cnt = clean_cnt - len(wins) - len(losses)
+        win_rate = round((len(wins) / clean_cnt) * 100.0, 2) if clean_cnt > 0 else 0.0
+
+        gross_win = sum(r["net_pnl"] for r in wins)
+        gross_loss = abs(sum(r["net_pnl"] for r in losses))
+        if gross_loss > 0:
+            profit_factor: float | None = round(gross_win / gross_loss, 3)
+            profit_factor_infinite = False
+        elif gross_win > 0:
+            profit_factor = None
+            profit_factor_infinite = True
+        else:
+            profit_factor = None
+            profit_factor_infinite = False
+
+        avg_win = round(gross_win / len(wins), 4) if wins else None
+        avg_loss = round(-gross_loss / len(losses), 4) if losses else None
+
+        best_row = max(closed_clean, key=lambda r: r["net_pnl"]) if closed_clean else None
+        worst_row = min(closed_clean, key=lambda r: r["net_pnl"]) if closed_clean else None
+        best_trade = (
+            {
+                "round_id": best_row["round_id"],
+                "card_name": best_row["card_name"],
+                "net_pnl_usdt": round(best_row["net_pnl"], 4),
+            }
+            if best_row is not None
+            else None
+        )
+        worst_trade = (
+            {
+                "round_id": worst_row["round_id"],
+                "card_name": worst_row["card_name"],
+                "net_pnl_usdt": round(worst_row["net_pnl"], 4),
+            }
+            if worst_row is not None
+            else None
+        )
+
+        # 单腿本金 >= 5.0 U 才纳入 ROI 统计
+        roi_vals = [
+            (r["net_pnl"] / r["single_leg_notional"]) * 100.0
+            for r in closed_clean
+            if r["single_leg_notional"] >= 5.0
+        ]
+        avg_roi = round(sum(roi_vals) / len(roi_vals), 4) if roi_vals else None
+
+        pos_gross_sum = sum(max(0.0, r["trade_pnl"] + r["funding"]) for r in closed_clean)
+        fee_drag_pct = round((fee_sum / pos_gross_sum) * 100.0, 2) if pos_gross_sum > 0 else None
+
+        total_peak_notional = sum(r["peak_notional"] for r in closed_clean)
+        fee_bps_on_notional = (
+            round((fee_sum / total_peak_notional) * 10_000.0, 2)
+            if total_peak_notional > 0
+            else None
+        )
+
+        leg_notionals = [r["single_leg_notional"] for r in closed_clean if r["single_leg_notional"] > 0]
+        total_leg_notional = sum(leg_notionals)
+        avg_leg_notional = (
+            round(total_leg_notional / len(leg_notionals), 2) if leg_notionals else None
+        )
+        net_yield_bps_per_leg = (
+            round((net_sum / total_leg_notional) * 10_000.0, 2)
+            if total_leg_notional > 0
+            else None
+        )
+
+        durs = [r["dur_h"] for r in closed_clean]
+        total_dur_h = sum(durs)
+        median_dur_h = round(float(median(durs)), 2) if durs else None
+        net_pnl_per_hour = round(net_sum / total_dur_h, 4) if total_dur_h > 0 else None
+
+        cap_vals = [r["capture_pct"] for r in closed_clean if r["capture_pct"] is not None]
+        avg_capture = round(sum(cap_vals) / len(cap_vals), 4) if cap_vals else None
+
+        # 东八区 (Asia/Shanghai, UTC+8) 按平仓结算时间分日聚合 + 最大回撤
+        daily_map: dict[str, dict[str, Any]] = {}
+        for r in closed_clean:
+            dt_cst = datetime.fromtimestamp(r["settle_ms"] / 1000.0, tz=_SHANGHAI_TZ)
+            day_key = dt_cst.strftime("%Y-%m-%d")
+            bucket = daily_map.get(day_key)
+            if bucket is None:
+                bucket = {
+                    "day": day_key,
+                    "label": dt_cst.strftime("%m-%d"),
+                    "count": 0,
+                    "trade_pnl_usdt": 0.0,
+                    "funding_usdt": 0.0,
+                    "fee_usdt": 0.0,
+                    "net_pnl_usdt": 0.0,
+                }
+                daily_map[day_key] = bucket
+            bucket["count"] += 1
+            bucket["trade_pnl_usdt"] += r["trade_pnl"]
+            bucket["funding_usdt"] += r["funding"]
+            bucket["fee_usdt"] += r["fee"]
+            bucket["net_pnl_usdt"] += r["net_pnl"]
+
+        daily_series: list[dict[str, Any]] = []
+        cum = 0.0
+        peak_cum = 0.0
+        max_dd = 0.0
+        for day_key in sorted(daily_map.keys()):
+            b = daily_map[day_key]
+            day_net = round(b["net_pnl_usdt"], 4)
+            cum = round(cum + day_net, 4)
+            if cum > peak_cum:
+                peak_cum = cum
+            dd = peak_cum - cum
+            if dd > max_dd:
+                max_dd = dd
+            daily_series.append(
+                {
+                    "day": b["day"],
+                    "label": b["label"],
+                    "count": b["count"],
+                    "trade_pnl_usdt": round(b["trade_pnl_usdt"], 4),
+                    "funding_usdt": round(b["funding_usdt"], 4),
+                    "fee_usdt": round(b["fee_usdt"], 4),
+                    "net_pnl_usdt": day_net,
+                    "cumulative_net_pnl_usdt": cum,
+                }
+            )
+
+        # 4 维归因排行
+        def _aggregate_buckets(
+            extractor: Callable[[dict[str, Any]], tuple[str, str]],
+            *,
+            sort_by_key: bool = False,
+        ) -> list[dict[str, Any]]:
+            bm: dict[str, dict[str, Any]] = {}
+            for r in closed_clean:
+                bkey, blabel = extractor(r)
+                item = bm.get(bkey)
+                if item is None:
+                    item = {
+                        "key": bkey,
+                        "label": blabel,
+                        "count": 0,
+                        "win_count": 0,
+                        "net_pnl_usdt": 0.0,
+                        "trade_pnl_usdt": 0.0,
+                        "funding_usdt": 0.0,
+                        "fee_usdt": 0.0,
+                        "dur_sum_h": 0.0,
+                    }
+                    bm[bkey] = item
+                item["count"] += 1
+                if r["net_pnl"] > 0:
+                    item["win_count"] += 1
+                item["net_pnl_usdt"] += r["net_pnl"]
+                item["trade_pnl_usdt"] += r["trade_pnl"]
+                item["funding_usdt"] += r["funding"]
+                item["fee_usdt"] += r["fee"]
+                item["dur_sum_h"] += r["dur_h"]
+            result = []
+            for item in bm.values():
+                cnt = item["count"]
+                result.append(
+                    {
+                        "key": item["key"],
+                        "label": item["label"],
+                        "count": cnt,
+                        "win_count": item["win_count"],
+                        "win_rate_pct": round((item["win_count"] / cnt) * 100.0, 1) if cnt > 0 else 0.0,
+                        "net_pnl_usdt": round(item["net_pnl_usdt"], 4),
+                        "trade_pnl_usdt": round(item["trade_pnl_usdt"], 4),
+                        "funding_usdt": round(item["funding_usdt"], 4),
+                        "fee_usdt": round(item["fee_usdt"], 4),
+                        "avg_duration_h": round(item["dur_sum_h"] / cnt, 2) if cnt > 0 else 0.0,
+                    }
+                )
+            if sort_by_key:
+                result.sort(key=lambda x: x["key"])
+            else:
+                result.sort(key=lambda x: (-x["net_pnl_usdt"], -x["count"], x["key"]))
+            return result
+
+        def _dur_bucket(r: dict[str, Any]) -> tuple[str, str]:
+            h = r["dur_h"]
+            if h < 1.0:
+                return ("d1_lt1h", "< 1 小时 (快进快出)")
+            if h < 6.0:
+                return ("d2_1_6h", "1 ~ 6 小时 (日内)")
+            if h < 24.0:
+                return ("d3_6_24h", "6 ~ 24 小时 (隔夜)")
+            return ("d4_gt24h", "> 24 小时 (长持)")
+
+        by_strategy = _aggregate_buckets(
+            lambda r: (
+                r["strategy_key"],
+                _STRATEGY_DISPLAY_LABELS.get(r["strategy_key"], r["strategy_key"]),
+            )
+        )
+        by_route = _aggregate_buckets(lambda r: (r["route_key"], r["route_label"]))
+        by_symbol = _aggregate_buckets(lambda r: (r["card_name"], r["card_name"]))
+        by_duration = _aggregate_buckets(_dur_bucket, sort_by_key=True)
+
+        # 3 条确定性诊断卡（样本 >= 3 轮时动态输出行动提示）
+        diagnostics: list[dict[str, str]] = []
+        if clean_cnt < 3:
+            diagnostics.append(
+                {
+                    "key": "sample_building",
+                    "tone": "info",
+                    "title": "样本积累中（已平真账不足 3 轮）",
+                    "body": f"当前筛选范围内有 {clean_cnt} 轮已平完整真账；完成至少 3 轮已平真账或点击「回溯 CrossEx 历史」补齐 90 天记录后，将自动生成持仓效率、手续费侵蚀与归因诊断。",
+                }
+            )
+            diagnostics.append(
+                {
+                    "key": "scope_isolation",
+                    "tone": "info",
+                    "title": "账本口径隔离保护已开启",
+                    "body": f"在途 {open_count} 轮（已结 {open_settled_net:+.2f} U）、单边半真账 {partial_count} 轮与估算态 {estimated_closed_count} 轮已自动隔离，不污染顶部净盈亏与曲线。",
+                }
+            )
+            diagnostics.append(
+                {
+                    "key": "backfill_hint",
+                    "tone": "success",
+                    "title": "支持 90 天 CrossEx 只读回溯",
+                    "body": f"当前包含实盘留档 {live_count} 轮与历史回溯 {backfill_count} 轮；回溯仅读取 CrossEx 历史仓位并自动剔除与实时账本重叠的单腿。",
+                }
+            )
+        else:
+            # 1) 时长效率诊断
+            best_dur = max(by_duration, key=lambda d: d["net_pnl_usdt"])
+            diagnostics.append(
+                {
+                    "key": "duration_efficiency",
+                    "tone": "success" if best_dur["net_pnl_usdt"] >= 0 else "warning",
+                    "title": f"最优持仓区间：{best_dur['label']}",
+                    "body": (
+                        f"该区间共 {best_dur['count']} 轮、胜率 {best_dur['win_rate_pct']:.0f}%、"
+                        f"累计净盈亏 {best_dur['net_pnl_usdt']:+.2f} U；整体中位持仓 {median_dur_h or 0:.1f}h，"
+                        f"折合每小时净产出 {(net_pnl_per_hour or 0):+.2f} U/h。"
+                    ),
+                }
+            )
+            # 2) 手续费侵蚀与薄利预警
+            if fee_drag_pct is not None and fee_drag_pct >= 25.0:
+                fee_tone = "warning"
+                fee_title = f"手续费侵蚀偏高（占正向毛利 {fee_drag_pct:.1f}%）"
+                fee_body = (
+                    f"累计手续费 {fee_sum:.2f} U（约 {fee_bps_on_notional or 0:.1f} bps），"
+                    f"累计资费净额 {fund_sum:+.2f} U；建议提高薄利价差脉冲开仓门槛或优先挂单降低吃单摩擦。"
+                )
+            else:
+                fee_tone = "success" if (fee_drag_pct is not None and fee_drag_pct < 18.0) else "info"
+                fee_title = f"手续费摩擦可控（占正向毛利 {fee_drag_pct if fee_drag_pct is not None else 0:.1f}%）"
+                fee_body = (
+                    f"累计手续费 {fee_sum:.2f} U（约 {fee_bps_on_notional or 0:.1f} bps），"
+                    f"累计资费净额 {fund_sum:+.2f} U；平均真实价差捕获 {(avg_capture or 0):+.2f}%。"
+                )
+            diagnostics.append(
+                {"key": "fee_drag", "tone": fee_tone, "title": fee_title, "body": fee_body}
+            )
+            # 3) 账本口径隔离保护
+            diagnostics.append(
+                {
+                    "key": "ledger_quality",
+                    "tone": "info",
+                    "title": "账本口径隔离保护",
+                    "body": (
+                        f"顶部 KPI 与走势仅统计 {clean_cnt} 轮已平完整真账（独享 {closed_verified_count} + 共享 VWAP {closed_shared_count}）；"
+                        f"已自动隔离 {partial_count} 轮半真账（{partial_net:+.2f} U）、{open_count} 轮在途仓（已结 {open_settled_net:+.2f} U）"
+                        f"与 {estimated_closed_count} 轮估算态。"
+                    ),
+                }
+            )
+
+        return {
+            "timezone": "Asia/Shanghai",
+            "filters": {
+                "days": days,
+                "source": (source or "ALL").upper(),
+                "symbol": symbol.strip() if isinstance(symbol, str) and symbol.strip() else None,
+                "strategy": strategy.strip().upper() if isinstance(strategy, str) and strategy.strip() else None,
+            },
+            "counts": {
+                "total": total_rows,
+                "closed_verified_count": closed_verified_count,
+                "closed_shared_count": closed_shared_count,
+                "closed_clean_count": clean_cnt,
+                "open_count": open_count,
+                "partial_count": partial_count,
+                "estimated_closed_count": estimated_closed_count,
+                "backfill_count": backfill_count,
+                "live_count": live_count,
+            },
+            "kpi": {
+                "net_pnl_usdt": net_sum,
+                "trade_pnl_usdt": trade_sum,
+                "funding_usdt": fund_sum,
+                "fee_usdt": fee_sum,
+                "open_settled_net_pnl_usdt": round(open_settled_net, 4),
+                "open_funding_usdt": round(open_funding, 4),
+                "open_fee_usdt": round(open_fee, 4),
+                "partial_net_pnl_usdt": round(partial_net, 4),
+                "estimated_pnl_usdt": round(estimated_pnl, 4),
+                "win_count": len(wins),
+                "loss_count": len(losses),
+                "flat_count": flat_cnt,
+                "win_rate_pct": win_rate,
+                "profit_factor": profit_factor,
+                "profit_factor_infinite": profit_factor_infinite,
+                "avg_win_usdt": avg_win,
+                "avg_loss_usdt": avg_loss,
+                "best_trade": best_trade,
+                "worst_trade": worst_trade,
+                "avg_roi_pct": avg_roi,
+                "fee_drag_pct": fee_drag_pct,
+                "fee_bps_on_notional": fee_bps_on_notional,
+                "median_duration_h": median_dur_h,
+                "net_pnl_per_hour_usdt": net_pnl_per_hour,
+                "avg_single_leg_notional_usdt": avg_leg_notional,
+                "net_yield_bps_per_leg_notional": net_yield_bps_per_leg,
+                "avg_spread_capture_pct": avg_capture,
+                "max_drawdown_usdt": round(max_dd, 4),
+            },
+            "daily_series": daily_series,
+            "breakdowns": {
+                "by_strategy": by_strategy,
+                "by_route": by_route,
+                "by_symbol": by_symbol,
+                "by_duration": by_duration,
+            },
+            "diagnostics": diagnostics,
         }
 
 

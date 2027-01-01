@@ -831,10 +831,12 @@ class AstroTradeJournalSummary(BaseModel):
     shared_count: int = 0
     partial_count: int = 0
     estimated_count: int = 0
+    backfill_count: int = 0
     verified_net_pnl_usdt: float = 0.0
     verified_trade_pnl_usdt: float = 0.0
     verified_funding_usdt: float = 0.0
     verified_fee_usdt: float = 0.0
+    open_settled_net_pnl_usdt: float = 0.0
     total_est_pnl_usdt: float = 0.0
     combined_pnl_usdt: float = 0.0
     last_reconciled_at_ms: int | None = None
@@ -871,3 +873,121 @@ class AstroTradeJournalReconcileResponse(BaseModel):
     failed_count: int = 0
     updated_round_ids: list[str] = Field(default_factory=list)
     errors: list[dict] = Field(default_factory=list)
+
+
+class AstroTradeJournalBackfillRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    days: int = Field(default=90, ge=1, le=180)
+
+
+class AstroTradeJournalBackfillResponse(BaseModel):
+    ok: bool
+    key_configured: bool
+    account_label: str = ""
+    status: str = "ok"
+    message: str = ""
+    effective_days: int = 90
+    scanned_count: int = 0
+    excluded_live_overlap_count: int = 0
+    matched_pairs_count: int = 0
+    inserted_count: int = 0
+    already_existed_count: int = 0
+    unmatched_count: int = 0
+
+
+class AstroJournalAnalyticsTradeExtreme(BaseModel):
+    round_id: str
+    card_name: str
+    net_pnl_usdt: float
+
+
+class AstroJournalAnalyticsCounts(BaseModel):
+    total: int = 0
+    closed_verified_count: int = 0
+    closed_shared_count: int = 0
+    closed_clean_count: int = 0
+    open_count: int = 0
+    partial_count: int = 0
+    estimated_closed_count: int = 0
+    backfill_count: int = 0
+    live_count: int = 0
+
+
+class AstroJournalAnalyticsKpi(BaseModel):
+    net_pnl_usdt: float = 0.0
+    trade_pnl_usdt: float = 0.0
+    funding_usdt: float = 0.0
+    fee_usdt: float = 0.0
+    open_settled_net_pnl_usdt: float = 0.0
+    open_funding_usdt: float = 0.0
+    open_fee_usdt: float = 0.0
+    partial_net_pnl_usdt: float = 0.0
+    estimated_pnl_usdt: float = 0.0
+    win_count: int = 0
+    loss_count: int = 0
+    flat_count: int = 0
+    win_rate_pct: float = 0.0
+    profit_factor: float | None = None
+    profit_factor_infinite: bool = False
+    avg_win_usdt: float | None = None
+    avg_loss_usdt: float | None = None
+    best_trade: AstroJournalAnalyticsTradeExtreme | None = None
+    worst_trade: AstroJournalAnalyticsTradeExtreme | None = None
+    avg_roi_pct: float | None = None
+    fee_drag_pct: float | None = None
+    fee_bps_on_notional: float | None = None
+    median_duration_h: float | None = None
+    net_pnl_per_hour_usdt: float | None = None
+    avg_single_leg_notional_usdt: float | None = None
+    net_yield_bps_per_leg_notional: float | None = None
+    avg_spread_capture_pct: float | None = None
+    max_drawdown_usdt: float = 0.0
+
+
+class AstroJournalAnalyticsDailyPoint(BaseModel):
+    day: str
+    label: str
+    count: int
+    trade_pnl_usdt: float
+    funding_usdt: float
+    fee_usdt: float
+    net_pnl_usdt: float
+    cumulative_net_pnl_usdt: float
+
+
+class AstroJournalAnalyticsBreakdownItem(BaseModel):
+    key: str
+    label: str
+    count: int
+    win_count: int
+    win_rate_pct: float
+    net_pnl_usdt: float
+    trade_pnl_usdt: float
+    funding_usdt: float
+    fee_usdt: float
+    avg_duration_h: float
+
+
+class AstroJournalAnalyticsBreakdowns(BaseModel):
+    by_strategy: list[AstroJournalAnalyticsBreakdownItem] = Field(default_factory=list)
+    by_route: list[AstroJournalAnalyticsBreakdownItem] = Field(default_factory=list)
+    by_symbol: list[AstroJournalAnalyticsBreakdownItem] = Field(default_factory=list)
+    by_duration: list[AstroJournalAnalyticsBreakdownItem] = Field(default_factory=list)
+
+
+class AstroJournalAnalyticsDiagnostic(BaseModel):
+    key: str
+    tone: Literal["success", "warning", "info"] = "info"
+    title: str
+    body: str
+
+
+class AstroTradeJournalAnalyticsResponse(BaseModel):
+    timezone: str = "Asia/Shanghai"
+    filters: dict = Field(default_factory=dict)
+    counts: AstroJournalAnalyticsCounts = Field(default_factory=AstroJournalAnalyticsCounts)
+    kpi: AstroJournalAnalyticsKpi = Field(default_factory=AstroJournalAnalyticsKpi)
+    daily_series: list[AstroJournalAnalyticsDailyPoint] = Field(default_factory=list)
+    breakdowns: AstroJournalAnalyticsBreakdowns = Field(default_factory=AstroJournalAnalyticsBreakdowns)
+    diagnostics: list[AstroJournalAnalyticsDiagnostic] = Field(default_factory=list)

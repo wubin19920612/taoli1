@@ -2,6 +2,7 @@ import {
   AlertOutlined,
   ArrowDownOutlined,
   ArrowUpOutlined,
+  BarChartOutlined,
   BgColorsOutlined,
   ClockCircleOutlined,
   ControlOutlined,
@@ -53,6 +54,7 @@ type PageKey =
   | "dashboard"
   | "triage"
   | "astro-cards"
+  | "astro-journal"
   | "funding"
   | "options-put"
   | "instrument"
@@ -82,6 +84,9 @@ const lazyPages: Record<PageKey, LazyPage> = {
   ),
   "astro-cards": lazy(() =>
     import("../pages/AstroCardsPage").then((module) => ({ default: module.AstroCardsPage }))
+  ),
+  "astro-journal": lazy(() =>
+    import("../pages/AstroJournalPage").then((module) => ({ default: module.AstroJournalPage }))
   ),
   funding: lazy(() =>
     import("../pages/FundingArbitragePage").then((module) => ({
@@ -143,6 +148,7 @@ const defaultNavigationItems: NavigationItem[] = [
   { key: "dashboard", icon: <DashboardOutlined />, label: "实时机会" },
   { key: "triage", icon: <RadarChartOutlined />, label: "半自动研判" },
   { key: "astro-cards", icon: <ControlOutlined />, label: "Astro 卡片" },
+  { key: "astro-journal", icon: <BarChartOutlined />, label: "实盘账本" },
   { key: "funding", icon: <FundProjectionScreenOutlined />, label: "资金费率套利" },
   { key: "options-put", icon: <LineChartOutlined />, label: "期权雷达" },
   { key: "instrument", icon: <SearchOutlined />, label: "标的查询" },
@@ -287,6 +293,9 @@ function normalizeNavigationOrder(value: unknown): PageKey[] {
   }
   if (known.includes("triage") && !known.includes("astro-cards")) {
     known.splice(known.indexOf("triage") + 1, 0, "astro-cards");
+  }
+  if (known.includes("astro-cards") && !known.includes("astro-journal")) {
+    known.splice(known.indexOf("astro-cards") + 1, 0, "astro-journal");
   }
   return [...known, ...defaultNavigationOrder.filter((key) => !known.includes(key))];
 }
