@@ -52,7 +52,7 @@ import {
 import type { ColumnsType } from "antd/es/table";
 import dayjs from "dayjs";
 import utc from "dayjs/plugin/utc";
-import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
 import {
   createTradeAvailabilityWatch,
@@ -344,7 +344,7 @@ function spreadGroupKey(spread: InstrumentSpreadComparison): string {
   ].map((market) => JSON.stringify(market)).sort());
 }
 
-function SpreadQuoteCell({ spread, side, market }: {
+const SpreadQuoteCell = memo(function SpreadQuoteCell({ spread, side, market }: {
   spread: InstrumentSpreadRow;
   side: "buy" | "sell";
   market: MarketSnapshot | null;
@@ -386,9 +386,9 @@ function SpreadQuoteCell({ spread, side, market }: {
         <div>
           <dt>资金费率</dt>
           <dd className={isFuture && fundingAvailable ? "instrument-rate-" + tone(rate) : ""}>
-            <Tooltip title="每次结算的资金费率；正值为多头支付空头，负值为空头支付多头。双方周期可能不同，不能直接按费率相减。≈ 表示预估数据。">
-              <span>{isFuture ? fundingAvailable ? <>{estimated("funding_rate_pct") ? "≈ " : ""}{signedPct(rate, 6)}</> : "未提供" : "不适用（现货）"}</span>
-            </Tooltip>
+            <span title="每次结算的资金费率；正值为多头支付空头，负值为空头支付多头。双方周期可能不同，不能直接按费率相减。≈ 表示预估数据。">
+              {isFuture ? fundingAvailable ? <>{estimated("funding_rate_pct") ? "≈ " : ""}{signedPct(rate, 6)}</> : "未提供" : "不适用（现货）"}
+            </span>
           </dd>
         </div>
         <div>
@@ -405,7 +405,7 @@ function SpreadQuoteCell({ spread, side, market }: {
       <span className="instrument-spread-quote-updated" title={"北京时间 " + fullTime(timestamp)}>行情更新 {ageText(timestamp)}</span>
     </div>
   );
-}
+});
 
 function spreadTypeOrder(value: InstrumentSpreadComparison["opportunity_type"]): number {
   if (value === "FF") return 0;
@@ -763,9 +763,7 @@ function TradeActionTile({
   return (
     <div className={`instrument-trade-action instrument-trade-action-${config.tone}`}>
       <span>{label}</span>
-      <Tooltip title={detail}>
-        <Tag color={config.color}>{config.label}</Tag>
-      </Tooltip>
+      <Tag color={config.color} title={detail || undefined}>{config.label}</Tag>
       {hint ? <small>{hint}</small> : null}
     </div>
   );
@@ -792,9 +790,7 @@ function TradeEvidenceTag({ evidence }: { evidence: MarketTradeAvailability["dia
     ? "账户未接入"
     : `${scopeLabel} ${stateConfig.label}`;
   return (
-    <Tooltip title={detail}>
-      <Tag color={stateConfig.color}>{label}</Tag>
-    </Tooltip>
+    <Tag color={stateConfig.color} title={detail || undefined}>{label}</Tag>
   );
 }
 
@@ -809,13 +805,15 @@ function TradeMetric({
   tone?: "bid" | "ask" | "positive" | "negative";
   tooltip?: string | null;
 }) {
-  const content = (
-    <span className={`instrument-trade-metric${tone ? ` instrument-trade-metric-${tone}` : ""}`}>
+  return (
+    <span
+      className={`instrument-trade-metric${tone ? ` instrument-trade-metric-${tone}` : ""}`}
+      title={tooltip ?? undefined}
+    >
       <small>{label}</small>
       <strong>{value}</strong>
     </span>
   );
-  return tooltip ? <Tooltip title={tooltip}>{content}</Tooltip> : content;
 }
 
 function TransferNetworkState({ value }: { value: boolean | null }) {
@@ -910,7 +908,7 @@ export function MarketDiagnosticDetails({
         </div>
         <div className="instrument-market-data-group">
           <span className="instrument-market-data-group-name">交易限制</span>
-          <Tooltip title={market.public_status_source}><Tag color={restriction ? "red" : unknown ? "gold" : "green"}>公开 {market.public_status_code}</Tag></Tooltip>
+          <Tag color={restriction ? "red" : unknown ? "gold" : "green"} title={market.public_status_source || undefined}>公开 {market.public_status_code}</Tag>
           <span>{reason}</span>
           <div>
             {market.diagnostics.filter((evidence) => evidence.scope !== "public_market" && ["confirmed", "error"].includes(evidence.state))
@@ -1126,13 +1124,17 @@ function InstrumentMarketRow({
         {!quote ? "-" : quote.market_type === "spot" ? "现货" : signedPct(quote.funding_rate_pct, 6) + " / " + (quote.funding_interval_hours ? quote.funding_interval_hours + "h" : "-")}
       </div>
       <div className="instrument-market-compact-cell" role="cell">
-        {diagnostic ? <Tooltip title={diagnosticWarning ?? "独立诊断的 0.1% 买 / 卖深度"}>
-          <span>{diagnosticWarning ? <Tag color="orange">{diagnosticWarning}</Tag> : null}{compactUsdt(diagnostic.bid_depth_01pct_usdt)} / {compactUsdt(diagnostic.ask_depth_01pct_usdt)}</span>
-        </Tooltip> : <span className="instrument-market-data-unavailable">{diagnosticNotice}</span>}
+        {diagnostic ? (
+          <span title={diagnosticWarning ?? "独立诊断的 0.1% 买 / 卖深度"}>
+            {diagnosticWarning ? <Tag color="orange">{diagnosticWarning}</Tag> : null}
+            {compactUsdt(diagnostic.bid_depth_01pct_usdt)} / {compactUsdt(diagnostic.ask_depth_01pct_usdt)}
+          </span>
+        ) : <span className="instrument-market-data-unavailable">{diagnosticNotice}</span>}
       </div>
       <div className="instrument-market-compact-cell" role="cell">
-        {diagnostic ? <Tooltip title={restrictionSummary}>{restrictionTag}</Tooltip>
-          : <span className="instrument-market-data-unavailable">{diagnosticNotice}</span>}
+        {diagnostic ? (
+          <span title={restrictionSummary ?? undefined}>{restrictionTag}</span>
+        ) : <span className="instrument-market-data-unavailable">{diagnosticNotice}</span>}
       </div>
       {expanded ? <div className="instrument-market-expanded" role="cell" id={detailsId}>
         <div role="table" aria-label={`${market.raw_symbol} 完整市场信息`}>
@@ -1238,35 +1240,136 @@ function nearestPoint(series: PriceSeries, targetMs: number) {
   }, null);
 }
 
-function InstrumentPriceChart({ result }: { result: SymbolSpreadQueryResult | null }) {
+const CHART_WIDTH = 1120;
+const CHART_HEIGHT = 320;
+const CHART_PADDING = { left: 78, right: 24, top: 22, bottom: 42 } as const;
+const CHART_INNER_WIDTH = CHART_WIDTH - CHART_PADDING.left - CHART_PADDING.right;
+const CHART_INNER_HEIGHT = CHART_HEIGHT - CHART_PADDING.top - CHART_PADDING.bottom;
+const CHART_Y_TICKS = [0, 0.25, 0.5, 0.75, 1] as const;
+const CHART_X_TICKS = [0, 0.2, 0.4, 0.6, 0.8, 1] as const;
+
+const InstrumentPriceChart = memo(function InstrumentPriceChart({ result }: { result: SymbolSpreadQueryResult | null }) {
   const [hoverRatio, setHoverRatio] = useState<number | null>(null);
   const wrapperRef = useRef<HTMLDivElement>(null);
   const series = useMemo(() => trendPriceSeries(result), [result]);
-  if (!series.length) {
+  const showDateInAxis = Boolean(result && result.hours > 24);
+
+  const chartData = useMemo(() => {
+    if (!series.length) return null;
+    let startMs = Infinity;
+    let endMs = -Infinity;
+    let rawMin = Infinity;
+    let rawMax = -Infinity;
+    const parsedSeries = series.map((item) => {
+      const pts = item.points.map((pt) => {
+        const ms = dayjs.utc(pt.bucketAt).valueOf();
+        if (ms < startMs) startMs = ms;
+        if (ms > endMs) endMs = ms;
+        if (pt.price < rawMin) rawMin = pt.price;
+        if (pt.price > rawMax) rawMax = pt.price;
+        return { bucketAt: pt.bucketAt, price: pt.price, ms };
+      });
+      return { exchange: item.exchange, points: pts };
+    });
+    const pricePadding = Math.max((rawMax - rawMin) * 0.08, rawMax * 0.0001, Number.EPSILON);
+    const minPrice = rawMin - pricePadding;
+    const maxPrice = rawMax + pricePadding;
+    const xAtMs = (timestamp: number) =>
+      CHART_PADDING.left +
+      (startMs === endMs ? CHART_INNER_WIDTH / 2 : ((timestamp - startMs) / (endMs - startMs)) * CHART_INNER_WIDTH);
+    const yAt = (val: number) =>
+      CHART_PADDING.top + ((maxPrice - val) / (maxPrice - minPrice)) * CHART_INNER_HEIGHT;
+
+    const paths = parsedSeries.map((item, idx) => ({
+      exchange: item.exchange,
+      color: seriesColors[idx % seriesColors.length],
+      d: item.points
+        .map((pt, ptIdx) => `${ptIdx ? "L" : "M"}${xAtMs(pt.ms).toFixed(2)},${yAt(pt.price).toFixed(2)}`)
+        .join(" ")
+    }));
+    return { startMs, endMs, minPrice, maxPrice, paths };
+  }, [series]);
+
+  // 静态网格、坐标轴、多所折线与图例通过 ReactElement 引用固化，60fps hoverRatio 变更仅重绘十字线与浮层
+  const staticSvgLayers = useMemo(() => {
+    if (!chartData) return null;
+    const { startMs, endMs, minPrice, maxPrice, paths } = chartData;
+    return (
+      <>
+        <rect
+          className="instrument-chart-plot"
+          x={CHART_PADDING.left}
+          y={CHART_PADDING.top}
+          width={CHART_INNER_WIDTH}
+          height={CHART_INNER_HEIGHT}
+        />
+        {CHART_Y_TICKS.map((tick) => {
+          const y = CHART_PADDING.top + CHART_INNER_HEIGHT * tick;
+          const value = maxPrice - (maxPrice - minPrice) * tick;
+          return (
+            <g key={`y-${tick}`}>
+              <line
+                className="instrument-chart-grid"
+                x1={CHART_PADDING.left}
+                y1={y}
+                x2={CHART_PADDING.left + CHART_INNER_WIDTH}
+                y2={y}
+              />
+              <text className="instrument-chart-label" x={CHART_PADDING.left - 10} y={y + 4} textAnchor="end">
+                {price(value)}
+              </text>
+            </g>
+          );
+        })}
+        {CHART_X_TICKS.map((tick) => {
+          const timestamp = startMs + (endMs - startMs) * tick;
+          const x = CHART_PADDING.left + CHART_INNER_WIDTH * tick;
+          return (
+            <g key={`x-${tick}`}>
+              <line
+                className="instrument-chart-grid"
+                x1={x}
+                y1={CHART_PADDING.top}
+                x2={x}
+                y2={CHART_PADDING.top + CHART_INNER_HEIGHT}
+              />
+              <text
+                className="instrument-chart-label"
+                x={x}
+                y={CHART_HEIGHT - 14}
+                textAnchor={tick === 0 ? "start" : tick === 1 ? "end" : "middle"}
+              >
+                {dayjs.utc(timestamp).utcOffset(8).format(showDateInAxis ? "MM-DD HH:mm" : "HH:mm")}
+              </text>
+            </g>
+          );
+        })}
+        {paths.map((p) => (
+          <path key={p.exchange} className="instrument-chart-line" stroke={p.color} d={p.d} />
+        ))}
+      </>
+    );
+  }, [chartData, showDateInAxis]);
+
+  const staticLegend = useMemo(
+    () => (
+      <div className="instrument-chart-legend">
+        {series.map((item, index) => (
+          <span key={item.exchange}>
+            <i style={{ backgroundColor: seriesColors[index % seriesColors.length] }} />
+            {exchangeLabels[item.exchange] ?? item.exchange}
+          </span>
+        ))}
+      </div>
+    ),
+    [series]
+  );
+
+  if (!chartData) {
     return <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无可对齐的价格走势" />;
   }
 
-  const width = 1120;
-  const height = 320;
-  const padding = { left: 78, right: 24, top: 22, bottom: 42 };
-  const chartWidth = width - padding.left - padding.right;
-  const chartHeight = height - padding.top - padding.bottom;
-  const allPoints = series.flatMap((item) => item.points);
-  const startMs = Math.min(...allPoints.map((point) => dayjs.utc(point.bucketAt).valueOf()));
-  const endMs = Math.max(...allPoints.map((point) => dayjs.utc(point.bucketAt).valueOf()));
-  const rawMin = Math.min(...allPoints.map((point) => point.price));
-  const rawMax = Math.max(...allPoints.map((point) => point.price));
-  const pricePadding = Math.max((rawMax - rawMin) * 0.08, rawMax * 0.0001, Number.EPSILON);
-  const minPrice = rawMin - pricePadding;
-  const maxPrice = rawMax + pricePadding;
-  const xAt = (value: string) => {
-    const timestamp = dayjs.utc(value).valueOf();
-    return padding.left + (startMs === endMs ? chartWidth / 2 : ((timestamp - startMs) / (endMs - startMs)) * chartWidth);
-  };
-  const yAt = (value: number) => padding.top + ((maxPrice - value) / (maxPrice - minPrice)) * chartHeight;
-  const yTicks = Array.from({ length: 5 }, (_, index) => index / 4);
-  const xTicks = Array.from({ length: 6 }, (_, index) => index / 5);
-  const hoverMs = hoverRatio === null ? null : startMs + (endMs - startMs) * hoverRatio;
+  const hoverMs = hoverRatio === null ? null : chartData.startMs + (chartData.endMs - chartData.startMs) * hoverRatio;
   const hovered = hoverMs === null
     ? []
     : series.map((item) => ({ exchange: item.exchange, point: nearestPoint(item, hoverMs) })).filter((item) => item.point);
@@ -1278,60 +1381,31 @@ function InstrumentPriceChart({ result }: { result: SymbolSpreadQueryResult | nu
       onMouseMove={(event) => {
         const bounds = wrapperRef.current?.getBoundingClientRect();
         if (!bounds) return;
-        const leftRatio = padding.left / width;
-        const rightRatio = (width - padding.right) / width;
+        const leftRatio = CHART_PADDING.left / CHART_WIDTH;
+        const rightRatio = (CHART_WIDTH - CHART_PADDING.right) / CHART_WIDTH;
         const position = (event.clientX - bounds.left) / bounds.width;
         setHoverRatio(Math.max(0, Math.min(1, (position - leftRatio) / (rightRatio - leftRatio))));
       }}
       onMouseLeave={() => setHoverRatio(null)}
     >
-      <svg className="instrument-price-chart" role="img" aria-label="多交易所价格走势" viewBox={`0 0 ${width} ${height}`}>
-        <rect className="instrument-chart-plot" x={padding.left} y={padding.top} width={chartWidth} height={chartHeight} />
-        {yTicks.map((tick) => {
-          const y = padding.top + chartHeight * tick;
-          const value = maxPrice - (maxPrice - minPrice) * tick;
-          return (
-            <g key={`y-${tick}`}>
-              <line className="instrument-chart-grid" x1={padding.left} y1={y} x2={padding.left + chartWidth} y2={y} />
-              <text className="instrument-chart-label" x={padding.left - 10} y={y + 4} textAnchor="end">{price(value)}</text>
-            </g>
-          );
-        })}
-        {xTicks.map((tick) => {
-          const timestamp = startMs + (endMs - startMs) * tick;
-          const x = padding.left + chartWidth * tick;
-          return (
-            <g key={`x-${tick}`}>
-              <line className="instrument-chart-grid" x1={x} y1={padding.top} x2={x} y2={padding.top + chartHeight} />
-              <text className="instrument-chart-label" x={x} y={height - 14} textAnchor={tick === 0 ? "start" : tick === 1 ? "end" : "middle"}>
-                {dayjs.utc(timestamp).utcOffset(8).format(result && result.hours > 24 ? "MM-DD HH:mm" : "HH:mm")}
-              </text>
-            </g>
-          );
-        })}
-        {series.map((item, index) => (
-          <path
-            key={item.exchange}
-            className="instrument-chart-line"
-            stroke={seriesColors[index % seriesColors.length]}
-            d={item.points.map((point, pointIndex) => `${pointIndex ? "L" : "M"}${xAt(point.bucketAt).toFixed(2)},${yAt(point.price).toFixed(2)}`).join(" ")}
-          />
-        ))}
+      <svg
+        className="instrument-price-chart"
+        role="img"
+        aria-label="多交易所价格走势"
+        viewBox={`0 0 ${CHART_WIDTH} ${CHART_HEIGHT}`}
+      >
+        {staticSvgLayers}
         {hoverRatio !== null ? (
           <line
             className="instrument-chart-crosshair"
-            x1={padding.left + chartWidth * hoverRatio}
-            x2={padding.left + chartWidth * hoverRatio}
-            y1={padding.top}
-            y2={padding.top + chartHeight}
+            x1={CHART_PADDING.left + CHART_INNER_WIDTH * hoverRatio}
+            x2={CHART_PADDING.left + CHART_INNER_WIDTH * hoverRatio}
+            y1={CHART_PADDING.top}
+            y2={CHART_PADDING.top + CHART_INNER_HEIGHT}
           />
         ) : null}
       </svg>
-      <div className="instrument-chart-legend">
-        {series.map((item, index) => (
-          <span key={item.exchange}><i style={{ backgroundColor: seriesColors[index % seriesColors.length] }} />{exchangeLabels[item.exchange] ?? item.exchange}</span>
-        ))}
-      </div>
+      {staticLegend}
       {hoverRatio !== null && hovered.length ? (
         <div className="instrument-chart-tooltip" style={{ left: `${Math.min(82, Math.max(12, hoverRatio * 100))}%` }}>
           <strong>{fullTime(hovered[0].point?.bucketAt)}</strong>
@@ -1340,7 +1414,7 @@ function InstrumentPriceChart({ result }: { result: SymbolSpreadQueryResult | nu
       ) : null}
     </div>
   );
-}
+});
 
 function latestSpreadPoint(points: SymbolSpreadPoint[]): SymbolSpreadPoint | null {
   return points[points.length - 1] ?? null;
@@ -2774,11 +2848,13 @@ export function InstrumentLookupPage() {
           <div className="instrument-spread-type-cell">
             <SpreadTypeTag spread={spread} />
             {spread.price_scale_anomaly ? (
-              <Tooltip title={spread.price_scale_reason || "归一化价格量级异常，已禁用建卡"}>
-                <Tag color="error" data-testid="instrument-scale-anomaly-tag">
-                  量级异常{spread.price_scale_ratio ? ` (${spread.price_scale_ratio.toFixed(spread.price_scale_ratio >= 10 ? 0 : 1)}×)` : ""}
-                </Tag>
-              </Tooltip>
+              <Tag
+                color="error"
+                data-testid="instrument-scale-anomaly-tag"
+                title={spread.price_scale_reason || "归一化价格量级异常，已禁用建卡"}
+              >
+                量级异常{spread.price_scale_ratio ? ` (${spread.price_scale_ratio.toFixed(spread.price_scale_ratio >= 10 ? 0 : 1)}×)` : ""}
+              </Tag>
             ) : null}
             {muteMatch ? (
               <Tag className={`instrument-muted-inline-tag is-${muteMatch.scope}`} data-testid="instrument-muted-row-tag">
@@ -2798,17 +2874,18 @@ export function InstrumentLookupPage() {
         const exactLeg = result ? exactSpreadMarket(result, spread.buy_exchange, spread.buy_market_type, spread.buy_raw_symbol, spread.buy_dex) : null;
         const aliasBadge = formatAliasOriginalBadge(exactLeg?.symbol_alias_original_symbol, result?.symbol);
         return (
-          <Tooltip title={`价格倍率 ${spread.buy_price_multiplier ?? 1}x · 数量乘数 ${spread.buy_contract_size_multiplier ?? "-"} · ${spread.buy_is_estimated ? "预估行情" : "非预估行情"} · 来源 ${spread.buy_data_source ?? "未提供"}`}>
-            <div className="instrument-market-cell">
-              <Space size={4} wrap>
-                <Typography.Text strong>{exchangeLabels[spread.buy_exchange] ?? spread.buy_exchange}</Typography.Text>
-                <MarketTypeTag value={spread.buy_market_type} />
-                {aliasBadge ? <Tag className="instrument-alias-badge" data-testid="instrument-alias-badge">{aliasBadge}</Tag> : null}
-              </Space>
-              {spread.buy_raw_symbol ? <span>{spread.buy_dex ? `DEX ${spread.buy_dex} · ` : ""}{spread.buy_raw_symbol}</span> : null}
-              <span className="instrument-spread-market-note">价格倍率 {spread.buy_price_multiplier ?? 1}×{spread.buy_is_estimated ? " · 预估行情" : ""}</span>
-            </div>
-          </Tooltip>
+          <div
+            className="instrument-market-cell"
+            title={`价格倍率 ${spread.buy_price_multiplier ?? 1}x · 数量乘数 ${spread.buy_contract_size_multiplier ?? "-"} · ${spread.buy_is_estimated ? "预估行情" : "非预估行情"} · 来源 ${spread.buy_data_source ?? "未提供"}`}
+          >
+            <Space size={4} wrap>
+              <Typography.Text strong>{exchangeLabels[spread.buy_exchange] ?? spread.buy_exchange}</Typography.Text>
+              <MarketTypeTag value={spread.buy_market_type} />
+              {aliasBadge ? <Tag className="instrument-alias-badge" data-testid="instrument-alias-badge">{aliasBadge}</Tag> : null}
+            </Space>
+            {spread.buy_raw_symbol ? <span>{spread.buy_dex ? `DEX ${spread.buy_dex} · ` : ""}{spread.buy_raw_symbol}</span> : null}
+            <span className="instrument-spread-market-note">价格倍率 {spread.buy_price_multiplier ?? 1}×{spread.buy_is_estimated ? " · 预估行情" : ""}</span>
+          </div>
         );
       }
     },
@@ -2834,17 +2911,18 @@ export function InstrumentLookupPage() {
         const exactLeg = result ? exactSpreadMarket(result, spread.sell_exchange, spread.sell_market_type, spread.sell_raw_symbol, spread.sell_dex) : null;
         const aliasBadge = formatAliasOriginalBadge(exactLeg?.symbol_alias_original_symbol, result?.symbol);
         return (
-          <Tooltip title={`价格倍率 ${spread.sell_price_multiplier ?? 1}x · 数量乘数 ${spread.sell_contract_size_multiplier ?? "-"} · ${spread.sell_is_estimated ? "预估行情" : "非预估行情"} · 来源 ${spread.sell_data_source ?? "未提供"}`}>
-            <div className="instrument-market-cell">
-              <Space size={4} wrap>
-                <Typography.Text strong>{exchangeLabels[spread.sell_exchange] ?? spread.sell_exchange}</Typography.Text>
-                <MarketTypeTag value={spread.sell_market_type} />
-                {aliasBadge ? <Tag className="instrument-alias-badge" data-testid="instrument-alias-badge">{aliasBadge}</Tag> : null}
-              </Space>
-              {spread.sell_raw_symbol ? <span>{spread.sell_dex ? `DEX ${spread.sell_dex} · ` : ""}{spread.sell_raw_symbol}</span> : null}
-              <span className="instrument-spread-market-note">价格倍率 {spread.sell_price_multiplier ?? 1}×{spread.sell_is_estimated ? " · 预估行情" : ""}</span>
-            </div>
-          </Tooltip>
+          <div
+            className="instrument-market-cell"
+            title={`价格倍率 ${spread.sell_price_multiplier ?? 1}x · 数量乘数 ${spread.sell_contract_size_multiplier ?? "-"} · ${spread.sell_is_estimated ? "预估行情" : "非预估行情"} · 来源 ${spread.sell_data_source ?? "未提供"}`}
+          >
+            <Space size={4} wrap>
+              <Typography.Text strong>{exchangeLabels[spread.sell_exchange] ?? spread.sell_exchange}</Typography.Text>
+              <MarketTypeTag value={spread.sell_market_type} />
+              {aliasBadge ? <Tag className="instrument-alias-badge" data-testid="instrument-alias-badge">{aliasBadge}</Tag> : null}
+            </Space>
+            {spread.sell_raw_symbol ? <span>{spread.sell_dex ? `DEX ${spread.sell_dex} · ` : ""}{spread.sell_raw_symbol}</span> : null}
+            <span className="instrument-spread-market-note">价格倍率 {spread.sell_price_multiplier ?? 1}×{spread.sell_is_estimated ? " · 预估行情" : ""}</span>
+          </div>
         );
       }
     },
@@ -2868,12 +2946,13 @@ export function InstrumentLookupPage() {
       align: "right",
       sorter: true,
       render: (value: number, spread) => spread.quoteUnavailable ? "—" : (
-        <Tooltip title={`买入 Ask ${price(spread.buy_ask)} · 卖出 Bid ${price(spread.sell_bid)}；未扣手续费及滑点`}>
-          <div className={`instrument-spread-value instrument-spread-open-pill instrument-rate-${tone(value)}`}>
-            <strong>{signedPct(value)}</strong>
-            <small>{spread.reference_only ? "参考价差，非成交报价" : "买 Ask → 卖 Bid"}</small>
-          </div>
-        </Tooltip>
+        <div
+          className={`instrument-spread-value instrument-spread-open-pill instrument-rate-${tone(value)}`}
+          title={`买入 Ask ${price(spread.buy_ask)} · 卖出 Bid ${price(spread.sell_bid)}；未扣手续费及滑点`}
+        >
+          <strong>{signedPct(value)}</strong>
+          <small>{spread.reference_only ? "参考价差，非成交报价" : "买 Ask → 卖 Bid"}</small>
+        </div>
       )
     },
     {
@@ -2883,12 +2962,13 @@ export function InstrumentLookupPage() {
       align: "right",
       sorter: true,
       render: (value: number, spread) => spread.quoteUnavailable ? "—" : (
-        <Tooltip title={`买入 Bid ${price(spread.buy_bid)} · 卖出 Ask ${price(spread.sell_ask)}；非平仓净收益，未扣手续费及滑点`}>
-          <div className="instrument-spread-value instrument-spread-close-value">
-            <strong>{signedPct(value)}</strong>
-            <small>买 Bid → 卖 Ask</small>
-          </div>
-        </Tooltip>
+        <div
+          className="instrument-spread-value instrument-spread-close-value"
+          title={`买入 Bid ${price(spread.buy_bid)} · 卖出 Ask ${price(spread.sell_ask)}；非平仓净收益，未扣手续费及滑点`}
+        >
+          <strong>{signedPct(value)}</strong>
+          <small>买 Bid → 卖 Ask</small>
+        </div>
       )
     },
     {
@@ -2912,26 +2992,24 @@ export function InstrumentLookupPage() {
         const historyDetails = `当前买卖方向近24小时，同一分钟收盘价按价格倍率归一后计算最大值和最小值；不是历史买一卖一可成交价差，未扣手续费及滑点。${history ? `对齐 ${history.point_count} / 1440 点；覆盖 ${fullTime(history.first_seen_at)} 至 ${fullTime(history.last_seen_at)}` : ""}`;
         const tooltip = [history?.error || statisticsError, historyDetails].filter(Boolean).join("；");
         return (
-          <Tooltip title={tooltip}>
-            <div className="instrument-spread-range">
-              <div className={`instrument-spread-range-row instrument-rate-${tone(maximum)}`}>
-                <span>最大</span>
-                <strong>{valueText(maximum)}</strong>
-              </div>
-              <div className={`instrument-spread-range-row instrument-rate-${tone(minimum)}`}>
-                <span>最小</span>
-                <strong>{valueText(minimum)}</strong>
-              </div>
-              <small>{coverageText}</small>
-              {history?.point_count && issue ? <>
-                <small className="instrument-history-warning">{issue} · 已保留有效样本</small>
-                <small>样本截至 {fullTime(history.last_seen_at)}</small>
-              </> : null}
-              {history?.max_at || history?.min_at ? (
-                <small>峰值 {history?.max_at ? dayjs(history.max_at).format("MM-DD HH:mm") : "-"} · 谷值 {history?.min_at ? dayjs(history.min_at).format("MM-DD HH:mm") : "-"}</small>
-              ) : null}
+          <div className="instrument-spread-range" title={tooltip}>
+            <div className={`instrument-spread-range-row instrument-rate-${tone(maximum)}`}>
+              <span>最大</span>
+              <strong>{valueText(maximum)}</strong>
             </div>
-          </Tooltip>
+            <div className={`instrument-spread-range-row instrument-rate-${tone(minimum)}`}>
+              <span>最小</span>
+              <strong>{valueText(minimum)}</strong>
+            </div>
+            <small>{coverageText}</small>
+            {history?.point_count && issue ? <>
+              <small className="instrument-history-warning">{issue} · 已保留有效样本</small>
+              <small>样本截至 {fullTime(history.last_seen_at)}</small>
+            </> : null}
+            {history?.max_at || history?.min_at ? (
+              <small>峰值 {history?.max_at ? dayjs(history.max_at).format("MM-DD HH:mm") : "-"} · 谷值 {history?.min_at ? dayjs(history.min_at).format("MM-DD HH:mm") : "-"}</small>
+            ) : null}
+          </div>
         );
       }
     },
@@ -3042,7 +3120,7 @@ export function InstrumentLookupPage() {
         const revState = resolveSpreadQcState(revRouteKey);
         return (
           <div className="instrument-spread-actions">
-            <Tooltip
+            <span
               title={
                 spread.price_scale_anomaly
                   ? spread.price_scale_reason || "归一化价格量级异常，已禁用建卡防错仓"
@@ -3071,8 +3149,8 @@ export function InstrumentLookupPage() {
                       ? "待核对"
                       : "建卡"}
               </Button>
-            </Tooltip>
-            <Tooltip title={spread.quoteUnavailable ? "行情暂不可用，等待刷新" : "跳到半自动一屏研判台评估盘口、防雷并生成暂停态 Astro 草案"}>
+            </span>
+            <span title={spread.quoteUnavailable ? "行情暂不可用，等待刷新" : "跳到半自动一屏研判台评估盘口、防雷并生成暂停态 Astro 草案"}>
               <Button
                 className="instrument-spread-action-triage"
                 size="small"
@@ -3084,20 +3162,18 @@ export function InstrumentLookupPage() {
               >
                 研判台
               </Button>
-            </Tooltip>
+            </span>
             <div className="instrument-spread-action-sub">
-              <Tooltip title={spread.quoteUnavailable ? "行情暂不可用，等待刷新" : blocker ?? "在价差查询查看走势图"}>
-                <span>
-                  <Button
-                    aria-label={`价差查询 ${result?.symbol ?? ""} ${spread.id}`}
-                    size="small"
-                    icon={<LineChartOutlined />}
-                    disabled={spread.quoteUnavailable || Boolean(blocker)}
-                    onClick={() => openPairSpread(spread)}
-                  />
-                </span>
-              </Tooltip>
-              <Tooltip
+              <span title={spread.quoteUnavailable ? "行情暂不可用，等待刷新" : blocker ?? "在价差查询查看走势图"}>
+                <Button
+                  aria-label={`价差查询 ${result?.symbol ?? ""} ${spread.id}`}
+                  size="small"
+                  icon={<LineChartOutlined />}
+                  disabled={spread.quoteUnavailable || Boolean(blocker)}
+                  onClick={() => openPairSpread(spread)}
+                />
+              </span>
+              <span
                 title={
                   spread.price_scale_anomaly
                     ? spread.price_scale_reason || "归一化价格量级异常，已禁用反向建卡防错仓"
@@ -3122,7 +3198,7 @@ export function InstrumentLookupPage() {
                         ? "待核对"
                         : "反向"}
                 </Button>
-              </Tooltip>
+              </span>
             </div>
             <div className="instrument-spread-action-sub">
               <Dropdown
@@ -3144,15 +3220,14 @@ export function InstrumentLookupPage() {
                   ]
                 }}
               >
-                <Tooltip title="打开原弹窗自定义仓位、选 FR/FF 或 arb 执行器">
-                  <Button
-                    size="small"
-                    icon={<SettingOutlined />}
-                    aria-label={`自定义调参 ${result?.symbol ?? ""} ${spread.id}`}
-                    data-testid={`instrument-spread-custom-${spread.id}`}
-                    disabled={spread.quoteUnavailable || switchingInstrument || Boolean(spread.price_scale_anomaly)}
-                  />
-                </Tooltip>
+                <Button
+                  size="small"
+                  title="打开原弹窗自定义仓位、选 FR/FF 或 arb 执行器"
+                  icon={<SettingOutlined />}
+                  aria-label={`自定义调参 ${result?.symbol ?? ""} ${spread.id}`}
+                  data-testid={`instrument-spread-custom-${spread.id}`}
+                  disabled={spread.quoteUnavailable || switchingInstrument || Boolean(spread.price_scale_anomaly)}
+                />
               </Dropdown>
               <Popover
                 trigger="click"
@@ -3233,7 +3308,7 @@ export function InstrumentLookupPage() {
             >
               加入浮窗
             </Button>
-            <Tooltip title="立即刷新"><Button aria-label="立即刷新" icon={<ReloadOutlined spin={refreshing} />} disabled={!activeSymbol || loading} onClick={() => void runLookup(activeSymbol, true)} /></Tooltip>
+            <Button title="立即刷新" aria-label="立即刷新" icon={<ReloadOutlined spin={refreshing} />} disabled={!activeSymbol || loading} onClick={() => void runLookup(activeSymbol, true)} />
             <Space size={6}><Switch size="small" checked={autoRefresh} onChange={setAutoRefresh} /><Typography.Text type="secondary">自动刷新</Typography.Text></Space>
           </div>
         </div>
@@ -3247,15 +3322,14 @@ export function InstrumentLookupPage() {
                   <Button size="small" type="text" disabled={loading} onClick={() => void runLookup(symbol)}>
                     {symbol}
                   </Button>
-                  <Tooltip title={`移除 ${symbol}`}>
-                    <Button
-                      size="small"
-                      type="text"
-                      aria-label={`移除已保存标的 ${symbol}`}
-                      icon={<CloseOutlined />}
-                      onClick={() => removeSavedSymbol(symbol)}
-                    />
-                  </Tooltip>
+                  <Button
+                    size="small"
+                    type="text"
+                    title={`移除 ${symbol}`}
+                    aria-label={`移除已保存标的 ${symbol}`}
+                    icon={<CloseOutlined />}
+                    onClick={() => removeSavedSymbol(symbol)}
+                  />
                 </div>
               ))}
             </div>
@@ -3298,10 +3372,10 @@ export function InstrumentLookupPage() {
               {marketCap?.status === "not_found" ? " · CoinGecko 无匹配" : ""}
               {marketCap?.status === "unavailable" ? " · CoinGecko 未提供市值" : ""}
             </span>
-            {(marketCap?.status === "source_error" || (!marketCapLoading && !marketCap)) ? <Tooltip title="重试市值查询">
-              <Button size="small" type="text" aria-label="重试市值查询" icon={<ReloadOutlined />}
+            {(marketCap?.status === "source_error" || (!marketCapLoading && !marketCap)) ? (
+              <Button size="small" type="text" title="重试市值查询" aria-label="重试市值查询" icon={<ReloadOutlined />}
                 onClick={() => void loadMarketCap(result.base, marketCap?.selected_id ?? undefined)} />
-            </Tooltip> : null}
+            ) : null}
             <span>市值为 USD，成交额为 USDT；比值按近似平价计算</span>
             </>}
           </div>}>
@@ -3798,18 +3872,17 @@ export function InstrumentLookupPage() {
                   options={[{ label: "24 小时", value: 24 }, { label: "7 天", value: 168 }, { label: "30 天", value: 720 }]}
                   onChange={setTrendHours}
                 />
-                <Tooltip title="刷新走势">
-                  <Button
-                    aria-label="刷新走势"
-                    icon={<ReloadOutlined />}
-                    disabled={trendState.loading}
-                    onClick={() => setTrendCache((current) => {
-                      const next = { ...current };
-                      delete next[trendKey];
-                      return next;
-                    })}
-                  />
-                </Tooltip>
+                <Button
+                  title="刷新走势"
+                  aria-label="刷新走势"
+                  icon={<ReloadOutlined />}
+                  disabled={trendState.loading}
+                  onClick={() => setTrendCache((current) => {
+                    const next = { ...current };
+                    delete next[trendKey];
+                    return next;
+                  })}
+                />
               </div>
               {trendState.error ? <Alert type="warning" showIcon message={trendState.error} /> : null}
               {trendState.result?.warnings.length ? <Alert type="warning" showIcon message={trendState.result.warnings.join("；")} /> : null}
@@ -3875,10 +3948,10 @@ export function InstrumentLookupPage() {
                   <div data-label="充币" role="cell"><TransferNetworkState value={network.deposit_enabled} /></div>
                   <div data-label="提币" role="cell"><TransferNetworkState value={network.withdraw_enabled} /></div>
                   <div data-label="数据来源" role="cell">
-                    <Tooltip title={sourceDetail}><span>{transfer?.source || sourceDetail}</span></Tooltip>
+                    <span title={sourceDetail}>{transfer?.source || sourceDetail}</span>
                   </div>
                   <div data-label="更新时间" role="cell">
-                    <Tooltip title={fullTime(transfer?.observed_at)}><span>{ageText(transfer?.observed_at)}</span></Tooltip>
+                    <span title={fullTime(transfer?.observed_at)}>{ageText(transfer?.observed_at)}</span>
                   </div>
                 </div>
               ));
@@ -3933,13 +4006,13 @@ export function InstrumentLookupPage() {
                     </span>
                   </div>
                 )) : (
-                  <Tooltip title={composition.error || composition.note}>
-                    <div className="instrument-index-empty">{composition.status === "error" ? "查询失败" : "未返回"}</div>
-                  </Tooltip>
+                  <div className="instrument-index-empty" title={composition.error || composition.note || undefined}>
+                    {composition.status === "error" ? "查询失败" : "未返回"}
+                  </div>
                 )}
                 <div className="instrument-index-card-foot">
                   <span>权重 <b>{weightPct(composition.weight_total)}</b></span>
-                  <Tooltip title={fullTime(composition.observed_at)}><span>更新 {ageText(composition.observed_at)}</span></Tooltip>
+                  <span title={fullTime(composition.observed_at)}>更新 {ageText(composition.observed_at)}</span>
                 </div>
               </article>
             ))}

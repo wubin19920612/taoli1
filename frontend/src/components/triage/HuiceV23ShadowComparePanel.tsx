@@ -8,7 +8,7 @@ import {
   ThunderboltOutlined
 } from "@ant-design/icons";
 import { Button, Empty, Segmented, Space, Tag, Tooltip, Typography } from "antd";
-import { useMemo, useState, type ReactNode } from "react";
+import { memo, useMemo, useState, type ReactNode } from "react";
 import type {
   HuiceV23AddedRow,
   HuiceV23BlockedRow,
@@ -292,68 +292,75 @@ function renderCompactMarketBox(
   return (
     <>
       <div className="hv23-2a-route-row">
-        <Tooltip
-          mouseEnterDelay={0.15}
+        <div
+          className="hv23-2a-route-chips"
           title={`买多 ${route.buy_exchange}${route.buy_raw_symbol ? ` (${route.buy_raw_symbol})` : ""}${buyIsSpot ? " 现货" : " 永续"} → 卖空 ${route.sell_exchange}${route.sell_raw_symbol ? ` (${route.sell_raw_symbol})` : ""}${sellIsSpot ? " 现货" : " 永续"}`}
         >
-          <div className="hv23-2a-route-chips">
-            <span className={`hv23-2a-ex${buyIsSpot ? " is-spot" : ""}`}>{buyChip}</span>
-            <span className="hv23-2a-muted">→</span>
-            <span className={`hv23-2a-ex${sellIsSpot ? " is-spot" : ""}`}>{sellChip}</span>
-          </div>
-        </Tooltip>
-        <Tooltip
-          mouseEnterDelay={0.15}
+          <span className={`hv23-2a-ex${buyIsSpot ? " is-spot" : ""}`}>{buyChip}</span>
+          <span className="hv23-2a-muted">→</span>
+          <span className={`hv23-2a-ex${sellIsSpot ? " is-spot" : ""}`}>{sellChip}</span>
+        </div>
+        <div
+          className="hv23-2a-spread hv23-mono"
           title="实时开仓价差 / 平仓价差（左开右平；开仓价差越大越有利，两者差值反映双腿盘口宽度）"
         >
-          <div className="hv23-2a-spread hv23-mono">
-            {fmtSignedPct(openVal)} <span className="hv23-2a-muted">/</span> {fmtSignedPct(closeVal)}
-          </div>
-        </Tooltip>
+          {fmtSignedPct(openVal)} <span className="hv23-2a-muted">/</span> {fmtSignedPct(closeVal)}
+        </div>
       </div>
 
       {hasLegGridData ? (
         <div className="hv23-2a-grid hv23-mono" data-testid="hv23-leg-grid">
-          <Tooltip mouseEnterDelay={0.15} title="合约价相对现货指数的升贴水（负=贴水，正=溢价）">
-            <span className="hv23-2a-muted hv23-tip-tag">溢价</span>
-          </Tooltip>
-          <Tooltip mouseEnterDelay={0.15} title="两腿实时溢价差（卖腿溢价 − 买腿溢价，现货腿不计）">
-            <span className="hv23-2a-muted hv23-2a-nowrap hv23-tip-tag">{fmtCompactPremDiff(premDiff)}</span>
-          </Tooltip>
-          <Tooltip mouseEnterDelay={0.15} title={`买腿 ${route.buy_exchange} 实时溢价`}>
-            <span className="hv23-2a-cell-r hv23-2a-nowrap">
-              {buyIsSpot ? <span className="hv23-2a-muted">--</span> : formatAstroPremium(buyPrem)}
-            </span>
-          </Tooltip>
+          <span
+            className="hv23-2a-muted hv23-tip-tag"
+            title="合约价相对现货指数的升贴水（负=贴水，正=溢价）"
+          >
+            溢价
+          </span>
+          <span
+            className="hv23-2a-muted hv23-2a-nowrap hv23-tip-tag"
+            title="两腿实时溢价差（卖腿溢价 − 买腿溢价，现货腿不计）"
+          >
+            {fmtCompactPremDiff(premDiff)}
+          </span>
+          <span
+            className="hv23-2a-cell-r hv23-2a-nowrap"
+            title={`买腿 ${route.buy_exchange} 实时溢价`}
+          >
+            {buyIsSpot ? <span className="hv23-2a-muted">--</span> : formatAstroPremium(buyPrem)}
+          </span>
           <span className="hv23-2a-pipe">|</span>
-          <Tooltip mouseEnterDelay={0.15} title={`卖腿 ${route.sell_exchange} 实时溢价`}>
-            <span className="hv23-2a-cell-r hv23-2a-nowrap">
-              {sellIsSpot ? <span className="hv23-2a-muted">--</span> : formatAstroPremium(sellPrem)}
-            </span>
-          </Tooltip>
+          <span
+            className="hv23-2a-cell-r hv23-2a-nowrap"
+            title={`卖腿 ${route.sell_exchange} 实时溢价`}
+          >
+            {sellIsSpot ? <span className="hv23-2a-muted">--</span> : formatAstroPremium(sellPrem)}
+          </span>
 
-          <Tooltip mouseEnterDelay={0.15} title="当前资金费率 / 结算周期(红1h·蓝4h) / 费率上限%">
-            <span className="hv23-2a-muted hv23-tip-tag">费率</span>
-          </Tooltip>
-          <Tooltip
-            mouseEnterDelay={0.15}
+          <span
+            className="hv23-2a-muted hv23-tip-tag"
+            title="当前资金费率 / 结算周期(红1h·蓝4h) / 费率上限%"
+          >
+            费率
+          </span>
+          <span
+            className={`hv23-2a-nowrap hv23-tip-tag ${fundingDiffCls}`}
             title={`单期费率差（卖 − 买；正绿=顺风收息，负红=逆风付息）｜ 买腿 ${buyCapDetail} ｜ 卖腿 ${sellCapDetail}`}
           >
-            <span className={`hv23-2a-nowrap hv23-tip-tag ${fundingDiffCls}`}>
-              {formatAstroFunding(fundingDiff, true)}
-            </span>
-          </Tooltip>
-          <Tooltip mouseEnterDelay={0.15} title={`买腿 ${route.buy_exchange}（买多：负费率收息、正费率付息）｜ ${buyCapDetail}`}>
-            <span className="hv23-2a-cell-r hv23-2a-nowrap">
-              {renderFundingLegCell(buyRate, buyIv, buyCap, buyFloor, buyIsSpot)}
-            </span>
-          </Tooltip>
+            {formatAstroFunding(fundingDiff, true)}
+          </span>
+          <span
+            className="hv23-2a-cell-r hv23-2a-nowrap"
+            title={`买腿 ${route.buy_exchange}（买多：负费率收息、正费率付息）｜ ${buyCapDetail}`}
+          >
+            {renderFundingLegCell(buyRate, buyIv, buyCap, buyFloor, buyIsSpot)}
+          </span>
           <span className="hv23-2a-pipe">|</span>
-          <Tooltip mouseEnterDelay={0.15} title={`卖腿 ${route.sell_exchange}（卖空：正费率收息、负费率付息）｜ ${sellCapDetail}`}>
-            <span className="hv23-2a-cell-r hv23-2a-nowrap">
-              {renderFundingLegCell(sellRate, sellIv, sellCap, sellFloor, sellIsSpot)}
-            </span>
-          </Tooltip>
+          <span
+            className="hv23-2a-cell-r hv23-2a-nowrap"
+            title={`卖腿 ${route.sell_exchange}（卖空：正费率收息、负费率付息）｜ ${sellCapDetail}`}
+          >
+            {renderFundingLegCell(sellRate, sellIv, sellCap, sellFloor, sellIsSpot)}
+          </span>
         </div>
       ) : null}
     </>
@@ -463,7 +470,7 @@ function toDossierQuery(
   };
 }
 
-export function HuiceV23ShadowComparePanel({
+export const HuiceV23ShadowComparePanel = memo(function HuiceV23ShadowComparePanel({
   shadow,
   onSelectRoute,
   variant = "banner",
@@ -475,6 +482,7 @@ export function HuiceV23ShadowComparePanel({
   const [trackFilter, setTrackFilter] = useState<string>("ALL");
 
   const isSidebar = variant === "sidebar";
+  const shouldMountLists = isSidebar || expanded;
   const summary = shadow.summary;
   const kw = searchKeyword.trim().toLowerCase();
 
@@ -500,24 +508,30 @@ export function HuiceV23ShadowComparePanel({
 
   const blocked = useMemo(
     () =>
-      (shadow.legacy_only_blocked ?? []).filter((r) =>
-        matchesKeyword(r.symbol, r.route, [...(r.reject_badges ?? []), ...(r.reject_codes ?? [])])
-      ),
-    [shadow.legacy_only_blocked, kw]
+      shouldMountLists
+        ? (shadow.legacy_only_blocked ?? []).filter((r) =>
+            matchesKeyword(r.symbol, r.route, [...(r.reject_badges ?? []), ...(r.reject_codes ?? [])])
+          )
+        : [],
+    [shadow.legacy_only_blocked, kw, shouldMountLists]
   );
   const matched = useMemo(
     () =>
-      (shadow.both_matched ?? []).filter((r) =>
-        matchesKeyword(r.symbol, r.route, [r.v23.sub_track, r.v23.sub_track_badge, r.v23.preset_card_id])
-      ),
-    [shadow.both_matched, kw]
+      shouldMountLists
+        ? (shadow.both_matched ?? []).filter((r) =>
+            matchesKeyword(r.symbol, r.route, [r.v23.sub_track, r.v23.sub_track_badge, r.v23.preset_card_id])
+          )
+        : [],
+    [shadow.both_matched, kw, shouldMountLists]
   );
   const added = useMemo(
     () =>
-      (shadow.v23_only_added ?? []).filter((r) =>
-        matchesKeyword(r.symbol, r.route, [r.v23.sub_track, r.v23.sub_track_badge, r.v23.preset_card_id])
-      ),
-    [shadow.v23_only_added, kw]
+      shouldMountLists
+        ? (shadow.v23_only_added ?? []).filter((r) =>
+            matchesKeyword(r.symbol, r.route, [r.v23.sub_track, r.v23.sub_track_badge, r.v23.preset_card_id])
+          )
+        : [],
+    [shadow.v23_only_added, kw, shouldMountLists]
   );
 
   const isRowSelected = (routeKey: string, route: HuiceV23RouteMeta): boolean => {
@@ -592,38 +606,43 @@ export function HuiceV23ShadowComparePanel({
             <div className="hv23-sb-row">
               <div className="hv23-sb-left">
                 <strong className="hv23-sym">{row.symbol.replace(/USDT$/i, "")}</strong>
-                <Tooltip
-                  mouseEnterDelay={0.15}
+                <span
+                  className="hv23-sb-pill is-legacy hv23-tip-tag"
                   title={`旧引擎将其归入「${row.legacy.legacy_queue === "actionable" ? "待判" : "观察"}」队列（${row.legacy.tier} 级，V* ${fmtSignedPct(row.legacy.v_star)}），但未通过 v2.3 规则筛选。`}
                 >
-                  <span className="hv23-sb-pill is-legacy hv23-tip-tag">
-                    旧·{row.legacy.legacy_queue === "actionable" ? "待判" : "观察"}
-                  </span>
-                </Tooltip>
+                  旧·{row.legacy.legacy_queue === "actionable" ? "待判" : "观察"}
+                </span>
                 {row.v23.tradfi_offhours ? (
-                  <Tooltip mouseEnterDelay={0.15} title={getOffhoursTooltip(row.v23)}>
-                    <Tag color="warning" className="hv23-tip-tag" style={{ marginInlineEnd: 0 }}>
-                      盘外休市
-                    </Tag>
-                  </Tooltip>
+                  <Tag
+                    color="warning"
+                    className="hv23-tip-tag"
+                    style={{ marginInlineEnd: 0 }}
+                    title={getOffhoursTooltip(row.v23)}
+                  >
+                    盘外休市
+                  </Tag>
                 ) : null}
                 {row.v23.reset_blackout ? (
-                  <Tooltip mouseEnterDelay={0.15} title={getResetBlackoutTooltip(row.v23)}>
-                    <Tag color="warning" className="hv23-tip-tag" style={{ marginInlineEnd: 0 }}>
-                      整点防踩踏
-                    </Tag>
-                  </Tooltip>
+                  <Tag
+                    color="warning"
+                    className="hv23-tip-tag"
+                    style={{ marginInlineEnd: 0 }}
+                    title={getResetBlackoutTooltip(row.v23)}
+                  >
+                    整点防踩踏
+                  </Tag>
                 ) : null}
                 {row.reject_badges.map((badge, idx) => (
-                  <Tooltip
+                  <Tag
                     key={`${row.route_key}-rj-${idx}`}
-                    mouseEnterDelay={0.15}
+                    color="red"
+                    icon={<StopOutlined />}
+                    className="hv23-tip-tag"
+                    style={{ marginInlineEnd: 0 }}
                     title={getRejectTooltip(row.reject_codes?.[idx], badge, row.v23.rejects)}
                   >
-                    <Tag color="red" icon={<StopOutlined />} className="hv23-tip-tag" style={{ marginInlineEnd: 0 }}>
-                      {badge}
-                    </Tag>
-                  </Tooltip>
+                    {badge}
+                  </Tag>
                 ))}
               </div>
             </div>
@@ -631,43 +650,43 @@ export function HuiceV23ShadowComparePanel({
             {renderCompactMarketBox(row.route, row.v23, row.legacy.open_spread_pct)}
 
             <div className="hv23-sb-metrics hv23-mono">
-              <Tooltip mouseEnterDelay={0.15} title="v2.3 按真实手续费、滑点与 P50 基线重算后的预期净收益">
-                <span className="hv23-tip-tag">
-                  V* <strong>{fmtSignedPct(row.v23.v_star)}</strong>
-                </span>
-              </Tooltip>
+              <span
+                className="hv23-tip-tag"
+                title="v2.3 按真实手续费、滑点与 P50 基线重算后的预期净收益"
+              >
+                V* <strong>{fmtSignedPct(row.v23.v_star)}</strong>
+              </span>
               {carry8hPct !== null ? (
-                <Tooltip mouseEnterDelay={0.15} title="按实时溢价预测的未来 8 小时净资费（正=收息，负=付息）">
-                  <span className="hv23-tip-tag">
-                    · 8h息{" "}
-                    <strong className={carry8hPct >= 0 ? "hv23-2a-pos" : "hv23-2a-neg"}>
-                      {fmtSignedPct(carry8hPct)}
-                    </strong>
-                  </span>
-                </Tooltip>
+                <span
+                  className="hv23-tip-tag"
+                  title="按实时溢价预测的未来 8 小时净资费（正=收息，负=付息）"
+                >
+                  · 8h息{" "}
+                  <strong className={carry8hPct >= 0 ? "hv23-2a-pos" : "hv23-2a-neg"}>
+                    {fmtSignedPct(carry8hPct)}
+                  </strong>
+                </span>
               ) : null}
               {minVol !== null ? (
-                <Tooltip mouseEnterDelay={0.15} title="双腿中较薄一侧的 24 小时成交额">
-                  <span className="hv23-tip-tag">· 额 {fmtCompactUsd(minVol)}</span>
-                </Tooltip>
+                <span className="hv23-tip-tag" title="双腿中较薄一侧的 24 小时成交额">
+                  · 额 {fmtCompactUsd(minVol)}
+                </span>
               ) : null}
               {maxBbo !== null ? (
-                <Tooltip mouseEnterDelay={0.15} title="双腿中较宽一侧的买一卖一盘口点差 (bp)">
-                  <span className="hv23-tip-tag">· 宽 {maxBbo.toFixed(1)}bp</span>
-                </Tooltip>
+                <span className="hv23-tip-tag" title="双腿中较宽一侧的买一卖一盘口点差 (bp)">
+                  · 宽 {maxBbo.toFixed(1)}bp
+                </span>
               ) : null}
             </div>
           </div>
 
-          <Tooltip
-            mouseEnterDelay={0.15}
+          <div
+            className="hv23-sb-verdict is-blocked hv23-clamp-2"
             title={firstDetail ? `${firstDetail} ｜ ${buildTechnicalTooltip(row.v23)}` : buildTechnicalTooltip(row.v23)}
           >
-            <div className="hv23-sb-verdict is-blocked hv23-clamp-2">
-              ⛔ 旧 {row.legacy.tier}({fmtSignedPct(row.legacy.v_star)}) → 新 {fmtSignedPct(row.v23.v_star)}
-              {firstDetail ? ` · ${firstDetail}` : ""}
-            </div>
-          </Tooltip>
+            ⛔ 旧 {row.legacy.tier}({fmtSignedPct(row.legacy.v_star)}) → 新 {fmtSignedPct(row.v23.v_star)}
+            {firstDetail ? ` · ${firstDetail}` : ""}
+          </div>
         </button>
       );
     }
@@ -676,12 +695,20 @@ export function HuiceV23ShadowComparePanel({
       <div className="hv23-card-top">
         <div className="hv23-card-title">
           <strong className="hv23-sym">{row.symbol}</strong>
-          <Tooltip mouseEnterDelay={0.15} title={row.pair_type === "SF" ? "现货买多 + 永续卖空（现合套利）" : "双边永续合约跨所套利（合合套利）"}>
-            <Tag color="default" className="hv23-tip-tag">{row.pair_type}</Tag>
-          </Tooltip>
-          <Tooltip mouseEnterDelay={0.15} title={`旧引擎归入「${row.legacy.legacy_queue === "actionable" ? "待判" : "观察"}」队列，但未通过 v2.3 规则。`}>
-            <Tag color="blue" className="hv23-tip-tag">legacy 旧推 · {row.legacy.legacy_queue === "actionable" ? "待判" : "观察"}</Tag>
-          </Tooltip>
+          <Tag
+            color="default"
+            className="hv23-tip-tag"
+            title={row.pair_type === "SF" ? "现货买多 + 永续卖空（现合套利）" : "双边永续合约跨所套利（合合套利）"}
+          >
+            {row.pair_type}
+          </Tag>
+          <Tag
+            color="blue"
+            className="hv23-tip-tag"
+            title={`旧引擎归入「${row.legacy.legacy_queue === "actionable" ? "待判" : "观察"}」队列，但未通过 v2.3 规则。`}
+          >
+            legacy 旧推 · {row.legacy.legacy_queue === "actionable" ? "待判" : "观察"}
+          </Tag>
           <span className="hv23-route">{fmtRouteLabel(row.route)}</span>
         </div>
         <Button
@@ -696,15 +723,15 @@ export function HuiceV23ShadowComparePanel({
       <div className="hv23-reject-row">
         <span className="hv23-label-danger">v2.3 拦截拒因：</span>
         {row.reject_badges.map((badge, idx) => (
-          <Tooltip
+          <Tag
             key={`${row.route_key}-rj-${idx}`}
-            mouseEnterDelay={0.15}
+            color="red"
+            icon={<StopOutlined />}
+            className="hv23-tip-tag"
             title={getRejectTooltip(row.reject_codes?.[idx], badge, row.v23.rejects)}
           >
-            <Tag color="red" icon={<StopOutlined />} className="hv23-tip-tag">
-              {badge}
-            </Tag>
-          </Tooltip>
+            {badge}
+          </Tag>
         ))}
       </div>
 
@@ -761,15 +788,14 @@ export function HuiceV23ShadowComparePanel({
             <div className="hv23-sb-row">
               <div className="hv23-sb-left">
                 <strong className="hv23-sym">{row.symbol.replace(/USDT$/i, "")}</strong>
-                <Tooltip mouseEnterDelay={0.15} title={getTierTooltip(row.v23.tier, true)}>
-                  <Tag
-                    color={row.v23.tier === "O" ? "orange" : "green"}
-                    className="hv23-tip-tag"
-                    style={{ marginInlineEnd: 0 }}
-                  >
-                    双中·{row.v23.tier === "O" ? "O观察" : row.v23.tier}
-                  </Tag>
-                </Tooltip>
+                <Tag
+                  color={row.v23.tier === "O" ? "orange" : "green"}
+                  className="hv23-tip-tag"
+                  style={{ marginInlineEnd: 0 }}
+                  title={getTierTooltip(row.v23.tier, true)}
+                >
+                  双中·{row.v23.tier === "O" ? "O观察" : row.v23.tier}
+                </Tag>
                 {row.v23.sub_track || row.v23.sub_track_badge ? (
                   <Tooltip mouseEnterDelay={0.15} title={getSubTrackTooltip(row.v23.sub_track, row.v23.sub_track_badge)}>
                     <Tag
@@ -782,18 +808,24 @@ export function HuiceV23ShadowComparePanel({
                   </Tooltip>
                 ) : null}
                 {row.v23.tradfi_offhours ? (
-                  <Tooltip mouseEnterDelay={0.15} title={getOffhoursTooltip(row.v23)}>
-                    <Tag color="warning" className="hv23-tip-tag" style={{ marginInlineEnd: 0 }}>
-                      盘外休市
-                    </Tag>
-                  </Tooltip>
+                  <Tag
+                    color="warning"
+                    className="hv23-tip-tag"
+                    style={{ marginInlineEnd: 0 }}
+                    title={getOffhoursTooltip(row.v23)}
+                  >
+                    盘外休市
+                  </Tag>
                 ) : null}
                 {row.v23.reset_blackout ? (
-                  <Tooltip mouseEnterDelay={0.15} title={getResetBlackoutTooltip(row.v23)}>
-                    <Tag color="warning" className="hv23-tip-tag" style={{ marginInlineEnd: 0 }}>
-                      整点防踩踏
-                    </Tag>
-                  </Tooltip>
+                  <Tag
+                    color="warning"
+                    className="hv23-tip-tag"
+                    style={{ marginInlineEnd: 0 }}
+                    title={getResetBlackoutTooltip(row.v23)}
+                  >
+                    整点防踩踏
+                  </Tag>
                 ) : null}
               </div>
             </div>
@@ -801,49 +833,46 @@ export function HuiceV23ShadowComparePanel({
             {renderCompactMarketBox(row.route, row.v23, row.legacy.open_spread_pct)}
 
             <div className="hv23-sb-metrics hv23-mono">
-              <Tooltip
-                mouseEnterDelay={0.15}
+              <span
+                className="hv23-tip-tag"
                 title={`v2.3 预期净收益 V*（旧引擎 ${fmtSignedPct(row.legacy.v_star)} → v2.3 ${fmtSignedPct(row.v23.v_star)}${vDelta !== null ? `，差值 ${vDelta >= 0 ? "+" : ""}${vDelta.toFixed(2)}%` : ""}）`}
               >
-                <span className="hv23-tip-tag">
-                  V* <strong>{fmtSignedPct(row.v23.v_star)}</strong>
-                </span>
-              </Tooltip>
+                V* <strong>{fmtSignedPct(row.v23.v_star)}</strong>
+              </span>
               {carry8hPct !== null ? (
-                <Tooltip mouseEnterDelay={0.15} title="按实时溢价预测的未来 8 小时净资费（正=收息，负=付息）">
-                  <span className="hv23-tip-tag">
-                    · 8h息{" "}
-                    <strong className={carry8hPct >= 0 ? "hv23-2a-pos" : "hv23-2a-neg"}>
-                      {fmtSignedPct(carry8hPct)}
-                    </strong>
-                  </span>
-                </Tooltip>
+                <span
+                  className="hv23-tip-tag"
+                  title="按实时溢价预测的未来 8 小时净资费（正=收息，负=付息）"
+                >
+                  · 8h息{" "}
+                  <strong className={carry8hPct >= 0 ? "hv23-2a-pos" : "hv23-2a-neg"}>
+                    {fmtSignedPct(carry8hPct)}
+                  </strong>
+                </span>
               ) : null}
               {minVol !== null ? (
-                <Tooltip mouseEnterDelay={0.15} title="双腿中较薄一侧的 24 小时成交额">
-                  <span className="hv23-tip-tag">· 额 {fmtCompactUsd(minVol)}</span>
-                </Tooltip>
+                <span className="hv23-tip-tag" title="双腿中较薄一侧的 24 小时成交额">
+                  · 额 {fmtCompactUsd(minVol)}
+                </span>
               ) : null}
               {maxBbo !== null ? (
-                <Tooltip mouseEnterDelay={0.15} title="双腿中较宽一侧的买一卖一盘口点差 (bp)">
-                  <span className="hv23-tip-tag">· 宽 {maxBbo.toFixed(1)}bp</span>
-                </Tooltip>
+                <span className="hv23-tip-tag" title="双腿中较宽一侧的买一卖一盘口点差 (bp)">
+                  · 宽 {maxBbo.toFixed(1)}bp
+                </span>
               ) : null}
             </div>
           </div>
 
-          <Tooltip
-            mouseEnterDelay={0.15}
+          <div
+            className="hv23-sb-verdict is-matched"
             title={`旧引擎：${row.legacy.tier} / V* ${fmtSignedPct(row.legacy.v_star)} / ${row.legacy.h_star} / ${row.legacy.exec_mode} / ${row.legacy.leverage ?? "—"}x ｜ 新引擎：${buildTechnicalTooltip(row.v23)}`}
           >
-            <div className="hv23-sb-verdict is-matched">
-              旧 {row.legacy.tier}({fmtSignedPct(row.legacy.v_star)}) → 新 {row.v23.tier}({fmtSignedPct(row.v23.v_star)})
-              {" · "}
-              {execPlain}
-              {holdPlain ? ` · ${holdPlain}` : ""}
-              {` · ${levPlain}`}
-            </div>
-          </Tooltip>
+            旧 {row.legacy.tier}({fmtSignedPct(row.legacy.v_star)}) → 新 {row.v23.tier}({fmtSignedPct(row.v23.v_star)})
+            {" · "}
+            {execPlain}
+            {holdPlain ? ` · ${holdPlain}` : ""}
+            {` · ${levPlain}`}
+          </div>
         </button>
       );
     }
@@ -852,30 +881,39 @@ export function HuiceV23ShadowComparePanel({
         <div className="hv23-card-top">
           <div className="hv23-card-title">
             <strong className="hv23-sym">{row.symbol}</strong>
-            <Tooltip mouseEnterDelay={0.15} title={row.pair_type === "SF" ? "现货买多 + 永续卖空（现合套利）" : "双边永续合约跨所套利（合合套利）"}>
-              <Tag color="default" className="hv23-tip-tag">{row.pair_type}</Tag>
-            </Tooltip>
-            <Tooltip mouseEnterDelay={0.15} title={getTierTooltip(row.v23.tier, true)}>
-              <Tag color={row.v23.tier === "O" ? "orange" : "green"} icon={<CheckCircleOutlined />} className="hv23-tip-tag">
-                新旧双命中 · {row.v23.tier === "O" ? "O 观察" : row.v23.tier}
-              </Tag>
-            </Tooltip>
+            <Tag
+              color="default"
+              className="hv23-tip-tag"
+              title={row.pair_type === "SF" ? "现货买多 + 永续卖空（现合套利）" : "双边永续合约跨所套利（合合套利）"}
+            >
+              {row.pair_type}
+            </Tag>
+            <Tag
+              color={row.v23.tier === "O" ? "orange" : "green"}
+              icon={<CheckCircleOutlined />}
+              className="hv23-tip-tag"
+              title={getTierTooltip(row.v23.tier, true)}
+            >
+              新旧双命中 · {row.v23.tier === "O" ? "O 观察" : row.v23.tier}
+            </Tag>
             {row.v23.tradfi_offhours ? (
-              <Tooltip mouseEnterDelay={0.15} title={getOffhoursTooltip(row.v23)}>
-                <Tag color="warning" className="hv23-tip-tag">盘外休市</Tag>
-              </Tooltip>
+              <Tag color="warning" className="hv23-tip-tag" title={getOffhoursTooltip(row.v23)}>
+                盘外休市
+              </Tag>
             ) : null}
             {row.v23.reset_blackout ? (
-              <Tooltip mouseEnterDelay={0.15} title={getResetBlackoutTooltip(row.v23)}>
-                <Tag color="warning" className="hv23-tip-tag">整点防踩踏</Tag>
-              </Tooltip>
+              <Tag color="warning" className="hv23-tip-tag" title={getResetBlackoutTooltip(row.v23)}>
+                整点防踩踏
+              </Tag>
             ) : null}
             {row.v23.sub_track_badge ? (
-              <Tooltip mouseEnterDelay={0.15} title={getSubTrackTooltip(row.v23.sub_track, row.v23.sub_track_badge)}>
-                <Tag color={SUB_TRACK_TAG_COLOR[row.v23.sub_track || ""] || "blue"} className="hv23-tip-tag">
-                  {row.v23.sub_track_badge}
-                </Tag>
-              </Tooltip>
+              <Tag
+                color={SUB_TRACK_TAG_COLOR[row.v23.sub_track || ""] || "blue"}
+                className="hv23-tip-tag"
+                title={getSubTrackTooltip(row.v23.sub_track, row.v23.sub_track_badge)}
+              >
+                {row.v23.sub_track_badge}
+              </Tag>
             ) : null}
             <span className="hv23-route">{fmtRouteLabel(row.route)}</span>
           </div>
@@ -989,15 +1027,14 @@ export function HuiceV23ShadowComparePanel({
             <div className="hv23-sb-row">
               <div className="hv23-sb-left">
                 <strong className="hv23-sym">{row.symbol.replace(/USDT$/i, "")}</strong>
-                <Tooltip mouseEnterDelay={0.15} title={getTierTooltip(row.v23.tier, false)}>
-                  <Tag
-                    color={row.v23.tier === "S" ? "green" : row.v23.tier === "J" ? "gold" : "orange"}
-                    className="hv23-tip-tag"
-                    style={{ marginInlineEnd: 0 }}
-                  >
-                    {row.v23.tier === "O" ? "O 观察" : `${row.v23.tier} 级`}
-                  </Tag>
-                </Tooltip>
+                <Tag
+                  color={row.v23.tier === "S" ? "green" : row.v23.tier === "J" ? "gold" : "orange"}
+                  className="hv23-tip-tag"
+                  style={{ marginInlineEnd: 0 }}
+                  title={getTierTooltip(row.v23.tier, false)}
+                >
+                  {row.v23.tier === "O" ? "O 观察" : `${row.v23.tier} 级`}
+                </Tag>
                 {row.v23.sub_track || row.v23.sub_track_badge ? (
                   <Tooltip mouseEnterDelay={0.15} title={getSubTrackTooltip(row.v23.sub_track, row.v23.sub_track_badge)}>
                     <Tag
@@ -1010,68 +1047,71 @@ export function HuiceV23ShadowComparePanel({
                   </Tooltip>
                 ) : null}
                 {row.v23.tradfi_offhours ? (
-                  <Tooltip mouseEnterDelay={0.15} title={getOffhoursTooltip(row.v23)}>
-                    <Tag color="warning" className="hv23-tip-tag" style={{ marginInlineEnd: 0 }}>
-                      盘外休市
-                    </Tag>
-                  </Tooltip>
+                  <Tag
+                    color="warning"
+                    className="hv23-tip-tag"
+                    style={{ marginInlineEnd: 0 }}
+                    title={getOffhoursTooltip(row.v23)}
+                  >
+                    盘外休市
+                  </Tag>
                 ) : null}
                 {row.v23.reset_blackout ? (
-                  <Tooltip mouseEnterDelay={0.15} title={getResetBlackoutTooltip(row.v23)}>
-                    <Tag color="warning" className="hv23-tip-tag" style={{ marginInlineEnd: 0 }}>
-                      整点防踩踏
-                    </Tag>
-                  </Tooltip>
+                  <Tag
+                    color="warning"
+                    className="hv23-tip-tag"
+                    style={{ marginInlineEnd: 0 }}
+                    title={getResetBlackoutTooltip(row.v23)}
+                  >
+                    整点防踩踏
+                  </Tag>
                 ) : null}
               </div>
-              <Tooltip mouseEnterDelay={0.15} title="旧队列未推、由 Huice v2.3 专项轨道（同所 UTA / 0-Fee DEX / 跨所双 USDC / 拍前锁息 / Core45 召回等）新挖掘出的机会。">
-                <span className="hv23-sb-pill is-added hv23-tip-tag">{row.shadow_badge || "[v2.3 新增]"}</span>
-              </Tooltip>
+              <span
+                className="hv23-sb-pill is-added hv23-tip-tag"
+                title="旧队列未推、由 Huice v2.3 专项轨道（同所 UTA / 0-Fee DEX / 跨所双 USDC / 拍前锁息 / Core45 召回等）新挖掘出的机会。"
+              >
+                {row.shadow_badge || "[v2.3 新增]"}
+              </span>
             </div>
 
             {renderCompactMarketBox(row.route, row.v23, null)}
 
             <div className="hv23-sb-metrics hv23-mono">
-              <Tooltip mouseEnterDelay={0.15} title="v2.3 扣除往返手续费与滑点后的预期净收益">
-                <span className="hv23-tip-tag">
-                  V* <strong>{fmtSignedPct(row.v23.v_star)}</strong>
-                </span>
-              </Tooltip>
+              <span className="hv23-tip-tag" title="v2.3 扣除往返手续费与滑点后的预期净收益">
+                V* <strong>{fmtSignedPct(row.v23.v_star)}</strong>
+              </span>
               {carry8hPct !== null ? (
-                <Tooltip mouseEnterDelay={0.15} title="预计未来 8 小时净资费（正=收息，负=付息）">
-                  <span className="hv23-tip-tag">
-                    · 8h息{" "}
-                    <strong className={carry8hPct >= 0 ? "hv23-2a-pos" : "hv23-2a-neg"}>
-                      {fmtSignedPct(carry8hPct)}
-                    </strong>
-                  </span>
-                </Tooltip>
+                <span className="hv23-tip-tag" title="预计未来 8 小时净资费（正=收息，负=付息）">
+                  · 8h息{" "}
+                  <strong className={carry8hPct >= 0 ? "hv23-2a-pos" : "hv23-2a-neg"}>
+                    {fmtSignedPct(carry8hPct)}
+                  </strong>
+                </span>
               ) : null}
               {minVol !== null ? (
-                <Tooltip mouseEnterDelay={0.15} title="双腿中较薄一侧的 24 小时成交额">
-                  <span className="hv23-tip-tag">· 额 {fmtCompactUsd(minVol)}</span>
-                </Tooltip>
+                <span className="hv23-tip-tag" title="双腿中较薄一侧的 24 小时成交额">
+                  · 额 {fmtCompactUsd(minVol)}
+                </span>
               ) : null}
               {maxBbo !== null ? (
-                <Tooltip mouseEnterDelay={0.15} title="双腿中较宽一侧的买一卖一盘口点差 (bp)">
-                  <span className="hv23-tip-tag">· 宽 {maxBbo.toFixed(1)}bp</span>
-                </Tooltip>
+                <span className="hv23-tip-tag" title="双腿中较宽一侧的买一卖一盘口点差 (bp)">
+                  · 宽 {maxBbo.toFixed(1)}bp
+                </span>
               ) : null}
             </div>
           </div>
 
-          <Tooltip
-            mouseEnterDelay={0.15}
+          <div
+            className="hv23-sb-verdict is-added hv23-clamp-2"
             title={reasonSummary ? `${reasonSummary} ｜ ${buildTechnicalTooltip(row.v23)}` : buildTechnicalTooltip(row.v23)}
           >
-            <div className="hv23-sb-verdict is-added hv23-clamp-2">
-              <ThunderboltOutlined style={{ marginRight: 3 }} />
-              {execPlain}
-              {holdPlain ? ` · ${holdPlain}` : ""}
-              {` · ${levPlain}`}
-              {reasonSummary ? ` · ${reasonSummary}` : ""}
-            </div>
-          </Tooltip>
+            <ThunderboltOutlined style={{ marginRight: 3 }} />
+            {execPlain}
+            {holdPlain ? ` · ${holdPlain}` : ""}
+            {` · ${levPlain}`}
+            {reasonSummary ? ` · ${reasonSummary}` : ""}
+          </div>
         </button>
       );
     }
@@ -1080,32 +1120,39 @@ export function HuiceV23ShadowComparePanel({
       <div className="hv23-card-top">
         <div className="hv23-card-title">
           <strong className="hv23-sym">{row.symbol}</strong>
-          <Tooltip mouseEnterDelay={0.15} title="旧队列未推、由 Huice v2.3 专项轨道新挖掘出的机会。">
-            <Tag color="purple" icon={<PlusCircleOutlined />} className="hv23-tip-tag">
-              {row.shadow_badge || "[v2.3 影子新增]"}
-            </Tag>
-          </Tooltip>
+          <Tag
+            color="purple"
+            icon={<PlusCircleOutlined />}
+            className="hv23-tip-tag"
+            title="旧队列未推、由 Huice v2.3 专项轨道新挖掘出的机会。"
+          >
+            {row.shadow_badge || "[v2.3 影子新增]"}
+          </Tag>
           {row.v23.sub_track_badge ? (
-            <Tooltip mouseEnterDelay={0.15} title={getSubTrackTooltip(row.v23.sub_track, row.v23.sub_track_badge)}>
-              <Tag color={SUB_TRACK_TAG_COLOR[row.v23.sub_track || ""] || "cyan"} className="hv23-tip-tag">
-                {row.v23.sub_track_badge}
-              </Tag>
-            </Tooltip>
-          ) : null}
-          <Tooltip mouseEnterDelay={0.15} title={getTierTooltip(row.v23.tier, false)}>
-            <Tag color={row.v23.tier === "S" ? "green" : row.v23.tier === "J" ? "gold" : "orange"} className="hv23-tip-tag">
-              {row.v23.tier === "O" ? "O 观察" : `${row.v23.tier} 级`}
+            <Tag
+              color={SUB_TRACK_TAG_COLOR[row.v23.sub_track || ""] || "cyan"}
+              className="hv23-tip-tag"
+              title={getSubTrackTooltip(row.v23.sub_track, row.v23.sub_track_badge)}
+            >
+              {row.v23.sub_track_badge}
             </Tag>
-          </Tooltip>
+          ) : null}
+          <Tag
+            color={row.v23.tier === "S" ? "green" : row.v23.tier === "J" ? "gold" : "orange"}
+            className="hv23-tip-tag"
+            title={getTierTooltip(row.v23.tier, false)}
+          >
+            {row.v23.tier === "O" ? "O 观察" : `${row.v23.tier} 级`}
+          </Tag>
           {row.v23.tradfi_offhours ? (
-            <Tooltip mouseEnterDelay={0.15} title={getOffhoursTooltip(row.v23)}>
-              <Tag color="warning" className="hv23-tip-tag">盘外休市</Tag>
-            </Tooltip>
+            <Tag color="warning" className="hv23-tip-tag" title={getOffhoursTooltip(row.v23)}>
+              盘外休市
+            </Tag>
           ) : null}
           {row.v23.reset_blackout ? (
-            <Tooltip mouseEnterDelay={0.15} title={getResetBlackoutTooltip(row.v23)}>
-              <Tag color="warning" className="hv23-tip-tag">整点防踩踏</Tag>
-            </Tooltip>
+            <Tag color="warning" className="hv23-tip-tag" title={getResetBlackoutTooltip(row.v23)}>
+              整点防踩踏
+            </Tag>
           ) : null}
           <span className="hv23-route">{fmtRouteLabel(row.route)}</span>
         </div>
@@ -1159,33 +1206,27 @@ export function HuiceV23ShadowComparePanel({
         data-testid="huice-v23-shadow-panel"
       >
         <div className="hv23-sb-meta hv23-mono">
-          <Tooltip
-            mouseEnterDelay={0.15}
+          <span
+            className="hv23-sb-mode-chip hv23-tip-tag"
             title={`${isModeActive ? "ACTIVE 接管模式：v2.3 直接驱动主队列" : "SHADOW 影子模式：旧队列照常运行，仅并行对比 v2.3 筛选差异"} ｜ 时段：${summary.session} ｜ 版本：${summary.v23_params_hash} ｜ 拍 #${summary.tick_count}`}
           >
-            <span className="hv23-sb-mode-chip hv23-tip-tag">
-              {isModeActive ? "ACTIVE" : "SHADOW"} · {summary.session}
-            </span>
-          </Tooltip>
-          <Tooltip
-            mouseEnterDelay={0.15}
+            {isModeActive ? "ACTIVE" : "SHADOW"} · {summary.session}
+          </span>
+          <span
+            className="hv23-sb-cov hv23-tip-tag"
             title={`v2.3 新解锁的实采合约数：Bybit USDC 永续 (*PERP) ${summary.bybit_perp_count} 个 · Binance USDC 永续 (*USDC) ${summary.binance_usdc_count} 个 · Lighter 0费永续 ${summary.lighter_count} 个`}
           >
-            <span className="hv23-sb-cov hv23-tip-tag">
-              PERP {summary.bybit_perp_count} · USDC {summary.binance_usdc_count} · LT {summary.lighter_count}
-            </span>
-          </Tooltip>
+            PERP {summary.bybit_perp_count} · USDC {summary.binance_usdc_count} · LT {summary.lighter_count}
+          </span>
         </div>
 
         {summary.blackout_active ? (
-          <Tooltip
-            mouseEnterDelay={0.15}
+          <div
+            className="hv23-sb-blackout hv23-tip-tag"
             title={`整点结算防踩踏提醒（${summary.blackout_reason || ":58~:01"}）：此时段仅做软提醒、不拦截标的也不砸低 V*，建议避开整点市价追单。`}
           >
-            <div className="hv23-sb-blackout hv23-tip-tag">
-              ⚠ 整点防踩踏窗（避开 :58~:01 市价追单）
-            </div>
-          </Tooltip>
+            ⚠ 整点防踩踏窗（避开 :58~:01 市价追单）
+          </div>
         ) : null}
 
         <Segmented
@@ -1198,34 +1239,28 @@ export function HuiceV23ShadowComparePanel({
             {
               value: "blocked",
               label: (
-                <Tooltip mouseEnterDelay={0.2} title="旧队列推了、但 v2.3 规则拦截或判定 V* 不足的标的">
-                  <span className="hv23-tab-item">
-                    <span>新拦</span>
-                    <span className="hv23-tab-badge is-blocked hv23-mono">{blocked.length}</span>
-                  </span>
-                </Tooltip>
+                <span className="hv23-tab-item" title="旧队列推了、但 v2.3 规则拦截或判定 V* 不足的标的">
+                  <span>新拦</span>
+                  <span className="hv23-tab-badge is-blocked hv23-mono">{blocked.length}</span>
+                </span>
               )
             },
             {
               value: "matched",
               label: (
-                <Tooltip mouseEnterDelay={0.2} title="旧引擎与 v2.3 双双命中的标的（可对比新旧净值与执行建议）">
-                  <span className="hv23-tab-item">
-                    <span>双中</span>
-                    <span className="hv23-tab-badge is-matched hv23-mono">{matched.length}</span>
-                  </span>
-                </Tooltip>
+                <span className="hv23-tab-item" title="旧引擎与 v2.3 双双命中的标的（可对比新旧净值与执行建议）">
+                  <span>双中</span>
+                  <span className="hv23-tab-badge is-matched hv23-mono">{matched.length}</span>
+                </span>
               )
             },
             {
               value: "added",
               label: (
-                <Tooltip mouseEnterDelay={0.2} title="旧队列漏掉、由 v2.3 专项新轨（同所 UTA / 0费 DEX / 跨所双 USDC / 拍前锁息等）新挖出的标的">
-                  <span className="hv23-tab-item">
-                    <span>新增</span>
-                    <span className="hv23-tab-badge is-added hv23-mono">{added.length}</span>
-                  </span>
-                </Tooltip>
+                <span className="hv23-tab-item" title="旧队列漏掉、由 v2.3 专项新轨（同所 UTA / 0费 DEX / 跨所双 USDC / 拍前锁息等）新挖出的标的">
+                  <span>新增</span>
+                  <span className="hv23-tab-badge is-added hv23-mono">{added.length}</span>
+                </span>
               )
             }
           ]}
@@ -1294,13 +1329,12 @@ export function HuiceV23ShadowComparePanel({
           <Tag color={isModeActive ? "green" : "purple"}>
             {isModeActive ? "ACTIVE 接管中" : "SHADOW 影子并行（旧推荐照常）"}
           </Tag>
-          <Tooltip
+          <span
+            className="hv23-hash-pill hv23-mono"
             title={`旧引擎: ${summary.legacy_engine_version} (${summary.legacy_params_hash}) | 新引擎: ${summary.v23_engine_version} (${summary.v23_params_hash}) | Policy SHA256: ${summary.frozen_policy_sha256 || "185ff75fdd7df411"}`}
           >
-            <span className="hv23-hash-pill hv23-mono">
-              legacy:{summary.legacy_params_hash} vs v2.3:{summary.v23_params_hash}
-            </span>
-          </Tooltip>
+            legacy:{summary.legacy_params_hash} vs v2.3:{summary.v23_params_hash}
+          </span>
           <Tag color={summary.blackout_active ? "warning" : "default"}>
             {summary.blackout_active
               ? `整点防踩踏 (${summary.blackout_reason})`
@@ -1414,7 +1448,7 @@ export function HuiceV23ShadowComparePanel({
       ) : null}
     </section>
   );
-}
+});
 
 interface DossierStripProps {
   blocked?: HuiceV23BlockedRow | null;
@@ -1423,45 +1457,62 @@ interface DossierStripProps {
   routeEval?: HuiceV23EvalDetail | null;
 }
 
-export function HuiceV23DossierCompareStrip({ blocked, matched, added, routeEval }: DossierStripProps) {
+export const HuiceV23DossierCompareStrip = memo(function HuiceV23DossierCompareStrip({
+  blocked,
+  matched,
+  added,
+  routeEval
+}: DossierStripProps) {
   if (matched) {
     const vDelta = matched.deltas.v_star_delta_pct;
     return (
       <div className="hv23-dossier-strip is-matched" data-testid="hv23-dossier-compare-strip">
         <div className="hv23-ds-head">
-          <Tooltip mouseEnterDelay={0.15} title={getTierTooltip(matched.v23.tier, true)}>
-            <Tag color={matched.v23.tier === "O" ? "orange" : "green"} icon={<CheckCircleOutlined />} className="hv23-tip-tag" style={{ marginInlineEnd: 0 }}>
-              Huice v2.3 双命中对照{matched.v23.tier === "O" ? " · O观察" : ""}
-            </Tag>
-          </Tooltip>
+          <Tag
+            color={matched.v23.tier === "O" ? "orange" : "green"}
+            icon={<CheckCircleOutlined />}
+            className="hv23-tip-tag"
+            style={{ marginInlineEnd: 0 }}
+            title={getTierTooltip(matched.v23.tier, true)}
+          >
+            Huice v2.3 双命中对照{matched.v23.tier === "O" ? " · O观察" : ""}
+          </Tag>
           {matched.v23.tradfi_offhours ? (
-            <Tooltip mouseEnterDelay={0.15} title={getOffhoursTooltip(matched.v23)}>
-              <Tag color="warning" className="hv23-tip-tag" style={{ marginInlineEnd: 0 }}>
-                盘外休市·慎扛隔夜
-              </Tag>
-            </Tooltip>
+            <Tag
+              color="warning"
+              className="hv23-tip-tag"
+              style={{ marginInlineEnd: 0 }}
+              title={getOffhoursTooltip(matched.v23)}
+            >
+              盘外休市·慎扛隔夜
+            </Tag>
           ) : null}
           {matched.v23.reset_blackout ? (
-            <Tooltip mouseEnterDelay={0.15} title={getResetBlackoutTooltip(matched.v23)}>
-              <Tag color="warning" className="hv23-tip-tag" style={{ marginInlineEnd: 0 }}>
-                整点防踩踏
-              </Tag>
-            </Tooltip>
+            <Tag
+              color="warning"
+              className="hv23-tip-tag"
+              style={{ marginInlineEnd: 0 }}
+              title={getResetBlackoutTooltip(matched.v23)}
+            >
+              整点防踩踏
+            </Tag>
           ) : null}
           {matched.v23.sub_track_badge ? (
-            <Tooltip mouseEnterDelay={0.15} title={getSubTrackTooltip(matched.v23.sub_track, matched.v23.sub_track_badge)}>
-              <Tag
-                color={SUB_TRACK_TAG_COLOR[matched.v23.sub_track || ""] || "blue"}
-                className="hv23-tip-tag"
-                style={{ marginInlineEnd: 0 }}
-              >
-                {matched.v23.sub_track_badge}
-              </Tag>
-            </Tooltip>
+            <Tag
+              color={SUB_TRACK_TAG_COLOR[matched.v23.sub_track || ""] || "blue"}
+              className="hv23-tip-tag"
+              style={{ marginInlineEnd: 0 }}
+              title={getSubTrackTooltip(matched.v23.sub_track, matched.v23.sub_track_badge)}
+            >
+              {matched.v23.sub_track_badge}
+            </Tag>
           ) : null}
-          <Tooltip mouseEnterDelay={0.15} title={buildTechnicalTooltip(matched.v23)}>
-            <span className="hv23-mono hv23-ds-preset hv23-tip-tag">{matched.v23.preset_card_id || matched.v23.sub_track}</span>
-          </Tooltip>
+          <span
+            className="hv23-mono hv23-ds-preset hv23-tip-tag"
+            title={buildTechnicalTooltip(matched.v23)}
+          >
+            {matched.v23.preset_card_id || matched.v23.sub_track}
+          </span>
         </div>
         <div className="hv23-ab-grid">
           <div className="hv23-ab-col is-legacy">
@@ -1504,21 +1555,25 @@ export function HuiceV23DossierCompareStrip({ blocked, matched, added, routeEval
     return (
       <div className="hv23-dossier-strip is-blocked" data-testid="hv23-dossier-compare-strip">
         <div className="hv23-ds-head">
-          <Tooltip mouseEnterDelay={0.15} title="旧引擎推了该标的，但 v2.3 规则未通过（详见右侧红牌拒因）。">
-            <Tag color="red" icon={<StopOutlined />} className="hv23-tip-tag" style={{ marginInlineEnd: 0 }}>
-              旧推 · v2.3 拦截
-            </Tag>
-          </Tooltip>
+          <Tag
+            color="red"
+            icon={<StopOutlined />}
+            className="hv23-tip-tag"
+            style={{ marginInlineEnd: 0 }}
+            title="旧引擎推了该标的，但 v2.3 规则未通过（详见右侧红牌拒因）。"
+          >
+            旧推 · v2.3 拦截
+          </Tag>
           {blocked.reject_badges.map((b, i) => (
-            <Tooltip
+            <Tag
               key={`ds-rj-${i}`}
-              mouseEnterDelay={0.15}
+              color="red"
+              className="hv23-tip-tag"
+              style={{ marginInlineEnd: 0 }}
               title={getRejectTooltip(blocked.reject_codes?.[i], b, blocked.v23.rejects)}
             >
-              <Tag color="red" className="hv23-tip-tag" style={{ marginInlineEnd: 0 }}>
-                {b}
-              </Tag>
-            </Tooltip>
+              {b}
+            </Tag>
           ))}
           <span className="hv23-mono hv23-ds-preset">
             旧 {blocked.legacy.tier} V*{fmtSignedPct(blocked.legacy.v_star)} → v2.3 V*{fmtSignedPct(blocked.v23.v_star)}
@@ -1535,41 +1590,51 @@ export function HuiceV23DossierCompareStrip({ blocked, matched, added, routeEval
     return (
       <div className="hv23-dossier-strip is-added" data-testid="hv23-dossier-compare-strip">
         <div className="hv23-ds-head">
-          <Tooltip mouseEnterDelay={0.15} title="旧队列未推、由 Huice v2.3 专项新轨挖掘出的增量机会。">
-            <Tag color="purple" icon={<PlusCircleOutlined />} className="hv23-tip-tag" style={{ marginInlineEnd: 0 }}>
-              {added.shadow_badge || "[v2.3 影子新增]"}
-            </Tag>
-          </Tooltip>
+          <Tag
+            color="purple"
+            icon={<PlusCircleOutlined />}
+            className="hv23-tip-tag"
+            style={{ marginInlineEnd: 0 }}
+            title="旧队列未推、由 Huice v2.3 专项新轨挖掘出的增量机会。"
+          >
+            {added.shadow_badge || "[v2.3 影子新增]"}
+          </Tag>
           {added.v23.tradfi_offhours ? (
-            <Tooltip mouseEnterDelay={0.15} title={getOffhoursTooltip(added.v23)}>
-              <Tag color="warning" className="hv23-tip-tag" style={{ marginInlineEnd: 0 }}>
-                盘外休市·慎扛隔夜
-              </Tag>
-            </Tooltip>
+            <Tag
+              color="warning"
+              className="hv23-tip-tag"
+              style={{ marginInlineEnd: 0 }}
+              title={getOffhoursTooltip(added.v23)}
+            >
+              盘外休市·慎扛隔夜
+            </Tag>
           ) : null}
           {added.v23.reset_blackout ? (
-            <Tooltip mouseEnterDelay={0.15} title={getResetBlackoutTooltip(added.v23)}>
-              <Tag color="warning" className="hv23-tip-tag" style={{ marginInlineEnd: 0 }}>
-                整点防踩踏
-              </Tag>
-            </Tooltip>
+            <Tag
+              color="warning"
+              className="hv23-tip-tag"
+              style={{ marginInlineEnd: 0 }}
+              title={getResetBlackoutTooltip(added.v23)}
+            >
+              整点防踩踏
+            </Tag>
           ) : null}
           {added.v23.sub_track_badge ? (
-            <Tooltip mouseEnterDelay={0.15} title={getSubTrackTooltip(added.v23.sub_track, added.v23.sub_track_badge)}>
-              <Tag
-                color={SUB_TRACK_TAG_COLOR[added.v23.sub_track || ""] || "cyan"}
-                className="hv23-tip-tag"
-                style={{ marginInlineEnd: 0 }}
-              >
-                {added.v23.sub_track_badge}
-              </Tag>
-            </Tooltip>
+            <Tag
+              color={SUB_TRACK_TAG_COLOR[added.v23.sub_track || ""] || "cyan"}
+              className="hv23-tip-tag"
+              style={{ marginInlineEnd: 0 }}
+              title={getSubTrackTooltip(added.v23.sub_track, added.v23.sub_track_badge)}
+            >
+              {added.v23.sub_track_badge}
+            </Tag>
           ) : null}
-          <Tooltip mouseEnterDelay={0.15} title={buildTechnicalTooltip(added.v23)}>
-            <span className="hv23-mono hv23-ds-preset hv23-tip-tag">
-              {added.v23.tier} 级 · V* {fmtSignedPct(added.v23.v_star)} · {getHorizonPlain(added.v23.h_star) || "—"}({added.v23.hold_min ?? "—"}m) · {getExecModePlain(added.v23.exec_mode, added.v23.maker_exchange)} · {added.v23.leverage_int ?? 2}x{fmtTranchePlain(added.v23.tranche_weights)} {fmtWeights(added.v23.tranche_weights)}
-            </span>
-          </Tooltip>
+          <span
+            className="hv23-mono hv23-ds-preset hv23-tip-tag"
+            title={buildTechnicalTooltip(added.v23)}
+          >
+            {added.v23.tier} 级 · V* {fmtSignedPct(added.v23.v_star)} · {getHorizonPlain(added.v23.h_star) || "—"}({added.v23.hold_min ?? "—"}m) · {getExecModePlain(added.v23.exec_mode, added.v23.maker_exchange)} · {added.v23.leverage_int ?? 2}x{fmtTranchePlain(added.v23.tranche_weights)} {fmtWeights(added.v23.tranche_weights)}
+          </span>
         </div>
         {added.v23.reasons && added.v23.reasons.length > 0 ? (
           <div className="hv23-detail-note">
@@ -1585,17 +1650,25 @@ export function HuiceV23DossierCompareStrip({ blocked, matched, added, routeEval
     return (
       <div className="hv23-dossier-strip is-blocked" data-testid="hv23-dossier-compare-strip">
         <div className="hv23-ds-head">
-          <Tooltip mouseEnterDelay={0.15} title="该路线未通过 Huice v2.3 规则筛选。">
-            <Tag color="red" icon={<StopOutlined />} className="hv23-tip-tag" style={{ marginInlineEnd: 0 }}>
-              v2.3 评估拦截
-            </Tag>
-          </Tooltip>
+          <Tag
+            color="red"
+            icon={<StopOutlined />}
+            className="hv23-tip-tag"
+            style={{ marginInlineEnd: 0 }}
+            title="该路线未通过 Huice v2.3 规则筛选。"
+          >
+            v2.3 评估拦截
+          </Tag>
           {routeEval.rejects.map((r, i) => (
-            <Tooltip key={`ev-rj-${i}`} mouseEnterDelay={0.15} title={getRejectTooltip(r.code, r.label, routeEval.rejects)}>
-              <Tag color="red" className="hv23-tip-tag" style={{ marginInlineEnd: 0 }}>
-                {r.label}
-              </Tag>
-            </Tooltip>
+            <Tag
+              key={`ev-rj-${i}`}
+              color="red"
+              className="hv23-tip-tag"
+              style={{ marginInlineEnd: 0 }}
+              title={getRejectTooltip(r.code, r.label, routeEval.rejects)}
+            >
+              {r.label}
+            </Tag>
           ))}
         </div>
         <div className="hv23-detail-note">{routeEval.rejects.map((r) => r.detail).join("；")}</div>
@@ -1604,4 +1677,4 @@ export function HuiceV23DossierCompareStrip({ blocked, matched, added, routeEval
   }
 
   return null;
-}
+});

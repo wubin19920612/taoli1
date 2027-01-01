@@ -1672,14 +1672,20 @@ async function requestJson<T>(
 }
 
 export function listTriageSignals(
-  params: { active_only?: boolean; include_watch?: boolean; limit?: number } = {},
+  params: {
+    active_only?: boolean;
+    include_watch?: boolean;
+    limit?: number;
+    include_shadow?: boolean;
+  } = {},
   signal?: AbortSignal
 ): Promise<TriageSignalsResponse> {
   return requestJson<TriageSignalsResponse>("/triage/signals", {
     params: {
       active_only: params.active_only ?? true,
       include_watch: params.include_watch ?? true,
-      limit: params.limit ?? 50
+      limit: params.limit ?? 50,
+      ...(params.include_shadow !== undefined ? { include_shadow: params.include_shadow } : {})
     },
     signal,
     timeoutMs: DEFAULT_TRIAGE_LIST_TIMEOUT_MS

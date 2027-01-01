@@ -15,6 +15,11 @@ from urllib.parse import urlsplit
 import aiosqlite
 
 from app.db.database import isolated_write_transaction
+from app.runtime.perf_flags import (
+    alert_events_retention_days,
+    db_retention_enabled,
+    shadow_trades_retention_days,
+)
 from app.models.alert import AlertEvent, AlertRule
 from app.models.account_connection import (
     AccountConnectionExchange,
@@ -84,12 +89,81 @@ _TEMP_STORE_MODES = {0: "DEFAULT", 1: "FILE", 2: "MEMORY"}
 logger = logging.getLogger(__name__)
 
 
+async def _chunked_rowid_delete(
+    db: aiosqlite.Connection,
+    *,
+    table: str,
+    where_sql: str,
+    params: Sequence[object],
+    batch_size: int = 1000,
+    sleep_seconds: float = 0.05,
+    lock: asyncio.Lock | None = None,
+    max_batches: int | None = None,
+) -> int:
+    """在连接既有写锁内执行 LIMIT 1000 分批 rowid 删除，批间让出事件循环 50ms。"""
+    limit = max(1, int(batch_size))
+    batch_cap = max(1, int(max_batches)) if max_batches is not None else None
+    sql = (
+        f"DELETE FROM {table} "
+        f"WHERE rowid IN (SELECT rowid FROM {table} WHERE {where_sql} LIMIT ?)"
+    )
+    query_params = (*params, limit)
+    total_deleted = 0
+    batches_run = 0
+    while True:
+        if lock is not None:
+            async with lock:
+                cursor = await db.execute(sql, query_params)
+                batch_deleted = cursor.rowcount if (cursor.rowcount is not None and cursor.rowcount > 0) else 0
+                await db.commit()
+        else:
+            cursor = await db.execute(sql, query_params)
+            batch_deleted = cursor.rowcount if (cursor.rowcount is not None and cursor.rowcount > 0) else 0
+            await db.commit()
+        total_deleted += batch_deleted
+        batches_run += 1
+        if batch_deleted < limit or (batch_cap is not None and batches_run >= batch_cap):
+            break
+        if sleep_seconds > 0:
+            await asyncio.sleep(sleep_seconds)
+    return total_deleted
+
+
+async def maybe_incremental_vacuum(
+    db: aiosqlite.Connection,
+    *,
+    max_pages: int = 500,
+    lock: asyncio.Lock | None = None,
+) -> bool:
+    """当数据库 PRAGMA auto_vacuum == 2 (INCREMENTAL) 时，在既有写锁内轻量回收空闲页（禁止无锁 checkpoint 或在线全量 VACUUM）。"""
+    if not db_retention_enabled():
+        return False
+
+    async def _run() -> bool:
+        if db.in_transaction:
+            return False
+        async with db.execute("PRAGMA auto_vacuum") as cursor:
+            row = await cursor.fetchone()
+        mode = int(row[0]) if (row is not None and row[0] is not None) else 0
+        if mode != 2 or db.in_transaction:
+            return False
+        pages = max(1, int(max_pages))
+        async with db.execute(f"PRAGMA incremental_vacuum({pages})") as vac_cursor:
+            await vac_cursor.fetchall()
+        return True
+
+    if lock is not None:
+        async with lock:
+            return await _run()
+    return await _run()
+
+
 class ShadowTradeRepository:
     """Dedicated shadow connection in production; one transaction per batch."""
 
-    def __init__(self, db):
+    def __init__(self, db, *, lock: asyncio.Lock | None = None):
         self.db = db
-        self.lock = asyncio.Lock()
+        self.lock = lock if lock is not None else asyncio.Lock()
 
     async def save_batch(self, rows):
         values = [(r["id"], r["opportunity_id"], r["variant"], r["symbol"],
@@ -170,11 +244,34 @@ class ShadowTradeRepository:
             row["executable"] = bool(row["executable"])
         return rows
 
-    async def prune(self, now, retention_days: int = 30):
-        async with self.lock:
-            await self.db.execute("DELETE FROM shadow_trades WHERE closed_at < ?",
-                                  ((now - timedelta(days=retention_days)).isoformat(),))
-            await self.db.commit()
+    async def prune(
+        self,
+        now,
+        retention_days: int | None = None,
+        *,
+        batch_size: int = 1000,
+        sleep_seconds: float = 0.05,
+        max_batches: int | None = None,
+    ) -> int:
+        if not db_retention_enabled():
+            return 0
+        eff_days = (
+            shadow_trades_retention_days(14)
+            if retention_days is None
+            else max(1, int(retention_days))
+        )
+        cutoff_iso = (now - timedelta(days=eff_days)).isoformat()
+        # 严格限制 closed_at IS NOT NULL AND closed_at < ?，100% 保护所有 OPEN（closed_at IS NULL）影子持仓
+        return await _chunked_rowid_delete(
+            self.db,
+            table="shadow_trades",
+            where_sql="closed_at IS NOT NULL AND closed_at < ?",
+            params=(cutoff_iso,),
+            batch_size=batch_size,
+            sleep_seconds=sleep_seconds,
+            lock=self.lock,
+            max_batches=max_batches,
+        )
 
 
 RISK_LABEL_BITS = {
@@ -620,33 +717,63 @@ class MobileAlertRepository:
         async with self.db.execute(sql, (*params, limit)) as cursor:
             return [dict(row) for row in await cursor.fetchall()]
 
-    async def prune(self, now: datetime):
-        cutoff = (now - timedelta(days=30)).timestamp()
-        await self.db.execute("DELETE FROM mobile_alert_events WHERE created_at < ?", (cutoff,))
-        await self.db.commit()
+    async def prune(
+        self,
+        now: datetime,
+        *,
+        retention_days: int | None = None,
+        batch_size: int = 1000,
+        sleep_seconds: float = 0.05,
+        max_batches: int | None = None,
+    ) -> int:
+        if not db_retention_enabled():
+            return 0
+        eff_days = (
+            alert_events_retention_days(30)
+            if retention_days is None
+            else max(1, int(retention_days))
+        )
+        cutoff = (now - timedelta(days=eff_days)).timestamp()
+        return await _chunked_rowid_delete(
+            self.db,
+            table="mobile_alert_events",
+            where_sql="created_at < ?",
+            params=(cutoff,),
+            batch_size=batch_size,
+            sleep_seconds=sleep_seconds,
+            max_batches=max_batches,
+        )
 
 
 class AlertEventRepository:
-    def __init__(self, db: aiosqlite.Connection):
+    def __init__(self, db: aiosqlite.Connection, *, db_lock: asyncio.Lock | None = None):
         self.db = db
+        self._db_lock = db_lock
 
     async def create(self, event: AlertEvent) -> AlertEvent:
-        await self.db.execute(
-            """
-            INSERT INTO alert_events (id, rule_id, opportunity_id, symbol, status, message, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                event.id,
-                event.rule_id,
-                event.opportunity_id,
-                event.symbol,
-                event.status,
-                event.message,
-                event.created_at.isoformat(),
-            ),
-        )
-        await self.db.commit()
+        async def _insert() -> None:
+            await self.db.execute(
+                """
+                INSERT INTO alert_events (id, rule_id, opportunity_id, symbol, status, message, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    event.id,
+                    event.rule_id,
+                    event.opportunity_id,
+                    event.symbol,
+                    event.status,
+                    event.message,
+                    event.created_at.isoformat(),
+                ),
+            )
+            await self.db.commit()
+
+        if self._db_lock is not None:
+            async with self._db_lock:
+                await _insert()
+        else:
+            await _insert()
         return event
 
     async def list(self, limit: int = 100) -> list[AlertEvent]:
@@ -668,14 +795,26 @@ class AlertEventRepository:
             for row in rows
         ]
 
-    async def prune(self, before: datetime) -> int:
-        cursor = await self.db.execute(
-            "DELETE FROM alert_events WHERE created_at < ?",
-            (before.isoformat(),),
+    async def prune(
+        self,
+        before: datetime,
+        *,
+        batch_size: int = 1000,
+        sleep_seconds: float = 0.05,
+        max_batches: int | None = None,
+    ) -> int:
+        if not db_retention_enabled():
+            return 0
+        return await _chunked_rowid_delete(
+            self.db,
+            table="alert_events",
+            where_sql="created_at < ?",
+            params=(before.isoformat(),),
+            batch_size=batch_size,
+            sleep_seconds=sleep_seconds,
+            lock=self._db_lock,
+            max_batches=max_batches,
         )
-        deleted = cursor.rowcount if cursor.rowcount is not None and cursor.rowcount >= 0 else 0
-        await self.db.commit()
-        return deleted
 
 
 class PhonePriceAlertRuleRepository:
@@ -727,34 +866,42 @@ class PhonePriceAlertRuleRepository:
 
 
 class PhonePriceAlertEventRepository:
-    def __init__(self, db: aiosqlite.Connection):
+    def __init__(self, db: aiosqlite.Connection, *, db_lock: asyncio.Lock | None = None):
         self.db = db
+        self._db_lock = db_lock
 
     async def create(self, event: PhonePriceAlertEvent) -> PhonePriceAlertEvent:
-        await self.db.execute(
-            """
-            INSERT INTO phone_price_alert_events (
-              id, rule_id, symbol, exchange, market_type, price_field, condition,
-              target_price, observed_price, status, message, created_at
+        async def _insert() -> None:
+            await self.db.execute(
+                """
+                INSERT INTO phone_price_alert_events (
+                  id, rule_id, symbol, exchange, market_type, price_field, condition,
+                  target_price, observed_price, status, message, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    event.id,
+                    event.rule_id,
+                    event.symbol,
+                    event.exchange,
+                    event.market_type.value,
+                    event.price_field.value,
+                    event.condition.value,
+                    event.target_price,
+                    event.observed_price,
+                    event.status,
+                    event.message,
+                    event.created_at.isoformat(),
+                ),
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                event.id,
-                event.rule_id,
-                event.symbol,
-                event.exchange,
-                event.market_type.value,
-                event.price_field.value,
-                event.condition.value,
-                event.target_price,
-                event.observed_price,
-                event.status,
-                event.message,
-                event.created_at.isoformat(),
-            ),
-        )
-        await self.db.commit()
+            await self.db.commit()
+
+        if self._db_lock is not None:
+            async with self._db_lock:
+                await _insert()
+        else:
+            await _insert()
         return event
 
     async def list(self, limit: int = 100) -> list[PhonePriceAlertEvent]:
@@ -781,14 +928,26 @@ class PhonePriceAlertEventRepository:
             for row in rows
         ]
 
-    async def prune(self, before: datetime) -> int:
-        cursor = await self.db.execute(
-            "DELETE FROM phone_price_alert_events WHERE created_at < ?",
-            (before.isoformat(),),
+    async def prune(
+        self,
+        before: datetime,
+        *,
+        batch_size: int = 1000,
+        sleep_seconds: float = 0.05,
+        max_batches: int | None = None,
+    ) -> int:
+        if not db_retention_enabled():
+            return 0
+        return await _chunked_rowid_delete(
+            self.db,
+            table="phone_price_alert_events",
+            where_sql="created_at < ?",
+            params=(before.isoformat(),),
+            batch_size=batch_size,
+            sleep_seconds=sleep_seconds,
+            lock=self._db_lock,
+            max_batches=max_batches,
         )
-        deleted = cursor.rowcount if cursor.rowcount is not None and cursor.rowcount >= 0 else 0
-        await self.db.commit()
-        return deleted
 
 
 class IndexComponentRepository:
@@ -1767,6 +1926,30 @@ class SettingsRepository:
         self._cached_alert_template_settings: AlertMessageTemplateSettings | None = None
         self._cached_triage_pinned_raw_payload: str | None = None
         self._cached_triage_pinned_routes: list[TriagePinnedRoute] | None = None
+        self._cached_funding_arb_raw_payload: str | None = None
+        self._cached_funding_arb_settings: FundingArbitrageSettings | None = None
+        for epoch_attr in ("_risk_epoch", "_triage_pinned_epoch", "_funding_arb_epoch", "_floating_watch_epoch"):
+            if not hasattr(db, epoch_attr):
+                setattr(db, epoch_attr, 0)
+
+    @property
+    def risk_epoch(self) -> int:
+        return int(getattr(self.db, "_risk_epoch", 0))
+
+    @property
+    def triage_pinned_epoch(self) -> int:
+        return int(getattr(self.db, "_triage_pinned_epoch", 0))
+
+    @property
+    def funding_arb_epoch(self) -> int:
+        return int(getattr(self.db, "_funding_arb_epoch", 0))
+
+    @property
+    def floating_watch_epoch(self) -> int:
+        return int(getattr(self.db, "_floating_watch_epoch", 0))
+
+    def _bump_db_epoch(self, attr: str) -> None:
+        setattr(self.db, attr, int(getattr(self.db, attr, 0)) + 1)
 
     async def get_index_component_notification_settings(self) -> IndexComponentNotificationSettings:
         cursor = await self.db.execute(
@@ -1855,6 +2038,7 @@ class SettingsRepository:
                 ("floating_watch", updated.model_dump_json()),
             )
             await self.db.commit()
+            self._bump_db_epoch("_floating_watch_epoch")
             return updated
 
     async def mutate_floating_watch_position_settings(
@@ -1887,6 +2071,7 @@ class SettingsRepository:
                 ("floating_watch", updated.model_dump_json()),
             )
             await self.db.commit()
+            self._bump_db_epoch("_floating_watch_epoch")
             return updated
 
     async def get_risk_settings(self, *, persist_cleanup: bool = True) -> RiskSettings:
@@ -1936,19 +2121,27 @@ class SettingsRepository:
             return await self._save_risk_settings_unlocked(RiskSettings.model_validate(payload))
 
     async def _save_risk_settings_unlocked(self, settings: RiskSettings) -> RiskSettings:
+        from app.runtime.cache_epochs import bump_astro_cards_epoch, triage_signals_write_guard
+
         raw_payload = settings.model_dump_json()
-        async with isolated_write_transaction(self.db):
-            await self.db.execute(
-                """
-                INSERT INTO app_settings (key, payload)
-                VALUES (?, ?)
-                ON CONFLICT(key) DO UPDATE SET payload = excluded.payload
-                """,
-                ("risk", raw_payload),
-            )
-        self._cached_risk_raw_payload = raw_payload
-        self._cached_risk_settings = settings.model_copy(deep=True)
-        return settings.model_copy(deep=True)
+        bump_astro_cards_epoch()
+        with triage_signals_write_guard():
+            try:
+                async with isolated_write_transaction(self.db):
+                    await self.db.execute(
+                        """
+                        INSERT INTO app_settings (key, payload)
+                        VALUES (?, ?)
+                        ON CONFLICT(key) DO UPDATE SET payload = excluded.payload
+                        """,
+                        ("risk", raw_payload),
+                    )
+                self._cached_risk_raw_payload = raw_payload
+                self._cached_risk_settings = settings.model_copy(deep=True)
+                self._bump_db_epoch("_risk_epoch")
+                return settings.model_copy(deep=True)
+            finally:
+                bump_astro_cards_epoch()
 
     async def mutate_big_spread_mutes(
         self, route: BigSpreadMuteRoute, *, mute: BigSpreadMute | None = None,
@@ -2126,19 +2319,23 @@ class SettingsRepository:
                     return current, False
                 next_routes = [item for item in current if item.route_key != target_key]
                 changed = True
+            from app.runtime.cache_epochs import triage_signals_write_guard
+
             settings = TriagePinnedRoutesSettings(routes=next_routes)
             raw_payload = settings.model_dump_json()
-            async with isolated_write_transaction(self.db):
-                await self.db.execute(
-                    """
-                    INSERT INTO app_settings (key, payload)
-                    VALUES (?, ?)
-                    ON CONFLICT(key) DO UPDATE SET payload = excluded.payload
-                    """,
-                    (TRIAGE_PINNED_ROUTES_SETTINGS_KEY, raw_payload),
-                )
-            self._cached_triage_pinned_raw_payload = raw_payload
-            self._cached_triage_pinned_routes = settings.routes
+            with triage_signals_write_guard():
+                async with isolated_write_transaction(self.db):
+                    await self.db.execute(
+                        """
+                        INSERT INTO app_settings (key, payload)
+                        VALUES (?, ?)
+                        ON CONFLICT(key) DO UPDATE SET payload = excluded.payload
+                        """,
+                        (TRIAGE_PINNED_ROUTES_SETTINGS_KEY, raw_payload),
+                    )
+                self._cached_triage_pinned_raw_payload = raw_payload
+                self._cached_triage_pinned_routes = settings.routes
+                self._bump_db_epoch("_triage_pinned_epoch")
             return [item.model_copy(deep=True) for item in settings.routes], changed
 
     async def get_alert_message_template(self) -> AlertMessageTemplateSettings:
@@ -2246,22 +2443,37 @@ class SettingsRepository:
         )
         row = await cursor.fetchone()
         if row is None:
+            self._cached_funding_arb_raw_payload = None
+            self._cached_funding_arb_settings = None
             return FundingArbitrageSettings()
-        return FundingArbitrageSettings.model_validate(json.loads(row["payload"]))
+        raw_payload = row["payload"]
+        if (
+            self._cached_funding_arb_settings is not None
+            and raw_payload == self._cached_funding_arb_raw_payload
+        ):
+            return self._cached_funding_arb_settings.model_copy(deep=True)
+        parsed = FundingArbitrageSettings.model_validate(json.loads(raw_payload))
+        self._cached_funding_arb_raw_payload = raw_payload
+        self._cached_funding_arb_settings = parsed
+        return parsed.model_copy(deep=True)
 
     async def set_funding_arbitrage_settings(
         self,
         settings: FundingArbitrageSettings,
     ) -> FundingArbitrageSettings:
+        raw_payload = settings.model_dump_json()
         await self.db.execute(
             """
             INSERT INTO app_settings (key, payload)
             VALUES (?, ?)
             ON CONFLICT(key) DO UPDATE SET payload = excluded.payload
             """,
-            ("funding_arbitrage", settings.model_dump_json()),
+            ("funding_arbitrage", raw_payload),
         )
         await self.db.commit()
+        self._cached_funding_arb_raw_payload = raw_payload
+        self._cached_funding_arb_settings = settings.model_copy(deep=True)
+        self._bump_db_epoch("_funding_arb_epoch")
         return settings
 
     async def get_astro_preadd_settings(self) -> AstroPreaddSettings:
@@ -2533,6 +2745,7 @@ class OpportunityHistoryRepository:
         db: aiosqlite.Connection,
         *,
         max_auto_vacuum_bytes: int | None = _DEFAULT_AUTO_VACUUM_MAX_DB_BYTES,
+        vacuum_lock: asyncio.Lock | None = None,
     ):
         self.db = db
         if max_auto_vacuum_bytes is None:
@@ -2546,7 +2759,7 @@ class OpportunityHistoryRepository:
             self.max_auto_vacuum_bytes = _DEFAULT_AUTO_VACUUM_MAX_DB_BYTES
         else:
             self.max_auto_vacuum_bytes = max_auto_vacuum_bytes
-        self._vacuum_lock = asyncio.Lock()
+        self._vacuum_lock = vacuum_lock if vacuum_lock is not None else asyncio.Lock()
         self._last_skip_log_monotonic: float | None = None
 
     def row_from_opportunity(

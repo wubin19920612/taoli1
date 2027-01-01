@@ -13,7 +13,10 @@ import os
 from pathlib import Path
 import re
 import time
+from types import MappingProxyType
 from typing import Any
+
+from app.runtime.perf_flags import perf_event_intel_index_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -127,6 +130,41 @@ class _CachedSnapshot:
     stat_key: tuple[int, int, int]
     payload: dict[str, Any]
     corp_bases: frozenset[str] = field(default_factory=frozenset)
+    corp_by_base: MappingProxyType[str, tuple[dict[str, Any], ...]] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
+    corridors_by_base: MappingProxyType[str, tuple[dict[str, Any], ...]] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
+    depegs_by_base: MappingProxyType[str, tuple[dict[str, Any], ...]] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
+    hip3_by_base: MappingProxyType[str, tuple[dict[str, Any], ...]] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
+    param_by_base: MappingProxyType[str, tuple[dict[str, Any], ...]] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
+    opps_by_base: MappingProxyType[str, tuple[dict[str, Any], ...]] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
+    dividend_corp_by_base: MappingProxyType[str, tuple[Any, ...]] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
+    dividend_param_by_base: MappingProxyType[str, tuple[Any, ...]] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
+
+
+def _freeze_items_by_base(items: Any) -> MappingProxyType[str, tuple[dict[str, Any], ...]]:
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for item in items or ():
+        if not isinstance(item, dict):
+            continue
+        base = _normalize_asset_base(str(item.get("asset") or ""))
+        if base:
+            grouped.setdefault(base, []).append(item)
+    return MappingProxyType({k: tuple(v) for k, v in grouped.items()})
 
 
 class EventIntelContextReader:
@@ -143,6 +181,7 @@ class EventIntelContextReader:
         self.stale_seconds = max(5.0, float(stale_seconds))
         self.filename = filename
         self._cached: _CachedSnapshot | None = None
+        self._last_stat_mono: float = -1e9
 
     @property
     def configured(self) -> bool:
@@ -157,42 +196,81 @@ class EventIntelContextReader:
         path = self._snapshot_path()
         if path is None:
             return None, ""
+        use_index = perf_event_intel_index_enabled()
+        now_mono = time.monotonic()
+        if (
+            use_index
+            and self._cached is not None
+            and 0.0 <= (now_mono - self._last_stat_mono) < min(1.5, self.stale_seconds / 5.0)
+        ):
+            return self._cached.payload, ""
         try:
             st = os.stat(path)
         except FileNotFoundError:
             self._cached = None
+            self._last_stat_mono = -1e9
             return None, "active_context.json 缺失"
         except OSError as exc:
             self._cached = None
+            self._last_stat_mono = -1e9
             return None, f"读取防雷快照失败: {type(exc).__name__}"
 
         stat_key = (st.st_ino, st.st_mtime_ns, st.st_size)
         if self._cached is not None and self._cached.stat_key == stat_key:
+            self._last_stat_mono = now_mono
             return self._cached.payload, ""
 
         try:
             raw = path.read_bytes()
             if len(raw) > 2 * 1024 * 1024:
+                self._cached = None
+                self._last_stat_mono = -1e9
                 return None, "防雷快照超过 2 MiB 安全上限"
             parsed = json.loads(raw.decode("utf-8"))
         except Exception as exc:  # noqa: BLE001 - corrupt export fails closed to stale
+            self._cached = None
+            self._last_stat_mono = -1e9
             return None, f"防雷快照解析失败: {type(exc).__name__}"
 
         if not isinstance(parsed, dict):
+            self._cached = None
+            self._last_stat_mono = -1e9
             return None, "防雷快照格式非法（非 JSON 对象）"
         if parsed.get("schema_version") != SUPPORTED_SCHEMA_VERSION:
+            self._cached = None
+            self._last_stat_mono = -1e9
             return None, f"防雷快照 schema_version 不支持: {parsed.get('schema_version')}"
 
-        corp_bases: set[str] = set()
-        for item in parsed.get("corp_actions") or ():
-            if isinstance(item, dict) and item.get("asset"):
-                corp_bases.add(_normalize_asset_base(str(item["asset"])))
+        from app.services.dividend_context import build_frozen_intel_dividend_indexes
+
+        corp_by_base = _freeze_items_by_base(parsed.get("corp_actions"))
+        div_corp_idx, div_param_idx = build_frozen_intel_dividend_indexes(parsed)
         self._cached = _CachedSnapshot(
             stat_key=stat_key,
             payload=parsed,
-            corp_bases=frozenset(corp_bases),
+            corp_bases=frozenset(corp_by_base.keys()),
+            corp_by_base=corp_by_base,
+            corridors_by_base=_freeze_items_by_base(parsed.get("closed_corridors")),
+            depegs_by_base=_freeze_items_by_base(parsed.get("depeg_freezes")),
+            hip3_by_base=_freeze_items_by_base(parsed.get("hip3_guardrails")),
+            param_by_base=_freeze_items_by_base(parsed.get("funding_param_events")),
+            opps_by_base=_freeze_items_by_base(parsed.get("active_opportunities")),
+            dividend_corp_by_base=div_corp_idx,
+            dividend_param_by_base=div_param_idx,
         )
+        self._last_stat_mono = now_mono
         return parsed, ""
+
+    def get_cached_dividend_indexes(
+        self,
+    ) -> tuple[MappingProxyType[str, tuple[Any, ...]], MappingProxyType[str, tuple[Any, ...]]] | None:
+        """返回与当前快照 stat_key 绑定的预解析派息/调参不可变索引（供 DividendContextIndex O(1) 查表）。"""
+        if not self.configured:
+            return None
+        payload, _err = self._load_payload()
+        if payload is None or self._cached is None:
+            return None
+        return self._cached.dividend_corp_by_base, self._cached.dividend_param_by_base
 
     def health(self, *, now_ms: int | None = None) -> dict[str, Any]:
         ts = now_ms if now_ms is not None else int(time.time() * 1000)
@@ -374,13 +452,18 @@ class EventIntelContextReader:
                 )
             )
 
+        use_fast_index = perf_event_intel_index_enabled() and self._cached is not None
+        snap = self._cached
+
         # 1) 大额派息 / 公司行动（命中即硬红灯，严禁按常规费率开反方向）
-        for item in payload.get("corp_actions") or ():
+        corp_iter = snap.corp_by_base.get(base, ()) if (use_fast_index and snap is not None) else (payload.get("corp_actions") or ())
+        for item in corp_iter:
             if not isinstance(item, dict):
                 continue
-            item_base = _normalize_asset_base(str(item.get("asset") or ""))
-            if item_base != base:
-                continue
+            if not use_fast_index:
+                item_base = _normalize_asset_base(str(item.get("asset") or ""))
+                if item_base != base:
+                    continue
             exp = item.get("expires_at_ms")
             if isinstance(exp, int) and exp > 0 and exp <= ts:
                 continue
@@ -400,12 +483,14 @@ class EventIntelContextReader:
             active_events.append({"kind": "corp_action", **item})
 
         # 2) 充提通道暂停 / 关闭（命中参与交易所或全标的即硬红灯）
-        for item in payload.get("closed_corridors") or ():
+        corridor_iter = snap.corridors_by_base.get(base, ()) if (use_fast_index and snap is not None) else (payload.get("closed_corridors") or ())
+        for item in corridor_iter:
             if not isinstance(item, dict):
                 continue
-            item_base = _normalize_asset_base(str(item.get("asset") or ""))
-            if item_base != base:
-                continue
+            if not use_fast_index:
+                item_base = _normalize_asset_base(str(item.get("asset") or ""))
+                if item_base != base:
+                    continue
             venue = str(item.get("venue") or "").strip().lower()
             if ex_set and venue and venue not in ex_set:
                 continue
@@ -422,12 +507,14 @@ class EventIntelContextReader:
             active_events.append({"kind": "corridor", **item})
 
         # 3) 脱锚冻结
-        for item in payload.get("depeg_freezes") or ():
+        depeg_iter = snap.depegs_by_base.get(base, ()) if (use_fast_index and snap is not None) else (payload.get("depeg_freezes") or ())
+        for item in depeg_iter:
             if not isinstance(item, dict):
                 continue
-            item_base = _normalize_asset_base(str(item.get("asset") or ""))
-            if item_base != base:
-                continue
+            if not use_fast_index:
+                item_base = _normalize_asset_base(str(item.get("asset") or ""))
+                if item_base != base:
+                    continue
             venue = str(item.get("venue") or "").strip().lower()
             red_flags.append(
                 EventIntelRedFlag(
@@ -442,12 +529,14 @@ class EventIntelContextReader:
 
         # 4) Hyperliquid HIP-3 护栏触顶 / 休市（仅当路线涉及 Hyperliquid 或未指定交易所时生效，防误杀 Bybit<->OKX）
         involves_hl = (not ex_set) or bool(ex_set & {"hyperliquid", "hl", "gc-hl"})
-        for item in payload.get("hip3_guardrails") or ():
+        hip3_iter = snap.hip3_by_base.get(base, ()) if (use_fast_index and snap is not None) else (payload.get("hip3_guardrails") or ())
+        for item in hip3_iter:
             if not isinstance(item, dict):
                 continue
-            item_base = _normalize_asset_base(str(item.get("asset") or ""))
-            if item_base != base:
-                continue
+            if not use_fast_index:
+                item_base = _normalize_asset_base(str(item.get("asset") or ""))
+                if item_base != base:
+                    continue
             state = str(item.get("state") or "HIT").upper()
             active_events.append({"kind": "hip3_guardrail", **item})
             if not involves_hl:
@@ -463,12 +552,14 @@ class EventIntelContextReader:
             )
 
         # 5) 近期资费上限/周期静默异动
-        for item in payload.get("funding_param_events") or ():
+        param_iter = snap.param_by_base.get(base, ()) if (use_fast_index and snap is not None) else (payload.get("funding_param_events") or ())
+        for item in param_iter:
             if not isinstance(item, dict):
                 continue
-            item_base = _normalize_asset_base(str(item.get("asset") or ""))
-            if item_base != base:
-                continue
+            if not use_fast_index:
+                item_base = _normalize_asset_base(str(item.get("asset") or ""))
+                if item_base != base:
+                    continue
             exp = item.get("expires_at_ms")
             if isinstance(exp, int) and exp > 0 and exp <= ts:
                 continue
@@ -485,11 +576,13 @@ class EventIntelContextReader:
             active_events.append({"kind": "funding_param", **item})
 
         # 6) 其他活跃事件摘要
-        for item in payload.get("active_opportunities") or ():
+        opps_iter = snap.opps_by_base.get(base, ()) if (use_fast_index and snap is not None) else (payload.get("active_opportunities") or ())
+        for item in opps_iter:
             if not isinstance(item, dict):
                 continue
-            if _normalize_asset_base(str(item.get("asset") or "")) == base:
-                active_events.append({"kind": "event_opportunity", **item})
+            if not use_fast_index and _normalize_asset_base(str(item.get("asset") or "")) != base:
+                continue
+            active_events.append({"kind": "event_opportunity", **item})
 
         return EventIntelSymbolContext(
             configured=True,

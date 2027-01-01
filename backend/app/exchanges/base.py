@@ -9,6 +9,7 @@ import httpx
 
 from app.models.market import MarketSnapshot, MarketType
 from app.models.orderbook import OrderBookLevel, OrderBookSnapshot
+from app.runtime.json_codec import decode_response_json_async
 
 DEFAULT_HEADERS = {"User-Agent": "taoli1-radar/0.1"}
 DEFAULT_TIMEOUT = httpx.Timeout(8.0, connect=2.5, read=6.0, write=5.0, pool=5.0)
@@ -187,7 +188,7 @@ class ExchangeAdapter(ABC):
             try:
                 response = await request_factory()
                 response.raise_for_status()
-                return response.json()
+                return await decode_response_json_async(response)
             except (httpx.TimeoutException, httpx.TransportError, httpx.HTTPStatusError, ValueError) as exc:
                 last_error = exc
                 if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 429:

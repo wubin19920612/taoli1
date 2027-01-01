@@ -787,6 +787,17 @@ class AstroDraftStore:
         )
 
     async def persist(self, rec: AstroDraftRecord, *, now_ms: int | None = None) -> None:
+        from app.runtime.cache_epochs import astro_drafts_write_guard
+
+        if self._db is None:
+            from app.runtime.cache_epochs import bump_astro_drafts_epoch
+
+            bump_astro_drafts_epoch()
+            return
+        with astro_drafts_write_guard():
+            await self._persist_inner(rec, now_ms=now_ms)
+
+    async def _persist_inner(self, rec: AstroDraftRecord, *, now_ms: int | None = None) -> None:
         if self._db is None:
             return
         ts = now_ms if now_ms is not None else int(time.time() * 1000)
@@ -907,7 +918,11 @@ class AstroDraftStore:
             source=source,
             expected_action="CREATE_PAUSED",
         )
+        from app.runtime.cache_epochs import bump_astro_drafts_epoch
+
+        bump_astro_drafts_epoch()
         self._items[draft_id] = rec
+        bump_astro_drafts_epoch()
         return rec, ()
 
     def create_preview_draft(
@@ -946,7 +961,11 @@ class AstroDraftStore:
             diff=list(diff or ()),
             warnings=list(warnings or ()),
         )
+        from app.runtime.cache_epochs import bump_astro_drafts_epoch
+
+        bump_astro_drafts_epoch()
         self._items[draft_id] = rec
+        bump_astro_drafts_epoch()
         return rec, ()
 
     def get(self, draft_id: str) -> AstroDraftRecord | None:
@@ -973,6 +992,12 @@ class AstroDraftStore:
 
     async def clear_finished(self, *, now_ms: int | None = None) -> dict[str, int]:
         """安全清空已完结或已过期草案，严格保护未过期 pending、submitting、unknown 及在途请求。"""
+        from app.runtime.cache_epochs import astro_drafts_write_guard
+
+        with astro_drafts_write_guard():
+            return await self._clear_finished_inner(now_ms=now_ms)
+
+    async def _clear_finished_inner(self, *, now_ms: int | None = None) -> dict[str, int]:
         ts = now_ms if now_ms is not None else int(time.time() * 1000)
         deleted_db = 0
         async with self._db_lock:

@@ -48,6 +48,7 @@ from app.api.routes_triage import (
     TriageUnmuteRequest,
     _triage_service,
     attach_huice_v23_dossier_eval,
+    build_triage_signals_http_response,
     get_huice_v23_shadow_comparison,
     get_triage_ambush,
     get_triage_price_performance,
@@ -594,8 +595,15 @@ async def mobile_triage_signals(
     active_only: bool = Query(default=True),
     include_watch: bool = Query(default=True),
     limit: int = Query(default=50, ge=1, le=200),
-):
-    return await list_triage_signals(request, active_only=active_only, include_watch=include_watch, limit=limit)
+    include_shadow: bool = Query(default=True),
+) -> Response:
+    return await build_triage_signals_http_response(
+        request,
+        active_only=active_only,
+        include_watch=include_watch,
+        limit=limit,
+        include_shadow=include_shadow,
+    )
 
 
 @router.get("/triage/huice-v23-shadow", dependencies=[Depends(require_session)])

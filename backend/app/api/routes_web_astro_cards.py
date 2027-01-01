@@ -137,7 +137,7 @@ async def list_web_astro_cards(
     fresh: bool = Query(default=False),
     session_hash: str = Depends(require_web_full_session),
 ):
-    return await _service(request).list_cards(
+    return await _service(request).list_cards_http_response(
         q=q,
         exchange=exchange,
         state=state,
@@ -145,6 +145,7 @@ async def list_web_astro_cards(
         route=route,
         fresh=fresh,
         session_hash=session_hash,
+        if_none_match=request.headers.get("if-none-match"),
     )
 
 

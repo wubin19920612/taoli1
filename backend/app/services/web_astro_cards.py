@@ -12,7 +12,7 @@ from __future__ import annotations
 import asyncio
 from collections import OrderedDict, deque
 from contextlib import AsyncExitStack
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 import hashlib
 import hmac
@@ -28,6 +28,17 @@ from uuid import uuid4
 
 import aiosqlite
 from fastapi import HTTPException
+from fastapi.responses import Response
+
+from app.runtime.cache_epochs import (
+    astro_cards_write_guard,
+    build_json_or_304_response,
+    bump_astro_cards_epoch,
+    compute_weak_etag,
+    current_astro_cards_epoch,
+    current_astro_drafts_epoch,
+)
+from app.runtime.perf_flags import perf_astro_cards_ttl_ms
 
 from app.models.market import MarketSnapshot, MarketType
 from app.models.settings import FeeSettings
@@ -105,6 +116,20 @@ RECHECK_TIMEOUT_SECONDS = 2.0
 READ_CACHE_TTL_SECONDS = 5.0
 ASTRO_CARDS_LIST_MAX_AGE_SECONDS = 10.0
 ASTRO_CARDS_LIST_SWR_SECONDS = 180.0
+LIST_CACHE_MAX_BUCKETS = 16
+LIST_CACHE_MAX_ITEM_BYTES = 4 * 1024 * 1024
+
+
+@dataclass(frozen=True)
+class _CachedCardsListBucket:
+    created_mono: float
+    response: WebAstroCardsListResponse
+    versions: dict[str, str]
+    exact_conditions: dict[str, dict[str, float | None]]
+    bbo_cards_ref: tuple[WebAstroCard, ...]
+    prune_holding_only: bool
+    raw_json_bytes: bytes
+    etag: str
 
 
 def _accepts_kwarg(fn: object, name: str) -> bool:
@@ -294,22 +319,32 @@ class WebAstroCardService:
         self._last_draft_created_ro: dict[str, int] = {}
         self._mobile_touches: OrderedDict[str, tuple[Any, ...]] = OrderedDict()
         self._attempt_created_cache: OrderedDict[str, tuple[str, int | None]] = OrderedDict()
+        # 有界分桶列表快照缓存（上限 16 桶、单项 <= 4 MiB，登记 cache_census.py；写路径严禁读取）
+        self._list_cache: OrderedDict[tuple[Any, ...], _CachedCardsListBucket] = OrderedDict()
+
+    def _clear_list_cache(self) -> None:
+        self._list_cache.clear()
+        bump_astro_cards_epoch()
 
     def _invalidate_switch_pref_cache(self) -> None:
         self._switch_cache_seq += 1
         self._switch_pref_cache = None
+        self._clear_list_cache()
 
     def _invalidate_unresolved_ops_cache(self) -> None:
         self._ops_cache_seq += 1
         self._unresolved_ops_cache = None
+        self._clear_list_cache()
 
     def invalidate_risk_settings_cache(self) -> None:
         self._risk_cache_seq += 1
         self._risk_settings_cache = None
+        self._clear_list_cache()
 
     def invalidate_time_meta_cache(self) -> None:
         self._time_meta_seq += 1
         self._time_meta_cache = None
+        self._clear_list_cache()
 
     def record_mobile_touch(self, card_id: str, kind: str, now_ms: int | None = None) -> None:
         cid = str(card_id or "").strip()
@@ -515,6 +550,27 @@ class WebAstroCardService:
         browser_label: str,
     ) -> WebAstroSwitchStatus:
         """更新网页/桌面端 Astro 卡片操作确认偏好（服务端持久化，跨端同步）。"""
+        with astro_cards_write_guard():
+            self._list_cache.clear()
+            return await self._set_preferences_inner(
+                confirm_delete=confirm_delete,
+                confirm_toggle=confirm_toggle,
+                source=source,
+                session_hash=session_hash,
+                client_ip=client_ip,
+                browser_label=browser_label,
+            )
+
+    async def _set_preferences_inner(
+        self,
+        *,
+        confirm_delete: bool | None = None,
+        confirm_toggle: bool | None = None,
+        source: str,
+        session_hash: str,
+        client_ip: str,
+        browser_label: str,
+    ) -> WebAstroSwitchStatus:
         now_s = time.time()
         actor = f"{source}:{browser_label or 'web'}"[:80]
         async with self._switch_lock:
@@ -561,6 +617,27 @@ class WebAstroCardService:
         confirm: bool = False,
     ) -> WebAstroSwitchStatus:
         """切换 Web 写运行时开关：关=L0 免确认并递增 write_generation 急停在途请求；开=需确认+审计+急推。"""
+        with astro_cards_write_guard():
+            self._list_cache.clear()
+            return await self._set_runtime_switch_inner(
+                enabled,
+                source=source,
+                session_hash=session_hash,
+                client_ip=client_ip,
+                browser_label=browser_label,
+                confirm=confirm,
+            )
+
+    async def _set_runtime_switch_inner(
+        self,
+        enabled: bool,
+        *,
+        source: str,
+        session_hash: str,
+        client_ip: str,
+        browser_label: str,
+        confirm: bool = False,
+    ) -> WebAstroSwitchStatus:
         if enabled and not confirm:
             raise HTTPException(400, "开启网页改卡开关必须明确确认")
         now_s = time.time()
@@ -826,10 +903,13 @@ class WebAstroCardService:
         monitor = getattr(self.state, "astro_card_gate_monitor", None)
         if monitor is None:
             raise HTTPException(503, "卡片门禁巡检服务尚未就绪")
-        resp, limited = await monitor.refresh_now(enforce_min_interval=True)
-        if limited:
-            raise HTTPException(429, "实盘只读复检过于频繁，请 5 秒后再试")
-        return resp
+        with astro_cards_write_guard():
+            self._list_cache.clear()
+            resp, limited = await monitor.refresh_now(enforce_min_interval=True)
+            if limited:
+                raise HTTPException(429, "实盘只读复检过于频繁，请 5 秒后再试")
+            self._list_cache.clear()
+            return resp
 
     async def _project_single(
         self,
@@ -1344,6 +1424,72 @@ class WebAstroCardService:
                     env_created = c_ms
                 cards[idx].sort_created_key_ms = env_created if env_created > 0 else None
 
+    @staticmethod
+    def _pairs_cache_token(client: Any, pairs: Any) -> tuple[Any, ...]:
+        cached_at = float(getattr(client, "_pairs_cached_at", 0.0) or 0.0)
+        if isinstance(pairs, tuple):
+            return ("ro", id(pairs), cached_at, len(pairs))
+        sig = tuple(
+            (
+                p.get("id"),
+                p.get("name"),
+                p.get("type"),
+                p.get("status"),
+                p.get("disableOpen"),
+                p.get("disableClose"),
+                p.get("openPosition"),
+                p.get("closePosition"),
+                p.get("maxTradeUSDT"),
+                p.get("leverage"),
+                p.get("aPosition"),
+                p.get("bPosition"),
+                p.get("aEntryPrice"),
+                p.get("bEntryPrice"),
+                p.get("rateMultiply"),
+                p.get("regressionValue"),
+            )
+            for p in pairs
+            if isinstance(p, dict)
+        )
+        return ("mut", cached_at, len(pairs), sig)
+
+    def _build_list_cache_key(
+        self,
+        *,
+        pairs_token: tuple[Any, ...],
+        astro_epoch: int,
+        draft_epoch: int,
+        state_norm: str,
+        q_norm: str,
+        ex_norm: str,
+        type_norm: str,
+        route_norm: str,
+    ) -> tuple[Any, ...]:
+        store = getattr(self.state, "snapshot_store", None)
+        store_gen = int(getattr(store, "generation", 0) or 0)
+        store_mver = int(getattr(store, "markets_version", 0) or 0)
+        settings_repo = getattr(self.state, "settings_repo", None)
+        risk_ep = (
+            int(getattr(settings_repo, "risk_epoch", 0) or 0),
+            self._risk_cache_seq,
+        )
+        return (
+            pairs_token,
+            store_gen,
+            store_mver,
+            risk_ep,
+            self._switch_cache_seq,
+            self._ops_cache_seq,
+            self._time_meta_seq,
+            astro_epoch,
+            draft_epoch,
+            state_norm,
+            q_norm,
+            ex_norm,
+            type_norm,
+            route_norm,
+        )
+
     async def list_cards(
         self,
         *,
@@ -1366,6 +1512,35 @@ class WebAstroCardService:
         )
         return resp
 
+    async def list_cards_http_response(
+        self,
+        *,
+        q: str | None = None,
+        exchange: str | None = None,
+        state: str | None = None,
+        pair_type: str | None = None,
+        route: str | None = None,
+        fresh: bool = False,
+        session_hash: str | None = None,
+        if_none_match: str | None = None,
+    ) -> Response:
+        _, _, _, raw_bytes, etag = await self._list_cards_bundle(
+            q=q,
+            exchange=exchange,
+            state=state,
+            pair_type=pair_type,
+            route=route,
+            fresh=fresh,
+            session_hash=session_hash,
+            need_serialized=True,
+        )
+        return build_json_or_304_response(
+            raw_bytes,
+            etag=etag,
+            if_none_match=if_none_match,
+            allow_etag=not fresh,
+        )
+
     async def list_cards_with_versions(
         self,
         *,
@@ -1377,7 +1552,31 @@ class WebAstroCardService:
         fresh: bool = False,
         session_hash: str | None = None,
     ) -> tuple[WebAstroCardsListResponse, dict[str, str], dict[str, dict[str, float | None]]]:
-        """同源快照投影卡片列表并计算 card_id -> params_version 与未 4 位截断条件值，避免 TOCTOU 撕裂与 409 误报。"""
+        resp, versions, exact_conds, _, _ = await self._list_cards_bundle(
+            q=q,
+            exchange=exchange,
+            state=state,
+            pair_type=pair_type,
+            route=route,
+            fresh=fresh,
+            session_hash=session_hash,
+            need_serialized=False,
+        )
+        return resp, versions, exact_conds
+
+    async def _list_cards_bundle(
+        self,
+        *,
+        q: str | None = None,
+        exchange: str | None = None,
+        state: str | None = None,
+        pair_type: str | None = None,
+        route: str | None = None,
+        fresh: bool = False,
+        session_hash: str | None = None,
+        need_serialized: bool = False,
+    ) -> tuple[WebAstroCardsListResponse, dict[str, str], dict[str, dict[str, float | None]], bytes, str]:
+        """同源快照投影卡片列表并支持分桶 1.5s 快照缓存 + BBO/切频同步保活 + 双 bump 防脏回填。"""
         client = self._astro_client()
         if fresh:
             # 列表强制刷新同样施加会话限频与非 L0 令牌桶门禁，保护 L0 刹车预留通道不被耗尽。
@@ -1387,6 +1586,13 @@ class WebAstroCardService:
                 raise HTTPException(429, "卡片列表强制刷新过于频繁，请稍后再试（上限 6 次/分钟）")
             if not self._sdk_bucket.acquire(1, is_l0=False):
                 raise HTTPException(429, "Astro 接口配额繁忙，请稍后再试")
+
+        astro_epoch_snap = current_astro_cards_epoch()
+        draft_epoch_snap = current_astro_drafts_epoch()
+        switch_seq_snap = self._switch_cache_seq
+        ops_seq_snap = self._ops_cache_seq
+        time_meta_seq_snap = self._time_meta_seq
+
         try:
             readonly_fn = getattr(client, "list_pairs_cached_readonly", None)
             if callable(readonly_fn):
@@ -1402,6 +1608,44 @@ class WebAstroCardService:
                 pairs = await client.list_pairs_cached()
         except AstroClientError:
             raise HTTPException(502, "获取 Astro 卡片列表失败（上游不可用或超时）") from None
+
+        state_norm = (state or "").strip().lower()
+        q_norm = (q or "").strip().lower()
+        ex_norm = (exchange or "").strip().lower()
+        type_norm = (pair_type or "").strip().upper()
+        route_norm = (route or "").strip().lower()
+        prune_holding_only = state_norm == "holding"
+
+        ttl_ms = perf_astro_cards_ttl_ms()
+        pairs_token = self._pairs_cache_token(client, pairs)
+        cache_key = self._build_list_cache_key(
+            pairs_token=pairs_token,
+            astro_epoch=astro_epoch_snap,
+            draft_epoch=draft_epoch_snap,
+            state_norm=state_norm,
+            q_norm=q_norm,
+            ex_norm=ex_norm,
+            type_norm=type_norm,
+            route_norm=route_norm,
+        )
+        if not fresh and ttl_ms > 0:
+            now_mono = time.monotonic()
+            hit = self._list_cache.get(cache_key)
+            if hit is not None and (now_mono - hit.created_mono) * 1000.0 < float(ttl_ms):
+                self._list_cache.move_to_end(cache_key)
+                # 保活铁律：缓存命中路径必须同步续期 BBO 白名单与（非 holding 子集时）1h/2h 切频置顶目标
+                bbo_cards = list(hit.bbo_cards_ref)
+                self._touch_live_bbo_sources(bbo_cards, replace=not hit.prune_holding_only)
+                if not hit.prune_holding_only:
+                    self._pin_interval_transition_targets(bbo_cards)
+                return (
+                    hit.response,
+                    dict(hit.versions),
+                    dict(hit.exact_conditions),
+                    hit.raw_json_bytes,
+                    hit.etag,
+                )
+
         cache_age_ms = compute_pairs_cache_age_ms(client)
         now = datetime.now(UTC)
         risk_settings = await self._load_risk_settings_for_list()
@@ -1416,8 +1660,6 @@ class WebAstroCardService:
         unresolved = await self._unresolved_ops_by_card(use_cache=True)
         pf_mem, trading_schedule, fee_settings, liq_risk_monitor, iv_tracker, symbol_index = self._projection_deps()
 
-        state_norm = (state or "").strip().lower()
-        prune_holding_only = state_norm == "holding"
         total_count = len(pairs)
 
         versions_all: dict[str, str] = {}
@@ -1466,12 +1708,6 @@ class WebAstroCardService:
         self._touch_live_bbo_sources(cards, replace=not prune_holding_only)
         if not prune_holding_only:
             self._pin_interval_transition_targets(cards)
-
-        # 轻过滤
-        q_norm = (q or "").strip().lower()
-        ex_norm = (exchange or "").strip().lower()
-        type_norm = (pair_type or "").strip().upper()
-        route_norm = (route or "").strip().lower()
 
         filtered: list[WebAstroCard] = []
         for card in cards:
@@ -1548,20 +1784,66 @@ class WebAstroCardService:
             else None
         )
         # 默认严格保留 Astro 上游原生顺位（最新新增在前），不再按卡名字母排序打乱新增顺序
-        return (
-            WebAstroCardsListResponse(
-                cards=filtered,
-                total_count=total_count,
-                filtered_count=len(filtered),
-                fetched_at_ms=int(now.timestamp() * 1000),
-                cache_age_ms=cache_age_ms,
-                switch=await self.switch_status(use_cache=True),
-                unknown_card_ids=sorted(unresolved.keys()),
-                gate_monitor_status=gate_monitor_status,
-            ),
-            filtered_versions,
-            filtered_exact,
+        resp_model = WebAstroCardsListResponse(
+            cards=filtered,
+            total_count=total_count,
+            filtered_count=len(filtered),
+            fetched_at_ms=int(now.timestamp() * 1000),
+            cache_age_ms=cache_age_ms,
+            switch=await self.switch_status(use_cache=True),
+            unknown_card_ids=sorted(unresolved.keys()),
+            gate_monitor_status=gate_monitor_status,
         )
+
+        can_cache = (
+            ttl_ms > 0
+            and current_astro_cards_epoch() == astro_epoch_snap
+            and current_astro_drafts_epoch() == draft_epoch_snap
+            and self._switch_cache_seq == switch_seq_snap
+            and self._ops_cache_seq == ops_seq_snap
+        )
+        raw_bytes = b""
+        etag = ""
+        if need_serialized or can_cache:
+            # Rust pydantic-core 直出 JSON bytes，严禁 model_dump() + orjson.dumps() 双重分配
+            raw_bytes = resp_model.model_dump_json().encode("utf-8")
+            etag = compute_weak_etag(raw_bytes)
+        if (
+            can_cache
+            and len(raw_bytes) <= LIST_CACHE_MAX_ITEM_BYTES
+            and current_astro_cards_epoch() == astro_epoch_snap
+            and current_astro_drafts_epoch() == draft_epoch_snap
+        ):
+            # 若 _attach_card_timestamps 首次引导更新了 _time_meta_seq，按最新代次计算存储键
+            final_key = (
+                cache_key
+                if self._time_meta_seq == time_meta_seq_snap
+                else self._build_list_cache_key(
+                    pairs_token=pairs_token,
+                    astro_epoch=astro_epoch_snap,
+                    draft_epoch=draft_epoch_snap,
+                    state_norm=state_norm,
+                    q_norm=q_norm,
+                    ex_norm=ex_norm,
+                    type_norm=type_norm,
+                    route_norm=route_norm,
+                )
+            )
+            self._list_cache[final_key] = _CachedCardsListBucket(
+                created_mono=time.monotonic(),
+                response=resp_model,
+                versions=dict(filtered_versions),
+                exact_conditions=dict(filtered_exact),
+                bbo_cards_ref=tuple(cards),
+                prune_holding_only=prune_holding_only,
+                raw_json_bytes=raw_bytes,
+                etag=etag,
+            )
+            self._list_cache.move_to_end(final_key)
+            while len(self._list_cache) > LIST_CACHE_MAX_BUCKETS:
+                self._list_cache.popitem(last=False)
+
+        return resp_model, filtered_versions, filtered_exact, raw_bytes, etag
 
     async def get_card(
         self,
@@ -2668,6 +2950,25 @@ class WebAstroCardService:
         browser_label: str,
     ) -> WebAstroCardCommitResponse:
         """执行实盘卡片修改/开关/安全删卡提交（严格遵循锁、CAS、幂等、unknown 兜底与 L0 绿色通道）。"""
+        with astro_cards_write_guard():
+            self._list_cache.clear()
+            return await self._commit_inner(
+                card_id,
+                req,
+                session_hash=session_hash,
+                client_ip=client_ip,
+                browser_label=browser_label,
+            )
+
+    async def _commit_inner(
+        self,
+        card_id: str,
+        req: WebAstroCardCommitRequest,
+        *,
+        session_hash: str,
+        client_ip: str,
+        browser_label: str,
+    ) -> WebAstroCardCommitResponse:
         if req.kind == "delete":
             return await self._commit_delete(
                 card_id,
@@ -4471,6 +4772,11 @@ class WebAstroCardService:
 
     async def reconcile_op(self, op_id: str, *, session_hash: str) -> WebAstroCardReconcileResponse:
         """只读三态对账（confirmed / not_applied / diverged），仅允许未决状态，绝不向 Astro 发送写请求。"""
+        with astro_cards_write_guard():
+            self._list_cache.clear()
+            return await self._reconcile_op_inner(op_id, session_hash=session_hash)
+
+    async def _reconcile_op_inner(self, op_id: str, *, session_hash: str) -> WebAstroCardReconcileResponse:
         if not self._rate_limiter.admit(f"reconcile:{session_hash}", limit=10, window_seconds=60.0):
             raise HTTPException(429, "对账请求过于频繁，请稍后再试（上限 10 次/分钟）")
 

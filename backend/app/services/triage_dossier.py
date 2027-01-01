@@ -637,6 +637,9 @@ class TriageDossierService:
         self._cache: OrderedDict[tuple[object, ...], tuple[float, _DossierBaseEvidence]] = OrderedDict()
         self._in_flight: dict[tuple[object, ...], _InFlightDossier] = {}
         self._last_force_refresh: OrderedDict[tuple[object, ...], float] = OrderedDict()
+        # /api/triage/signals 有界响应快照缓存与 Single-Flight 合流表（均上限 32，已登记 cache_census.py）
+        self._signals_response_cache: OrderedDict[tuple[object, ...], object] = OrderedDict()
+        self._signals_inflight: dict[tuple[object, ...], asyncio.Task[object]] = {}
 
     @staticmethod
     def _find_market(

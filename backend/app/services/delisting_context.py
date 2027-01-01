@@ -607,11 +607,13 @@ class DelistingContextIndex:
         self._lock = asyncio.Lock()
         self._last_refresh_mono: float | None = None
         self._by_symbol: dict[str, list[DelistingNotice]] = {}
+        self.version: int = 0
 
     def load_announcements(self, announcements: list[ExchangeAnnouncement], *, now: datetime | None = None) -> int:
         current = _as_utc(now) or datetime.now(UTC)
         self._by_symbol = build_delisting_map(announcements, now=current)
         self._last_refresh_mono = time.monotonic()
+        self.version += 1
         return len(self._by_symbol)
 
     async def refresh_if_stale(
@@ -650,6 +652,7 @@ class DelistingContextIndex:
                     rows = await announcement_repo.list(kind=AnnouncementKind.DELISTING, limit=200)
                 self._by_symbol = build_delisting_map(rows, now=current)
                 self._last_refresh_mono = time.monotonic()
+                self.version += 1
                 return True
             except Exception as exc:  # noqa: BLE001 - 公告查询降级绝不阻断主信号引擎
                 logger.warning("DelistingContextIndex refresh failed: %s", type(exc).__name__)

@@ -1352,6 +1352,42 @@ class SemiSignalRepository:
         now_ms: int | None = None,
     ) -> dict[str, Any]:
         """P0-b 统一波次原地写入：按 group_key 唯一维护活跃记录，切路线原地覆盖不撤旧卡、不弹推，仅实质变更才升 ver。"""
+        from app.runtime.cache_epochs import triage_signals_write_guard
+
+        with triage_signals_write_guard():
+            return await self._upsert_unified_wave_signal_inner(
+                candidate,
+                group_key=group_key,
+                wave_id=wave_id,
+                queue_tier=queue_tier,
+                family=family,
+                h_star=h_star,
+                v_star=v_star,
+                defects=defects,
+                frontier_shadow=frontier_shadow,
+                primary_since_ts=primary_since_ts,
+                push_action=push_action,
+                should_increment_ver=should_increment_ver,
+                now_ms=now_ms,
+            )
+
+    async def _upsert_unified_wave_signal_inner(
+        self,
+        candidate: SemiAutoSignalCandidate,
+        *,
+        group_key: str,
+        wave_id: str,
+        queue_tier: str,
+        family: str,
+        h_star: str,
+        v_star: float,
+        defects: Sequence[dict[str, Any]],
+        frontier_shadow: Sequence[dict[str, Any]],
+        primary_since_ts: int,
+        push_action: str,
+        should_increment_ver: bool,
+        now_ms: int | None = None,
+    ) -> dict[str, Any]:
         ts = now_ms if now_ms is not None else int(time.time() * 1000)
         defects_str = json.dumps(list(defects), ensure_ascii=False)
         frontier_str = json.dumps(list(frontier_shadow), ensure_ascii=False)
@@ -1553,6 +1589,26 @@ class SemiSignalRepository:
         now_ms: int | None = None,
     ) -> bool:
         """关闭统一波次记录：仅对曾推过卡且策略要求 SILENT_DISMISS 的记录发 pending_dismiss，其余直接静默归档。"""
+        from app.runtime.cache_epochs import triage_signals_write_guard
+
+        with triage_signals_write_guard():
+            return await self._close_unified_wave_signal_inner(
+                group_key,
+                status=status,
+                reason=reason,
+                push_action=push_action,
+                now_ms=now_ms,
+            )
+
+    async def _close_unified_wave_signal_inner(
+        self,
+        group_key: str,
+        *,
+        status: str = "INVALIDATED",
+        reason: str = "",
+        push_action: str = "SILENT",
+        now_ms: int | None = None,
+    ) -> bool:
         ts = now_ms if now_ms is not None else int(time.time() * 1000)
         next_status = status if status in ("EXPIRED", "INVALIDATED", "DISMISSED") else "INVALIDATED"
         async with self._lock:
@@ -1582,6 +1638,26 @@ class SemiSignalRepository:
             return True
 
     async def upsert_actionable(
+        self,
+        candidate: SemiAutoSignalCandidate,
+        *,
+        now_ms: int | None = None,
+        escalation_edge_delta_pct: float = 0.30,
+        escalation_cooldown_ms: int = 30_000,
+        wave_continuity_window_ms: int = DEFAULT_WAVE_CONTINUITY_WINDOW_SECONDS * 1000,
+    ) -> dict[str, Any]:
+        from app.runtime.cache_epochs import triage_signals_write_guard
+
+        with triage_signals_write_guard():
+            return await self._upsert_actionable_inner(
+                candidate,
+                now_ms=now_ms,
+                escalation_edge_delta_pct=escalation_edge_delta_pct,
+                escalation_cooldown_ms=escalation_cooldown_ms,
+                wave_continuity_window_ms=wave_continuity_window_ms,
+            )
+
+    async def _upsert_actionable_inner(
         self,
         candidate: SemiAutoSignalCandidate,
         *,
@@ -2279,6 +2355,22 @@ class SemiSignalRepository:
         retryable: bool,
         now_ms: int,
     ) -> None:
+        from app.runtime.cache_epochs import triage_signals_write_guard
+
+        with triage_signals_write_guard():
+            await self._resolve_orphan_dismiss_inner(
+                signal_id, wave_ms, ok=ok, retryable=retryable, now_ms=now_ms,
+            )
+
+    async def _resolve_orphan_dismiss_inner(
+        self,
+        signal_id: str,
+        wave_ms: int | None,
+        *,
+        ok: bool,
+        retryable: bool,
+        now_ms: int,
+    ) -> None:
         async with self._lock:
             async with self.db.execute(
                 "SELECT metrics_json FROM semi_signals WHERE signal_id = ?",
@@ -2322,6 +2414,26 @@ class SemiSignalRepository:
             await self.db.commit()
 
     async def mark_pending_dismiss(
+        self,
+        signal_id: str,
+        *,
+        status: str = "INVALIDATED",
+        reason: str = "",
+        now_ms: int | None = None,
+        blocked_legs: list[list[str]] | None = None,
+    ) -> bool:
+        from app.runtime.cache_epochs import triage_signals_write_guard
+
+        with triage_signals_write_guard():
+            return await self._mark_pending_dismiss_inner(
+                signal_id,
+                status=status,
+                reason=reason,
+                now_ms=now_ms,
+                blocked_legs=blocked_legs,
+            )
+
+    async def _mark_pending_dismiss_inner(
         self,
         signal_id: str,
         *,
@@ -2435,6 +2547,28 @@ class SemiSignalRepository:
         now_ms: int | None = None,
     ) -> bool:
         """静默刷新 ACTIVE 信号的实时展示指标、评分与可选告警标：保留全部内部状态字段，不递增 source_version、不改 delivery_state 与 TTL。"""
+        from app.runtime.cache_epochs import triage_signals_write_guard
+
+        with triage_signals_write_guard():
+            return await self._refresh_active_metrics_inner(
+                signal_id,
+                metrics_patch=metrics_patch,
+                score=score,
+                unset_keys=unset_keys,
+                red_flags=red_flags,
+                now_ms=now_ms,
+            )
+
+    async def _refresh_active_metrics_inner(
+        self,
+        signal_id: str,
+        *,
+        metrics_patch: dict[str, Any],
+        score: float | None = None,
+        unset_keys: tuple[str, ...] = (),
+        red_flags: list[dict[str, Any]] | None = None,
+        now_ms: int | None = None,
+    ) -> bool:
         ts = now_ms if now_ms is not None else int(time.time() * 1000)
         async with self._lock:
             async with self.db.execute(
@@ -2569,6 +2703,22 @@ class SemiSignalRepository:
         return count
 
     async def record_delivery_outcome(
+        self,
+        signal_id: str,
+        *,
+        expected_state: str,
+        ok: bool,
+        retryable: bool,
+        now_ms: int,
+    ) -> None:
+        from app.runtime.cache_epochs import triage_signals_write_guard
+
+        with triage_signals_write_guard():
+            await self._record_delivery_outcome_inner(
+                signal_id, expected_state=expected_state, ok=ok, retryable=retryable, now_ms=now_ms,
+            )
+
+    async def _record_delivery_outcome_inner(
         self,
         signal_id: str,
         *,
@@ -4947,15 +5097,20 @@ class SemiSignalEngine:
 
     @_watch_queue.setter
     def _watch_queue(self, items: list[SemiAutoSignalCandidate]) -> None:
+        from app.runtime.cache_epochs import bump_triage_signals_epoch
+
         self._spread_watch_queue = list(items)
         self._funding_watch_queue = []
         self._interval_watch_queue = []
+        bump_triage_signals_epoch()
 
     @property
     def watch_queue(self) -> list[dict[str, Any]]:
         return [item.to_dict() for item in self._merged_watch_candidates()]
 
     def _record_recent_watch(self, items: list[SemiAutoSignalCandidate]) -> None:
+        from app.runtime.cache_epochs import bump_triage_signals_epoch
+
         now_mono = time.monotonic()
         for item in items:
             self._recent_watch_by_id[item.signal_id] = (now_mono, item.to_dict())
@@ -4967,9 +5122,12 @@ class SemiSignalEngine:
                 self._recent_watch_by_id.pop(oldest_key, None)
             else:
                 break
+        bump_triage_signals_epoch()
 
     def evict_recent_watch(self, signal_id: str | None) -> bool:
         """从近期 O/WATCH 内存缓存与当前 O 层队列显式摘除指定 signal_id，防止晋升 S/J 或关闭后旧路线压制 SQLite 真身。"""
+        from app.runtime.cache_epochs import bump_triage_signals_epoch
+
         sid = str(signal_id or "").strip()
         if not sid:
             return False
@@ -4977,6 +5135,8 @@ class SemiSignalEngine:
         if self._o_tier_queue and any(item.signal_id == sid for item in self._o_tier_queue):
             self._o_tier_queue = [item for item in self._o_tier_queue if item.signal_id != sid]
             evicted = True
+        if evicted:
+            bump_triage_signals_epoch()
         return evicted
 
     def get_watch_signal(self, signal_id: str) -> dict[str, Any] | None:
@@ -5052,7 +5212,12 @@ class SemiSignalEngine:
             self._funding_watch_queue = kept_funding
         if rem_interval:
             self._interval_watch_queue = kept_interval
-        return rem_o + rem_spread + rem_funding + rem_interval
+        total_rem = rem_o + rem_spread + rem_funding + rem_interval
+        if total_rem:
+            from app.runtime.cache_epochs import bump_triage_signals_epoch
+
+            bump_triage_signals_epoch()
+        return total_rem
 
     def prune_watch_matching_exchange(
         self,
@@ -5102,7 +5267,12 @@ class SemiSignalEngine:
             self._funding_watch_queue = kept_funding
         if rem_interval:
             self._interval_watch_queue = kept_interval
-        return rem_o + rem_spread + rem_funding + rem_interval
+        total_rem = rem_o + rem_spread + rem_funding + rem_interval
+        if total_rem:
+            from app.runtime.cache_epochs import bump_triage_signals_epoch
+
+            bump_triage_signals_epoch()
+        return total_rem
 
     def _track_breakout(self, route_k: str, is_breaking_out: bool, now_s: int) -> float:
         grace_s = max(0.0, float(self.thresholds.breakout_reset_grace_seconds))
@@ -5142,6 +5312,22 @@ class SemiSignalEngine:
             markets,
             excluded_exchanges=effective_excluded,
             now=now,
+        )
+
+    async def observe_markets_cooperative(
+        self,
+        markets: list[MarketSnapshot],
+        risk_settings: RiskSettings | None = None,
+        *,
+        now: datetime | None = None,
+        budget: Any = None,
+    ) -> int:
+        effective_excluded = self._effective_excluded_exchanges(risk_settings)
+        return await self.premium_funding_memory.observe_markets_cooperative(
+            markets,
+            excluded_exchanges=effective_excluded,
+            now=now,
+            budget=budget,
         )
 
     @staticmethod
@@ -10696,6 +10882,7 @@ class SemiSignalEngine:
         fee_settings: FeeSettings | None = None,
         trading_schedule: Any = None,
         now: datetime | None = None,
+        budget: Any = None,
     ) -> int:
         """每 5s 巡检全部 ACTIVE 信号（按 status='ACTIVE' 索引查询防漏检）：到期、禁所/静音、价差/资费回落、硬红灯或转入错配僵局立即标 pending_dismiss。"""
         if self.repo is None:
@@ -10823,7 +11010,13 @@ class SemiSignalEngine:
                 for rk_item, res_pair in warm_results:
                     prewarmed_route_probes[rk_item] = res_pair
 
-        for sig in active:
+        from app.runtime.cooperative import YieldBudget
+        from app.runtime.perf_flags import perf_yield_ms
+
+        eff_budget = budget if budget is not None else YieldBudget(budget_ms=perf_yield_ms())
+        for sig_idx, sig in enumerate(active):
+            if sig_idx > 0 and sig_idx % 8 == 0:
+                await eff_budget.maybe_yield()
             if sig["status"] != "ACTIVE":
                 continue
             sig_id = str(sig["signal_id"])
@@ -12785,8 +12978,14 @@ class SemiSignalEngine:
         trading_schedule: Any = None,
         now: datetime | None = None,
         slot_seconds: float = 5.0,
+        budget: Any = None,
+        _markets_already_observed: bool = False,
     ) -> dict[str, list[SemiAutoSignalCandidate]]:
         """P0-b 统一机会队列引擎：多视界 V* 准入 + 8 条硬垃圾 + 软瑕疵 + 4 维 ε-前沿 + S/J/O 15 席 + 论点状态机 + 独立推送策略器。"""
+        from app.runtime.cooperative import YieldBudget
+        from app.runtime.perf_flags import perf_yield_ms
+
+        eff_budget = budget if budget is not None else YieldBudget(budget_ms=perf_yield_ms())
         current = now or datetime.now(UTC)
         now_s = int(current.timestamp())
         now_ms = int(current.timestamp() * 1000)
@@ -12806,12 +13005,15 @@ class SemiSignalEngine:
         frozen_keys = frozenset(fake_scorer.frozen) if fake_scorer is not None else frozenset()
         th = self.thresholds
 
-        self.premium_funding_memory.observe_markets(
-            markets, excluded_exchanges=effective_excluded, now=current
-        )
+        if not _markets_already_observed:
+            await self.premium_funding_memory.observe_markets_cooperative(
+                markets, excluded_exchanges=effective_excluded, now=current, budget=eff_budget,
+            )
         markets_by_sym: dict[str, list[MarketSnapshot]] = {}
         market_exact_idx: dict[tuple[str, str, MarketType, str | None, str], MarketSnapshot] = {}
-        for m in markets:
+        for m_idx, m in enumerate(markets):
+            if m_idx > 0 and m_idx % 128 == 0:
+                await eff_budget.maybe_yield()
             sym_k = m.symbol.upper()
             markets_by_sym.setdefault(sym_k, []).append(m)
             ex_l = m.exchange.strip().lower()
@@ -12891,8 +13093,8 @@ class SemiSignalEngine:
             return self.premium_funding_memory.funding_rate_unstable(pf_k, now_s=now_s)
 
         for opp_idx, opp in enumerate(opportunities):
-            if opp_idx > 0 and opp_idx % 200 == 0:
-                await asyncio.sleep(0)
+            if opp_idx > 0 and opp_idx % 64 == 0:
+                await eff_budget.maybe_yield()
             if opp.type == OpportunityType.SS or self._is_reverse_sf(opp):
                 continue
             sym_u = opp.symbol.strip().upper()
@@ -13067,8 +13269,7 @@ class SemiSignalEngine:
                     continue
 
             heavy_eval_count += 1
-            if heavy_eval_count % 20 == 0:
-                await asyncio.sleep(0)
+            await eff_budget.maybe_yield()
 
             anchor = build_venue_anchor(
                 sym_markets,
@@ -14175,8 +14376,13 @@ class SemiSignalEngine:
         now: datetime | None = None,
         slot_seconds: float = 5.0,
         orphan_grace_seconds: float = 30.0,
+        budget: Any = None,
     ) -> int:
         """巡检统一波次的缺失瞬断（GAP 冻结 vs 超时收口）与 SQLite 孤儿 S/J 对账，并驱动 MFE/MAE 后验追踪器。"""
+        from app.runtime.cooperative import YieldBudget
+        from app.runtime.perf_flags import perf_yield_ms
+
+        eff_budget = budget if budget is not None else YieldBudget(budget_ms=perf_yield_ms())
         current = now or datetime.now(UTC)
         now_ms = int(current.timestamp() * 1000)
         _ = (fee_settings, trading_schedule)
@@ -14184,6 +14390,7 @@ class SemiSignalEngine:
 
         if self.feedback_store is not None and markets is not None:
             await self.feedback_store.outcome_tracker.on_markets_tick(markets, now_ms=now_ms)
+            await eff_budget.maybe_yield()
 
         present_syms = {opp.symbol.strip().upper() for opp in opportunities}
         watched_symbols = frozenset(

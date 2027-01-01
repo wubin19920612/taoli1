@@ -292,6 +292,12 @@ class MobileCardControl:
         return (await self.switch_status())["effective"]
 
     async def set_runtime_switch(self, enabled: bool, source: str) -> dict:
+        from app.runtime.cache_epochs import astro_cards_write_guard
+
+        with astro_cards_write_guard():
+            return await self._set_runtime_switch_inner(enabled, source)
+
+    async def _set_runtime_switch_inner(self, enabled: bool, source: str) -> dict:
         if source == "web":
             title = "手机改卡已在网页重新打开" if enabled else "手机改卡已在网页停用"
         else:
@@ -567,6 +573,12 @@ class MobileCardControl:
             logger.warning("手机改卡异常急推失败 card_id=%s", card_id, exc_info=True)
 
     async def control(self, session: str, change: CardControlUpdate, request=None) -> dict | JSONResponse:
+        from app.runtime.cache_epochs import astro_cards_write_guard
+
+        with astro_cards_write_guard():
+            return await self._control_inner(session, change, request=request)
+
+    async def _control_inner(self, session: str, change: CardControlUpdate, request=None) -> dict | JSONResponse:
         field, label = FIELDS[change.field]
         result = {"ok": True, "card_id": change.card_id, "field": change.field, "value": change.value}
         anomaly_response: JSONResponse | None = None
@@ -666,6 +678,14 @@ class MobileCardControl:
         return dict(result, changed=True)
 
     async def update_params(
+        self, request, session: str, change: CardParamsUpdate,
+    ) -> CardParamsResult | JSONResponse:
+        from app.runtime.cache_epochs import astro_cards_write_guard
+
+        with astro_cards_write_guard():
+            return await self._update_params_inner(request, session, change)
+
+    async def _update_params_inner(
         self, request, session: str, change: CardParamsUpdate,
     ) -> CardParamsResult | JSONResponse:
         anomaly_response: JSONResponse | None = None

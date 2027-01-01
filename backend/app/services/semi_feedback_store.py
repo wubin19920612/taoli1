@@ -28,6 +28,7 @@ from uuid import uuid4
 import aiosqlite
 
 from app.models.market import MarketSnapshot, MarketType
+from app.runtime.perf_flags import db_retention_enabled, semi_snapshots_retention_days
 from app.services.semi_queue_valuator import PARAMS_HASH
 
 logger = logging.getLogger(__name__)
@@ -762,45 +763,159 @@ class SemiFeedbackStore:
         self,
         *,
         archive_dir: Path | None = None,
-        retention_days: int = 30,
+        retention_days: int | None = None,
         batch_limit: int = 2_000,
+        chunk_size: int = 1_000,
+        sleep_seconds: float = 0.05,
         now_ms: int | None = None,
     ) -> int:
-        """每日低峰冷归档与分批清理：带标签 / journal / S 强信号永久保留，其余超 30 天导出 .jsonl.gz 后分批删除。"""
+        """低峰冷归档与 LIMIT 1000 分批让步清理（默认 7 天保留）：
+        100% 保护 S 级强信号、已打标快照、未完结 semi_outcomes、活跃 semi_signals、非终态 astro_drafts 与交易留档关联行。
+        """
+        if not db_retention_enabled():
+            return 0
+        eff_days = (
+            semi_snapshots_retention_days(7)
+            if retention_days is None
+            else max(1, int(retention_days))
+        )
         ts = now_ms if now_ms is not None else int(time.time() * 1000)
-        cutoff = ts - int(max(1, retention_days)) * 86_400_000
+        cutoff = ts - eff_days * 86_400_000
+        max_total = max(1, int(batch_limit))
+        per_chunk = max(1, min(1_000, int(chunk_size), max_total))
+
         async with self.db.execute(
             """
-            SELECT s.*
-            FROM semi_snapshots s
-            WHERE s.ts_ms < ?
-              AND s.tier != 'S'
-              AND NOT EXISTS (SELECT 1 FROM semi_labels l WHERE l.snapshot_id = s.id)
-            ORDER BY s.id ASC
-            LIMIT ?
-            """,
-            (cutoff, int(batch_limit)),
-        ) as cur:
-            rows = await cur.fetchall()
-        if not rows:
-            return 0
-        if archive_dir is not None:
-            archive_dir.mkdir(parents=True, exist_ok=True)
-            day_tag = _utc_day(ts)
-            gz_path = archive_dir / f"semi_snapshots_{day_tag}.jsonl.gz"
-            with gzip.open(gz_path, "at", encoding="utf-8") as fh:
-                for r in rows:
-                    fh.write(_safe_json(dict(r)) + "\n")
-        ids = [int(r["id"]) for r in rows]
-        placeholders = ",".join("?" for _ in ids)
-        async with self._write_lock:
-            await self.db.execute(
-                f"DELETE FROM semi_outcomes WHERE snapshot_id IN ({placeholders})",
-                ids,
+            SELECT name FROM sqlite_master
+            WHERE type = 'table'
+              AND name IN ('semi_outcomes', 'semi_signals', 'astro_drafts', 'astro_trade_rounds')
+            """
+        ) as cur_tbl:
+            existing_tables = {str(r["name"]) for r in await cur_tbl.fetchall()}
+
+        has_outcomes_tbl = "semi_outcomes" in existing_tables
+        where_clauses = [
+            "s.ts_ms < ?",
+            "s.tier != 'S'",
+            "NOT EXISTS (SELECT 1 FROM semi_labels l WHERE l.snapshot_id = s.id)",
+        ]
+        if has_outcomes_tbl:
+            # 排除未完结后验记录（pnl_end 为空，或已写入部分 horizon 但尚未满 4 个视界）
+            where_clauses.append(
+                "NOT EXISTS (SELECT 1 FROM semi_outcomes o WHERE o.snapshot_id = s.id AND o.pnl_end IS NULL)"
             )
-            await self.db.execute(
-                f"DELETE FROM semi_snapshots WHERE id IN ({placeholders})",
-                ids,
+            where_clauses.append(
+                "NOT ((SELECT COUNT(*) FROM semi_outcomes o2 WHERE o2.snapshot_id = s.id) BETWEEN 1 AND 3)"
             )
-            await self.db.commit()
-        return len(ids)
+        if "semi_signals" in existing_tables:
+            where_clauses.append(
+                """
+                NOT EXISTS (
+                    SELECT 1 FROM semi_signals sig
+                    WHERE sig.status = 'ACTIVE'
+                      AND (
+                          (s.signal_id IS NOT NULL AND sig.signal_id = s.signal_id)
+                          OR (sig.group_key IS NOT NULL AND sig.group_key = s.group_key)
+                          OR sig.signal_key = s.primary_route_key
+                      )
+                )
+                """
+            )
+        if "astro_drafts" in existing_tables:
+            where_clauses.append(
+                """
+                NOT EXISTS (
+                    SELECT 1 FROM astro_drafts d
+                    WHERE d.status IN ('pending', 'submitting', 'unknown')
+                      AND (
+                          d.route_key = s.primary_route_key
+                          OR (s.signal_id IS NOT NULL AND json_extract(d.plan_json, '$.signal_id') = s.signal_id)
+                          OR UPPER(COALESCE(json_extract(d.plan_json, '$.symbol'), '')) = s.symbol
+                      )
+                )
+                """
+            )
+        if "astro_trade_rounds" in existing_tables:
+            where_clauses.append(
+                "NOT EXISTS (SELECT 1 FROM astro_trade_rounds r WHERE r.open_snapshot_id = s.id)"
+            )
+
+        base_guard_sql = " AND ".join(where_clauses)
+        select_sql = (
+            f"SELECT s.* FROM semi_snapshots s "
+            f"WHERE s.id > ? AND {base_guard_sql} "
+            f"ORDER BY s.id ASC LIMIT ?"
+        )
+
+        def _append_gzip_lines(path: Path, lines: list[str]) -> None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with gzip.open(path, "at", encoding="utf-8") as fh:
+                for ln in lines:
+                    fh.write(ln)
+
+        total_pruned = 0
+        last_seen_id = 0
+        while total_pruned < max_total:
+            step_limit = min(per_chunk, max_total - total_pruned)
+            async with self.db.execute(select_sql, (last_seen_id, cutoff, step_limit)) as cur:
+                raw_rows = await cur.fetchall()
+            if not raw_rows:
+                break
+            last_seen_id = int(raw_rows[-1]["id"])
+            in_mem_now = {int(k) for k in self.outcome_tracker._items.keys()}
+            rows = [r for r in raw_rows if int(r["id"]) not in in_mem_now]
+            if not rows:
+                if len(raw_rows) < step_limit:
+                    break
+                continue
+
+            if archive_dir is not None:
+                day_tag = _utc_day(ts)
+                gz_path = archive_dir / f"semi_snapshots_{day_tag}.jsonl.gz"
+                serialized_lines = [_safe_json(dict(r)) + "\n" for r in rows]
+                if len(serialized_lines) >= 200:
+                    await asyncio.to_thread(_append_gzip_lines, gz_path, serialized_lines)
+                else:
+                    _append_gzip_lines(gz_path, serialized_lines)
+
+            ids = [int(r["id"]) for r in rows]
+            deleted_in_chunk = 0
+            async with self._write_lock:
+                # 消除归档线程切换窗口内的 TOCTOU，并在 Python 侧过滤内存 tracker 避免 SQLite 变量数上限
+                locked_in_mem = {int(k) for k in self.outcome_tracker._items.keys()}
+                candidate_ids = [i for i in ids if i not in locked_in_mem]
+                if candidate_ids:
+                    placeholders = ",".join("?" for _ in candidate_ids)
+                    verify_sql = (
+                        f"SELECT s.id FROM semi_snapshots s "
+                        f"WHERE s.id IN ({placeholders}) AND {base_guard_sql}"
+                    )
+                    async with self.db.execute(verify_sql, (*candidate_ids, cutoff)) as v_cur:
+                        verified_ids = [int(vr["id"]) for vr in await v_cur.fetchall()]
+                else:
+                    verified_ids = []
+                if verified_ids:
+                    v_ph = ",".join("?" for _ in verified_ids)
+                    if has_outcomes_tbl:
+                        await self.db.execute(
+                            f"DELETE FROM semi_outcomes WHERE snapshot_id IN ({v_ph})",
+                            verified_ids,
+                        )
+                    del_cur = await self.db.execute(
+                        f"DELETE FROM semi_snapshots WHERE id IN ({v_ph})",
+                        verified_ids,
+                    )
+                    deleted_in_chunk = (
+                        del_cur.rowcount
+                        if (del_cur.rowcount is not None and del_cur.rowcount > 0)
+                        else len(verified_ids)
+                    )
+                    await self.db.commit()
+
+            total_pruned += deleted_in_chunk
+            if len(raw_rows) < step_limit or total_pruned >= max_total:
+                break
+            if sleep_seconds > 0:
+                await asyncio.sleep(sleep_seconds)
+
+        return total_pruned

@@ -168,7 +168,10 @@ class Settings:
     shadow_shutdown_timeout_seconds: float = 6
     shadow_min_liquidity_usd: float = 0
     shadow_max_open: int = 1500
-    shadow_retention_days: int = 30
+    shadow_retention_days: int = 14
+    db_retention_enabled: bool = True
+    alert_events_retention_days: int = 30
+    semi_snapshots_retention_days: int = 7
     shadow_slippage_bps: str = '{"gt50k":2,"5k-50k":5,"500-5k":15,"lt500":30,"unknown":30}'
     native_route_exchanges: str = "hyperliquid,lighter,bitget"
     crossex_catalog_refresh_seconds: int = 1800
@@ -283,6 +286,15 @@ class Settings:
             raise ValueError("collector_risk_settings_timeout_seconds must be finite and positive")
         if not math.isfinite(self.ah_close_anchor_poll_seconds) or self.ah_close_anchor_poll_seconds < 5.0:
             raise ValueError("ah_close_anchor_poll_seconds must be finite and >= 5.0")
+        if type(self.db_retention_enabled) is not bool:
+            raise ValueError("TAOLI_DB_RETENTION_ENABLED must be boolean")
+        for ret_field, env_label in (
+            ("alert_events_retention_days", "ALERT_EVENTS_RETENTION_DAYS"),
+            ("semi_snapshots_retention_days", "SEMI_SNAPSHOTS_RETENTION_DAYS"),
+        ):
+            ret_val = getattr(self, ret_field)
+            if type(ret_val) is not int or not 1 <= ret_val <= 365:
+                raise ValueError(f"{env_label} must be an integer between 1 and 365")
 
         poll = self.bn_offhours_funding_poll_seconds
         if isinstance(poll, bool) or not isinstance(poll, (int, float)) or not math.isfinite(poll) or poll < 5:
@@ -660,7 +672,14 @@ def get_settings() -> Settings:
         shadow_enabled=bool_env("SHADOW_ENABLED", False),
         shadow_min_open_pct=float(os.getenv("SHADOW_MIN_OPEN_PCT", "0.2")),
         shadow_max_open=int(os.getenv("SHADOW_MAX_OPEN", "1500")),
-        shadow_retention_days=int(os.getenv("SHADOW_RETENTION_DAYS", "30")),
+        shadow_retention_days=int(
+            os.getenv("SHADOW_TRADES_RETENTION_DAYS")
+            or os.getenv("SHADOW_RETENTION_DAYS")
+            or "14"
+        ),
+        db_retention_enabled=bool_env("TAOLI_DB_RETENTION_ENABLED", True),
+        alert_events_retention_days=int(os.getenv("ALERT_EVENTS_RETENTION_DAYS", "30")),
+        semi_snapshots_retention_days=int(os.getenv("SEMI_SNAPSHOTS_RETENTION_DAYS", "7")),
         shadow_child_max_rss_mb=float(os.getenv("SHADOW_CHILD_MAX_RSS_MB", "250")),
         shadow_shutdown_timeout_seconds=float(os.getenv("SHADOW_SHUTDOWN_TIMEOUT_SECONDS", "6")),
         shadow_min_liquidity_usd=float(os.getenv("SHADOW_MIN_LIQUIDITY_USD", "0")),

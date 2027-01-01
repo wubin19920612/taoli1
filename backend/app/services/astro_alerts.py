@@ -859,6 +859,15 @@ class AstroAlertService:
         self, planned: dict, source: str, pair_enabled: bool,
         manual_review: ManualReview | None,
     ) -> tuple[str, str]:
+        from app.runtime.cache_epochs import astro_cards_write_guard
+
+        with astro_cards_write_guard():
+            return await self._submit_variant_inner(planned, source, pair_enabled, manual_review)
+
+    async def _submit_variant_inner(
+        self, planned: dict, source: str, pair_enabled: bool,
+        manual_review: ManualReview | None,
+    ) -> tuple[str, str]:
         key = route_key(planned)
         try:
             await self.attempts.mark_pending(planned, source, pair_enabled)

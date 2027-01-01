@@ -8,6 +8,9 @@ from time import monotonic
 from types import MappingProxyType
 from typing import Any
 
+from app.runtime.cache_epochs import bump_astro_cards_epoch
+
+
 import httpx
 
 
@@ -148,6 +151,7 @@ class AstroSdkClient:
         return await self._mutate_pair("delete", {"id": clean_id})
 
     async def _mutate_pair(self, action: str, pair: dict[str, Any]) -> dict[str, Any]:
+        bump_astro_cards_epoch()
         try:
             response = await self._post(self.config.list_path, {"action": action, "pair": pair})
             code = response.get("code")
@@ -163,6 +167,7 @@ class AstroSdkClient:
             # A read started before this write must not refill the cache or be
             # joined by subsequent readers, even if the write timed out.
             self._pairs_inflight = None
+            bump_astro_cards_epoch()
 
     async def list_pairs_cached(self, max_age_seconds: float = 10.0) -> list[dict[str, Any]]:
         """仅用于展示，建卡/对账前必须用 list_pairs()。返回深拷贝防调用方污染缓存。"""

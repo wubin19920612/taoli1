@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict, defaultdict, deque
+from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 import logging
 from math import isfinite
@@ -19,6 +20,9 @@ from typing import Any, Literal, Sequence
 from app.models.market import MarketSnapshot, MarketType
 from app.models.opportunity import Opportunity
 from app.models.settings import canonical_triage_route_key
+from app.runtime.cooperative import YieldBudget
+from app.runtime.perf_flags import perf_v23_memo_enabled, perf_yield_ms
+from app.services.snapshot_store import V23MarketLookupBundle, build_v23_market_lookup_bundle
 from app.services.big_spread_alert import route_is_muted
 from app.services.dividend_context import (
     DIVIDEND_FLAG_CODE,
@@ -345,6 +349,8 @@ def _project_pair_funding_profile(
     buy_leg: MarketSnapshot,
     sell_leg: MarketSnapshot,
     now_utc: datetime,
+    *,
+    leg_proj_cache: dict[tuple[int, str, float], Any] | None = None,
 ) -> dict[str, Any]:
     """复用主引擎 project_leg_funding 做实时溢价资费预测与离散结算现金流汇总（纯计算，失败优雅回落静态费率，缺资费不伪造高息）。"""
     from app.services.triage_equilibrium import (
@@ -370,8 +376,20 @@ def _project_pair_funding_profile(
     used_discrete = False
     try:
         w_b, w_s = _notional_weights(buy_leg, sell_leg)
-        buy_proj = project_leg_funding(buy_leg, side="long", now=now_u, notional_weight=w_b)
-        sell_proj = project_leg_funding(sell_leg, side="short", now=now_u, notional_weight=w_s)
+        if leg_proj_cache is not None:
+            b_ck = (id(buy_leg), "long", round(float(w_b), 8))
+            buy_proj = leg_proj_cache.get(b_ck)
+            if buy_proj is None:
+                buy_proj = project_leg_funding(buy_leg, side="long", now=now_u, notional_weight=w_b)
+                leg_proj_cache[b_ck] = buy_proj
+            s_ck = (id(sell_leg), "short", round(float(w_s), 8))
+            sell_proj = leg_proj_cache.get(s_ck)
+            if sell_proj is None:
+                sell_proj = project_leg_funding(sell_leg, side="short", now=now_u, notional_weight=w_s)
+                leg_proj_cache[s_ck] = sell_proj
+        else:
+            buy_proj = project_leg_funding(buy_leg, side="long", now=now_u, notional_weight=w_b)
+            sell_proj = project_leg_funding(sell_leg, side="short", now=now_u, notional_weight=w_s)
 
         def _discrete_steps(horizon_hours: float) -> list[tuple[float, bool]]:
             if horizon_hours <= 0.0 or (buy_proj is None and sell_proj is None):
@@ -621,10 +639,12 @@ class HuiceV23ShadowEvaluator:
         # 有界内存容器（已注册到 cache_census.py）
         self._prev_route_spreads: OrderedDict[str, deque[tuple[int, float]]] = OrderedDict()
         self._eval_by_route_key: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._pair_memo_cache: OrderedDict[str, tuple[Any, dict[str, Any]]] = OrderedDict()
         self._tick_history: deque[dict[str, Any]] = deque(maxlen=MAX_TICK_HISTORY)
         self._latest_v23_signals: list[dict[str, Any]] = []
         self._v23_snapshot_waves: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._tick_count: int = 0
+        self._ticking: bool = False
         self._latest_comparison: dict[str, Any] = self._empty_comparison(now_ms=0)
 
     def _empty_comparison(self, *, now_ms: int) -> dict[str, Any]:
@@ -1086,16 +1106,18 @@ class HuiceV23ShadowEvaluator:
         now_s: int,
         *,
         tick_vel_cache: dict[str, float] | None = None,
+        spreads_store: OrderedDict[str, deque[tuple[int, float]]] | None = None,
     ) -> float:
         """60s 有界滑窗价差速率（bp/m），同拍同键幂等缓存防止跨子轨覆写归零。"""
         if tick_vel_cache is not None and route_key in tick_vel_cache:
             return tick_vel_cache[route_key]
-        win = self._prev_route_spreads.get(route_key)
+        target_store = spreads_store if spreads_store is not None else self._prev_route_spreads
+        win = target_store.get(route_key)
         if win is None:
             win = deque(maxlen=24)
-            self._prev_route_spreads[route_key] = win
+            target_store[route_key] = win
         else:
-            self._prev_route_spreads.move_to_end(route_key)
+            target_store.move_to_end(route_key)
         cutoff = now_s - 60
         while len(win) > 1 and win[0][0] < cutoff:
             win.popleft()
@@ -1113,8 +1135,8 @@ class HuiceV23ShadowEvaluator:
             win.append((now_s, open_spread_pct))
         else:
             win[-1] = (now_s, open_spread_pct)
-        while len(self._prev_route_spreads) > MAX_TRACKED_ROUTES:
-            self._prev_route_spreads.popitem(last=False)
+        while len(target_store) > MAX_TRACKED_ROUTES:
+            target_store.popitem(last=False)
         res = round(min(200.0, vel_bp), 2)
         if tick_vel_cache is not None:
             tick_vel_cache[route_key] = res
@@ -1149,11 +1171,65 @@ class HuiceV23ShadowEvaluator:
         while len(self._eval_by_route_key) > MAX_EVAL_CACHE:
             self._eval_by_route_key.popitem(last=False)
 
+    def _put_memo_cache(self, route_key: str, fingerprint: Any, data: dict[str, Any]) -> None:
+        self._pair_memo_cache[route_key] = (fingerprint, data)
+        self._pair_memo_cache.move_to_end(route_key)
+        while len(self._pair_memo_cache) > MAX_EVAL_CACHE:
+            self._pair_memo_cache.popitem(last=False)
+
+    @staticmethod
+    def _leg_memo_fingerprint(m: MarketSnapshot) -> tuple[Any, ...]:
+        return (
+            m.exchange,
+            m.market_type,
+            m.symbol,
+            m.raw_symbol,
+            m.dex,
+            m.original_quote_currency,
+            m.quote,
+            m.bid,
+            m.ask,
+            m.bid_size,
+            m.ask_size,
+            m.mark_price,
+            m.index_price,
+            m.premium_index_pct,
+            m.funding_rate_pct,
+            m.funding_next_rate_pct,
+            m.funding_next_time,
+            m.funding_interval_hours,
+            m.funding_cap_pct,
+            m.funding_floor_pct,
+            m.funding_formula_type,
+            m.volume_24h_usdt,
+        )
+
+    @staticmethod
+    def _fprof_memo_fingerprint(fprof: dict[str, Any]) -> tuple[Any, ...]:
+        steps_by_h = fprof.get("steps_by_h") or {}
+        frozen_steps = tuple(
+            (hk, tuple(steps_by_h.get(hk) or ()))
+            for hk in ("15m", "1h", "4h", "8h")
+        )
+        return (
+            bool(fprof.get("used_discrete")),
+            bool(fprof.get("missing_funding_leg")),
+            frozen_steps,
+            fprof.get("net_hr_pct"),
+            fprof.get("static_net_hr_pct"),
+            fprof.get("carry_8h_pct"),
+            fprof.get("carry_8h_bp"),
+            fprof.get("abs_single_fr_bp"),
+            fprof.get("min_to_settle"),
+            fprof.get("buy_iv"),
+            fprof.get("sell_iv"),
+        )
+
     def _lookup_leg_from_index(
         self,
-        exact_index: dict[tuple[str, str, str, str], MarketSnapshot],
-        raw_index: dict[tuple[str, str, str], MarketSnapshot],
-        sym_index: dict[tuple[str, str, str], MarketSnapshot],
+        exact_index: Mapping[tuple[str, str, str, str], MarketSnapshot],
+        raw_index: Mapping[tuple[str, str, str], MarketSnapshot],
+        sym_index: Mapping[tuple[str, str, str], MarketSnapshot],
         *,
         symbol: str,
         exchange: str,
@@ -1235,8 +1311,12 @@ class HuiceV23ShadowEvaluator:
         tick_vel_cache: dict[str, float] | None = None,
         open_gate_index: Any = None,
         astro_card_gate_monitor: Any = None,
+        spreads_store: OrderedDict[str, deque[tuple[int, float]]] | None = None,
+        leg_proj_cache: dict[tuple[int, str, float], Any] | None = None,
+        memo_updates: list[tuple[str, Any, dict[str, Any]]] | None = None,
     ) -> dict[str, Any]:
         """按 Huice v2.3 m01–m06 评估标准跨所 FF/SF 路线，返回完整通过/拦截诊断。"""
+        _ = interval_transition_tracker
         route = _route_dict_from_legs(buy_leg, sell_leg)
         route_key = _route_key_from_legs(buy_leg, sell_leg)
         pair_type = route["pair_type"]
@@ -1249,87 +1329,43 @@ class HuiceV23ShadowEvaluator:
 
         open_sp = midpoint_spread_pct(buy_leg.ask, sell_leg.bid)
         close_sp = midpoint_spread_pct(buy_leg.bid, sell_leg.ask)
-        vel_1m_bp = self._track_velocity_1m_bp(route_key, open_sp, now_s, tick_vel_cache=tick_vel_cache)
+        vel_1m_bp = self._track_velocity_1m_bp(
+            route_key, open_sp, now_s, tick_vel_cache=tick_vel_cache, spreads_store=spreads_store,
+        )
 
-        vol_b = _safe_float(buy_leg.volume_24h_usdt)
-        vol_s = _safe_float(sell_leg.volume_24h_usdt)
-        vols = [v for v in (vol_b, vol_s) if v is not None and v >= 0.0]
-        min_vol_24h = min(vols) if vols else 0.0
-        bbo_buy_bp = _leg_bbo_full_bp(buy_leg)
-        bbo_sell_bp = _leg_bbo_full_bp(sell_leg)
-        max_bbo_bp = round(max(bbo_buy_bp, bbo_sell_bp), 2)
-
-        # 资费与周期特征（接入 project_leg_funding 实时溢价预测与离散结算现金流）
-        fprof = _project_pair_funding_profile(buy_leg, sell_leg, now_utc)
+        # 资费与周期特征（接入 project_leg_funding 实时溢价预测与离散结算现金流，同拍按单腿记忆化）
+        fprof = _project_pair_funding_profile(
+            buy_leg, sell_leg, now_utc, leg_proj_cache=leg_proj_cache,
+        )
         buy_iv = fprof["buy_iv"]
         sell_iv = fprof["sell_iv"]
-        net_hr_pct = fprof["net_hr_pct"]
-        carry_8h_pct = fprof["carry_8h_pct"]
-        carry_8h_bp = fprof["carry_8h_bp"]
-        active_ivs = [iv for iv in (buy_iv, sell_iv) if iv > 0]
-        fast_iv_h = min(active_ivs) if active_ivs else 8
-        is_iv_mismatch = len(active_ivs) == 2 and active_ivs[0] != active_ivs[1]
-        abs_single_fr_bp = fprof["abs_single_fr_bp"]
-        min_to_settle = fprof["min_to_settle"]
-        settling_this_hour = _is_any_leg_settling_this_hour((buy_leg, sell_leg), now_utc, min_to_settle=min_to_settle)
 
-        rejects: list[dict[str, str]] = []
-        soft_warnings: list[dict[str, str]] = []
-        tradfi_offhours = False
-        tradfi_session_reason: str | None = None
-        reset_blackout = False
-        reset_blackout_reason: str | None = None
+        b_fresh_ok, b_fresh_err = self._is_leg_fresh_and_fx_valid(buy_leg, now_utc)
+        s_fresh_ok, s_fresh_err = self._is_leg_fresh_and_fx_valid(sell_leg, now_utc)
 
-        def _reject(code: str, detail: str) -> None:
-            rejects.append({"code": code, "label": REJECT_LABELS.get(code, code), "detail": detail})
-
-        # 0) 报价新鲜度与真 USDC FX 有效性校验
-        for leg_m in (buy_leg, sell_leg):
-            leg_ok, leg_err = self._is_leg_fresh_and_fx_valid(leg_m, now_utc)
-            if not leg_ok and leg_err:
-                _reject("V23_STALE_OR_MISSING", leg_err)
-                break
-
-        # 0b) #T055: 归一化价格比 >= 2.0× 的未核验量级/面值异常硬拦，严防假机会进队列
-        scale_bad, scale_ratio = is_price_scale_anomaly(
-            buy_leg.bid, buy_leg.ask, sell_leg.bid, sell_leg.ask
-        )
-        if scale_bad and scale_ratio is not None:
-            b_mid = (buy_leg.bid + buy_leg.ask) * 0.5
-            s_mid = (sell_leg.bid + sell_leg.ask) * 0.5
-            _, diag = classify_scale_factor(
-                scale_ratio,
-                direction="low" if b_mid < s_mid else "high",
-            )
-            _reject("V23_COLLAR_OR_INDEX", f"量级/面值异常 {scale_ratio:.2f}×（{diag}）")
-
-        # 1) m01: Tier-D 黑名单 / 下架硬拒
-        if (
-            base_canon in self.pools.tier_d_blacklist
-            or buy_leg.raw_symbol.upper() in DELISTED_AND_CONFLICT_BLACKLIST
-            or sell_leg.raw_symbol.upper() in DELISTED_AND_CONFLICT_BLACKLIST
-        ):
-            _reject("V23_BLACKLIST_DELIST", f"{base_canon} 命中 Huice v2.3 Tier-D 退市/冲突硬黑名单")
-
+        dflag_hard_detail: str | None = None
         if delisting_context is not None:
-            try:
-                dflag = delisting_context.build_red_flag(
-                    symbol,
-                    buy_exchange=buy_ex,
-                    buy_market_type=buy_leg.market_type.value,
-                    sell_exchange=sell_ex,
-                    sell_market_type=sell_leg.market_type.value,
-                    buy_raw_symbol=buy_leg.raw_symbol,
-                    sell_raw_symbol=sell_leg.raw_symbol,
-                    now=now_utc,
-                )
-                if isinstance(dflag, dict) and str(dflag.get("severity") or "").lower() == "hard":
-                    _reject("V23_BLACKLIST_DELIST", str(dflag.get("detail") or dflag.get("title") or "公告下架硬拦截"))
-            except Exception:  # noqa: BLE001
-                pass
+            has_any_delist = (not hasattr(delisting_context, "_by_symbol")) or bool(delisting_context._by_symbol)
+            if has_any_delist:
+                try:
+                    dflag = delisting_context.build_red_flag(
+                        symbol,
+                        buy_exchange=buy_ex,
+                        buy_market_type=buy_leg.market_type.value,
+                        sell_exchange=sell_ex,
+                        sell_market_type=sell_leg.market_type.value,
+                        buy_raw_symbol=buy_leg.raw_symbol,
+                        sell_raw_symbol=sell_leg.raw_symbol,
+                        now=now_utc,
+                    )
+                    if isinstance(dflag, dict) and str(dflag.get("severity") or "").lower() == "hard":
+                        dflag_hard_detail = str(dflag.get("detail") or dflag.get("title") or "公告下架硬拦截")
+                except Exception:  # noqa: BLE001
+                    pass
 
+        contract_delist_reason: str | None = None
         if open_gate_index is not None or astro_card_gate_monitor is not None:
-            contract_delist_blocked, contract_delist_reason = check_cached_route_delist_block(
+            c_blocked, c_reason = check_cached_route_delist_block(
                 buy_exchange=buy_ex,
                 buy_market_type=buy_leg.market_type,
                 buy_raw_symbol=buy_leg.raw_symbol,
@@ -1345,11 +1381,12 @@ class HuiceV23ShadowEvaluator:
                 astro_card_gate_monitor=astro_card_gate_monitor,
                 now=now_utc,
             )
-            if contract_delist_blocked and contract_delist_reason:
-                _reject("V23_BLACKLIST_DELIST", contract_delist_reason)
+            if c_blocked and c_reason:
+                contract_delist_reason = c_reason
 
-        # 1b) #T052: TradFi 股票/ETF 跨所派息窗口 / 无公告疑似派息抢跑硬拦
         dividend_eval_dict: dict[str, Any] | None = None
+        div_triggered_code: str = ""
+        div_triggered_summary: str = ""
         if dividend_context is not None:
             try:
                 b_prem_div = _safe_float(buy_leg.premium_index_pct)
@@ -1387,12 +1424,117 @@ class HuiceV23ShadowEvaluator:
                 )
                 if div_res.triggered:
                     dividend_eval_dict = div_res.to_payload()
-                    if div_res.code == DIVIDEND_FLAG_CODE:
-                        _reject("V23_DIVIDEND_WINDOW", div_res.summary)
-                    elif div_res.code == DIVIDEND_PREPRICE_FLAG_CODE:
-                        _reject("V23_DIVIDEND_PREPRICE_SUSPECT", div_res.summary)
+                    div_triggered_code = div_res.code
+                    div_triggered_summary = div_res.summary
             except Exception:  # noqa: BLE001
                 pass
+
+        p50_pct, p50_known = self._baseline_p50(
+            baseline,
+            pair_type=pair_type,
+            symbol=symbol,
+            buy_ex=buy_ex,
+            buy_mt=buy_leg.market_type.value,
+            sell_ex=sell_ex,
+            sell_mt=sell_leg.market_type.value,
+            open_spread_pct=open_sp,
+            now_s=now_s,
+        )
+
+        use_memo = perf_v23_memo_enabled() and dividend_eval_dict is None
+        memo_fp: Any = None
+        if use_memo:
+            memo_fp = (
+                self.params_hash,
+                self._leg_memo_fingerprint(buy_leg),
+                self._leg_memo_fingerprint(sell_leg),
+                b_fresh_ok,
+                b_fresh_err,
+                s_fresh_ok,
+                s_fresh_err,
+                vel_1m_bp,
+                p50_pct,
+                p50_known,
+                self._fprof_memo_fingerprint(fprof),
+                dflag_hard_detail,
+                contract_delist_reason,
+                excluded_exchanges,
+                allow_core45_recall,
+                now_s // 60,
+            )
+            cached_entry = self._pair_memo_cache.get(route_key)
+            if cached_entry is not None and cached_entry[0] == memo_fp:
+                if memo_updates is None:
+                    self._pair_memo_cache.move_to_end(route_key)
+                return dict(cached_entry[1])
+
+        vol_b = _safe_float(buy_leg.volume_24h_usdt)
+        vol_s = _safe_float(sell_leg.volume_24h_usdt)
+        vols = [v for v in (vol_b, vol_s) if v is not None and v >= 0.0]
+        min_vol_24h = min(vols) if vols else 0.0
+        bbo_buy_bp = _leg_bbo_full_bp(buy_leg)
+        bbo_sell_bp = _leg_bbo_full_bp(sell_leg)
+        max_bbo_bp = round(max(bbo_buy_bp, bbo_sell_bp), 2)
+
+        net_hr_pct = fprof["net_hr_pct"]
+        carry_8h_pct = fprof["carry_8h_pct"]
+        carry_8h_bp = fprof["carry_8h_bp"]
+        active_ivs = [iv for iv in (buy_iv, sell_iv) if iv > 0]
+        fast_iv_h = min(active_ivs) if active_ivs else 8
+        is_iv_mismatch = len(active_ivs) == 2 and active_ivs[0] != active_ivs[1]
+        abs_single_fr_bp = fprof["abs_single_fr_bp"]
+        min_to_settle = fprof["min_to_settle"]
+        settling_this_hour = _is_any_leg_settling_this_hour((buy_leg, sell_leg), now_utc, min_to_settle=min_to_settle)
+
+        rejects: list[dict[str, str]] = []
+        soft_warnings: list[dict[str, str]] = []
+        tradfi_offhours = False
+        tradfi_session_reason: str | None = None
+        reset_blackout = False
+        reset_blackout_reason: str | None = None
+
+        def _reject(code: str, detail: str) -> None:
+            rejects.append({"code": code, "label": REJECT_LABELS.get(code, code), "detail": detail})
+
+        # 0) 报价新鲜度与真 USDC FX 有效性校验
+        for leg_ok, leg_err in ((b_fresh_ok, b_fresh_err), (s_fresh_ok, s_fresh_err)):
+            if not leg_ok and leg_err:
+                _reject("V23_STALE_OR_MISSING", leg_err)
+                break
+
+        # 0b) #T055: 归一化价格比 >= 2.0× 的未核验量级/面值异常硬拦，严防假机会进队列
+        scale_bad, scale_ratio = is_price_scale_anomaly(
+            buy_leg.bid, buy_leg.ask, sell_leg.bid, sell_leg.ask
+        )
+        if scale_bad and scale_ratio is not None:
+            b_mid = (buy_leg.bid + buy_leg.ask) * 0.5
+            s_mid = (sell_leg.bid + sell_leg.ask) * 0.5
+            _, diag = classify_scale_factor(
+                scale_ratio,
+                direction="low" if b_mid < s_mid else "high",
+            )
+            _reject("V23_COLLAR_OR_INDEX", f"量级/面值异常 {scale_ratio:.2f}×（{diag}）")
+
+        # 1) m01: Tier-D 黑名单 / 下架硬拒
+        if (
+            base_canon in self.pools.tier_d_blacklist
+            or buy_leg.raw_symbol.upper() in DELISTED_AND_CONFLICT_BLACKLIST
+            or sell_leg.raw_symbol.upper() in DELISTED_AND_CONFLICT_BLACKLIST
+        ):
+            _reject("V23_BLACKLIST_DELIST", f"{base_canon} 命中 Huice v2.3 Tier-D 退市/冲突硬黑名单")
+
+        if dflag_hard_detail is not None:
+            _reject("V23_BLACKLIST_DELIST", dflag_hard_detail)
+
+        if contract_delist_reason is not None:
+            _reject("V23_BLACKLIST_DELIST", contract_delist_reason)
+
+        # 1b) #T052: TradFi 股票/ETF 跨所派息窗口 / 无公告疑似派息抢跑硬拦
+        if dividend_eval_dict is not None:
+            if div_triggered_code == DIVIDEND_FLAG_CODE:
+                _reject("V23_DIVIDEND_WINDOW", div_triggered_summary)
+            elif div_triggered_code == DIVIDEND_PREPRICE_FLAG_CODE:
+                _reject("V23_DIVIDEND_PREPRICE_SUSPECT", div_triggered_summary)
 
         # 2) m02: TradFi / 亚太休市软提醒（方案 A：不硬拦截，挂 [盘外休市] 黄标由交易员人工拍板；真退市与 HIP-3 撞板仍硬拦）
         for leg_label, leg_m in (("买腿", buy_leg), ("卖腿", sell_leg)):
@@ -1484,17 +1626,6 @@ class HuiceV23ShadowEvaluator:
             _reject("V23_TOXIC_VEL", f"1m 价差速率 {vel_1m_bp:.1f}bp/m 触发毒单拦截 ({exec_dec.blocked_reason})")
 
         # 7) m04: 正交双查表 (ETA_PROD_TABLE x HORIZON_ALPHAS_BY_REGIME) + 实时预测离散结算 + H*(x) 倒计时
-        p50_pct, p50_known = self._baseline_p50(
-            baseline,
-            pair_type=pair_type,
-            symbol=symbol,
-            buy_ex=buy_ex,
-            buy_mt=buy_leg.market_type.value,
-            sell_ex=sell_ex,
-            sell_mt=sell_leg.market_type.value,
-            open_spread_pct=open_sp,
-            now_s=now_s,
-        )
         eff_anchor = p50_pct if p50_known else 0.0
         # 仅对非顺风 Carry / 逆风脉冲启用 |P50| > 0.45% 漂移硬拦；顺风吃息（carry_8h >= 10bp 且正开仓）的高 P50 属正常资费定价基差，不再误杀
         if p50_known and abs(eff_anchor) > 0.45 and (carry_8h_bp < 10.0 or open_sp < 0.0):
@@ -1674,7 +1805,7 @@ class HuiceV23ShadowEvaluator:
         preset = _preset_params_for_card(preset_id, target_notional_u=round(1500.0 * sess_guard.size_multiplier, 2))
         passed = tier in ("S", "J", "O") and not rejects
 
-        return {
+        out_result = {
             "engine_version": V23_ENGINE_VERSION,
             "params_hash": self.params_hash,
             "route_key": route_key,
@@ -1728,25 +1859,20 @@ class HuiceV23ShadowEvaluator:
             **_leg_display_metrics(buy_leg, sell_leg),
             **preset,
         }
+        if use_memo and memo_fp is not None:
+            if memo_updates is not None:
+                memo_updates.append((route_key, memo_fp, out_result))
+            else:
+                self._put_memo_cache(route_key, memo_fp, out_result)
+        return out_result
 
-    def _scan_four_new_weapons(
+    def _group_fresh_futures_by_sym(
         self,
         markets: Sequence[MarketSnapshot],
         *,
         now_utc: datetime,
-        now_s: int,
-        baseline: Any,
-        delisting_context: Any,
         excluded_exchanges: frozenset[str],
-        tick_vel_cache: dict[str, float] | None = None,
-        open_gate_index: Any = None,
-        astro_card_gate_monitor: Any = None,
-    ) -> list[dict[str, Any]]:
-        """直接扫描全量 markets 挖掘 Huice v2.3 四大新武器（同所 UTA / 跨所双 USDC / 0-Fee DEX / 拍前锁息）。"""
-        findings: list[dict[str, Any]] = []
-        seen_keys: set[str] = set()
-
-        # 仅保留新鲜有效、FX 已核验的永续腿
+    ) -> dict[str, list[MarketSnapshot]]:
         futures_by_sym: dict[str, list[MarketSnapshot]] = defaultdict(list)
         for m in markets:
             if m.market_type != MarketType.FUTURE:
@@ -1762,6 +1888,35 @@ class HuiceV23ShadowEvaluator:
             if canon in self.pools.tier_d_blacklist or m.raw_symbol.upper() in DELISTED_AND_CONFLICT_BLACKLIST:
                 continue
             futures_by_sym[m.symbol.upper()].append(m)
+        return futures_by_sym
+
+    def _scan_four_new_weapons(
+        self,
+        markets: Sequence[MarketSnapshot],
+        *,
+        now_utc: datetime,
+        now_s: int,
+        baseline: Any,
+        delisting_context: Any,
+        excluded_exchanges: frozenset[str],
+        tick_vel_cache: dict[str, float] | None = None,
+        open_gate_index: Any = None,
+        astro_card_gate_monitor: Any = None,
+        spreads_store: OrderedDict[str, deque[tuple[int, float]]] | None = None,
+        pregrouped_futures: dict[str, list[MarketSnapshot]] | None = None,
+    ) -> list[dict[str, Any]]:
+        """直接扫描全量 markets 挖掘 Huice v2.3 四大新武器（同所 UTA / 跨所双 USDC / 0-Fee DEX / 拍前锁息）。"""
+        findings: list[dict[str, Any]] = []
+        seen_keys: set[str] = set()
+
+        # 仅保留新鲜有效、FX 已核验的永续腿
+        futures_by_sym = (
+            pregrouped_futures
+            if pregrouped_futures is not None
+            else self._group_fresh_futures_by_sym(
+                markets, now_utc=now_utc, excluded_exchanges=excluded_exchanges,
+            )
+        )
 
         def _is_delist_hard_blocked(bl: MarketSnapshot, sl: MarketSnapshot) -> bool:
             if delisting_context is not None:
@@ -1861,7 +2016,9 @@ class HuiceV23ShadowEvaluator:
                     and max_bbo <= 12.0
                 ):
                     rk = _route_key_from_legs(buy_l, sell_l)
-                    vel_bp = self._track_velocity_1m_bp(rk, open_sp, now_s, tick_vel_cache=tick_vel_cache)
+                    vel_bp = self._track_velocity_1m_bp(
+                        rk, open_sp, now_s, tick_vel_cache=tick_vel_cache, spreads_store=spreads_store,
+                    )
                     sess_guard = evaluate_session_and_reset_guard(
                         ts_utc=now_utc, buy_exchange=ex_name, sell_exchange=ex_name,
                         min_depth20_u=_estimate_pair_depth_u(buy_l, sell_l), target_notional_u=1500.0,
@@ -2159,7 +2316,9 @@ class HuiceV23ShadowEvaluator:
                                 continue
                             csp = midpoint_spread_pct(bl.bid, sl.ask)
                             rk = _route_key_from_legs(bl, sl)
-                            vel_bp = self._track_velocity_1m_bp(rk, osp, now_s, tick_vel_cache=tick_vel_cache)
+                            vel_bp = self._track_velocity_1m_bp(
+                                rk, osp, now_s, tick_vel_cache=tick_vel_cache, spreads_store=spreads_store,
+                            )
                             max_bbo = max(_leg_bbo_full_bp(bl), _leg_bbo_full_bp(sl))
                             est_d20 = _estimate_pair_depth_u(bl, sl)
                             p50_pct, _ = self._baseline_p50(
@@ -2472,86 +2631,26 @@ class HuiceV23ShadowEvaluator:
             "expires_at_ms": now_ms + 300_000,
         }
 
-    def evaluate_tick(
+    def _resolve_market_lookup(
         self,
-        *,
-        opportunities: Sequence[Opportunity],
         markets: Sequence[MarketSnapshot],
-        legacy_actionable: Sequence[dict[str, Any]],
-        legacy_watch: Sequence[dict[str, Any]],
-        baseline: Any = None,
-        delisting_context: Any = None,
-        dividend_context: Any = None,
-        interval_transition_tracker: Any = None,
-        excluded_exchanges: Sequence[str] = (),
-        risk_settings: Any | None = None,
-        open_gate_index: Any = None,
-        astro_card_gate_monitor: Any = None,
-        now: datetime | None = None,
-    ) -> dict[str, Any]:
-        """对同一拍快照执行 Huice v2.3 全量影子/接管评估，生成三类可视化实时对照。"""
-        now_utc = (now or datetime.now(UTC))
-        if now_utc.tzinfo is None:
-            now_utc = now_utc.replace(tzinfo=UTC)
-        else:
-            now_utc = now_utc.astimezone(UTC)
-        now_ms = int(now_utc.timestamp() * 1000)
-        now_s = int(now_utc.timestamp())
+        market_lookup: V23MarketLookupBundle | None,
+    ) -> V23MarketLookupBundle:
+        if market_lookup is not None:
+            return market_lookup
+        return build_v23_market_lookup_bundle(list(markets))
 
-        if self.mode == "off":
-            self._latest_comparison = self._empty_comparison(now_ms=now_ms)
-            self._latest_v23_signals = []
-            return self._latest_comparison
-
-        self._tick_count += 1
-        excl = frozenset(str(e).strip().lower() for e in excluded_exchanges if str(e).strip())
-
-        # 建立 O(1) 行情索引
-        exact_index: dict[tuple[str, str, str, str], MarketSnapshot] = {}
-        raw_index: dict[tuple[str, str, str], MarketSnapshot] = {}
-        sym_index: dict[tuple[str, str, str], MarketSnapshot] = {}
-        bybit_perp_count = 0
-        binance_usdc_count = 0
-        lighter_count = 0
-        for m in markets:
-            ex_l = m.exchange.lower()
-            mt_l = m.market_type.value.lower()
-            raw_l = m.raw_symbol.lower()
-            dex_l = (m.dex or ("main" if ex_l == "hyperliquid" else "")).lower()
-            exact_index[(ex_l, mt_l, raw_l, dex_l)] = m
-            raw_index[(ex_l, mt_l, raw_l)] = m
-            if (ex_l, mt_l, m.symbol.upper()) not in sym_index or _leg_quote(m) == "USDT":
-                sym_index[(ex_l, mt_l, m.symbol.upper())] = m
-            if ex_l == "bybit" and m.market_type == MarketType.FUTURE and m.raw_symbol.upper().endswith("PERP"):
-                bybit_perp_count += 1
-            if ex_l == "binance" and m.market_type == MarketType.FUTURE and m.raw_symbol.upper().endswith("USDC"):
-                binance_usdc_count += 1
-            if ex_l == "lighter":
-                lighter_count += 1
-
-        # 全局时段/黑洞遥测（取主流基准所代表当前时刻状态）
-        global_sess = evaluate_session_and_reset_guard(
-            ts_utc=now_utc,
-            buy_exchange="binance",
-            sell_exchange="bybit",
-            min_depth20_u=50_000.0,
-            target_notional_u=1500.0,
-            any_leg_settling_this_hour=True,
-        )
-
-        # 1) 优先扫描四大新武器（直接扫 markets），同拍共享速率幂等缓存防覆写；统一按 dividend_context 拦截
-        tick_vel_cache: dict[str, float] = {}
-        raw_weapon_hits = self._scan_four_new_weapons(
-            markets,
-            now_utc=now_utc,
-            now_s=now_s,
-            baseline=baseline,
-            delisting_context=delisting_context,
-            excluded_exchanges=excl,
-            tick_vel_cache=tick_vel_cache,
-            open_gate_index=open_gate_index,
-            astro_card_gate_monitor=astro_card_gate_monitor,
-        )
+    def _filter_weapon_hits(
+        self,
+        raw_weapon_hits: Sequence[dict[str, Any]],
+        *,
+        exact_index: Mapping[tuple[str, str, str, str], MarketSnapshot],
+        raw_index: Mapping[tuple[str, str, str], MarketSnapshot],
+        sym_index: Mapping[tuple[str, str, str], MarketSnapshot],
+        risk_settings: Any | None,
+        dividend_context: Any,
+        now_utc: datetime,
+    ) -> list[dict[str, Any]]:
         weapon_hits: list[dict[str, Any]] = []
         for hit in raw_weapon_hits:
             rt = hit.get("route") or {}
@@ -2615,6 +2714,252 @@ class HuiceV23ShadowEvaluator:
                 except Exception:  # noqa: BLE001
                     pass
             weapon_hits.append(hit)
+        return weapon_hits
+
+    def _assemble_tick_outputs(
+        self,
+        *,
+        now_ms: int,
+        next_tick_count: int,
+        global_sess: Any,
+        legacy_actionable_len: int,
+        legacy_watch_len: int,
+        markets_len: int,
+        opps_len: int,
+        counts: tuple[int, int, int],
+        legacy_only_blocked: list[dict[str, Any]],
+        both_matched: list[dict[str, Any]],
+        v23_candidates: list[dict[str, Any]],
+        legacy_route_keys: set[str],
+        reject_code_counts: dict[str, int],
+    ) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
+        bybit_perp_count, binance_usdc_count, lighter_count = counts
+        all_v23_passed_by_rk: dict[str, dict[str, Any]] = {}
+        for bm in both_matched:
+            all_v23_passed_by_rk[bm["route_key"]] = bm["v23"]
+        for cand in v23_candidates:
+            all_v23_passed_by_rk.setdefault(cand["route_key"], cand)
+
+        v23_only_added: list[dict[str, Any]] = []
+        for cand in v23_candidates:
+            rk = cand["route_key"]
+            if rk in legacy_route_keys:
+                continue
+            v23_only_added.append({
+                "comparison_type": "v23_only_added",
+                "shadow_badge": "[v2.3 影子新增]",
+                "route_key": rk,
+                "symbol": cand["symbol"],
+                "pair_type": cand["pair_type"],
+                "route": cand["route"],
+                "v23": cand,
+            })
+
+        legacy_only_blocked.sort(
+            key=lambda x: (0 if x["legacy"]["legacy_queue"] == "actionable" else 1, -float(x["legacy"].get("open_spread_pct") or 0.0))
+        )
+        _tier_rank = {"S": 0, "J": 1, "O": 2}
+        both_matched.sort(
+            key=lambda x: (_tier_rank.get(str(x["v23"].get("tier") or ""), 3), -float(x["v23"].get("v_star") or 0.0))
+        )
+        v23_only_added.sort(
+            key=lambda x: (
+                0 if x["v23"]["sub_track"] in {
+                    "SAME_EXCHANGE_USDC_PULSE", "SAME_EXCHANGE_USDC_CARRY",
+                    "CROSS_USDC_ZERO_FX", "DEX_ZERO_FEE_PULSE", "UNPRICED_LOCKED_TWAP",
+                } else 1,
+                _tier_rank.get(str(x["v23"].get("tier") or ""), 3),
+                -float(x["v23"].get("v_star") or 0.0),
+            )
+        )
+
+        by_sub_track: dict[str, int] = defaultdict(int)
+        for item in all_v23_passed_by_rk.values():
+            by_sub_track[str(item.get("sub_track") or "MODE1_PULSE")] += 1
+
+        all_v23_sorted = sorted(
+            all_v23_passed_by_rk.values(),
+            key=lambda x: (_tier_rank.get(str(x.get("tier") or ""), 3), -float(x.get("v_star") or 0.0)),
+        )
+        staging_signals = [
+            self._to_active_signal_dict(item, now_ms=now_ms)
+            for item in all_v23_sorted[:MAX_ACTIVE_SIGNALS]
+        ]
+        summary = {
+            "mode": self.mode,
+            "legacy_engine_version": LEGACY_ENGINE_VERSION,
+            "legacy_params_hash": LEGACY_PARAMS_HASH,
+            "v23_engine_version": V23_ENGINE_VERSION,
+            "v23_params_hash": self.params_hash,
+            "frozen_policy_sha256": FROZEN_HORIZON_POLICY_SHA256,
+            "lpp_takeover_window_hours": LPP_TAKEOVER_WINDOW_HOURS,
+            "evaluated_at_ms": now_ms,
+            "tick_count": next_tick_count,
+            "session": global_sess.session,
+            "settle_tier": global_sess.settle_tier,
+            "blackout_active": bool(global_sess.block_open_reason),
+            "blackout_reason": global_sess.block_open_reason,
+            "legacy_actionable_count": legacy_actionable_len,
+            "legacy_watch_count": legacy_watch_len,
+            "v23_total_count": len(all_v23_passed_by_rk),
+            "legacy_only_blocked_count": len(legacy_only_blocked),
+            "both_matched_count": len(both_matched),
+            "v23_only_added_count": len(v23_only_added),
+            "by_sub_track": dict(by_sub_track),
+            "by_reject_code": dict(reject_code_counts),
+            "markets_seen": markets_len,
+            "opps_seen": opps_len,
+            "bybit_perp_count": bybit_perp_count,
+            "binance_usdc_count": binance_usdc_count,
+            "lighter_count": lighter_count,
+        }
+        history_entry = {
+            "ts_ms": now_ms,
+            "legacy_actionable": legacy_actionable_len,
+            "v23_total": len(all_v23_passed_by_rk),
+            "blocked": len(legacy_only_blocked),
+            "matched": len(both_matched),
+            "added": len(v23_only_added),
+        }
+        comparison = {
+            "enabled": True,
+            "mode": self.mode,
+            "summary": summary,
+            "legacy_only_blocked": legacy_only_blocked[:MAX_BLOCKED_ROWS],
+            "both_matched": both_matched[:MAX_MATCHED_ROWS],
+            "v23_only_added": v23_only_added[:MAX_ADDED_ROWS],
+        }
+        return comparison, staging_signals, history_entry
+
+    def _build_legacy_missing_leg_blocked(
+        self,
+        *,
+        buy_leg: MarketSnapshot | None,
+        sell_leg: MarketSnapshot | None,
+        b_mt: str,
+        s_mt: str,
+        sig_metrics: dict[str, Any],
+    ) -> dict[str, Any]:
+        b_spot = b_mt == "spot"
+        s_spot = s_mt == "spot"
+        bf = _single_leg_display_fields(buy_leg) if buy_leg is not None else None
+        sf = _single_leg_display_fields(sell_leg) if sell_leg is not None else None
+        same_src = (bf is None and sf is None)
+        b_prem = bf["premium_pct"] if bf is not None else (None if b_spot else _safe_float(sig_metrics.get("buy_premium_pct")))
+        s_prem = sf["premium_pct"] if sf is not None else (None if s_spot else _safe_float(sig_metrics.get("sell_premium_pct")))
+        b_fr = bf["funding_rate_pct"] if bf is not None else (None if b_spot else _safe_float(sig_metrics.get("buy_funding_rate_pct")))
+        s_fr = sf["funding_rate_pct"] if sf is not None else (None if s_spot else _safe_float(sig_metrics.get("sell_funding_rate_pct")))
+        b_iv = bf["funding_interval_hours"] if bf is not None else (None if b_spot else _normalize_interval_hours(sig_metrics.get("buy_funding_interval_hours")))
+        s_iv = sf["funding_interval_hours"] if sf is not None else (None if s_spot else _normalize_interval_hours(sig_metrics.get("sell_funding_interval_hours")))
+        b_cap = bf["funding_cap_pct"] if bf is not None else (None if b_spot else _safe_float(sig_metrics.get("buy_funding_cap_pct")))
+        b_floor = bf["funding_floor_pct"] if bf is not None else (None if b_spot else _safe_float(sig_metrics.get("buy_funding_floor_pct")))
+        s_cap = sf["funding_cap_pct"] if sf is not None else (None if s_spot else _safe_float(sig_metrics.get("sell_funding_cap_pct")))
+        s_floor = sf["funding_floor_pct"] if sf is not None else (None if s_spot else _safe_float(sig_metrics.get("sell_funding_floor_pct")))
+        prem_diff = (
+            _safe_float(sig_metrics.get("premium_diff_pct"))
+            if same_src and not b_spot and not s_spot
+            else None
+        )
+        funding_diff = (
+            _safe_float(sig_metrics.get("funding_diff_pct"))
+            if same_src
+            else None
+        )
+        return {
+            "engine_version": V23_ENGINE_VERSION,
+            "params_hash": self.params_hash,
+            "passed": False,
+            "tier": "BLOCKED",
+            "v_star": None,
+            "open_spread_pct": _safe_float(sig_metrics.get("open_spread_pct")),
+            "close_spread_pct": _safe_float(sig_metrics.get("close_spread_pct")),
+            "min_vol_24h_usdt": _safe_float(sig_metrics.get("min_volume_24h_usdt") or sig_metrics.get("volume_24h_usdt")),
+            "buy_premium_pct": round(b_prem, 4) if b_prem is not None else None,
+            "sell_premium_pct": round(s_prem, 4) if s_prem is not None else None,
+            "premium_diff_pct": round(prem_diff, 4) if prem_diff is not None else None,
+            "buy_funding_rate_pct": round(b_fr, 4) if b_fr is not None else None,
+            "buy_funding_interval_hours": b_iv,
+            "buy_funding_cap_pct": round(b_cap, 4) if b_cap is not None else None,
+            "buy_funding_floor_pct": round(b_floor, 4) if b_floor is not None else None,
+            "sell_funding_rate_pct": round(s_fr, 4) if s_fr is not None else None,
+            "sell_funding_interval_hours": s_iv,
+            "sell_funding_cap_pct": round(s_cap, 4) if s_cap is not None else None,
+            "sell_funding_floor_pct": round(s_floor, 4) if s_floor is not None else None,
+            "funding_diff_pct": round(funding_diff, 4) if funding_diff is not None else None,
+            "rejects": [{
+                "code": "V23_STALE_OR_MISSING",
+                "label": REJECT_LABELS["V23_STALE_OR_MISSING"],
+                "detail": "当前实时行情池缺少该信号的一侧或双侧快照",
+            }],
+        }
+
+    def evaluate_tick(
+        self,
+        *,
+        opportunities: Sequence[Opportunity],
+        markets: Sequence[MarketSnapshot],
+        legacy_actionable: Sequence[dict[str, Any]],
+        legacy_watch: Sequence[dict[str, Any]],
+        baseline: Any = None,
+        delisting_context: Any = None,
+        dividend_context: Any = None,
+        interval_transition_tracker: Any = None,
+        excluded_exchanges: Sequence[str] = (),
+        risk_settings: Any | None = None,
+        open_gate_index: Any = None,
+        astro_card_gate_monitor: Any = None,
+        now: datetime | None = None,
+        market_lookup: V23MarketLookupBundle | None = None,
+    ) -> dict[str, Any]:
+        """对同一拍快照执行 Huice v2.3 全量影子/接管评估，生成三类可视化实时对照。"""
+        now_utc = (now or datetime.now(UTC))
+        if now_utc.tzinfo is None:
+            now_utc = now_utc.replace(tzinfo=UTC)
+        else:
+            now_utc = now_utc.astimezone(UTC)
+        now_ms = int(now_utc.timestamp() * 1000)
+        now_s = int(now_utc.timestamp())
+
+        if self.mode == "off":
+            self._latest_comparison = self._empty_comparison(now_ms=now_ms)
+            self._latest_v23_signals = []
+            return self._latest_comparison
+
+        self._tick_count += 1
+        excl = frozenset(str(e).strip().lower() for e in excluded_exchanges if str(e).strip())
+        exact_index, raw_index, sym_index, counts = self._resolve_market_lookup(markets, market_lookup)
+
+        global_sess = evaluate_session_and_reset_guard(
+            ts_utc=now_utc,
+            buy_exchange="binance",
+            sell_exchange="bybit",
+            min_depth20_u=50_000.0,
+            target_notional_u=1500.0,
+            any_leg_settling_this_hour=True,
+        )
+
+        tick_vel_cache: dict[str, float] = {}
+        tick_leg_proj_cache: dict[tuple[int, str, float], Any] = {}
+        raw_weapon_hits = self._scan_four_new_weapons(
+            markets,
+            now_utc=now_utc,
+            now_s=now_s,
+            baseline=baseline,
+            delisting_context=delisting_context,
+            excluded_exchanges=excl,
+            tick_vel_cache=tick_vel_cache,
+            open_gate_index=open_gate_index,
+            astro_card_gate_monitor=astro_card_gate_monitor,
+        )
+        weapon_hits = self._filter_weapon_hits(
+            raw_weapon_hits,
+            exact_index=exact_index,
+            raw_index=raw_index,
+            sym_index=sym_index,
+            risk_settings=risk_settings,
+            dividend_context=dividend_context,
+            now_utc=now_utc,
+        )
         weapon_by_rk: dict[str, dict[str, Any]] = {}
         evaluated_this_tick: dict[str, dict[str, Any]] = {}
         for hit in weapon_hits:
@@ -2623,7 +2968,6 @@ class HuiceV23ShadowEvaluator:
             evaluated_this_tick[rk] = hit
             self._put_eval_cache(rk, hit)
 
-        # 2) 审计所有旧系统推荐（actionable + watch）→ 归入 ① 旧推·新拦 或 ② 新旧双命中
         legacy_only_blocked: list[dict[str, Any]] = []
         both_matched: list[dict[str, Any]] = []
         legacy_route_keys: set[str] = set()
@@ -2699,58 +3043,13 @@ class HuiceV23ShadowEvaluator:
             if buy_leg is None or sell_leg is None:
                 if legacy_queue == "actionable":
                     reject_code_counts["V23_STALE_OR_MISSING"] += 1
-                    b_spot = b_mt == "spot"
-                    s_spot = s_mt == "spot"
-                    bf = _single_leg_display_fields(buy_leg) if buy_leg is not None else None
-                    sf = _single_leg_display_fields(sell_leg) if sell_leg is not None else None
-                    same_src = (bf is None and sf is None)
-                    b_prem = bf["premium_pct"] if bf is not None else (None if b_spot else _safe_float(sig_metrics.get("buy_premium_pct")))
-                    s_prem = sf["premium_pct"] if sf is not None else (None if s_spot else _safe_float(sig_metrics.get("sell_premium_pct")))
-                    b_fr = bf["funding_rate_pct"] if bf is not None else (None if b_spot else _safe_float(sig_metrics.get("buy_funding_rate_pct")))
-                    s_fr = sf["funding_rate_pct"] if sf is not None else (None if s_spot else _safe_float(sig_metrics.get("sell_funding_rate_pct")))
-                    b_iv = bf["funding_interval_hours"] if bf is not None else (None if b_spot else _normalize_interval_hours(sig_metrics.get("buy_funding_interval_hours")))
-                    s_iv = sf["funding_interval_hours"] if sf is not None else (None if s_spot else _normalize_interval_hours(sig_metrics.get("sell_funding_interval_hours")))
-                    b_cap = bf["funding_cap_pct"] if bf is not None else (None if b_spot else _safe_float(sig_metrics.get("buy_funding_cap_pct")))
-                    b_floor = bf["funding_floor_pct"] if bf is not None else (None if b_spot else _safe_float(sig_metrics.get("buy_funding_floor_pct")))
-                    s_cap = sf["funding_cap_pct"] if sf is not None else (None if s_spot else _safe_float(sig_metrics.get("sell_funding_cap_pct")))
-                    s_floor = sf["funding_floor_pct"] if sf is not None else (None if s_spot else _safe_float(sig_metrics.get("sell_funding_floor_pct")))
-                    prem_diff = (
-                        _safe_float(sig_metrics.get("premium_diff_pct"))
-                        if same_src and not b_spot and not s_spot
-                        else None
+                    v23_blocked = self._build_legacy_missing_leg_blocked(
+                        buy_leg=buy_leg,
+                        sell_leg=sell_leg,
+                        b_mt=b_mt,
+                        s_mt=s_mt,
+                        sig_metrics=sig_metrics,
                     )
-                    funding_diff = (
-                        _safe_float(sig_metrics.get("funding_diff_pct"))
-                        if same_src
-                        else None
-                    )
-                    v23_blocked = {
-                        "engine_version": V23_ENGINE_VERSION,
-                        "params_hash": self.params_hash,
-                        "passed": False,
-                        "tier": "BLOCKED",
-                        "v_star": None,
-                        "open_spread_pct": _safe_float(sig_metrics.get("open_spread_pct")),
-                        "close_spread_pct": _safe_float(sig_metrics.get("close_spread_pct")),
-                        "min_vol_24h_usdt": _safe_float(sig_metrics.get("min_volume_24h_usdt") or sig_metrics.get("volume_24h_usdt")),
-                        "buy_premium_pct": round(b_prem, 4) if b_prem is not None else None,
-                        "sell_premium_pct": round(s_prem, 4) if s_prem is not None else None,
-                        "premium_diff_pct": round(prem_diff, 4) if prem_diff is not None else None,
-                        "buy_funding_rate_pct": round(b_fr, 4) if b_fr is not None else None,
-                        "buy_funding_interval_hours": b_iv,
-                        "buy_funding_cap_pct": round(b_cap, 4) if b_cap is not None else None,
-                        "buy_funding_floor_pct": round(b_floor, 4) if b_floor is not None else None,
-                        "sell_funding_rate_pct": round(s_fr, 4) if s_fr is not None else None,
-                        "sell_funding_interval_hours": s_iv,
-                        "sell_funding_cap_pct": round(s_cap, 4) if s_cap is not None else None,
-                        "sell_funding_floor_pct": round(s_floor, 4) if s_floor is not None else None,
-                        "funding_diff_pct": round(funding_diff, 4) if funding_diff is not None else None,
-                        "rejects": [{
-                            "code": "V23_STALE_OR_MISSING",
-                            "label": REJECT_LABELS["V23_STALE_OR_MISSING"],
-                            "detail": "当前实时行情池缺少该信号的一侧或双侧快照",
-                        }],
-                    }
                     self._put_eval_cache(rk, v23_blocked)
                     legacy_only_blocked.append({
                         "comparison_type": "legacy_only_blocked",
@@ -2780,6 +3079,7 @@ class HuiceV23ShadowEvaluator:
                     tick_vel_cache=tick_vel_cache,
                     open_gate_index=open_gate_index,
                     astro_card_gate_monitor=astro_card_gate_monitor,
+                    leg_proj_cache=tick_leg_proj_cache,
                 )
                 evaluated_this_tick[rk] = v23_eval
                 self._put_eval_cache(rk, v23_eval)
@@ -2822,7 +3122,6 @@ class HuiceV23ShadowEvaluator:
                         "reject_badges": list(dict.fromkeys(rlabels)),
                     })
 
-        # 3) 汇总四大新武器 + 跨所高潜常规池，产出 ③ 旧漏·v2.3 新增
         v23_candidates: list[dict[str, Any]] = list(weapon_hits)
         v23_seen_rk: set[str] = set(weapon_by_rk.keys())
 
@@ -2882,6 +3181,7 @@ class HuiceV23ShadowEvaluator:
                     tick_vel_cache=tick_vel_cache,
                     open_gate_index=open_gate_index,
                     astro_card_gate_monitor=astro_card_gate_monitor,
+                    leg_proj_cache=tick_leg_proj_cache,
                 )
                 evaluated_this_tick[rk] = ev
                 self._put_eval_cache(rk, ev)
@@ -2889,102 +3189,418 @@ class HuiceV23ShadowEvaluator:
                 v23_seen_rk.add(rk)
                 v23_candidates.append(ev)
 
-        # 合并 both_matched 中的 v23 项用于 active 队列与统计
-        all_v23_passed_by_rk: dict[str, dict[str, Any]] = {}
-        for bm in both_matched:
-            all_v23_passed_by_rk[bm["route_key"]] = bm["v23"]
-        for cand in v23_candidates:
-            all_v23_passed_by_rk.setdefault(cand["route_key"], cand)
-
-        v23_only_added: list[dict[str, Any]] = []
-        for cand in v23_candidates:
-            rk = cand["route_key"]
-            if rk in legacy_route_keys:
-                continue
-            v23_only_added.append({
-                "comparison_type": "v23_only_added",
-                "shadow_badge": "[v2.3 影子新增]",
-                "route_key": rk,
-                "symbol": cand["symbol"],
-                "pair_type": cand["pair_type"],
-                "route": cand["route"],
-                "v23": cand,
-            })
-
-        # 排序与有界截断
-        legacy_only_blocked.sort(
-            key=lambda x: (0 if x["legacy"]["legacy_queue"] == "actionable" else 1, -float(x["legacy"].get("open_spread_pct") or 0.0))
+        comparison, staging_signals, history_entry = self._assemble_tick_outputs(
+            now_ms=now_ms,
+            next_tick_count=self._tick_count,
+            global_sess=global_sess,
+            legacy_actionable_len=len(legacy_actionable),
+            legacy_watch_len=len(legacy_watch),
+            markets_len=len(markets),
+            opps_len=len(opportunities),
+            counts=counts,
+            legacy_only_blocked=legacy_only_blocked,
+            both_matched=both_matched,
+            v23_candidates=v23_candidates,
+            legacy_route_keys=legacy_route_keys,
+            reject_code_counts=reject_code_counts,
         )
-        _tier_rank = {"S": 0, "J": 1, "O": 2}
-        both_matched.sort(
-            key=lambda x: (_tier_rank.get(str(x["v23"].get("tier") or ""), 3), -float(x["v23"].get("v_star") or 0.0))
-        )
-        v23_only_added.sort(
-            key=lambda x: (
-                0 if x["v23"]["sub_track"] in {
-                    "SAME_EXCHANGE_USDC_PULSE", "SAME_EXCHANGE_USDC_CARRY",
-                    "CROSS_USDC_ZERO_FX", "DEX_ZERO_FEE_PULSE", "UNPRICED_LOCKED_TWAP",
-                } else 1,
-                _tier_rank.get(str(x["v23"].get("tier") or ""), 3),
-                -float(x["v23"].get("v_star") or 0.0),
-            )
-        )
-
-        by_sub_track: dict[str, int] = defaultdict(int)
-        for item in all_v23_passed_by_rk.values():
-            by_sub_track[str(item.get("sub_track") or "MODE1_PULSE")] += 1
-
-        all_v23_sorted = sorted(
-            all_v23_passed_by_rk.values(),
-            key=lambda x: (_tier_rank.get(str(x.get("tier") or ""), 3), -float(x.get("v_star") or 0.0)),
-        )
-        self._latest_v23_signals = [
-            self._to_active_signal_dict(item, now_ms=now_ms)
-            for item in all_v23_sorted[:MAX_ACTIVE_SIGNALS]
-        ]
-
-        summary = {
-            "mode": self.mode,
-            "legacy_engine_version": LEGACY_ENGINE_VERSION,
-            "legacy_params_hash": LEGACY_PARAMS_HASH,
-            "v23_engine_version": V23_ENGINE_VERSION,
-            "v23_params_hash": self.params_hash,
-            "frozen_policy_sha256": FROZEN_HORIZON_POLICY_SHA256,
-            "lpp_takeover_window_hours": LPP_TAKEOVER_WINDOW_HOURS,
-            "evaluated_at_ms": now_ms,
-            "tick_count": self._tick_count,
-            "session": global_sess.session,
-            "settle_tier": global_sess.settle_tier,
-            "blackout_active": bool(global_sess.block_open_reason),
-            "blackout_reason": global_sess.block_open_reason,
-            "legacy_actionable_count": len(legacy_actionable),
-            "legacy_watch_count": len(legacy_watch),
-            "v23_total_count": len(all_v23_passed_by_rk),
-            "legacy_only_blocked_count": len(legacy_only_blocked),
-            "both_matched_count": len(both_matched),
-            "v23_only_added_count": len(v23_only_added),
-            "by_sub_track": dict(by_sub_track),
-            "by_reject_code": dict(reject_code_counts),
-            "markets_seen": len(markets),
-            "opps_seen": len(opportunities),
-            "bybit_perp_count": bybit_perp_count,
-            "binance_usdc_count": binance_usdc_count,
-            "lighter_count": lighter_count,
-        }
-        self._tick_history.append({
-            "ts_ms": now_ms,
-            "legacy_actionable": len(legacy_actionable),
-            "v23_total": len(all_v23_passed_by_rk),
-            "blocked": len(legacy_only_blocked),
-            "matched": len(both_matched),
-            "added": len(v23_only_added),
-        })
-        self._latest_comparison = {
-            "enabled": True,
-            "mode": self.mode,
-            "summary": summary,
-            "legacy_only_blocked": legacy_only_blocked[:MAX_BLOCKED_ROWS],
-            "both_matched": both_matched[:MAX_MATCHED_ROWS],
-            "v23_only_added": v23_only_added[:MAX_ADDED_ROWS],
-        }
+        self._latest_v23_signals = staging_signals
+        self._tick_history.append(history_entry)
+        self._latest_comparison = comparison
         return self._latest_comparison
+
+    async def evaluate_tick_cooperative(
+        self,
+        *,
+        opportunities: Sequence[Opportunity],
+        markets: Sequence[MarketSnapshot],
+        legacy_actionable: Sequence[dict[str, Any]],
+        legacy_watch: Sequence[dict[str, Any]],
+        budget: YieldBudget | None = None,
+        market_lookup: V23MarketLookupBundle | None = None,
+        baseline: Any = None,
+        delisting_context: Any = None,
+        dividend_context: Any = None,
+        interval_transition_tracker: Any = None,
+        excluded_exchanges: Sequence[str] = (),
+        risk_settings: Any | None = None,
+        open_gate_index: Any = None,
+        astro_card_gate_monitor: Any = None,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """协作式让步 + Copy-on-Publish 影子评估：让步期间零修改共享读视图，拍末无 await 原子发布。"""
+        if self._ticking:
+            return self._latest_comparison
+        eff_budget = budget if budget is not None else YieldBudget(budget_ms=perf_yield_ms())
+        now_utc = (now or datetime.now(UTC))
+        if now_utc.tzinfo is None:
+            now_utc = now_utc.replace(tzinfo=UTC)
+        else:
+            now_utc = now_utc.astimezone(UTC)
+        now_ms = int(now_utc.timestamp() * 1000)
+        now_s = int(now_utc.timestamp())
+
+        if self.mode == "off":
+            empty = self._empty_comparison(now_ms=now_ms)
+            self._latest_comparison = empty
+            self._latest_v23_signals = []
+            return empty
+
+        self._ticking = True
+        try:
+            next_tick_count = self._tick_count + 1
+            excl = frozenset(str(e).strip().lower() for e in excluded_exchanges if str(e).strip())
+            exact_index, raw_index, sym_index, counts = self._resolve_market_lookup(markets, market_lookup)
+            await eff_budget.maybe_yield()
+
+            # Staging 状态：让步期间全部写局部容器，零污染已发布对象
+            staging_prev_spreads: OrderedDict[str, deque[tuple[int, float]]] = OrderedDict(
+                (k, deque(v, maxlen=24)) for k, v in self._prev_route_spreads.items()
+            )
+            staging_eval_updates: list[tuple[str, dict[str, Any]]] = []
+            staging_memo_updates: list[tuple[str, Any, dict[str, Any]]] = []
+            tick_vel_cache: dict[str, float] = {}
+            tick_leg_proj_cache: dict[tuple[int, str, float], Any] = {}
+
+            global_sess = evaluate_session_and_reset_guard(
+                ts_utc=now_utc,
+                buy_exchange="binance",
+                sell_exchange="bybit",
+                min_depth20_u=50_000.0,
+                target_notional_u=1500.0,
+                any_leg_settling_this_hour=True,
+            )
+
+            # 1) 四武器分块协作扫描（每 64 个 symbol 检查一次预算让步）
+            futures_by_sym: dict[str, list[MarketSnapshot]] = defaultdict(list)
+            for m_idx, m in enumerate(markets):
+                if m_idx > 0 and m_idx % 512 == 0:
+                    await eff_budget.maybe_yield()
+                if m.market_type != MarketType.FUTURE:
+                    continue
+                if m.exchange.lower() in excl or m.exchange.lower() in DEFAULT_EXCLUDED_FOR_NEW_TRACKS:
+                    continue
+                if m.bid <= 0 or m.ask <= 0 or m.bid > m.ask:
+                    continue
+                leg_ok, _ = self._is_leg_fresh_and_fx_valid(m, now_utc)
+                if not leg_ok:
+                    continue
+                canon = strip_quote_base(m.symbol)
+                if canon in self.pools.tier_d_blacklist or m.raw_symbol.upper() in DELISTED_AND_CONFLICT_BLACKLIST:
+                    continue
+                futures_by_sym[m.symbol.upper()].append(m)
+
+            sym_items = list(futures_by_sym.items())
+            raw_weapon_hits: list[dict[str, Any]] = []
+            seen_w_keys: set[str] = set()
+            for chunk_start in range(0, len(sym_items), 64):
+                if chunk_start > 0:
+                    await eff_budget.maybe_yield()
+                chunk_dict = dict(sym_items[chunk_start:chunk_start + 64])
+                chunk_hits = self._scan_four_new_weapons(
+                    (),
+                    now_utc=now_utc,
+                    now_s=now_s,
+                    baseline=baseline,
+                    delisting_context=delisting_context,
+                    excluded_exchanges=excl,
+                    tick_vel_cache=tick_vel_cache,
+                    open_gate_index=open_gate_index,
+                    astro_card_gate_monitor=astro_card_gate_monitor,
+                    spreads_store=staging_prev_spreads,
+                    pregrouped_futures=chunk_dict,
+                )
+                for item in chunk_hits:
+                    rk = item["route_key"]
+                    if rk not in seen_w_keys:
+                        seen_w_keys.add(rk)
+                        raw_weapon_hits.append(item)
+            raw_weapon_hits.sort(
+                key=lambda item: (0 if item.get("tier") == "S" else 1, -float(item.get("v_star") or 0.0))
+            )
+
+            weapon_hits = self._filter_weapon_hits(
+                raw_weapon_hits,
+                exact_index=exact_index,
+                raw_index=raw_index,
+                sym_index=sym_index,
+                risk_settings=risk_settings,
+                dividend_context=dividend_context,
+                now_utc=now_utc,
+            )
+            weapon_by_rk: dict[str, dict[str, Any]] = {}
+            evaluated_this_tick: dict[str, dict[str, Any]] = {}
+            for hit in weapon_hits:
+                rk = hit["route_key"]
+                weapon_by_rk[rk] = hit
+                evaluated_this_tick[rk] = hit
+                staging_eval_updates.append((rk, hit))
+
+            await eff_budget.maybe_yield()
+
+            # 2) 旧系统推荐审计（每 25 对检查让步）
+            legacy_only_blocked: list[dict[str, Any]] = []
+            both_matched: list[dict[str, Any]] = []
+            legacy_route_keys: set[str] = set()
+            reject_code_counts: dict[str, int] = defaultdict(int)
+            legacy_inputs: list[tuple[str, dict[str, Any]]] = [
+                *[("actionable", s) for s in legacy_actionable],
+                *[("watch", s) for s in legacy_watch],
+            ]
+            seen_legacy_rk: set[str] = set()
+            pair_eval_counter = 0
+
+            for legacy_queue, sig in legacy_inputs:
+                route = sig.get("route") if isinstance(sig.get("route"), dict) else {}
+                sym = str(route.get("symbol") or sig.get("symbol") or "").strip().upper()
+                b_ex = str(route.get("buy_exchange") or "").strip().lower()
+                s_ex = str(route.get("sell_exchange") or "").strip().lower()
+                b_mt = str(route.get("buy_market_type") or "future").strip().lower()
+                s_mt = str(route.get("sell_market_type") or "future").strip().lower()
+                if not (sym and b_ex and s_ex):
+                    continue
+                if self._is_route_muted(
+                    sym,
+                    {**route, "symbol": sym},
+                    risk_settings=risk_settings,
+                    now=now_utc,
+                ):
+                    continue
+                rk = canonical_triage_route_key(
+                    symbol=sym,
+                    buy_exchange=b_ex,
+                    buy_market_type=b_mt,
+                    buy_raw_symbol=route.get("buy_raw_symbol"),
+                    buy_hl_dex=route.get("buy_hl_dex"),
+                    sell_exchange=s_ex,
+                    sell_market_type=s_mt,
+                    sell_raw_symbol=route.get("sell_raw_symbol"),
+                    sell_hl_dex=route.get("sell_hl_dex"),
+                )
+                if rk in seen_legacy_rk:
+                    continue
+                seen_legacy_rk.add(rk)
+                if legacy_queue == "actionable":
+                    legacy_route_keys.add(rk)
+
+                buy_leg = self._lookup_leg_from_index(
+                    exact_index, raw_index, sym_index,
+                    symbol=sym, exchange=b_ex, market_type=b_mt,
+                    raw_symbol=route.get("buy_raw_symbol"), hl_dex=route.get("buy_hl_dex"),
+                )
+                sell_leg = self._lookup_leg_from_index(
+                    exact_index, raw_index, sym_index,
+                    symbol=sym, exchange=s_ex, market_type=s_mt,
+                    raw_symbol=route.get("sell_raw_symbol"), hl_dex=route.get("sell_hl_dex"),
+                )
+
+                sig_metrics = sig.get("metrics") if isinstance(sig.get("metrics"), dict) else {}
+                legacy_summary = {
+                    "engine_version": LEGACY_ENGINE_VERSION,
+                    "params_hash": LEGACY_PARAMS_HASH,
+                    "signal_id": sig.get("signal_id"),
+                    "legacy_queue": legacy_queue,
+                    "tier": str(sig.get("queue_tier") or sig_metrics.get("queue_tier") or sig.get("tier") or ("ACTION" if legacy_queue == "actionable" else "WATCH")),
+                    "strategy_type": str(sig.get("strategy_type") or "SPREAD_REVERSION"),
+                    "trigger_mode": str(sig_metrics.get("trigger_mode") or sig.get("strategy_type") or "LEGACY"),
+                    "v_star": _safe_float(sig.get("v_star") if sig.get("v_star") is not None else sig_metrics.get("v_star")),
+                    "h_star": str(sig_metrics.get("h_star") or "1h"),
+                    "open_spread_pct": _safe_float(sig_metrics.get("open_spread_pct")),
+                    "score": _safe_float(sig.get("score")),
+                    "exec_mode": "TT",
+                    "leverage": _safe_float(sig_metrics.get("recommended_leverage"), 2.0),
+                    "tranches": max(1, int(round(_safe_float(sig_metrics.get("recommended_steps"), 3.0) or 3.0))),
+                }
+
+                if buy_leg is None or sell_leg is None:
+                    if legacy_queue == "actionable":
+                        reject_code_counts["V23_STALE_OR_MISSING"] += 1
+                        v23_blocked = self._build_legacy_missing_leg_blocked(
+                            buy_leg=buy_leg,
+                            sell_leg=sell_leg,
+                            b_mt=b_mt,
+                            s_mt=s_mt,
+                            sig_metrics=sig_metrics,
+                        )
+                        staging_eval_updates.append((rk, v23_blocked))
+                        legacy_only_blocked.append({
+                            "comparison_type": "legacy_only_blocked",
+                            "route_key": rk,
+                            "symbol": sym,
+                            "pair_type": str(route.get("pair_type") or sig.get("pair_type") or "FF"),
+                            "route": {**route, "symbol": sym},
+                            "legacy": legacy_summary,
+                            "v23": v23_blocked,
+                            "reject_codes": ["V23_STALE_OR_MISSING"],
+                            "reject_badges": [REJECT_LABELS["V23_STALE_OR_MISSING"]],
+                        })
+                    continue
+
+                v23_eval = weapon_by_rk.get(rk)
+                if v23_eval is None:
+                    pair_eval_counter += 1
+                    if pair_eval_counter % 25 == 0:
+                        await eff_budget.maybe_yield()
+                    v23_eval = self._evaluate_standard_pair(
+                        buy_leg,
+                        sell_leg,
+                        now_utc=now_utc,
+                        now_s=now_s,
+                        baseline=baseline,
+                        delisting_context=delisting_context,
+                        dividend_context=dividend_context,
+                        excluded_exchanges=excl,
+                        interval_transition_tracker=interval_transition_tracker,
+                        tick_vel_cache=tick_vel_cache,
+                        open_gate_index=open_gate_index,
+                        astro_card_gate_monitor=astro_card_gate_monitor,
+                        spreads_store=staging_prev_spreads,
+                        leg_proj_cache=tick_leg_proj_cache,
+                        memo_updates=staging_memo_updates,
+                    )
+                    evaluated_this_tick[rk] = v23_eval
+                    staging_eval_updates.append((rk, v23_eval))
+
+                if v23_eval["passed"]:
+                    legacy_route_keys.add(rk)
+                    leg_v = legacy_summary["v_star"]
+                    v_delta = round(v23_eval["v_star"] - leg_v, 4) if leg_v is not None else None
+                    both_matched.append({
+                        "comparison_type": "both_matched",
+                        "route_key": rk,
+                        "symbol": sym,
+                        "pair_type": v23_eval["pair_type"],
+                        "route": v23_eval["route"],
+                        "legacy": legacy_summary,
+                        "v23": v23_eval,
+                        "deltas": {
+                            "v_star_delta_pct": v_delta,
+                            "exec_mode_changed": v23_eval["exec_mode"] != legacy_summary["exec_mode"],
+                            "horizon_changed": v23_eval["h_star"] != legacy_summary["h_star"],
+                            "leverage_changed": v23_eval["effective_leverage"] != legacy_summary["leverage"],
+                        },
+                    })
+                else:
+                    rcodes = [r["code"] for r in v23_eval["rejects"]]
+                    rlabels = [r["label"] for r in v23_eval["rejects"]]
+                    is_hard_block = any(c != "V23_VSTAR_LOW" for c in rcodes)
+                    if legacy_queue == "actionable" or is_hard_block or len(legacy_only_blocked) < 12:
+                        for code in rcodes:
+                            reject_code_counts[code] += 1
+                        legacy_only_blocked.append({
+                            "comparison_type": "legacy_only_blocked",
+                            "route_key": rk,
+                            "symbol": sym,
+                            "pair_type": v23_eval["pair_type"],
+                            "route": v23_eval["route"],
+                            "legacy": legacy_summary,
+                            "v23": v23_eval,
+                            "reject_codes": rcodes,
+                            "reject_badges": list(dict.fromkeys(rlabels)),
+                        })
+
+            # 3) Top-250 标准候选对（每 25 对检查让步）
+            v23_candidates: list[dict[str, Any]] = list(weapon_hits)
+            v23_seen_rk: set[str] = set(weapon_by_rk.keys())
+            candidate_opps: list[Opportunity] = []
+            for o_idx, o in enumerate(opportunities):
+                if o_idx > 0 and o_idx % 512 == 0:
+                    await eff_budget.maybe_yield()
+                if (
+                    o.type.value in {"FF", "SF"}
+                    and o.buy_exchange.lower() not in excl
+                    and o.sell_exchange.lower() not in excl
+                    and (o.open_spread_pct >= 0.45 or abs(o.net_funding_hourly_pct or 0.0) >= 0.03)
+                    and not self._is_route_muted(
+                        o.symbol,
+                        {
+                            "symbol": o.symbol,
+                            "buy_exchange": o.buy_exchange,
+                            "sell_exchange": o.sell_exchange,
+                            "buy_hl_dex": o.buy_dex,
+                            "sell_hl_dex": o.sell_dex,
+                            "buy_raw_symbol": o.buy_raw_symbol,
+                            "sell_raw_symbol": o.sell_raw_symbol,
+                        },
+                        risk_settings=risk_settings,
+                        now=now_utc,
+                    )
+                ):
+                    candidate_opps.append(o)
+            candidate_opps.sort(
+                key=lambda o: max(o.open_spread_pct, abs(o.net_funding_hourly_pct or 0.0) * 8.0),
+                reverse=True,
+            )
+            for opp in candidate_opps[:250]:
+                buy_leg = self._lookup_leg_from_index(
+                    exact_index, raw_index, sym_index,
+                    symbol=opp.symbol, exchange=opp.buy_exchange, market_type=opp.buy_market_type.value,
+                    raw_symbol=opp.buy_raw_symbol, hl_dex=opp.buy_dex,
+                )
+                sell_leg = self._lookup_leg_from_index(
+                    exact_index, raw_index, sym_index,
+                    symbol=opp.symbol, exchange=opp.sell_exchange, market_type=opp.sell_market_type.value,
+                    raw_symbol=opp.sell_raw_symbol, hl_dex=opp.sell_dex,
+                )
+                if buy_leg is None or sell_leg is None:
+                    continue
+                rk = _route_key_from_legs(buy_leg, sell_leg)
+                if rk in v23_seen_rk:
+                    continue
+                ev = evaluated_this_tick.get(rk)
+                if ev is None:
+                    pair_eval_counter += 1
+                    if pair_eval_counter % 25 == 0:
+                        await eff_budget.maybe_yield()
+                    ev = self._evaluate_standard_pair(
+                        buy_leg,
+                        sell_leg,
+                        now_utc=now_utc,
+                        now_s=now_s,
+                        baseline=baseline,
+                        delisting_context=delisting_context,
+                        dividend_context=dividend_context,
+                        excluded_exchanges=excl,
+                        interval_transition_tracker=interval_transition_tracker,
+                        tick_vel_cache=tick_vel_cache,
+                        open_gate_index=open_gate_index,
+                        astro_card_gate_monitor=astro_card_gate_monitor,
+                        spreads_store=staging_prev_spreads,
+                        leg_proj_cache=tick_leg_proj_cache,
+                        memo_updates=staging_memo_updates,
+                    )
+                    evaluated_this_tick[rk] = ev
+                    staging_eval_updates.append((rk, ev))
+                if ev["passed"]:
+                    v23_seen_rk.add(rk)
+                    v23_candidates.append(ev)
+
+            comparison, staging_signals, history_entry = self._assemble_tick_outputs(
+                now_ms=now_ms,
+                next_tick_count=next_tick_count,
+                global_sess=global_sess,
+                legacy_actionable_len=len(legacy_actionable),
+                legacy_watch_len=len(legacy_watch),
+                markets_len=len(markets),
+                opps_len=len(opportunities),
+                counts=counts,
+                legacy_only_blocked=legacy_only_blocked,
+                both_matched=both_matched,
+                v23_candidates=v23_candidates,
+                legacy_route_keys=legacy_route_keys,
+                reject_code_counts=reject_code_counts,
+            )
+
+            # Copy-on-Publish：零 await 同步块一次性原子替换全部公开状态与缓存引用
+            self._tick_count = next_tick_count
+            self._prev_route_spreads = staging_prev_spreads
+            for rk_u, ev_u in staging_eval_updates:
+                self._put_eval_cache(rk_u, ev_u)
+            for rk_m, fp_m, res_m in staging_memo_updates:
+                self._put_memo_cache(rk_m, fp_m, res_m)
+            self._latest_v23_signals = staging_signals
+            self._tick_history.append(history_entry)
+            self._latest_comparison = comparison
+            return self._latest_comparison
+        finally:
+            self._ticking = False

@@ -9,6 +9,54 @@ from app.models.opportunity import Opportunity
 _INSTRUMENT_LOOKUP_EXCHANGE_SET = frozenset(INSTRUMENT_LOOKUP_EXCHANGES)
 
 
+def _snapshot_leg_quote(m: MarketSnapshot) -> str:
+    raw_q = (m.original_quote_currency or "").strip().upper()
+    if raw_q:
+        return raw_q
+    if m.exchange.strip().lower() in {"hyperliquid", "lighter"}:
+        return "USDC"
+    return (m.quote or "USDT").strip().upper() or "USDT"
+
+
+V23MarketLookupBundle = tuple[
+    MappingProxyType[tuple[str, str, str, str], MarketSnapshot],
+    MappingProxyType[tuple[str, str, str], MarketSnapshot],
+    MappingProxyType[tuple[str, str, str], MarketSnapshot],
+    tuple[int, int, int],
+]
+
+
+def build_v23_market_lookup_bundle(markets: list[MarketSnapshot]) -> V23MarketLookupBundle:
+    exact_index: dict[tuple[str, str, str, str], MarketSnapshot] = {}
+    raw_index: dict[tuple[str, str, str], MarketSnapshot] = {}
+    sym_index: dict[tuple[str, str, str], MarketSnapshot] = {}
+    bybit_perp_count = 0
+    binance_usdc_count = 0
+    lighter_count = 0
+    for m in markets:
+        ex_l = m.exchange.lower()
+        mt_l = m.market_type.value.lower() if isinstance(m.market_type, MarketType) else str(m.market_type).lower()
+        raw_l = m.raw_symbol.lower()
+        dex_l = (m.dex or ("main" if ex_l == "hyperliquid" else "")).lower()
+        exact_index[(ex_l, mt_l, raw_l, dex_l)] = m
+        raw_index[(ex_l, mt_l, raw_l)] = m
+        sym_key = (ex_l, mt_l, m.symbol.upper())
+        if sym_key not in sym_index or _snapshot_leg_quote(m) == "USDT":
+            sym_index[sym_key] = m
+        if ex_l == "bybit" and m.market_type == MarketType.FUTURE and m.raw_symbol.upper().endswith("PERP"):
+            bybit_perp_count += 1
+        if ex_l == "binance" and m.market_type == MarketType.FUTURE and m.raw_symbol.upper().endswith("USDC"):
+            binance_usdc_count += 1
+        if ex_l == "lighter":
+            lighter_count += 1
+    return (
+        MappingProxyType(exact_index),
+        MappingProxyType(raw_index),
+        MappingProxyType(sym_index),
+        (bybit_perp_count, binance_usdc_count, lighter_count),
+    )
+
+
 class SnapshotStore:
     def __init__(self) -> None:
         self._lock = RLock()
@@ -26,6 +74,9 @@ class SnapshotStore:
         self._instrument_index_source: list[MarketSnapshot] | None = None
         self._instrument_by_symbol: dict[str, tuple[MarketSnapshot, ...]] = {}
         self._instrument_by_symbol_view: MappingProxyType[str, tuple[MarketSnapshot, ...]] | None = None
+        self._v23_lookup_key: tuple[int, int, int] | None = None
+        self._v23_lookup_source: list[MarketSnapshot] | None = None
+        self._v23_lookup_cache: V23MarketLookupBundle | None = None
         self._opportunities: list[Opportunity] = []
         self._opportunities_version = 0
         self._exchange_errors: dict[str, str] = {}
@@ -35,6 +86,9 @@ class SnapshotStore:
         self._instrument_index_source = None
         self._instrument_by_symbol = {}
         self._instrument_by_symbol_view = None
+        self._v23_lookup_key = None
+        self._v23_lookup_source = None
+        self._v23_lookup_cache = None
 
     def set_markets(self, markets: list[MarketSnapshot]) -> None:
         with self._lock:
@@ -132,6 +186,31 @@ class SnapshotStore:
             self._instrument_index_source = raw_markets
             self._instrument_index_key = cache_key
             return view
+
+    def get_v23_market_lookup(self) -> V23MarketLookupBundle:
+        """按 markets_version 懒构建只读共享查找索引，避免影子/评估循环每拍重建 3 个 9,600+ 项字典。"""
+        with self._lock:
+            raw_markets = self._all_markets if self._all_markets is not None else self._markets
+            cache_key = (self.generation, self.markets_version, len(raw_markets))
+            if (
+                self._v23_lookup_key == cache_key
+                and self._v23_lookup_source is raw_markets
+                and self._v23_lookup_cache is not None
+            ):
+                return self._v23_lookup_cache
+            bundle = build_v23_market_lookup_bundle(raw_markets)
+            self._v23_lookup_cache = bundle
+            self._v23_lookup_source = raw_markets
+            self._v23_lookup_key = cache_key
+            return bundle
+
+    def get_all_markets_with_v23_lookup(self) -> tuple[list[MarketSnapshot], V23MarketLookupBundle]:
+        """在同一把锁内原子返回全量市场副本与同版本共享查找索引。"""
+        with self._lock:
+            raw_markets = self._all_markets if self._all_markets is not None else self._markets
+            markets_copy = list(raw_markets)
+            bundle = self.get_v23_market_lookup()
+            return markets_copy, bundle
 
     def set_opportunities(self, opportunities: list[Opportunity]) -> None:
         with self._lock:

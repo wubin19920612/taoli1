@@ -145,20 +145,46 @@ def _market_pf_key(
     return (ex_norm, mt, sym_norm, raw_norm, dex_norm)
 
 
+def _is_venue_excluded_cached(
+    excluded_exchanges: frozenset[str],
+    market: MarketSnapshot,
+    cache: dict[tuple[frozenset[str], str, str | None], bool] | None,
+) -> bool:
+    if not excluded_exchanges:
+        return False
+    if cache is None:
+        return venues_match_any(excluded_exchanges, market.exchange, market.dex, market.raw_symbol)
+    from app.models.settings import effective_leg_hl_dex
+
+    ex_low = (market.exchange or "").strip().lower()
+    eff_dex = effective_leg_hl_dex(ex_low, market.dex, market.raw_symbol)
+    vkey = (excluded_exchanges, ex_low, eff_dex)
+    hit = cache.get(vkey)
+    if hit is not None:
+        return hit
+    if len(cache) >= 128:
+        cache.clear()
+    matched = venues_match_any(excluded_exchanges, market.exchange, market.dex, market.raw_symbol)
+    cache[vkey] = matched
+    return matched
+
+
 def build_spot_median_map(
     markets: list[MarketSnapshot],
     *,
     now: datetime,
     excluded_exchanges: frozenset[str] = frozenset(),
     max_age_seconds: float = 60.0,
+    venue_match_cache: dict[tuple[frozenset[str], str, str | None], bool] | None = None,
 ) -> dict[str, float]:
     """仅用同标的同刻健康【现货】中位价构建兜底参考（严禁混入永续合约，防止集体贴水掩盖真实溢价）。"""
     ts = now.timestamp()
+    excl_fs = excluded_exchanges if isinstance(excluded_exchanges, frozenset) else frozenset(excluded_exchanges)
     by_sym: dict[str, list[float]] = {}
     for m in markets:
         if m.market_type != MarketType.SPOT:
             continue
-        if venues_match_any(excluded_exchanges, m.exchange, m.dex, m.raw_symbol):
+        if _is_venue_excluded_cached(excl_fs, m, venue_match_cache):
             continue
         if m.bid <= 0 or m.ask <= 0 or m.bid > m.ask:
             continue
@@ -336,6 +362,7 @@ class _MarketPFRing:
         "pending_cap_hits",
         "last_iv_jump",
         "last_cap_jump",
+        "last_seen_s",
     )
 
     def __init__(self) -> None:
@@ -360,6 +387,7 @@ class _MarketPFRing:
         self.pending_cap_hits: int = 0
         self.last_iv_jump: tuple[int, int, int] | None = None
         self.last_cap_jump: tuple[float, float, int] | None = None
+        self.last_seen_s: int = 0
 
     def observe(
         self,
@@ -529,6 +557,8 @@ class RollingPremiumFundingMemory:
     def __init__(self, *, max_markets: int = _PF_MAX_MARKETS) -> None:
         self.max_markets = max(128, int(max_markets))
         self._rings: OrderedDict[tuple[str, str, str, str, str], _MarketPFRing] = OrderedDict()
+        self._venue_match_cache: dict[tuple[frozenset[str], str, str | None], bool] = {}
+        self._lru_order_dirty: bool = False
 
     def _lookup_ring(self, key: tuple[str, str, str, str, str]) -> _MarketPFRing | None:
         ring = self._rings.get(key)
@@ -545,6 +575,62 @@ class RollingPremiumFundingMemory:
             return matched
         return None
 
+    def _observe_one_market(
+        self,
+        m: MarketSnapshot,
+        *,
+        bucket: int,
+        now_s: int,
+        excl_fs: frozenset[str],
+        spot_medians: dict[str, float],
+        use_dedup: bool,
+    ) -> bool:
+        if m.market_type != MarketType.FUTURE:
+            return False
+        v_cache = self._venue_match_cache if use_dedup else None
+        if _is_venue_excluded_cached(excl_fs, m, v_cache):
+            return False
+        prem, src = resolve_leg_premium_pct(m, spot_median_price=spot_medians.get(m.symbol.upper()))
+        if prem is None and m.funding_rate_pct is None and m.funding_interval_hours is None:
+            return False
+        ex_low = m.exchange.strip().lower()
+        key = _market_pf_key(ex_low, m.market_type, m.symbol, m.raw_symbol, m.dex)
+        ring = self._rings.get(key)
+        if ring is None:
+            if len(self._rings) >= self.max_markets and self._lru_order_dirty:
+                self._rings = OrderedDict(
+                    sorted(self._rings.items(), key=lambda kv: kv[1].last_seen_s)
+                )
+                self._lru_order_dirty = False
+            while len(self._rings) >= self.max_markets:
+                self._rings.popitem(last=False)
+            ring = _MarketPFRing()
+            ring.last_seen_s = now_s
+            self._rings[key] = ring
+        else:
+            ring.last_seen_s = now_s
+            if not use_dedup or len(self._rings) >= int(0.9 * self.max_markets):
+                self._rings.move_to_end(key)
+            else:
+                self._lru_order_dirty = True
+        enable_denoise = (
+            ex_low in INSTANT_IMPACT_PREMIUM_EXCHANGES
+            and src == "exchange_premium"
+        )
+        allow_no_cap_iv = ex_low in {"lighter", "rh-lighter", "hyperliquid"}
+        ring.observe(
+            bucket,
+            prem,
+            m.funding_rate_pct,
+            m.funding_interval_hours,
+            index_price=m.index_price,
+            cap_pct=m.funding_cap_pct,
+            now_s=now_s,
+            enable_recent_denoise=enable_denoise,
+            allow_no_cap_interval=allow_no_cap_iv,
+        )
+        return True
+
     def observe_markets(
         self,
         markets: list[MarketSnapshot],
@@ -552,45 +638,69 @@ class RollingPremiumFundingMemory:
         excluded_exchanges: frozenset[str] = frozenset(),
         now: datetime | None = None,
     ) -> int:
+        from app.runtime.perf_flags import perf_regime_dedup_enabled
+
         current = _as_utc(now) or datetime.now(UTC)
         now_s = int(current.timestamp())
         bucket = now_s // _PF_BUCKET_SECONDS
-        spot_medians = build_spot_median_map(markets, now=current, excluded_exchanges=excluded_exchanges)
+        excl_fs = excluded_exchanges if isinstance(excluded_exchanges, frozenset) else frozenset(excluded_exchanges)
+        use_dedup = perf_regime_dedup_enabled()
+        spot_medians = build_spot_median_map(
+            markets,
+            now=current,
+            excluded_exchanges=excl_fs,
+            venue_match_cache=self._venue_match_cache if use_dedup else None,
+        )
         observed = 0
         for m in markets:
-            if m.market_type != MarketType.FUTURE:
-                continue
-            if venues_match_any(excluded_exchanges, m.exchange, m.dex, m.raw_symbol):
-                continue
-            prem, src = resolve_leg_premium_pct(m, spot_median_price=spot_medians.get(m.symbol.upper()))
-            if prem is None and m.funding_rate_pct is None and m.funding_interval_hours is None:
-                continue
-            key = _market_pf_key(m.exchange, m.market_type, m.symbol, m.raw_symbol, m.dex)
-            ring = self._rings.get(key)
-            if ring is None:
-                while len(self._rings) >= self.max_markets:
-                    self._rings.popitem(last=False)
-                ring = _MarketPFRing()
-                self._rings[key] = ring
-            else:
-                self._rings.move_to_end(key)
-            enable_denoise = (
-                m.exchange.strip().lower() in INSTANT_IMPACT_PREMIUM_EXCHANGES
-                and src == "exchange_premium"
-            )
-            allow_no_cap_iv = m.exchange.strip().lower() in {"lighter", "rh-lighter", "hyperliquid"}
-            ring.observe(
-                bucket,
-                prem,
-                m.funding_rate_pct,
-                m.funding_interval_hours,
-                index_price=m.index_price,
-                cap_pct=m.funding_cap_pct,
+            if self._observe_one_market(
+                m,
+                bucket=bucket,
                 now_s=now_s,
-                enable_recent_denoise=enable_denoise,
-                allow_no_cap_interval=allow_no_cap_iv,
-            )
-            observed += 1
+                excl_fs=excl_fs,
+                spot_medians=spot_medians,
+                use_dedup=use_dedup,
+            ):
+                observed += 1
+        return observed
+
+    async def observe_markets_cooperative(
+        self,
+        markets: list[MarketSnapshot],
+        *,
+        excluded_exchanges: frozenset[str] = frozenset(),
+        now: datetime | None = None,
+        budget: Any = None,
+    ) -> int:
+        from app.runtime.cooperative import YieldBudget
+        from app.runtime.perf_flags import perf_regime_dedup_enabled, perf_yield_ms
+
+        eff_budget = budget if budget is not None else YieldBudget(budget_ms=perf_yield_ms())
+        current = _as_utc(now) or datetime.now(UTC)
+        now_s = int(current.timestamp())
+        bucket = now_s // _PF_BUCKET_SECONDS
+        excl_fs = excluded_exchanges if isinstance(excluded_exchanges, frozenset) else frozenset(excluded_exchanges)
+        use_dedup = perf_regime_dedup_enabled()
+        spot_medians = build_spot_median_map(
+            markets,
+            now=current,
+            excluded_exchanges=excl_fs,
+            venue_match_cache=self._venue_match_cache if use_dedup else None,
+        )
+        await eff_budget.maybe_yield()
+        observed = 0
+        for idx, m in enumerate(markets):
+            if idx > 0 and idx % 64 == 0:
+                await eff_budget.maybe_yield()
+            if self._observe_one_market(
+                m,
+                bucket=bucket,
+                now_s=now_s,
+                excl_fs=excl_fs,
+                spot_medians=spot_medians,
+                use_dedup=use_dedup,
+            ):
+                observed += 1
         return observed
 
     def denoised_premium_pct(

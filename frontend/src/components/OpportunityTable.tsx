@@ -6,8 +6,9 @@ import {
   LineChartOutlined,
   RadarChartOutlined
 } from "@ant-design/icons";
-import { Button, Space, Table, Tag, Tooltip, Typography } from "antd";
-import type { ColumnsType } from "antd/es/table";
+import { memo, useCallback, useMemo } from "react";
+import { Button, Space, Table, Tag, Typography } from "antd";
+import type { ColumnsType, TableProps } from "antd/es/table";
 import dayjs from "dayjs";
 
 import { navigateToTriage } from "../api/triage";
@@ -236,7 +237,7 @@ function openPairSpread(row: Opportunity): void {
   window.dispatchEvent(new Event("taoli1:navigate"));
 }
 
-function FundingCell({ row }: { row: Opportunity }) {
+const FundingCell = memo(function FundingCell({ row }: { row: Opportunity }) {
   const normalizedFunding = normalizedFundingEdges(row);
   const normalizedType =
     typeof normalizedFunding.hourly === "number" && normalizedFunding.hourly < 0
@@ -288,7 +289,7 @@ function FundingCell({ row }: { row: Opportunity }) {
       </div>
     </div>
   );
-}
+});
 
 function buildColumns(
   blockedSymbols: string[] | undefined,
@@ -319,61 +320,59 @@ function buildColumns(
               />
             ) : null}
             {onPreviewAstro ? (
-              <Tooltip title="Astro dry-run">
+              <span title="Astro dry-run">
                 <Button
                   type="text"
                   size="small"
+                  title="Astro dry-run"
                   icon={<ExperimentOutlined />}
                   aria-label={`Astro ${row.symbol}`}
                   loading={previewLoadingSymbol === normalized}
                   disabled={row.identity_enforced && !row.validation?.capabilities.manual_card}
                   onClick={() => onPreviewAstro(row)}
                 />
-              </Tooltip>
+              </span>
             ) : null}
             {onOpenHistory ? (
-              <Tooltip title="价差历史统计">
-                <Button
-                  type="text"
-                  size="small"
-                  icon={<AreaChartOutlined />}
-                  aria-label={`价差历史 ${row.symbol}`}
-                  onClick={() => onOpenHistory(row)}
-                />
-              </Tooltip>
+              <Button
+                type="text"
+                size="small"
+                title="价差历史统计"
+                icon={<AreaChartOutlined />}
+                aria-label={`价差历史 ${row.symbol}`}
+                onClick={() => onOpenHistory(row)}
+              />
             ) : null}
-            <Tooltip title="跳到半自动一屏研判台评估盘口、防雷并生成暂停态 Astro 草案">
-              <Button
-                type="text"
-                size="small"
-                icon={<RadarChartOutlined />}
-                aria-label={`一屏研判 ${row.symbol}`}
-                onClick={() =>
-                  navigateToTriage({
-                    symbol: row.symbol,
-                    pair_type: row.type,
-                    buy_exchange: row.buy_exchange,
-                    buy_market_type: row.buy_market_type,
-                    sell_exchange: row.sell_exchange,
-                    sell_market_type: row.sell_market_type,
-                    buy_raw_symbol: row.buy_raw_symbol,
-                    sell_raw_symbol: row.sell_raw_symbol,
-                    buy_hl_dex: row.buy_dex,
-                    sell_hl_dex: row.sell_dex,
-                    strategy_type: "SPREAD_REVERSION"
-                  })
-                }
-              />
-            </Tooltip>
-            <Tooltip title="跳到价差查询，按买入腿/卖出腿查看价差曲线">
-              <Button
-                type="text"
-                size="small"
-                icon={<LineChartOutlined />}
-                aria-label={`价差查询 ${row.symbol}`}
-                onClick={() => openPairSpread(row)}
-              />
-            </Tooltip>
+            <Button
+              type="text"
+              size="small"
+              title="跳到半自动一屏研判台评估盘口、防雷并生成暂停态 Astro 草案"
+              icon={<RadarChartOutlined />}
+              aria-label={`一屏研判 ${row.symbol}`}
+              onClick={() =>
+                navigateToTriage({
+                  symbol: row.symbol,
+                  pair_type: row.type,
+                  buy_exchange: row.buy_exchange,
+                  buy_market_type: row.buy_market_type,
+                  sell_exchange: row.sell_exchange,
+                  sell_market_type: row.sell_market_type,
+                  buy_raw_symbol: row.buy_raw_symbol,
+                  sell_raw_symbol: row.sell_raw_symbol,
+                  buy_hl_dex: row.buy_dex,
+                  sell_hl_dex: row.sell_dex,
+                  strategy_type: "SPREAD_REVERSION"
+                })
+              }
+            />
+            <Button
+              type="text"
+              size="small"
+              title="跳到价差查询，按买入腿/卖出腿查看价差曲线"
+              icon={<LineChartOutlined />}
+              aria-label={`价差查询 ${row.symbol}`}
+              onClick={() => openPairSpread(row)}
+            />
           </div>
         );
       }
@@ -473,7 +472,9 @@ function buildColumns(
   ];
 }
 
-export function OpportunityTable({
+const PAGINATION_CONFIG = { pageSize: 50, showSizeChanger: true } as const;
+
+export const OpportunityTable = memo(function OpportunityTable({
   opportunities,
   loading,
   sortBy,
@@ -486,55 +487,78 @@ export function OpportunityTable({
   onPreviewAstro,
   onOpenHistory
 }: OpportunityTableProps) {
-  const columns = buildColumns(
-    blockedSymbols, actionLoadingSymbol, previewLoadingSymbol,
-    onToggleSymbol, onPreviewAstro, onOpenHistory
-  );
-  if (onSortChange) {
-    if (sortBy === "net_funding_hourly_pct" || sortBy === "net_funding_next_hourly_pct") {
-      columns.splice(columns.findIndex((column) => column.title === "Funding"), 0, {
-        title: sortBy === "net_funding_hourly_pct" ? "当前净费率 / h" : "预测净费率 / h",
-        dataIndex: sortBy,
-        width: 136,
-        align: "right",
-        render: (value: number | null) => value === null ? "-" : `${value.toFixed(5)}%`
+  const columns = useMemo(() => {
+    const nextCols = buildColumns(
+      blockedSymbols,
+      actionLoadingSymbol,
+      previewLoadingSymbol,
+      onToggleSymbol,
+      onPreviewAstro,
+      onOpenHistory
+    );
+    if (onSortChange) {
+      if (sortBy === "net_funding_hourly_pct" || sortBy === "net_funding_next_hourly_pct") {
+        nextCols.splice(nextCols.findIndex((column) => column.title === "Funding"), 0, {
+          title: sortBy === "net_funding_hourly_pct" ? "当前净费率 / h" : "预测净费率 / h",
+          dataIndex: sortBy,
+          width: 136,
+          align: "right",
+          render: (value: number | null) => (value === null ? "-" : `${value.toFixed(5)}%`)
+        });
+      }
+      const fields: Record<string, OpportunitySort> = {
+        Symbol: "symbol",
+        "买入交易所": "buy_exchange",
+        "卖出交易所": "sell_exchange",
+        "Open spread": "open_spread_pct",
+        "Net fee adj.": "fee_adjusted_open_pct",
+        "Close spread": "close_spread_pct"
+      };
+      nextCols.forEach((column) => {
+        const field = fields[String(column.title)];
+        if (field) {
+          column.key = field;
+          column.sorter = true;
+          column.defaultSortOrder = undefined;
+          column.sortOrder = sortBy === field ? (sortOrder === "asc" ? "ascend" : "descend") : null;
+          column.sortDirections = ["descend", "ascend", "descend"];
+        }
       });
     }
-    const fields: Record<string, OpportunitySort> = {
-      Symbol: "symbol",
-      "买入交易所": "buy_exchange",
-      "卖出交易所": "sell_exchange",
-      "Open spread": "open_spread_pct",
-      "Net fee adj.": "fee_adjusted_open_pct",
-      "Close spread": "close_spread_pct"
-    };
-    columns.forEach((column) => {
-      const field = fields[String(column.title)];
-      if (field) {
-        column.key = field;
-        column.sorter = true;
-        column.defaultSortOrder = undefined;
-        column.sortOrder = sortBy === field ? (sortOrder === "asc" ? "ascend" : "descend") : null;
-        column.sortDirections = ["descend", "ascend", "descend"];
+    return nextCols;
+  }, [
+    blockedSymbols,
+    actionLoadingSymbol,
+    previewLoadingSymbol,
+    onToggleSymbol,
+    onPreviewAstro,
+    onOpenHistory,
+    onSortChange,
+    sortBy,
+    sortOrder
+  ]);
+
+  const handleTableChange = useCallback<NonNullable<TableProps<Opportunity>["onChange"]>>(
+    (_, __, sorter, extra) => {
+      const selected = Array.isArray(sorter) ? sorter[0] : sorter;
+      if (extra.action === "sort" && selected.columnKey && onSortChange) {
+        onSortChange(selected.columnKey as OpportunitySort, selected.order === "ascend" ? "asc" : "desc");
       }
-    });
-  }
+    },
+    [onSortChange]
+  );
+
   return (
     <Table
       className="opportunity-table"
       columns={columns}
-      onChange={(_, __, sorter, extra) => {
-        const selected = Array.isArray(sorter) ? sorter[0] : sorter;
-        if (extra.action === "sort" && selected.columnKey && onSortChange) {
-          onSortChange(selected.columnKey as OpportunitySort, selected.order === "ascend" ? "asc" : "desc");
-        }
-      }}
+      onChange={handleTableChange}
       dataSource={opportunities}
       loading={loading}
       rowKey="id"
-      pagination={{ pageSize: 50, showSizeChanger: true }}
+      pagination={PAGINATION_CONFIG}
       size="small"
       tableLayout="fixed"
     />
   );
-}
+});

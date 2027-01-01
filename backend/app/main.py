@@ -77,6 +77,14 @@ from app.db.repositories import (
     PhonePriceAlertEventRepository,
     PhonePriceAlertRuleRepository,
     SettingsRepository,
+    ShadowTradeRepository,
+    maybe_incremental_vacuum,
+)
+from app.runtime.perf_flags import (
+    alert_events_retention_days,
+    db_retention_enabled,
+    semi_snapshots_retention_days,
+    shadow_trades_retention_days,
 )
 from app.db.schema import initialize_schema
 from app.exchanges.base import DEFAULT_HEADERS, DEFAULT_LIMITS
@@ -1543,10 +1551,13 @@ def create_app(
             min_volume_hip3_usdt=app_settings.structural_ambush_min_volume_hip3_usdt,
             hip3_max_book_spread_pct=app_settings.structural_ambush_hip3_max_book_spread_pct,
         )
+        main_db_retention_lock = asyncio.Lock()
+        app.state.main_db_retention_lock = main_db_retention_lock
         app.state.alert_rule_repo = AlertRuleRepository(db)
-        app.state.alert_event_repo = AlertEventRepository(db)
+        app.state.alert_event_repo = AlertEventRepository(db, db_lock=main_db_retention_lock)
         app.state.phone_price_alert_rule_repo = PhonePriceAlertRuleRepository(db)
-        app.state.phone_price_alert_event_repo = PhonePriceAlertEventRepository(db)
+        app.state.phone_price_alert_event_repo = PhonePriceAlertEventRepository(db, db_lock=main_db_retention_lock)
+        app.state.shadow_prune_repo = ShadowTradeRepository(db, lock=main_db_retention_lock)
         mobile_db = db
         if db_path != ":memory:":
             # A timed-out aiosqlite await cannot cancel a queued SQLite statement.
@@ -1624,17 +1635,28 @@ def create_app(
         app.state.mobile_card_control = MobileCardControl(MobileOpsRepository(mobile_db), app.state)
         app.state.feishu_notifier.mobile_push = app.state.mobile_push
 
-        async def prune_mobile_alerts():
+        async def prune_mobile_alerts(*, max_batches: int | None = None) -> bool:
             now = datetime.now(UTC)
-            try:
-                await app.state.mobile_alert_repo.prune(now)
-            except Exception:
-                logger.warning("Failed to prune mobile alert history")
             try:
                 await app.state.astro_trade_journal_repo.prune(now)
             except Exception:
                 logger.warning("Failed to prune astro trade journal history")
-            cutoff = now - timedelta(days=60)
+            if not db_retention_enabled():
+                return False
+            hit_batch_cap = False
+            batch_limit_rows = (max_batches * 1000) if max_batches is not None else None
+            alert_days = alert_events_retention_days(app_settings.alert_events_retention_days)
+            try:
+                deleted_mob = await app.state.mobile_alert_repo.prune(
+                    now,
+                    retention_days=alert_days,
+                    max_batches=max_batches,
+                )
+                if batch_limit_rows is not None and deleted_mob >= batch_limit_rows:
+                    hit_batch_cap = True
+            except Exception:
+                logger.warning("Failed to prune mobile alert history")
+            cutoff = now - timedelta(days=alert_days)
             for repo_attr, label in (
                 ("alert_event_repo", "alert event history"),
                 ("phone_price_alert_event_repo", "phone price alert event history"),
@@ -1643,18 +1665,45 @@ def create_app(
                 prune_fn = getattr(repo, "prune", None)
                 if callable(prune_fn):
                     try:
-                        await prune_fn(cutoff)
+                        deleted_evt = await prune_fn(cutoff, max_batches=max_batches)
+                        if batch_limit_rows is not None and isinstance(deleted_evt, int) and deleted_evt >= batch_limit_rows:
+                            hit_batch_cap = True
                     except Exception:
                         logger.warning("Failed to prune %s", label)
+            if not app_settings.shadow_enabled:
+                shadow_repo = getattr(app.state, "shadow_prune_repo", None)
+                if shadow_repo is not None:
+                    try:
+                        deleted_sh = await shadow_repo.prune(
+                            now,
+                            retention_days=shadow_trades_retention_days(app_settings.shadow_retention_days),
+                            max_batches=max_batches,
+                        )
+                        if batch_limit_rows is not None and isinstance(deleted_sh, int) and deleted_sh >= batch_limit_rows:
+                            hit_batch_cap = True
+                    except Exception:
+                        logger.warning("Failed to prune shadow trade history")
+            if not hit_batch_cap:
+                try:
+                    await maybe_incremental_vacuum(db, max_pages=500, lock=main_db_retention_lock)
+                except Exception:
+                    logger.warning("Failed to run incremental vacuum on main database")
+            return hit_batch_cap
+
+        # 启动阶段最多同步裁剪 2 批（<=2000 行/表，<=50ms sleep），海量历史积压转交后台任务在就绪后继续平滑排空
+        startup_backlog_remaining = await prune_mobile_alerts(max_batches=2)
 
         async def daily_alert_retention():
+            if startup_backlog_remaining and not stop_event.is_set():
+                try:
+                    await asyncio.wait_for(stop_event.wait(), timeout=5.0)
+                except TimeoutError:
+                    await prune_mobile_alerts()
             while not stop_event.is_set():
                 try:
                     await asyncio.wait_for(stop_event.wait(), timeout=86400)
                 except TimeoutError:
                     await prune_mobile_alerts()
-
-        await prune_mobile_alerts()
         app.state.feishu_notifier.event_repo = app.state.mobile_alert_repo
         app.state.alert_delivery_store = AlertDeliveryStore(db)
         await _restore_alert_delivery_state(app)
@@ -1764,6 +1813,7 @@ def create_app(
         app.state.history_repo = OpportunityHistoryRepository(
             db,
             max_auto_vacuum_bytes=app_settings.history_auto_vacuum_max_db_bytes,
+            vacuum_lock=main_db_retention_lock,
         )
         app.state.index_component_repo = IndexComponentRepository(db)
         app.state.announcement_repo = AnnouncementRepository(db)
@@ -2048,17 +2098,30 @@ def create_app(
                 market_validation=app.state.market_validation,
             )
             app.state.semi_signal_engine.orderbook_validator = app.state.orderbook_validator
+            if exchange_adapters:
+                app.state.exchange_open_gate.sync_from_adapters(exchange_adapters)
             if start_background_workers or app_settings.semi_auto_push_enabled:
                 async def _run_semi_signal_loop() -> None:
+                    from app.runtime.cooperative import YieldBudget
+                    from app.runtime.perf_flags import perf_v23_tick_seconds, perf_yield_ms
+
                     last_funding_scan = 0.0
                     last_archive_prune = 0.0
+                    last_v23_tick = 0.0
+                    cached_f_settings: FundingArbitrageSettings | None = None
+                    cached_f_epoch: int = -1
                     while not stop_event.is_set():
                         try:
+                            tick_budget = YieldBudget(budget_ms=perf_yield_ms())
                             now = datetime.now(UTC)
+                            risk_epoch_snap = app.state.settings_repo.risk_epoch
                             risk = await app.state.settings_repo.get_risk_settings()
-                            markets = store.get_all_markets()
+                            markets, v23_lookup = store.get_all_markets_with_v23_lookup()
                             opps = store.get_opportunities()
-                            app.state.fake_opportunity_scorer.score(markets, opps, now)
+                            await app.state.fake_opportunity_scorer.score_cooperative(
+                                markets, opps, now, budget=tick_budget,
+                            )
+                            await tick_budget.maybe_yield()
                             try:
                                 ann_repo = getattr(app.state, "announcement_repo", None)
                                 await app.state.delisting_context.refresh_if_stale(ann_repo, now=now)
@@ -2069,8 +2132,10 @@ def create_app(
                                 raise
                             except Exception:
                                 logger.exception("semi-signal-loop announcement context refresh failed")
-                            app.state.exchange_open_gate.sync_from_adapters(exchange_adapters)
-                            app.state.semi_signal_engine.observe_markets(markets, risk, now=now)
+                            await app.state.semi_signal_engine.observe_markets_cooperative(
+                                markets, risk, now=now, budget=tick_budget,
+                            )
+                            await tick_budget.maybe_yield()
                             eval_queue_active = bool(
                                 app_settings.semi_auto_push_enabled
                                 or app_settings.huice_v23_strategy_mode in ("shadow", "active")
@@ -2092,11 +2157,14 @@ def create_app(
                                         fake_scorer=app.state.fake_opportunity_scorer,
                                         trading_schedule=spread_schedule,
                                         now=now,
+                                        budget=tick_budget,
+                                        _markets_already_observed=True,
                                     )
                                 except asyncio.CancelledError:
                                     raise
                                 except Exception:
                                     logger.exception("semi-signal-loop unified queue evaluation failed")
+                                await tick_budget.maybe_yield()
                                 now_m = monotonic()
                                 if now_m - last_funding_scan >= 30.0:
                                     last_funding_scan = now_m
@@ -2108,7 +2176,9 @@ def create_app(
                                     trading_schedule = sched_cache.get_cached() if sched_cache is not None else None
                                     # 保留周期跳变事件流补充（已做 group_key 隔离，绝不覆写统一队列活跃波次）
                                     try:
-                                        risk = await app.state.settings_repo.get_risk_settings()
+                                        if app.state.settings_repo.risk_epoch != risk_epoch_snap:
+                                            risk_epoch_snap = app.state.settings_repo.risk_epoch
+                                            risk = await app.state.settings_repo.get_risk_settings()
                                         await app.state.semi_signal_engine.evaluate_interval_transition_opportunities(
                                             opps,
                                             markets,
@@ -2129,9 +2199,13 @@ def create_app(
                                             os.path.dirname(os.path.abspath(db_path)) if db_path != ":memory:" else ".",
                                             "semi_snapshots_archive",
                                         )
-                                        if db_path != ":memory:":
+                                        if db_path != ":memory:" and db_retention_enabled():
                                             await app.state.semi_feedback_store.archive_and_prune_old_snapshots(
                                                 archive_dir=Path(archive_dir),
+                                                retention_days=semi_snapshots_retention_days(
+                                                    app_settings.semi_snapshots_retention_days
+                                                ),
+                                                batch_limit=20_000,
                                                 now_ms=int(now.timestamp() * 1000),
                                             )
                                     except asyncio.CancelledError:
@@ -2139,8 +2213,14 @@ def create_app(
                                     except Exception:
                                         logger.exception("semi-signal-loop snapshot archive prune failed")
                                 try:
-                                    risk = await app.state.settings_repo.get_risk_settings()
-                                    f_settings = await app.state.settings_repo.get_funding_arbitrage_settings()
+                                    if app.state.settings_repo.risk_epoch != risk_epoch_snap:
+                                        risk_epoch_snap = app.state.settings_repo.risk_epoch
+                                        risk = await app.state.settings_repo.get_risk_settings()
+                                    cur_f_epoch = app.state.settings_repo.funding_arb_epoch
+                                    if cached_f_settings is None or cur_f_epoch != cached_f_epoch:
+                                        cached_f_epoch = cur_f_epoch
+                                        cached_f_settings = await app.state.settings_repo.get_funding_arbitrage_settings()
+                                    f_settings = cached_f_settings
                                     fee_settings = (
                                         getattr(getattr(app.state, "market_collector", None), "fee_settings", None)
                                         or FeeSettings()
@@ -2155,7 +2235,9 @@ def create_app(
                                         fee_settings=fee_settings,
                                         trading_schedule=reconcile_schedule,
                                         now=now,
+                                        budget=tick_budget,
                                     )
+                                    await tick_budget.maybe_yield()
                                     await app.state.semi_signal_engine.reconcile_unified_waves(
                                         opps,
                                         markets=markets,
@@ -2163,45 +2245,56 @@ def create_app(
                                         fee_settings=fee_settings,
                                         trading_schedule=reconcile_schedule,
                                         now=now,
+                                        budget=tick_budget,
                                     )
                                     await app.state.semi_feedback_store.flush_buffer_if_due()
                                 except asyncio.CancelledError:
                                     raise
                                 except Exception:
                                     logger.exception("semi-signal-loop reconcile failed")
-                                # Huice v2.3 双轨影子/接管引擎：同拍内存并行计算，零外部推送
+                                await tick_budget.maybe_yield()
+                                # Huice v2.3 双轨影子/接管引擎：同拍内存协作式计算（支持 TAOLI_PERF_V23_TICK_SECONDS 采样间隔），零外部推送
                                 if app_settings.huice_v23_strategy_mode in ("shadow", "active"):
-                                    try:
-                                        now_ms_tick = int(now.timestamp() * 1000)
-                                        legacy_act = await app.state.semi_signal_repo.list_recent(
-                                            active_only=True, limit=50, now_ms=now_ms_tick,
-                                        )
-                                        legacy_wat = list(getattr(app.state.semi_signal_engine, "watch_queue", ()) or ())
-                                        app.state.huice_v23_shadow.evaluate_tick(
-                                            opportunities=opps,
-                                            markets=markets,
-                                            legacy_actionable=legacy_act,
-                                            legacy_watch=legacy_wat,
-                                            baseline=app.state.semi_spread_baseline,
-                                            delisting_context=app.state.delisting_context,
-                                            dividend_context=app.state.dividend_context,
-                                            interval_transition_tracker=app.state.interval_transition_tracker,
-                                            excluded_exchanges=sorted(
-                                                getattr(app.state.semi_signal_engine, "excluded_signal_exchanges", ()) or ()
-                                            ),
-                                            risk_settings=risk,
-                                            open_gate_index=getattr(app.state, "exchange_open_gate", None),
-                                            astro_card_gate_monitor=getattr(app.state, "astro_card_gate_monitor", None),
-                                            now=now,
-                                        )
-                                        await app.state.huice_v23_shadow.sync_actionable_snapshots(
-                                            app.state.semi_feedback_store,
-                                            now_ms=now_ms_tick,
-                                        )
-                                    except asyncio.CancelledError:
-                                        raise
-                                    except Exception:
-                                        logger.exception("semi-signal-loop huice_v23 shadow evaluation failed")
+                                    v23_interval = perf_v23_tick_seconds()
+                                    now_v23_m = monotonic()
+                                    if last_v23_tick <= 0.0 or (now_v23_m - last_v23_tick) >= (v23_interval - 0.25):
+                                        last_v23_tick = now_v23_m
+                                        try:
+                                            if app.state.settings_repo.risk_epoch != risk_epoch_snap:
+                                                risk_epoch_snap = app.state.settings_repo.risk_epoch
+                                                risk = await app.state.settings_repo.get_risk_settings()
+                                            now_ms_tick = int(now.timestamp() * 1000)
+                                            legacy_act = await app.state.semi_signal_repo.list_recent(
+                                                active_only=True, limit=50, now_ms=now_ms_tick,
+                                            )
+                                            legacy_wat = list(getattr(app.state.semi_signal_engine, "watch_queue", ()) or ())
+                                            await app.state.huice_v23_shadow.evaluate_tick_cooperative(
+                                                opportunities=opps,
+                                                markets=markets,
+                                                legacy_actionable=legacy_act,
+                                                legacy_watch=legacy_wat,
+                                                budget=tick_budget,
+                                                market_lookup=v23_lookup,
+                                                baseline=app.state.semi_spread_baseline,
+                                                delisting_context=app.state.delisting_context,
+                                                dividend_context=app.state.dividend_context,
+                                                interval_transition_tracker=app.state.interval_transition_tracker,
+                                                excluded_exchanges=sorted(
+                                                    getattr(app.state.semi_signal_engine, "excluded_signal_exchanges", ()) or ()
+                                                ),
+                                                risk_settings=risk,
+                                                open_gate_index=getattr(app.state, "exchange_open_gate", None),
+                                                astro_card_gate_monitor=getattr(app.state, "astro_card_gate_monitor", None),
+                                                now=now,
+                                            )
+                                            await app.state.huice_v23_shadow.sync_actionable_snapshots(
+                                                app.state.semi_feedback_store,
+                                                now_ms=now_ms_tick,
+                                            )
+                                        except asyncio.CancelledError:
+                                            raise
+                                        except Exception:
+                                            logger.exception("semi-signal-loop huice_v23 shadow evaluation failed")
                                 # 外推门禁严格与内存队列解耦：仅当 SEMI_AUTO_PUSH_ENABLED=true 才发往 PingDeck
                                 if app_settings.semi_auto_push_enabled:
                                     try:

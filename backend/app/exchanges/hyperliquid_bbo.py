@@ -152,8 +152,10 @@ class HyperliquidBboStream:
         return price, size
 
     def handle_message(self, raw: str | bytes) -> None:
+        from app.runtime.json_codec import decode_json_bytes
+
         try:
-            message = json.loads(raw)
+            message = decode_json_bytes(raw)
             if not isinstance(message, dict) or message.get("channel") != "bbo":
                 return
             data = message.get("data")

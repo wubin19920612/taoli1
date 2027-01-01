@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 import hashlib
 import logging
@@ -11,9 +12,19 @@ import time
 from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi.params import Param
+from fastapi.responses import Response
 from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 
 from app.api import mobile_index_components
+from app.runtime.cache_epochs import (
+    build_json_or_304_response,
+    compute_weak_etag,
+    current_triage_signals_epoch,
+    triage_signals_write_guard,
+)
+from app.runtime.json_codec import decode_json_bytes, encode_json_bytes
+from app.runtime.perf_flags import perf_triage_ttl_ms
 from app.api.routes_instruments import _market_age_seconds
 from app.core.security import client_ip
 from app.models.mobile import MobileTriageIndexComponentsResponse
@@ -1532,13 +1543,68 @@ def _filter_and_promote_muted_signals(
     return out
 
 
-@router.get("/signals")
-async def list_triage_signals(
+_SIGNALS_CACHE_MAX_ENTRIES = 32
+_SIGNALS_CACHE_MAX_TOTAL_BYTES = 4 * 1024 * 1024
+_SIGNALS_INFLIGHT_MAX_ENTRIES = 32
+
+
+@dataclass(frozen=True, slots=True)
+class _CachedTriageSignalsEntry:
+    created_mono: float
+    token: tuple[object, ...]
+    raw_bytes: bytes
+    etag: str
+
+
+@dataclass
+class _SignalsInFlightEntry:
+    task: asyncio.Task[tuple[dict[str, Any], bytes, str]]
+    waiters: int = 0
+
+
+def _unwrap_query_param(val: Any, default: Any) -> Any:
+    if isinstance(val, Param):
+        return val.default
+    return default if val is None else val
+
+
+def _invalidate_triage_signals_cache(request: Request) -> None:
+    svc = getattr(request.app.state, "triage_dossier_service", None)
+    if svc is not None:
+        cache = getattr(svc, "_signals_response_cache", None)
+        if isinstance(cache, dict):
+            cache.clear()
+
+
+def _current_signals_state_token(request: Request) -> tuple[object, ...]:
+    app_state = request.app.state
+    settings_repo = getattr(app_state, "settings_repo", None)
+    delisting = getattr(app_state, "delisting_context", None)
+    dividend = getattr(app_state, "dividend_context", None)
+    shadow_svc = getattr(app_state, "huice_v23_shadow", None)
+    engine = getattr(app_state, "semi_signal_engine", None)
+    watch_q = getattr(engine, "watch_queue", None) if engine is not None else None
+    return (
+        current_triage_signals_epoch(),
+        getattr(settings_repo, "risk_epoch", 0),
+        getattr(settings_repo, "triage_pinned_epoch", 0),
+        getattr(delisting, "version", 0),
+        getattr(dividend, "version", 0),
+        getattr(shadow_svc, "mode", "off"),
+        id(getattr(shadow_svc, "_latest_comparison", None)) if shadow_svc is not None else 0,
+        id(watch_q) if watch_q is not None else 0,
+        len(watch_q) if isinstance(watch_q, (list, tuple)) else 0,
+    )
+
+
+async def _compute_triage_signals_payload(
     request: Request,
-    active_only: bool = Query(default=True),
-    include_watch: bool = Query(default=True),
-    limit: int = Query(default=50, ge=1, le=200),
-) -> dict:
+    *,
+    active_only: bool = True,
+    include_watch: bool = True,
+    limit: int = 50,
+    include_shadow: bool = True,
+) -> dict[str, Any]:
     now_dt = datetime.now(UTC)
     now_ms = int(now_dt.timestamp() * 1000)
     repo: SemiSignalRepository | None = getattr(request.app.state, "semi_signal_repo", None)
@@ -1757,11 +1823,162 @@ async def list_triage_signals(
         "huice_v23_mode": huice_mode,
         "huice_v23_shadow": (
             shadow_svc.get_comparison_payload(risk_settings=cached_risk, now=now_dt)
-            if shadow_svc is not None
+            if (include_shadow and shadow_svc is not None)
             else None
         ),
         "ambush_summary": {"count": ambush_summary_count},
     }
+
+
+async def _resolve_triage_signals_bundle(
+    request: Request,
+    *,
+    active_only: bool,
+    include_watch: bool,
+    limit: int,
+    include_shadow: bool,
+) -> tuple[dict[str, Any] | None, bytes, str]:
+    ttl_s = perf_triage_ttl_ms() / 1000.0
+    token_snap = _current_signals_state_token(request)
+    param_key = (bool(active_only), bool(include_watch), int(limit), bool(include_shadow))
+    dossier_svc = _triage_service(request)
+    cache = dossier_svc._signals_response_cache
+    inflight = dossier_svc._signals_inflight
+
+    if ttl_s > 0.0:
+        hit = cache.get(param_key)
+        if isinstance(hit, _CachedTriageSignalsEntry):
+            if hit.token == token_snap and (time.monotonic() - hit.created_mono) < ttl_s:
+                cache.move_to_end(param_key)
+                return None, hit.raw_bytes, hit.etag
+            cache.pop(param_key, None)
+
+    inflight_key = (token_snap, param_key)
+    flight = inflight.get(inflight_key)
+    if not isinstance(flight, _SignalsInFlightEntry):
+        if len(inflight) >= _SIGNALS_INFLIGHT_MAX_ENTRIES:
+            computed = await _compute_triage_signals_payload(
+                request,
+                active_only=bool(active_only),
+                include_watch=bool(include_watch),
+                limit=int(limit),
+                include_shadow=bool(include_shadow),
+            )
+            encoded = encode_json_bytes(computed)
+            return computed, encoded, compute_weak_etag(encoded)
+
+        flight_ref: _SignalsInFlightEntry | None = None
+
+        async def _produce() -> tuple[dict[str, Any], bytes, str]:
+            try:
+                computed = await _compute_triage_signals_payload(
+                    request,
+                    active_only=bool(active_only),
+                    include_watch=bool(include_watch),
+                    limit=int(limit),
+                    include_shadow=bool(include_shadow),
+                )
+                encoded = encode_json_bytes(computed)
+                tag = compute_weak_etag(encoded)
+                if (
+                    ttl_s > 0.0
+                    and len(encoded) <= _SIGNALS_CACHE_MAX_TOTAL_BYTES
+                    and _current_signals_state_token(request) == token_snap
+                ):
+                    cache[param_key] = _CachedTriageSignalsEntry(
+                        created_mono=time.monotonic(),
+                        token=token_snap,
+                        raw_bytes=encoded,
+                        etag=tag,
+                    )
+                    cache.move_to_end(param_key)
+                    while len(cache) > _SIGNALS_CACHE_MAX_ENTRIES:
+                        cache.popitem(last=False)
+                    total_bytes = sum(
+                        len(v.raw_bytes)
+                        for v in cache.values()
+                        if isinstance(v, _CachedTriageSignalsEntry)
+                    )
+                    while cache and total_bytes > _SIGNALS_CACHE_MAX_TOTAL_BYTES:
+                        _, evicted = cache.popitem(last=False)
+                        if isinstance(evicted, _CachedTriageSignalsEntry):
+                            total_bytes -= len(evicted.raw_bytes)
+                return computed, encoded, tag
+            finally:
+                if flight_ref is not None and inflight.get(inflight_key) is flight_ref:
+                    inflight.pop(inflight_key, None)
+
+        flight_ref = _SignalsInFlightEntry(task=asyncio.create_task(_produce()), waiters=0)
+        inflight[inflight_key] = flight_ref
+        flight = flight_ref
+
+    flight.waiters += 1
+    try:
+        computed_payload, raw_bytes, etag = await asyncio.shield(flight.task)
+    finally:
+        flight.waiters -= 1
+        if flight.waiters <= 0 and inflight.get(inflight_key) is flight:
+            inflight.pop(inflight_key, None)
+            if not flight.task.done():
+                flight.task.cancel()
+    return computed_payload, raw_bytes, etag
+
+
+async def list_triage_signals(
+    request: Request,
+    active_only: bool = Query(default=True),
+    include_watch: bool = Query(default=True),
+    limit: int = Query(default=50, ge=1, le=200),
+    include_shadow: bool = Query(default=True),
+) -> dict:
+    """Python 侧直接调用入口：共享 Single-Flight 与有界响应缓存，每次返回独立反序列化 dict 防调用方原地修改。"""
+    _, raw_bytes, _ = await _resolve_triage_signals_bundle(
+        request,
+        active_only=bool(_unwrap_query_param(active_only, True)),
+        include_watch=bool(_unwrap_query_param(include_watch, True)),
+        limit=int(_unwrap_query_param(limit, 50)),
+        include_shadow=bool(_unwrap_query_param(include_shadow, True)),
+    )
+    return decode_json_bytes(raw_bytes)
+
+
+async def build_triage_signals_http_response(
+    request: Request,
+    *,
+    active_only: bool = True,
+    include_watch: bool = True,
+    limit: int = 50,
+    include_shadow: bool = True,
+) -> Response:
+    _, raw_bytes, etag = await _resolve_triage_signals_bundle(
+        request,
+        active_only=bool(_unwrap_query_param(active_only, True)),
+        include_watch=bool(_unwrap_query_param(include_watch, True)),
+        limit=int(_unwrap_query_param(limit, 50)),
+        include_shadow=bool(_unwrap_query_param(include_shadow, True)),
+    )
+    return build_json_or_304_response(
+        raw_bytes,
+        etag=etag,
+        if_none_match=request.headers.get("if-none-match"),
+    )
+
+
+@router.get("/signals")
+async def get_triage_signals_http(
+    request: Request,
+    active_only: bool = Query(default=True),
+    include_watch: bool = Query(default=True),
+    limit: int = Query(default=50, ge=1, le=200),
+    include_shadow: bool = Query(default=True),
+) -> Response:
+    return await build_triage_signals_http_response(
+        request,
+        active_only=active_only,
+        include_watch=include_watch,
+        limit=limit,
+        include_shadow=include_shadow,
+    )
 
 
 @router.get("/ambush")
@@ -2042,6 +2259,14 @@ async def list_triage_mutes(request: Request) -> dict:
 @router.post("/mute")
 async def mute_triage_route(payload: TriageMuteRequest, request: Request) -> dict:
     """执行交易所永久黑名单、整币/路线 1-8760h 定时静音或永久黑名单（until=None），并同步撤旧活跃与 WATCH 信号。"""
+    with triage_signals_write_guard():
+        _invalidate_triage_signals_cache(request)
+        res = await _mute_triage_route_inner(payload, request)
+        _invalidate_triage_signals_cache(request)
+        return res
+
+
+async def _mute_triage_route_inner(payload: TriageMuteRequest, request: Request) -> dict:
     settings_repo = getattr(request.app.state, "settings_repo", None)
     if settings_repo is None:
         raise HTTPException(status_code=503, detail="Settings repository is not ready")
@@ -2375,6 +2600,14 @@ async def mute_triage_route(payload: TriageMuteRequest, request: Request) -> dic
 @router.post("/mutes/remove")
 async def remove_triage_mute(payload: TriageUnmuteRequest, request: Request) -> dict:
     """从交易所黑名单、永久整币/路线黑名单或临时静音列表中移除指定条目。"""
+    with triage_signals_write_guard():
+        _invalidate_triage_signals_cache(request)
+        res = await _remove_triage_mute_inner(payload, request)
+        _invalidate_triage_signals_cache(request)
+        return res
+
+
+async def _remove_triage_mute_inner(payload: TriageUnmuteRequest, request: Request) -> dict:
     settings_repo = getattr(request.app.state, "settings_repo", None)
     if settings_repo is None:
         raise HTTPException(status_code=503, detail="Settings repository is not ready")
@@ -2486,6 +2719,17 @@ async def submit_triage_feedback_label(
     request: Request,
 ) -> dict:
     """P0-b 用户显式打标（✅ 会做 / ❌ 不做 + 5 选 1 拒因 / ⭐ 选这条）：单语句原子写入 USER_ACTION 快照 + semi_labels。"""
+    with triage_signals_write_guard():
+        _invalidate_triage_signals_cache(request)
+        res = await _submit_triage_feedback_label_inner(payload, request)
+        _invalidate_triage_signals_cache(request)
+        return res
+
+
+async def _submit_triage_feedback_label_inner(
+    payload: TriageFeedbackLabelRequest,
+    request: Request,
+) -> dict:
     fb_store = getattr(request.app.state, "semi_feedback_store", None)
     if fb_store is None:
         raise HTTPException(status_code=503, detail="Semi feedback store is not ready")
@@ -2653,6 +2897,17 @@ async def toggle_triage_pinned_route(
     request: Request,
 ) -> dict:
     """一键固定 / 取消固定机会队列交易对（纯 UI 云端自选，零 DB 迁移，幂等去重上限 50 条）。"""
+    with triage_signals_write_guard():
+        _invalidate_triage_signals_cache(request)
+        res = await _toggle_triage_pinned_route_inner(payload, request)
+        _invalidate_triage_signals_cache(request)
+        return res
+
+
+async def _toggle_triage_pinned_route_inner(
+    payload: TriagePinnedRouteRequest,
+    request: Request,
+) -> dict:
     settings_repo = getattr(request.app.state, "settings_repo", None)
     if settings_repo is None:
         raise HTTPException(status_code=503, detail="Settings repository is not ready")
@@ -2751,6 +3006,17 @@ async def toggle_triage_watchlist_symbol(
     request: Request,
 ) -> dict:
     """切换单币 ⭐ 关注（被关注币进入 J 层时可破例推送，满足主动盯盘需求）。"""
+    with triage_signals_write_guard():
+        _invalidate_triage_signals_cache(request)
+        res = await _toggle_triage_watchlist_symbol_inner(payload, request)
+        _invalidate_triage_signals_cache(request)
+        return res
+
+
+async def _toggle_triage_watchlist_symbol_inner(
+    payload: TriageWatchlistRequest,
+    request: Request,
+) -> dict:
     settings_repo = getattr(request.app.state, "settings_repo", None)
     if settings_repo is None:
         raise HTTPException(status_code=503, detail="Settings repository is not ready")
@@ -2775,6 +3041,17 @@ async def toggle_triage_disfavored_exchange(
     request: Request,
 ) -> dict:
     """切换交易所二级软偏好 disfavored（扣 1 项重大瑕疵禁止进 S 层，但高肉仍可在 J 层可见）。"""
+    with triage_signals_write_guard():
+        _invalidate_triage_signals_cache(request)
+        res = await _toggle_triage_disfavored_exchange_inner(payload, request)
+        _invalidate_triage_signals_cache(request)
+        return res
+
+
+async def _toggle_triage_disfavored_exchange_inner(
+    payload: TriageDisfavoredExchangeRequest,
+    request: Request,
+) -> dict:
     settings_repo = getattr(request.app.state, "settings_repo", None)
     if settings_repo is None:
         raise HTTPException(status_code=503, detail="Settings repository is not ready")

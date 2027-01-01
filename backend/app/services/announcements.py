@@ -1310,14 +1310,18 @@ class HttpAnnouncementProvider(AnnouncementProvider):
         return await self._localization.enrich(rows)
 
     async def _get_json(self, url: str) -> object:
+        from app.runtime.json_codec import decode_response_json_async
+
         response = await self.client.get(url)
         response.raise_for_status()
-        return response.json()
+        return await decode_response_json_async(response)
 
     async def _get_text(self, url: str) -> str:
+        from app.runtime.json_codec import decode_response_text_async
+
         response = await self.client.get(url)
         response.raise_for_status()
-        return response.text
+        return await decode_response_text_async(response)
 
     async def _get_additional_json(self, url: str) -> object:
         # An unavailable general feed must not discard the dedicated listing feeds.
@@ -1576,11 +1580,13 @@ class OKXAnnouncementProvider(HttpAnnouncementProvider):
         return await self.fetch(include_details=False)
 
     def _parse_latest_page(self, html: str, fallback_category: str) -> list[ExchangeAnnouncement]:
+        from app.runtime.json_codec import decode_json_bytes
+
         candidates: list[dict[str, object]] = []
         # Current help center exposes dated articles in appState, without URLs.
         for match in re.finditer(r'<script[^>]+id=["\']appState["\'][^>]*>(.*?)</script>', html, re.S | re.I):
             try:
-                state = json.loads(match.group(1))
+                state = decode_json_bytes(match.group(1))
                 rows = state["appContext"]["initialProps"]["sectionData"]["articleList"]["list"]
             except (ValueError, KeyError, TypeError):
                 continue
@@ -1599,7 +1605,7 @@ class OKXAnnouncementProvider(HttpAnnouncementProvider):
                                    "category": row.get("sectionSlug") or fallback_category})
         for match in re.finditer(r'<script[^>]+id=["\']__NEXT_DATA__["\'][^>]*>(.*?)</script>', html, re.S | re.I):
             try:
-                payload = json.loads(unescape(match.group(1)))
+                payload = decode_json_bytes(unescape(match.group(1)))
             except ValueError:
                 continue
             candidates.extend(self._find_okx_article_dicts(payload))
@@ -2185,9 +2191,12 @@ class GateAnnouncementProvider(HttpAnnouncementProvider):
                 logger.debug("skipping remaining gate announcement categories: fetch budget exhausted")
                 break
             try:
+                from app.runtime.json_codec import decode_response_text_async
+
                 response = await self.client.get(f"{self.page_base_url}/{category}".rstrip("/"))
                 response.raise_for_status()
-                if not self._has_article_payload(response.text):
+                html_text = await decode_response_text_async(response)
+                if not self._has_article_payload(html_text):
                     raise ValueError("Gate returned no announcement list (possibly a challenge page)")
             except Exception as exc:  # noqa: BLE001 - failed categories are skipped independently
                 signature = type(exc).__name__
@@ -2208,10 +2217,10 @@ class GateAnnouncementProvider(HttpAnnouncementProvider):
                 logger.info("gate announcement category recovered: %s", category)
             if not category:
                 general_available = True
-            page_rows = self._parse_page(response.text, category)
+            page_rows = self._parse_page(html_text, category)
             content_by_key = await self._fetch_detail_content_for_page(page_rows) if include_details else {}
             announcements.extend(
-                self._parse_page(response.text, category, content_by_key=content_by_key)
+                self._parse_page(html_text, category, content_by_key=content_by_key)
                 if include_details else page_rows
             )
         if (
@@ -2258,15 +2267,18 @@ class GateAnnouncementProvider(HttpAnnouncementProvider):
         url = f"https://r.jina.ai/{self.base_url}/zh/announcements/{category}".rstrip("/")
         failure_key = ("reader", category)
         try:
+            from app.runtime.json_codec import decode_response_text_async
+
             response = await self.client.get(
                 url,
                 headers={"X-Return-Format": "html", "X-No-Cache": "true"},
                 timeout=httpx.Timeout(timeout, connect=min(3.0, timeout)),
             )
             response.raise_for_status()
-            if not self._has_article_payload(response.text):
+            reader_html = await decode_response_text_async(response)
+            if not self._has_article_payload(reader_html):
                 raise ValueError("Gate reader returned no announcement list")
-            rows = self._parse_page(response.text, category)
+            rows = self._parse_page(reader_html, category)
         except Exception as exc:  # noqa: BLE001 - reader failure returns an empty result
             signature = type(exc).__name__
             if isinstance(exc, httpx.HTTPStatusError):
@@ -2369,6 +2381,8 @@ class GateAnnouncementProvider(HttpAnnouncementProvider):
         return any(pattern in normalized for pattern in self.listing_title_patterns)
 
     def _next_data(self, html: str) -> dict[str, object] | None:
+        from app.runtime.json_codec import decode_json_bytes
+
         match = re.search(
             r'<script id="__NEXT_DATA__" type="application/json" crossorigin="anonymous">(.*?)</script>',
             html,
@@ -2379,7 +2393,7 @@ class GateAnnouncementProvider(HttpAnnouncementProvider):
         if match is None:
             return None
         try:
-            payload = json.loads(unescape(match.group(1)))
+            payload = decode_json_bytes(unescape(match.group(1)))
         except (TypeError, ValueError):
             return None
         return payload if isinstance(payload, dict) else None
@@ -2428,7 +2442,9 @@ class HyperliquidAnnouncementProvider(HttpAnnouncementProvider):
             if exc.response.status_code == 429:
                 self._rate_limit_until_mono = time.monotonic() + self.rate_limit_backoff_seconds
             raise
-        rows = await self._parse_payload(response.json())
+        from app.runtime.json_codec import decode_response_json_async
+
+        rows = await self._parse_payload(await decode_response_json_async(response))
         self._last_success_mono = time.monotonic()
         return rows
 

@@ -7,6 +7,7 @@ from functools import lru_cache
 import heapq
 from statistics import fmean, median, pstdev
 
+from app.runtime.cooperative import YieldBudget
 from app.services.spread_engine import _market_observed_at, _has_executable_book
 
 
@@ -59,6 +60,18 @@ def prepare_markets(markets, now):
     ts = now.timestamp()
     result = {}
     for m in markets:
+        key = market_key(m)
+        observed = _market_observed_at(m).timestamp()
+        result[key] = (m, observed, 0 <= ts - observed <= 10 and _has_executable_book(m))
+    return result
+
+
+async def prepare_markets_cooperative(markets, now, budget: YieldBudget):
+    ts = now.timestamp()
+    result = {}
+    for idx, m in enumerate(markets):
+        if idx > 0 and idx % 512 == 0:
+            await budget.maybe_yield()
         key = market_key(m)
         observed = _market_observed_at(m).timestamp()
         result[key] = (m, observed, 0 <= ts - observed <= 10 and _has_executable_book(m))
@@ -251,6 +264,195 @@ class FakeOpportunityScorer:
                     frozen.add(key)
         result = {}
         for op in opportunities:
+            reasons = []
+            if hard or frozen:
+                keys = opportunity_keys(op)
+                if keys[0] in hard or keys[1] in hard:
+                    reasons.append("median_outlier")
+                if keys[0] in frozen or keys[1] in frozen:
+                    reasons.append("frozen_leg")
+            if op.open_spread_pct >= 1:
+                ring = self.spreads.get(op.id)
+                if ring is None and len(self.spreads) < self.max_series:
+                    ring = self.spreads[op.id] = MinuteRing(60, 2)
+                if ring is not None:
+                    if not ring or ring[-1][0] != minute:
+                        ring.append((minute, op.open_spread_pct))
+                    while ring and minute - ring[0][0] >= 60:
+                        ring.popleft()
+                    if len(ring) == 60 and ring[-1][0] - ring[0][0] == 59:
+                        values = [v for _, v in ring]
+                        mean = fmean(values)
+                        if mean > 1 and pstdev(values) < mean * 0.05:
+                            reasons.append("spread_plateau")
+                else:
+                    self.dropped += 1
+            else:
+                self.spreads.pop(op.id, None)
+            if op.buy_volume_24h_usdt is None or op.sell_volume_24h_usdt is None:
+                reasons.append("volume_unknown")
+            if op.open_spread_pct > 5:
+                reasons.append("extreme_spread")
+            score = len(reasons) + ("median_outlier" in reasons)
+            result[op.id] = {"fake_score": score, "fake_reasons": reasons, "fake_flag": score >= 2}
+        return result
+
+    async def score_cooperative(
+        self,
+        markets,
+        opportunities,
+        now,
+        *,
+        budget: YieldBudget | None = None,
+        prepared=None,
+        changed=None,
+        related_assets=None,
+        history=(),
+        clear_spreads=(),
+    ):
+        eff_budget = budget if budget is not None else YieldBudget()
+        ts = now.timestamp()
+        minute = int(ts // 60)
+        new_minute = minute != self.last_prune_minute
+        if new_minute:
+            for key in [k for k, v in self.prices.items() if ts - v.seen > 900]:
+                self._remove_price(key)
+            self.spreads = {k: v for k, v in self.spreads.items() if minute - v[-1][0] < 60}
+            self.last_prune_minute = minute
+        prepared = (
+            prepared
+            if prepared is not None
+            else await prepare_markets_cooperative(markets, now, eff_budget)
+        )
+        await eff_budget.maybe_yield()
+        changed = self.changes.update(prepared) if changed is None else changed
+        for op_id in clear_spreads:
+            self.spreads.pop(op_id, None)
+        related_assets = (
+            set(related_assets)
+            if related_assets is not None
+            else {m.asset_id or m.symbol for m in markets}
+        )
+        evictable = (
+            [(s.seen, k) for k, s in self.prices.items() if s.asset not in related_assets]
+            if len(self.prices) + len(prepared) + len(history) >= self.max_markets
+            else []
+        )
+        heapq.heapify(evictable)
+
+        def observe(key, market):
+            mid = (market.bid + market.ask) / 2
+            state = self.prices.get(key)
+            if state is None:
+                if len(self.prices) >= self.max_markets:
+                    while evictable:
+                        seen, victim = heapq.heappop(evictable)
+                        candidate = self.prices.get(victim)
+                        if candidate is None or candidate.asset in related_assets:
+                            continue
+                        if candidate.seen != seen:
+                            heapq.heappush(evictable, (candidate.seen, victim))
+                            continue
+                        self._remove_price(victim)
+                        break
+                    else:
+                        self.dropped += 1
+                        return None
+                state = self.prices[key] = PriceState(mid, ts, ts, market.asset_id or market.symbol)
+                if state.asset not in related_assets:
+                    heapq.heappush(evictable, (ts, key))
+            if mid != state.mid:
+                state.changed = ts
+            state.mid, state.seen = mid, ts
+            state.asset = market.asset_id or market.symbol
+            if state.samples and state.samples[-1][0] == minute:
+                m_min, low, high = state.samples[-1]
+                if mid < low or mid > high:
+                    state.samples[-1] = (m_min, min(low, mid), max(high, mid))
+            else:
+                state.samples.append((minute, mid, mid))
+            return state
+
+        for key, (market, _, fresh) in prepare_markets(history, now).items():
+            if fresh and key not in prepared:
+                observe(key, market)
+        dirty = set(self.groups) if new_minute else set()
+        if new_minute:
+            changed = changed | {key for key, info in prepared.items() if info[2]}
+        for c_idx, key in enumerate(changed):
+            if c_idx > 0 and c_idx % 512 == 0:
+                await eff_budget.maybe_yield()
+            old_asset = self.assets.get(key)
+            info = prepared.get(key)
+            market = info[0] if info else None
+            asset = (
+                (market.asset_id or market.symbol)
+                if info and info[2] and not (market.identity_collision and not market.asset_id)
+                else None
+            )
+            if old_asset is not None and old_asset != asset:
+                self.groups[old_asset].pop(key, None)
+                self.assets.pop(key, None)
+                dirty.add(old_asset)
+                self.hard.discard(key)
+                self.frozen.discard(key)
+            if info is None or not info[2]:
+                continue
+            state = observe(key, market)
+            if state is None:
+                continue
+            asset = market.asset_id or market.symbol
+            if market.identity_collision and not market.asset_id:
+                continue
+            if key not in self.groups[asset]:
+                self.assets[key] = asset
+                self.groups[asset][key] = (market.exchange.lower(), key, state)
+            dirty.add(asset)
+        hard, frozen = self.hard, self.frozen
+        for d_idx, asset in enumerate(dirty):
+            if d_idx > 0 and d_idx % 128 == 0:
+                await eff_budget.maybe_yield()
+            members = self.groups[asset]
+            if not members:
+                del self.groups[asset]
+                continue
+            rows = members.values()
+            can_have_outlier = len(rows) >= 3 and len({ex for ex, _, _ in rows}) >= 3
+            if not can_have_outlier and not any(ts - state.changed >= 900 for _, _, state in rows):
+                hard.difference_update(members)
+                frozen.difference_update(members)
+                continue
+            asset_hard = set()
+            asset_frozen = set()
+            for exchange, key, state in rows:
+                is_frozen = ts - state.changed >= 900
+                if not can_have_outlier and not is_frozen:
+                    continue
+                other = defaultdict(list)
+                moving_other = False
+                for ex, _, peer in rows:
+                    if ex == exchange:
+                        continue
+                    other[ex].append(peer.mid)
+                    if is_frozen:
+                        samples = [x for x in peer.samples if x[0] >= minute - 14]
+                        if samples and max(x[2] for x in samples) / min(x[1] for x in samples) - 1 > 0.003:
+                            moving_other = True
+                votes = [median(v) for v in other.values()]
+                if len(votes) >= 2 and max(votes) / min(votes) - 1 < 0.005:
+                    if abs(state.mid / median(votes) - 1) > 0.03:
+                        asset_hard.add(key)
+                if ts - state.changed >= 900 and moving_other:
+                    asset_frozen.add(key)
+            # 单 asset 原子同步替换，杜绝让步点并发读取看到短暂清空的 hard/frozen
+            hard.difference_update(members)
+            hard.update(asset_hard)
+            frozen.difference_update(members)
+            frozen.update(asset_frozen)
+        result = {}
+        for o_idx, op in enumerate(opportunities):
+            if o_idx > 0 and o_idx % 512 == 0:
+                await eff_budget.maybe_yield()
             reasons = []
             if hard or frozen:
                 keys = opportunity_keys(op)

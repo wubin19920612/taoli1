@@ -23,10 +23,12 @@ import logging
 from math import isfinite
 import re
 import time
+from types import MappingProxyType
 from typing import Any
 from zoneinfo import ZoneInfo
 
 from app.models.announcement import ExchangeAnnouncement
+from app.runtime.perf_flags import perf_event_intel_index_enabled
 from app.services.symbol_aliases import KNOWN_SYMBOL_ALIASES
 
 logger = logging.getLogger(__name__)
@@ -753,6 +755,158 @@ def build_leg_compensation_comparison(
     }
 
 
+@dataclass(frozen=True)
+class ParsedIntelCorpAction:
+    """快照变更时一次性预解析的 Event-Intel 公司行动派生条目（零每路由正则开销）。"""
+    seq: int
+    asset: str
+    venue: str
+    title: str
+    detail: str
+    published_at: datetime | None
+    ex_date: datetime | None
+    ex_date_is_date_only: bool
+    amount_per_share: float | None
+    url: str
+    expires_at_ms: int | float | None
+    static_notice: DividendNotice | None
+
+    def to_notice(self, now: datetime) -> DividendNotice:
+        if self.static_notice is not None:
+            return self.static_notice
+        return DividendNotice(
+            exchange=self.venue,
+            base_symbol=self.asset,
+            title=self.title,
+            published_at=now,
+            ex_date=self.ex_date,
+            ex_date_is_date_only=self.ex_date_is_date_only,
+            amount_per_share=self.amount_per_share,
+            source="event_intel",
+            url=self.url,
+            detail=self.detail,
+        )
+
+
+@dataclass(frozen=True)
+class ParsedIntelParamEvent:
+    """快照变更时一次性预解析的 Event-Intel 资费参数异动条目。"""
+    seq: int
+    raw_item: dict[str, Any]
+    expires_at_ms: int | float | None
+    observed_ms: int | float | None
+
+
+def _base_multiplier_index_keys(asset: str) -> tuple[str, ...]:
+    m = _MULTIPLIER_RE.match(asset)
+    if m and m.group(1) != asset:
+        return (asset, m.group(1))
+    return (asset,)
+
+
+def build_frozen_intel_dividend_indexes(
+    payload: dict[str, Any],
+) -> tuple[
+    MappingProxyType[str, tuple[ParsedIntelCorpAction, ...]],
+    MappingProxyType[str, tuple[ParsedIntelParamEvent, ...]],
+]:
+    """在 active_context.json stat_key 变化时一次性构建不可变 O(1) 派息/调参索引。"""
+    corp_grouped: dict[str, list[ParsedIntelCorpAction]] = {}
+    for seq, item in enumerate(payload.get("corp_actions") or ()):
+        if not isinstance(item, dict) or not item.get("asset"):
+            continue
+        asset = _normalize_dividend_base(str(item.get("asset") or ""))
+        if not asset:
+            continue
+        venue = str(item.get("venue") or "event_intel").strip().lower() or "event_intel"
+        title = str(item.get("title") or f"{asset} 派息/公司行动").strip()
+        detail = str(item.get("detail") or "").strip()
+        ex_date, ex_date_only = _parse_ex_date_utc(
+            f"{title} {detail}",
+            fallback_iso=str(item.get("ex_date_cst") or item.get("ex_date") or ""),
+        )
+        pub_ms = item.get("published_at_ms")
+        pub_dt = (
+            datetime.fromtimestamp(float(pub_ms) / 1000.0, tz=UTC)
+            if isinstance(pub_ms, (int, float)) and not isinstance(pub_ms, bool) and pub_ms > 0
+            else None
+        )
+        amount: float | None = None
+        raw_amt = item.get("amount_per_share") or item.get("amount_text")
+        if raw_amt not in (None, ""):
+            try:
+                val = float(raw_amt)
+                if isfinite(val) and val > 0:
+                    amount = val
+            except (TypeError, ValueError):
+                pass
+        if amount is None:
+            amount = _parse_amount_per_share(f"{title} {detail}")
+        url = str(item.get("url") or "")
+        exp_raw = item.get("expires_at_ms")
+        exp_ms = exp_raw if isinstance(exp_raw, (int, float)) and exp_raw > 0 else None
+        static_notice = (
+            DividendNotice(
+                exchange=venue,
+                base_symbol=asset,
+                title=title,
+                published_at=pub_dt,
+                ex_date=ex_date,
+                ex_date_is_date_only=ex_date_only,
+                amount_per_share=amount,
+                source="event_intel",
+                url=url,
+                detail=detail,
+            )
+            if pub_dt is not None
+            else None
+        )
+        parsed_corp = ParsedIntelCorpAction(
+            seq=seq,
+            asset=asset,
+            venue=venue,
+            title=title,
+            detail=detail,
+            published_at=pub_dt,
+            ex_date=ex_date,
+            ex_date_is_date_only=ex_date_only,
+            amount_per_share=amount,
+            url=url,
+            expires_at_ms=exp_ms,
+            static_notice=static_notice,
+        )
+        for ik in _base_multiplier_index_keys(asset):
+            corp_grouped.setdefault(ik, []).append(parsed_corp)
+
+    param_grouped: dict[str, list[ParsedIntelParamEvent]] = {}
+    for seq, item in enumerate(payload.get("funding_param_events") or ()):
+        if not isinstance(item, dict) or not item.get("asset"):
+            continue
+        asset = _normalize_dividend_base(str(item.get("asset") or ""))
+        if not asset:
+            continue
+        field_name = str(item.get("field") or "").strip().lower()
+        if field_name and field_name not in _PREPRICE_PARAM_FIELDS:
+            continue
+        exp_raw = item.get("expires_at_ms")
+        exp_ms = exp_raw if isinstance(exp_raw, (int, float)) and exp_raw > 0 else None
+        obs_raw = item.get("observed_ms") or item.get("event_ts_ms")
+        obs_ms = obs_raw if isinstance(obs_raw, (int, float)) and obs_raw > 0 else None
+        parsed_param = ParsedIntelParamEvent(
+            seq=seq,
+            raw_item=item,
+            expires_at_ms=exp_ms,
+            observed_ms=obs_ms,
+        )
+        for ik in _base_multiplier_index_keys(asset):
+            param_grouped.setdefault(ik, []).append(parsed_param)
+
+    return (
+        MappingProxyType({k: tuple(v) for k, v in corp_grouped.items()}),
+        MappingProxyType({k: tuple(v) for k, v in param_grouped.items()}),
+    )
+
+
 class DividendContextIndex:
     """线程/协程安全的跨所派息硬索引与疑似派息抢跑评估器（默认 30s TTL）。"""
 
@@ -767,8 +921,10 @@ class DividendContextIndex:
         self._ttl_seconds = max(5.0, float(refresh_ttl_seconds))
         self._lock = asyncio.Lock()
         self._last_refresh_mono: float | None = None
-        self._equiv_map = _build_alias_equiv_map(extra_aliases)
+        self._last_extra_aliases: tuple[tuple[str, str], ...] = tuple(extra_aliases)
+        self._equiv_map = _build_alias_equiv_map(self._last_extra_aliases)
         self._by_symbol: dict[str, list[DividendNotice]] = {}
+        self.version: int = 0
 
     def update_aliases(self, aliases: list[Any]) -> None:
         """同步用户在设置页配置的自定义 `symbol_aliases` 等价关系。"""
@@ -778,7 +934,12 @@ class DividendContextIndex:
             dst = getattr(item, "canonical_symbol", None)
             if src and dst:
                 pairs.append((str(src), str(dst)))
-        self._equiv_map = _build_alias_equiv_map(tuple(pairs))
+        next_pairs = tuple(pairs)
+        if next_pairs == self._last_extra_aliases:
+            return
+        self._last_extra_aliases = next_pairs
+        self._equiv_map = _build_alias_equiv_map(next_pairs)
+        self.version += 1
 
     def load_announcements(
         self,
@@ -789,6 +950,7 @@ class DividendContextIndex:
         current = _as_utc(now) or datetime.now(UTC)
         self._by_symbol = build_dividend_map(announcements, now=current, equiv_map=self._equiv_map)
         self._last_refresh_mono = time.monotonic()
+        self.version += 1
         return len(self._by_symbol)
 
     async def refresh_if_stale(
@@ -827,6 +989,7 @@ class DividendContextIndex:
                     rows = await announcement_repo.list(limit=200)
                 self._by_symbol = build_dividend_map(rows, now=current, equiv_map=self._equiv_map)
                 self._last_refresh_mono = time.monotonic()
+                self.version += 1
                 return True
             except Exception as exc:  # noqa: BLE001 - 公告查询降级绝不阻断主信号引擎
                 logger.warning("DividendContextIndex refresh failed: %s", type(exc).__name__)
@@ -855,7 +1018,7 @@ class DividendContextIndex:
         now: datetime,
         post_ex_grace_hours: float | None = None,
     ) -> list[DividendNotice]:
-        if self.event_intel is None or not hasattr(self.event_intel, "get_active_corp_actions"):
+        if self.event_intel is None:
             return []
         now_ms = int(now.timestamp() * 1000)
         effective_grace_h = (
@@ -865,6 +1028,52 @@ class DividendContextIndex:
         )
         extra_grace_ms = int(max(0.0, effective_grace_h - _EX_DATE_POST_GRACE_HOURS) * 3_600_000)
         query_now_ms = now_ms - extra_grace_ms if extra_grace_ms > 0 else now_ms
+
+        if perf_event_intel_index_enabled() and hasattr(self.event_intel, "get_cached_dividend_indexes"):
+            try:
+                idx_pair = self.event_intel.get_cached_dividend_indexes()
+            except Exception:  # noqa: BLE001
+                return []
+            if idx_pair is None:
+                return []
+            corp_idx, _ = idx_pair
+            if not corp_idx:
+                return []
+            matched_entries: list[ParsedIntelCorpAction] = []
+            if len(keys) == 1:
+                only_k = next(iter(keys))
+                matched_entries = list(corp_idx.get(only_k, ()))
+            else:
+                by_seq: dict[int, ParsedIntelCorpAction] = {}
+                for k in keys:
+                    for entry in corp_idx.get(k, ()):
+                        by_seq.setdefault(entry.seq, entry)
+                if by_seq:
+                    matched_entries = [by_seq[s] for s in sorted(by_seq)]
+            if not matched_entries:
+                return []
+            out_fast: list[DividendNotice] = []
+            for entry in matched_entries:
+                exp_ms = entry.expires_at_ms
+                if exp_ms is not None and exp_ms <= query_now_ms:
+                    continue
+                notice = entry.to_notice(now)
+                if exp_ms is not None:
+                    if extra_grace_ms > 0:
+                        if notice.ex_date is not None:
+                            if not (notice.is_active(now, post_ex_grace_hours=post_ex_grace_hours) or exp_ms > now_ms):
+                                continue
+                        elif exp_ms + extra_grace_ms <= now_ms:
+                            continue
+                    elif exp_ms <= now_ms:
+                        continue
+                elif not notice.is_active(now, post_ex_grace_hours=post_ex_grace_hours):
+                    continue
+                out_fast.append(notice)
+            return out_fast
+
+        if not hasattr(self.event_intel, "get_active_corp_actions"):
+            return []
         out: list[DividendNotice] = []
         try:
             items = self.event_intel.get_active_corp_actions(now_ms=query_now_ms)
@@ -931,9 +1140,45 @@ class DividendContextIndex:
         return out
 
     def _intel_param_events(self, keys: set[str], *, now: datetime) -> list[dict[str, Any]]:
-        if self.event_intel is None or not hasattr(self.event_intel, "get_recent_funding_param_events"):
+        if self.event_intel is None:
             return []
         now_ms = int(now.timestamp() * 1000)
+
+        if perf_event_intel_index_enabled() and hasattr(self.event_intel, "get_cached_dividend_indexes"):
+            try:
+                idx_pair = self.event_intel.get_cached_dividend_indexes()
+            except Exception:  # noqa: BLE001
+                return []
+            if idx_pair is None:
+                return []
+            _, param_idx = idx_pair
+            if not param_idx:
+                return []
+            cutoff_ms = now_ms - int(max(1.0, float(_PARAM_EVENT_LOOKBACK_HOURS)) * 3_600_000)
+            entries: list[ParsedIntelParamEvent] = []
+            if len(keys) == 1:
+                only_k = next(iter(keys))
+                entries = list(param_idx.get(only_k, ()))
+            else:
+                by_seq: dict[int, ParsedIntelParamEvent] = {}
+                for k in keys:
+                    for entry in param_idx.get(k, ()):
+                        by_seq.setdefault(entry.seq, entry)
+                if by_seq:
+                    entries = [by_seq[s] for s in sorted(by_seq)]
+            if not entries:
+                return []
+            matched_fast: list[dict[str, Any]] = []
+            for entry in entries:
+                if entry.expires_at_ms is not None and entry.expires_at_ms <= now_ms:
+                    continue
+                if entry.observed_ms is not None and entry.observed_ms < cutoff_ms:
+                    continue
+                matched_fast.append(entry.raw_item)
+            return matched_fast
+
+        if not hasattr(self.event_intel, "get_recent_funding_param_events"):
+            return []
         try:
             items = self.event_intel.get_recent_funding_param_events(
                 now_ms=now_ms,
