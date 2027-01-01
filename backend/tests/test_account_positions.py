@@ -159,6 +159,33 @@ def test_position_identity_keeps_account_market_side_and_hyperliquid_dex() -> No
             dex=None,
         )
 
+    # Gate CrossEx 同时兼容 CEX 子所（dex=None）与 Hyperliquid 子所（dex="main"/"io"/"xyz"）
+    gc_cex = position(
+        account_id="gate_crossex:gc1",
+        exchange="gate_crossex",
+        raw_symbol="BINANCE_FUTURE_BTC_USDT",
+        dex=None,
+    )
+    gc_hl = position(
+        account_id="gate_crossex:gc1",
+        exchange="gate_crossex",
+        raw_symbol="HYPERLIQUID_FUTURE_IO_OAI_USDC",
+        symbol="OAIUSDT",
+        dex="io",
+    )
+    assert gc_cex.dex is None
+    assert gc_hl.dex == "io"
+    assert gc_cex.id != gc_hl.id
+
+    # 非 Hyperliquid / Gate CrossEx 交易所仍禁止携带 dex
+    with pytest.raises(ValueError, match="DEX is only valid"):
+        position(
+            account_id="gate:primary",
+            exchange="gate",
+            raw_symbol="BTC_USDT",
+            dex="io",
+        )
+
 
 @pytest.mark.asyncio
 async def test_account_position_aggregation_isolates_failures_and_marks_cached_data_stale() -> None:

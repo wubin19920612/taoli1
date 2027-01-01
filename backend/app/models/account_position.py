@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from app.models.market import MarketType
 
 PositionSide = Literal["long", "short"]
+_DEX_ALLOWED_EXCHANGES = frozenset({"hyperliquid", "gate_crossex"})
 
 
 class AccountPositionFreshness(StrEnum):
@@ -93,8 +94,8 @@ class AccountPositionIdentity(BaseModel):
             raise ValueError("position id does not match its market identity")
         if self.exchange == "hyperliquid" and self.dex is None:
             raise ValueError("Hyperliquid positions require an explicit DEX")
-        if self.dex is not None and self.exchange != "hyperliquid":
-            raise ValueError("DEX is only valid for Hyperliquid positions")
+        if self.dex is not None and self.exchange not in _DEX_ALLOWED_EXCHANGES:
+            raise ValueError("DEX is only valid for Hyperliquid or Gate CrossEx positions")
         return self
 
 

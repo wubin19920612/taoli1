@@ -1,4 +1,5 @@
 import json
+import logging
 import re
 from datetime import UTC, datetime
 from typing import Any
@@ -30,6 +31,8 @@ from app.services.account_positions import (
     AccountPositionPermissionError,
     AccountPositionProvider,
 )
+
+logger = logging.getLogger(__name__)
 
 SUPPORTED_EXCHANGES = [
     SupportedAccountExchange(
@@ -525,7 +528,13 @@ class AccountConnectionService:
                             message="凭据无持仓读取权限或已失效",
                         )
                     )
-                except Exception:  # noqa: BLE001 - keep other account scopes testable.
+                except Exception as exc:  # noqa: BLE001 - keep other account scopes testable.
+                    logger.warning(
+                        "account connection test failed exchange=%s market_type=%s failure_type=%s",
+                        connection.exchange.value,
+                        provider.market_type.value,
+                        exc.__class__.__name__,
+                    )
                     scopes.append(
                         AccountConnectionTestScope(
                             market_type=provider.market_type,

@@ -1220,7 +1220,18 @@ async def test_stale_3tick_failure_sends_p1_interruption_notice_and_crossex_prov
                         "mark_price": "61000",
                         "position_value": "6100",
                         "upnl": "-100",
-                    }
+                    },
+                    {
+                        "symbol": "HYPERLIQUID_FUTURE_IO:OAI_USDC",
+                        "exchange_type": "HYPERLIQUID",
+                        "position_qty": "2.5",
+                        "position_side": "LONG",
+                        "margin_mode": "CROSS",
+                        "entry_price": "1400",
+                        "mark_price": "1410",
+                        "position_value": "3525",
+                        "upnl": "25",
+                    },
                 ],
             )
         return httpx.Response(404)
@@ -1234,8 +1245,11 @@ async def test_stale_3tick_failure_sends_p1_interruption_notice_and_crossex_prov
             client=client,
         )
         positions = await provider.fetch_positions()
-        assert len(positions) == 1
-        assert positions[0].symbol == "BTCUSDT"
+        assert len(positions) == 2
+        by_raw = {item.raw_symbol: item for item in positions}
+        assert by_raw["BINANCE_FUTURE_BTC_USDT"].symbol == "BTCUSDT"
+        assert by_raw["BINANCE_FUTURE_BTC_USDT"].dex is None
+        assert by_raw["HYPERLIQUID_FUTURE_IO:OAI_USDC"].dex == "io"
         assert provider.last_test_summary is not None
         assert "35.0%" in provider.last_test_summary
 
