@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 import hashlib
@@ -1842,8 +1843,14 @@ async def _resolve_triage_signals_bundle(
     token_snap = _current_signals_state_token(request)
     param_key = (bool(active_only), bool(include_watch), int(limit), bool(include_shadow))
     dossier_svc = _triage_service(request)
-    cache = dossier_svc._signals_response_cache
-    inflight = dossier_svc._signals_inflight
+    cache = getattr(dossier_svc, "_signals_response_cache", None)
+    if not isinstance(cache, OrderedDict):
+        cache = OrderedDict()
+        dossier_svc._signals_response_cache = cache
+    inflight = getattr(dossier_svc, "_signals_inflight", None)
+    if not isinstance(inflight, dict):
+        inflight = {}
+        dossier_svc._signals_inflight = inflight
 
     if ttl_s > 0.0:
         hit = cache.get(param_key)

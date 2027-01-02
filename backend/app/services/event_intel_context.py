@@ -192,16 +192,17 @@ class EventIntelContextReader:
             return None
         return self.export_dir / self.filename
 
-    def _load_payload(self) -> tuple[dict[str, Any] | None, str]:
+    def _load_payload(self, *, allow_stat_throttle: bool = False) -> tuple[dict[str, Any] | None, str]:
         path = self._snapshot_path()
         if path is None:
             return None, ""
         use_index = perf_event_intel_index_enabled()
         now_mono = time.monotonic()
         if (
-            use_index
+            allow_stat_throttle
+            and use_index
             and self._cached is not None
-            and 0.0 <= (now_mono - self._last_stat_mono) < min(1.5, self.stale_seconds / 5.0)
+            and 0.0 <= (now_mono - self._last_stat_mono) < min(1.0, self.stale_seconds / 5.0)
         ):
             return self._cached.payload, ""
         try:
@@ -267,7 +268,7 @@ class EventIntelContextReader:
         """返回与当前快照 stat_key 绑定的预解析派息/调参不可变索引（供 DividendContextIndex O(1) 查表）。"""
         if not self.configured:
             return None
-        payload, _err = self._load_payload()
+        payload, _err = self._load_payload(allow_stat_throttle=True)
         if payload is None or self._cached is None:
             return None
         return self._cached.dividend_corp_by_base, self._cached.dividend_param_by_base

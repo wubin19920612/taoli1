@@ -322,8 +322,17 @@ class WebAstroCardService:
         # 有界分桶列表快照缓存（上限 16 桶、单项 <= 4 MiB，登记 cache_census.py；写路径严禁读取）
         self._list_cache: OrderedDict[tuple[Any, ...], _CachedCardsListBucket] = OrderedDict()
 
+    def _ensure_list_cache(self) -> OrderedDict[tuple[Any, ...], _CachedCardsListBucket]:
+        cache = getattr(self, "_list_cache", None)
+        if cache is None:
+            cache = OrderedDict()
+            self._list_cache = cache
+        return cache
+
     def _clear_list_cache(self) -> None:
-        self._list_cache.clear()
+        cache = getattr(self, "_list_cache", None)
+        if cache is not None:
+            cache.clear()
         bump_astro_cards_epoch()
 
     def _invalidate_switch_pref_cache(self) -> None:
@@ -551,7 +560,7 @@ class WebAstroCardService:
     ) -> WebAstroSwitchStatus:
         """更新网页/桌面端 Astro 卡片操作确认偏好（服务端持久化，跨端同步）。"""
         with astro_cards_write_guard():
-            self._list_cache.clear()
+            self._clear_list_cache()
             return await self._set_preferences_inner(
                 confirm_delete=confirm_delete,
                 confirm_toggle=confirm_toggle,
@@ -618,7 +627,7 @@ class WebAstroCardService:
     ) -> WebAstroSwitchStatus:
         """切换 Web 写运行时开关：关=L0 免确认并递增 write_generation 急停在途请求；开=需确认+审计+急推。"""
         with astro_cards_write_guard():
-            self._list_cache.clear()
+            self._clear_list_cache()
             return await self._set_runtime_switch_inner(
                 enabled,
                 source=source,
@@ -904,11 +913,11 @@ class WebAstroCardService:
         if monitor is None:
             raise HTTPException(503, "卡片门禁巡检服务尚未就绪")
         with astro_cards_write_guard():
-            self._list_cache.clear()
+            self._clear_list_cache()
             resp, limited = await monitor.refresh_now(enforce_min_interval=True)
             if limited:
                 raise HTTPException(429, "实盘只读复检过于频繁，请 5 秒后再试")
-            self._list_cache.clear()
+            self._clear_list_cache()
             return resp
 
     async def _project_single(
@@ -1628,11 +1637,12 @@ class WebAstroCardService:
             type_norm=type_norm,
             route_norm=route_norm,
         )
+        list_cache = self._ensure_list_cache()
         if not fresh and ttl_ms > 0:
             now_mono = time.monotonic()
-            hit = self._list_cache.get(cache_key)
+            hit = list_cache.get(cache_key)
             if hit is not None and (now_mono - hit.created_mono) * 1000.0 < float(ttl_ms):
-                self._list_cache.move_to_end(cache_key)
+                list_cache.move_to_end(cache_key)
                 # 保活铁律：缓存命中路径必须同步续期 BBO 白名单与（非 holding 子集时）1h/2h 切频置顶目标
                 bbo_cards = list(hit.bbo_cards_ref)
                 self._touch_live_bbo_sources(bbo_cards, replace=not hit.prune_holding_only)
@@ -1829,7 +1839,7 @@ class WebAstroCardService:
                     route_norm=route_norm,
                 )
             )
-            self._list_cache[final_key] = _CachedCardsListBucket(
+            list_cache[final_key] = _CachedCardsListBucket(
                 created_mono=time.monotonic(),
                 response=resp_model,
                 versions=dict(filtered_versions),
@@ -1839,9 +1849,9 @@ class WebAstroCardService:
                 raw_json_bytes=raw_bytes,
                 etag=etag,
             )
-            self._list_cache.move_to_end(final_key)
-            while len(self._list_cache) > LIST_CACHE_MAX_BUCKETS:
-                self._list_cache.popitem(last=False)
+            list_cache.move_to_end(final_key)
+            while len(list_cache) > LIST_CACHE_MAX_BUCKETS:
+                list_cache.popitem(last=False)
 
         return resp_model, filtered_versions, filtered_exact, raw_bytes, etag
 
@@ -2951,7 +2961,7 @@ class WebAstroCardService:
     ) -> WebAstroCardCommitResponse:
         """执行实盘卡片修改/开关/安全删卡提交（严格遵循锁、CAS、幂等、unknown 兜底与 L0 绿色通道）。"""
         with astro_cards_write_guard():
-            self._list_cache.clear()
+            self._clear_list_cache()
             return await self._commit_inner(
                 card_id,
                 req,
@@ -4773,7 +4783,7 @@ class WebAstroCardService:
     async def reconcile_op(self, op_id: str, *, session_hash: str) -> WebAstroCardReconcileResponse:
         """只读三态对账（confirmed / not_applied / diverged），仅允许未决状态，绝不向 Astro 发送写请求。"""
         with astro_cards_write_guard():
-            self._list_cache.clear()
+            self._clear_list_cache()
             return await self._reconcile_op_inner(op_id, session_hash=session_hash)
 
     async def _reconcile_op_inner(self, op_id: str, *, session_hash: str) -> WebAstroCardReconcileResponse:
