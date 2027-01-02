@@ -19,6 +19,7 @@ from app.runtime.perf_flags import perf_http_etag_enabled
 _astro_cards_epoch: int = 0
 _astro_drafts_epoch: int = 0
 _triage_signals_epoch: int = 0
+_mobile_pins_epoch: int = 0
 
 
 def current_astro_cards_epoch() -> int:
@@ -51,6 +52,25 @@ def bump_triage_signals_epoch() -> int:
     global _triage_signals_epoch
     _triage_signals_epoch += 1
     return _triage_signals_epoch
+
+
+def current_mobile_pins_epoch() -> int:
+    return _mobile_pins_epoch
+
+
+def bump_mobile_pins_epoch() -> int:
+    global _mobile_pins_epoch
+    _mobile_pins_epoch += 1
+    return _mobile_pins_epoch
+
+
+@contextmanager
+def mobile_pins_write_guard() -> Iterator[None]:
+    bump_mobile_pins_epoch()
+    try:
+        yield
+    finally:
+        bump_mobile_pins_epoch()
 
 
 @contextmanager

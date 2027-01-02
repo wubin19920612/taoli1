@@ -130,6 +130,25 @@ class _CachedCardsListBucket:
     prune_holding_only: bool
     raw_json_bytes: bytes
     etag: str
+    mobile_raw_json_bytes: bytes | None = None
+    mobile_etag: str | None = None
+
+
+def _serialize_mobile_cards_payload(
+    resp: WebAstroCardsListResponse,
+    versions: dict[str, str],
+    exact_conditions: dict[str, dict[str, float | None]],
+) -> tuple[bytes, str]:
+    """用 pydantic-core model_construct 直出手机端列表 JSON bytes 与弱 ETag，消除全量 model_dump 二次校验。"""
+    from app.models.mobile import MobileAstroCardsListResponse
+
+    mobile_resp = MobileAstroCardsListResponse.model_construct(
+        **{field_name: getattr(resp, field_name) for field_name in type(resp).model_fields},
+        params_versions=versions,
+        exact_conditions=exact_conditions,
+    )
+    raw_bytes = mobile_resp.model_dump_json().encode("utf-8")
+    return raw_bytes, compute_weak_etag(raw_bytes)
 
 
 def _accepts_kwarg(fn: object, name: str) -> bool:
@@ -1550,6 +1569,36 @@ class WebAstroCardService:
             allow_etag=not fresh,
         )
 
+    async def list_mobile_cards_http_response(
+        self,
+        *,
+        q: str | None = None,
+        exchange: str | None = None,
+        state: str | None = None,
+        pair_type: str | None = None,
+        route: str | None = None,
+        fresh: bool = False,
+        session_hash: str | None = None,
+        if_none_match: str | None = None,
+    ) -> Response:
+        _, _, _, raw_bytes, etag = await self._list_cards_bundle(
+            q=q,
+            exchange=exchange,
+            state=state,
+            pair_type=pair_type,
+            route=route,
+            fresh=fresh,
+            session_hash=session_hash,
+            need_serialized=False,
+            need_mobile_serialized=True,
+        )
+        return build_json_or_304_response(
+            raw_bytes,
+            etag=etag,
+            if_none_match=if_none_match,
+            allow_etag=not fresh,
+        )
+
     async def list_cards_with_versions(
         self,
         *,
@@ -1584,6 +1633,7 @@ class WebAstroCardService:
         fresh: bool = False,
         session_hash: str | None = None,
         need_serialized: bool = False,
+        need_mobile_serialized: bool = False,
     ) -> tuple[WebAstroCardsListResponse, dict[str, str], dict[str, dict[str, float | None]], bytes, str]:
         """同源快照投影卡片列表并支持分桶 1.5s 快照缓存 + BBO/切频同步保活 + 双 bump 防脏回填。"""
         client = self._astro_client()
@@ -1648,6 +1698,33 @@ class WebAstroCardService:
                 self._touch_live_bbo_sources(bbo_cards, replace=not hit.prune_holding_only)
                 if not hit.prune_holding_only:
                     self._pin_interval_transition_targets(bbo_cards)
+                if need_mobile_serialized:
+                    m_bytes = hit.mobile_raw_json_bytes
+                    m_etag = hit.mobile_etag
+                    if m_bytes is None or m_etag is None:
+                        m_bytes, m_etag = _serialize_mobile_cards_payload(
+                            hit.response, hit.versions, hit.exact_conditions
+                        )
+                        # 仅当桶仍在缓存且写世代未推进时原位回填，防 _clear_list_cache() 后复活旧桶。
+                        if (
+                            len(m_bytes) <= LIST_CACHE_MAX_ITEM_BYTES
+                            and list_cache.get(cache_key) is hit
+                            and current_astro_cards_epoch() == astro_epoch_snap
+                            and current_astro_drafts_epoch() == draft_epoch_snap
+                        ):
+                            list_cache[cache_key] = replace(
+                                hit,
+                                mobile_raw_json_bytes=m_bytes,
+                                mobile_etag=m_etag,
+                            )
+                            list_cache.move_to_end(cache_key)
+                    return (
+                        hit.response,
+                        dict(hit.versions),
+                        dict(hit.exact_conditions),
+                        m_bytes,
+                        m_etag,
+                    )
                 return (
                     hit.response,
                     dict(hit.versions),
@@ -1818,6 +1895,12 @@ class WebAstroCardService:
             # Rust pydantic-core 直出 JSON bytes，严禁 model_dump() + orjson.dumps() 双重分配
             raw_bytes = resp_model.model_dump_json().encode("utf-8")
             etag = compute_weak_etag(raw_bytes)
+        mobile_raw_bytes: bytes | None = None
+        mobile_etag: str | None = None
+        if need_mobile_serialized:
+            mobile_raw_bytes, mobile_etag = _serialize_mobile_cards_payload(
+                resp_model, filtered_versions, filtered_exact
+            )
         if (
             can_cache
             and len(raw_bytes) <= LIST_CACHE_MAX_ITEM_BYTES
@@ -1839,6 +1922,12 @@ class WebAstroCardService:
                     route_norm=route_norm,
                 )
             )
+            cache_mobile_bytes = (
+                mobile_raw_bytes
+                if mobile_raw_bytes is not None and len(mobile_raw_bytes) <= LIST_CACHE_MAX_ITEM_BYTES
+                else None
+            )
+            cache_mobile_etag = mobile_etag if cache_mobile_bytes is not None else None
             list_cache[final_key] = _CachedCardsListBucket(
                 created_mono=time.monotonic(),
                 response=resp_model,
@@ -1848,11 +1937,16 @@ class WebAstroCardService:
                 prune_holding_only=prune_holding_only,
                 raw_json_bytes=raw_bytes,
                 etag=etag,
+                mobile_raw_json_bytes=cache_mobile_bytes,
+                mobile_etag=cache_mobile_etag,
             )
             list_cache.move_to_end(final_key)
             while len(list_cache) > LIST_CACHE_MAX_BUCKETS:
                 list_cache.popitem(last=False)
 
+        if need_mobile_serialized:
+            assert mobile_raw_bytes is not None and mobile_etag is not None
+            return resp_model, filtered_versions, filtered_exact, mobile_raw_bytes, mobile_etag
         return resp_model, filtered_versions, filtered_exact, raw_bytes, etag
 
     async def get_card(

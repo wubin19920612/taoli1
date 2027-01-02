@@ -673,24 +673,30 @@ class MobilePinsRepository:
         return dict(rows)
 
     async def pin(self, card_id: str) -> bool:
+        from app.runtime.cache_epochs import mobile_pins_write_guard
+
         # Keep the capacity check and upsert atomic across concurrent writers.
-        async with self.db.execute(
-            """
-            INSERT INTO mobile_card_pins (card_id, pinned_at)
-            SELECT :card_id, :now
-            WHERE EXISTS (SELECT 1 FROM mobile_card_pins WHERE card_id = :card_id)
-               OR (SELECT COUNT(*) FROM mobile_card_pins) < 200
-            ON CONFLICT(card_id) DO UPDATE SET pinned_at = excluded.pinned_at
-            """,
-            {"card_id": card_id, "now": time.time()},
-        ) as cursor:
-            changed = cursor.rowcount == 1
-        await self.db.commit()
-        return changed
+        with mobile_pins_write_guard():
+            async with self.db.execute(
+                """
+                INSERT INTO mobile_card_pins (card_id, pinned_at)
+                SELECT :card_id, :now
+                WHERE EXISTS (SELECT 1 FROM mobile_card_pins WHERE card_id = :card_id)
+                   OR (SELECT COUNT(*) FROM mobile_card_pins) < 200
+                ON CONFLICT(card_id) DO UPDATE SET pinned_at = excluded.pinned_at
+                """,
+                {"card_id": card_id, "now": time.time()},
+            ) as cursor:
+                changed = cursor.rowcount == 1
+            await self.db.commit()
+            return changed
 
     async def unpin(self, card_id: str) -> None:
-        await self.db.execute("DELETE FROM mobile_card_pins WHERE card_id = ?", (card_id,))
-        await self.db.commit()
+        from app.runtime.cache_epochs import mobile_pins_write_guard
+
+        with mobile_pins_write_guard():
+            await self.db.execute("DELETE FROM mobile_card_pins WHERE card_id = ?", (card_id,))
+            await self.db.commit()
 
 
 class MobileAlertRepository:

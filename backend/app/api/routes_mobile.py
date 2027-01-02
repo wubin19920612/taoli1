@@ -65,7 +65,7 @@ from app.api.routes_pair_spread import (
     _resolved_leg,
     _supports_include_open_interest,
 )
-from app.core.security import browser_label, client_ip, require_session
+from app.core.security import browser_label, client_ip, require_dashboard_password, require_session
 from app.models.market import MarketType
 from app.models.mobile import (
     CARD_PARAM_LABELS,
@@ -100,8 +100,10 @@ from app.models.pair_spread import PairSpreadLegQuery
 from app.models.settings import FeeSettings
 from app.services.astro_thresholds import effective_ratio_scale
 from app.services.mobile_inbox import CHUNK_SIZE, INVALID_FORM, InboxError
+from app.runtime.perf_flags import perf_mobile_astro_cards_serialized_enabled
 from app.services.mobile_summary import (
     condition,
+    get_mobile_summary_cache,
     infer_hyperliquid_card_dex_from_store,
     legs_for,
     number,
@@ -819,7 +821,20 @@ async def mobile_list_astro_cards(
     route: str | None = Query(default=None, max_length=16),
 ):
     """只读手机端全量 Astro 卡片列表（同源快照附带 params_versions，复用 WebAstroCardService）。"""
-    resp, versions, exact_conditions = await _mobile_web_astro_service(request).list_cards_with_versions(
+    svc = _mobile_web_astro_service(request)
+    if perf_mobile_astro_cards_serialized_enabled() and callable(
+        getattr(svc, "list_mobile_cards_http_response", None)
+    ):
+        return await svc.list_mobile_cards_http_response(
+            q=q,
+            exchange=exchange,
+            state=state,
+            pair_type=pair_type,
+            route=route,
+            session_hash=request.state.auth_session_hash,
+            if_none_match=request.headers.get("if-none-match"),
+        )
+    resp, versions, exact_conditions = await svc.list_cards_with_versions(
         q=q,
         exchange=exchange,
         state=state,
@@ -936,9 +951,29 @@ async def mobile_session() -> Response:
     return Response(status_code=204, headers={"Cache-Control": "no-store"})
 
 
-@router.get("/summary", response_model=MobileSummary)
+async def list_astro_pairs_readonly(request: Request):
+    """仅供只读汇总热路径使用的零深拷贝接口；保持 list_astro_pairs 原返回语义不动。"""
+    client = getattr(request.app.state, "astro_client", None)
+    readonly_fn = getattr(client, "list_pairs_cached_readonly", None)
+    if callable(readonly_fn):
+        from app.services.astro_client import AstroClientError
+
+        try:
+            return await readonly_fn()
+        except AstroClientError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+    return await list_astro_pairs(request)
+
+
+@router.get("/summary", response_model=MobileSummary, dependencies=[Depends(require_dashboard_password)])
 async def mobile_summary(request: Request):
-    return await summary(request, await list_astro_pairs(request))
+    pairs = await list_astro_pairs_readonly(request)
+    cache = get_mobile_summary_cache(request.app.state)
+    return await cache.get_http_response(
+        request,
+        pairs,
+        if_none_match=request.headers.get("if-none-match"),
+    )
 
 
 @router.get("/cards/by-id/{card_id}/history", response_model=CardHistory)

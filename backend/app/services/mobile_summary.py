@@ -2,7 +2,8 @@
 
 import hashlib
 import logging
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
@@ -11,6 +12,17 @@ from math import isfinite
 from sys import int_info
 from time import monotonic
 from types import SimpleNamespace
+
+from fastapi.responses import Response
+
+from app.runtime.cache_epochs import (
+    build_json_or_304_response,
+    compute_weak_etag,
+    current_astro_cards_epoch,
+    current_astro_drafts_epoch,
+    current_mobile_pins_epoch,
+)
+from app.runtime.perf_flags import perf_mobile_summary_ttl_ms
 
 from app.api.routes_instruments import (
     _astro_pair_bases,
@@ -144,7 +156,7 @@ def parse_step_tiers(pair, field: str, *, descending: bool = False) -> list[dict
         return []
     tiers: list[dict] = []
     for item in raw:
-        if not isinstance(item, dict):
+        if not isinstance(item, Mapping):
             continue
         limit_val = number(item.get("limit"))
         if limit_val is None or limit_val < 0:
@@ -720,20 +732,20 @@ def _attach_card_time_meta_readonly(
 
     draft_created = (
         time_cache[1]
-        if isinstance(time_cache, tuple) and len(time_cache) >= 3 and isinstance(time_cache[1], dict)
+        if isinstance(time_cache, tuple) and len(time_cache) >= 3 and isinstance(time_cache[1], Mapping)
         else (
             getattr(web_svc, "_last_draft_created_ro", None)
-            if isinstance(getattr(web_svc, "_last_draft_created_ro", None), dict)
+            if isinstance(getattr(web_svc, "_last_draft_created_ro", None), Mapping)
             else {}
         )
     )
     latest_touch = (
         time_cache[2]
-        if isinstance(time_cache, tuple) and len(time_cache) >= 3 and isinstance(time_cache[2], dict)
+        if isinstance(time_cache, tuple) and len(time_cache) >= 3 and isinstance(time_cache[2], Mapping)
         else {}
     )
-    has_seen = isinstance(seen_times, dict)
-    has_touches = isinstance(mobile_touches, dict)
+    has_seen = isinstance(seen_times, Mapping)
+    has_touches = isinstance(mobile_touches, Mapping)
 
     for idx, card in enumerate(cards):
         card.upstream_order = idx
@@ -851,7 +863,7 @@ async def summary(request, pairs):
             if malformed_text or malformed_number or effective_ratio_scale(pair) is None:
                 card.metric_error = "卡片数据格式异常"
         except Exception:  # noqa: BLE001 - isolate malformed cards from the rest of the summary.
-            card = build_card(pair if isinstance(pair, dict) else {}, (), lookup, now,
+            card = build_card(pair if isinstance(pair, Mapping) else {}, (), lookup, now,
                               stale_after)
             card.metric_error = "卡片数据格式异常"
         card.pinned_at = pins.get(card.id)
@@ -874,3 +886,116 @@ async def summary(request, pairs):
         )
     )
     return MobileSummary(updated_at=now, astro_cache_age_s=age, stale=stale, cards=cards)
+
+
+SUMMARY_CACHE_MAX_BUCKETS = 2
+SUMMARY_CACHE_MAX_ITEM_BYTES = 2 * 1024 * 1024
+
+
+@dataclass(frozen=True)
+class _CachedSummaryBucket:
+    created_mono: float
+    raw_json_bytes: bytes
+    etag: str
+    holding_cards: tuple[MobileCard, ...]
+
+
+class MobileSummaryCache:
+    """GET /api/mobile/summary 有界预序列化短缓存（上限 2 桶、单项 <= 2 MiB，登记 cache_census.py）。"""
+
+    def __init__(self) -> None:
+        self._cache: OrderedDict[tuple, _CachedSummaryBucket] = OrderedDict()
+
+    def clear(self) -> None:
+        self._cache.clear()
+
+    @staticmethod
+    def _build_key(app_state, pairs) -> tuple | None:
+        # 仅对深度不可变 tuple[MappingProxyType, ...] 启用缓存，防止可变 list 漏判或外部原地修改。
+        if not isinstance(pairs, tuple):
+            return None
+        client = getattr(app_state, "astro_client", None)
+        cached_at = float(getattr(client, "_pairs_cached_at", 0.0) or 0.0)
+        store = getattr(app_state, "snapshot_store", None)
+        settings_repo = getattr(app_state, "settings_repo", None)
+        web_svc = getattr(app_state, "web_astro_card_service", None)
+        return (
+            ("ro", id(pairs), cached_at, len(pairs)),
+            int(getattr(store, "generation", 0) or 0),
+            int(getattr(store, "markets_version", 0) or 0),
+            int(getattr(settings_repo, "risk_epoch", 0) or 0),
+            int(getattr(web_svc, "_time_meta_seq", 0) or 0),
+            current_astro_cards_epoch(),
+            current_astro_drafts_epoch(),
+            current_mobile_pins_epoch(),
+        )
+
+    @staticmethod
+    def _epoch_snapshot(app_state) -> tuple[int, int, int, int, int]:
+        settings_repo = getattr(app_state, "settings_repo", None)
+        web_svc = getattr(app_state, "web_astro_card_service", None)
+        return (
+            current_astro_cards_epoch(),
+            current_astro_drafts_epoch(),
+            current_mobile_pins_epoch(),
+            int(getattr(settings_repo, "risk_epoch", 0) or 0),
+            int(getattr(web_svc, "_time_meta_seq", 0) or 0),
+        )
+
+    async def get_http_response(
+        self,
+        request,
+        pairs,
+        *,
+        if_none_match: str | None = None,
+    ) -> Response:
+        app_state = request.app.state
+        ttl_ms = perf_mobile_summary_ttl_ms()
+        cache_key = self._build_key(app_state, pairs) if ttl_ms > 0 else None
+        epoch_snap = self._epoch_snapshot(app_state) if cache_key is not None else None
+        if cache_key is not None:
+            now_mono = monotonic()
+            hit = self._cache.get(cache_key)
+            if hit is not None and (now_mono - hit.created_mono) * 1000.0 < float(ttl_ms):
+                self._cache.move_to_end(cache_key)
+                # 保活铁律：缓存命中与 304 返回前必同步续期持仓卡 BBO/WS 订阅。
+                _touch_mobile_holding_bbo_sources(app_state, list(hit.holding_cards))
+                return build_json_or_304_response(
+                    hit.raw_json_bytes,
+                    etag=hit.etag,
+                    if_none_match=if_none_match,
+                )
+
+        result = await summary(request, pairs)
+        raw_bytes = result.model_dump_json().encode("utf-8")
+        etag = compute_weak_etag(raw_bytes)
+        if (
+            cache_key is not None
+            and epoch_snap is not None
+            and len(raw_bytes) <= SUMMARY_CACHE_MAX_ITEM_BYTES
+            and self._epoch_snapshot(app_state) == epoch_snap
+        ):
+            holding_tuple = tuple(card for card in result.cards if card.holding)
+            self._cache[cache_key] = _CachedSummaryBucket(
+                created_mono=monotonic(),
+                raw_json_bytes=raw_bytes,
+                etag=etag,
+                holding_cards=holding_tuple,
+            )
+            self._cache.move_to_end(cache_key)
+            while len(self._cache) > SUMMARY_CACHE_MAX_BUCKETS:
+                self._cache.popitem(last=False)
+
+        return build_json_or_304_response(
+            raw_bytes,
+            etag=etag,
+            if_none_match=if_none_match,
+        )
+
+
+def get_mobile_summary_cache(app_state) -> MobileSummaryCache:
+    cache_obj = getattr(app_state, "mobile_summary_cache", None)
+    if cache_obj is None:
+        cache_obj = MobileSummaryCache()
+        app_state.mobile_summary_cache = cache_obj
+    return cache_obj

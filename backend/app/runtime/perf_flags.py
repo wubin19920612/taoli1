@@ -76,6 +76,14 @@ def perf_http_etag_enabled() -> bool:
     return _bool_flag("TAOLI_PERF_HTTP_ETAG", True)
 
 
+def perf_mobile_astro_cards_serialized_enabled() -> bool:
+    return _bool_flag("TAOLI_PERF_MOBILE_ASTRO_CARDS_SERIALIZED", True)
+
+
+def perf_mobile_summary_ttl_ms() -> int:
+    return _int_param("TAOLI_PERF_MOBILE_SUMMARY_TTL_MS", 1000, minimum=0, maximum=1500)
+
+
 def db_retention_enabled() -> bool:
     return _bool_flag("TAOLI_DB_RETENTION_ENABLED", True)
 

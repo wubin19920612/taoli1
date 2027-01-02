@@ -1569,6 +1569,9 @@ def create_app(
             await mobile_db.execute("PRAGMA cache_size=-1024")
         app.state.mobile_alert_repo = MobileAlertRepository(mobile_db)
         app.state.mobile_pins_repo = MobilePinsRepository(mobile_db)
+        from app.services.mobile_summary import MobileSummaryCache
+
+        app.state.mobile_summary_cache = MobileSummaryCache()
         inbox_db = await aiosqlite.connect(business_path, isolation_level=None, uri=in_memory)
         inbox_db.row_factory = aiosqlite.Row
         if not in_memory:

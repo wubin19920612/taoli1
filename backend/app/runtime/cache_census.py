@@ -316,6 +316,7 @@ SERVICE_PATHS = (
     "position_liq_monitor._spot_exit_risks",
     "mobile_index_component_cache._entries",
     "mobile_index_component_cache._negative_until",
+    "mobile_summary_cache._cache",
     "astro_trade_journal._open_rounds",
     "astro_trade_journal._last_positions",
     "astro_trade_journal._last_holding_frames",

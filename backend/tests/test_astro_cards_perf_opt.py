@@ -34,9 +34,13 @@ def test_nginx_gzip_whitelist_includes_only_astro_cards_list_endpoint():
     assert match is not None
     pattern = re.compile(match.group(1))
 
-    # 正向：允许 /api/astro/cards、/api/astro/drafts、/api/triage/{signals,snapshots}、/api/mobile/triage/{signals,snapshots}、/api/trade-status/{symbol} 列表/只读端点与既有行情端点
+    # 正向：允许 /api/astro/cards、/api/astro/drafts、/api/mobile/{astro-cards,astro-cards/journal,summary,opportunities}、/api/triage/{signals,snapshots}、/api/mobile/triage/{signals,snapshots}、/api/trade-status/{symbol} 列表/只读端点与既有行情端点
     assert pattern.fullmatch("/api/astro/cards")
     assert pattern.fullmatch("/api/astro/drafts")
+    assert pattern.fullmatch("/api/mobile/astro-cards")
+    assert pattern.fullmatch("/api/mobile/astro-cards/journal")
+    assert pattern.fullmatch("/api/mobile/summary")
+    assert pattern.fullmatch("/api/mobile/opportunities")
     assert pattern.fullmatch("/api/triage/signals")
     assert pattern.fullmatch("/api/mobile/triage/signals")
     assert pattern.fullmatch("/api/mobile/triage/drafts")
@@ -63,6 +67,25 @@ def test_nginx_gzip_whitelist_includes_only_astro_cards_list_endpoint():
         "/api/astro/drafts/",
         "/api/astro/drafts/draft-1",
         "/api/astro/drafts/clear-finished",
+        "/api/mobile/login",
+        "/api/mobile/session",
+        "/api/mobile/ops/device",
+        "/api/mobile/ops/unlock",
+        "/api/mobile/ops/lock",
+        "/api/mobile/cards/control",
+        "/api/mobile/cards/params",
+        "/api/mobile/cards/by-id/card-1/history",
+        "/api/mobile/pins",
+        "/api/mobile/pins/",
+        "/api/mobile/astro/drafts",
+        "/api/mobile/astro/drafts/preview",
+        "/api/mobile/astro/drafts/draft-1/confirm",
+        "/api/mobile/astro-cards/",
+        "/api/mobile/astro-cards/card-1",
+        "/api/mobile/astro-cards/card-1/guardian",
+        "/api/mobile/astro-cards/journal/",
+        "/api/mobile/summary/",
+        "/api/mobile/opportunities/",
         "/api/triage/mute",
         "/api/triage/mutes",
         "/api/triage/mutes/remove",
