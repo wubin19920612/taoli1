@@ -242,9 +242,30 @@ async def test_prune_mobile_alerts_prunes_60_day_event_repositories_safely(monke
         after = datetime.now(UTC)
     alert_prune.assert_awaited_once()
     cutoff = alert_prune.await_args.args[0]
-    assert before.timestamp() - 60 * 86400 - 5 <= cutoff.timestamp() <= after.timestamp() - 60 * 86400 + 5
+    assert before.timestamp() - 30 * 86400 - 5 <= cutoff.timestamp() <= after.timestamp() - 30 * 86400 + 5
     phone_prune.assert_awaited_once()
     assert "Failed to prune phone price alert event history" in caplog.text
+
+    # 显式覆盖 alert_events_retention_days=60 时仍按指定保留天数裁剪
+    alert_prune.reset_mock()
+    before_custom = datetime.now(UTC)
+    app_custom = create_app(
+        settings=Settings(
+            dashboard_auth_disabled=True,
+            database_url="sqlite:///:memory:",
+            alert_events_retention_days=60,
+        ),
+        start_background_workers=False,
+    )
+    async with app_custom.router.lifespan_context(app_custom):
+        after_custom = datetime.now(UTC)
+    alert_prune.assert_awaited_once()
+    cutoff_custom = alert_prune.await_args.args[0]
+    assert (
+        before_custom.timestamp() - 60 * 86400 - 5
+        <= cutoff_custom.timestamp()
+        <= after_custom.timestamp() - 60 * 86400 + 5
+    )
 
 
 pytestmark = pytest.mark.usefixtures("legacy_auth_sessions")
