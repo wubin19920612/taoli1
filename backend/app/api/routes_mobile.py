@@ -955,7 +955,11 @@ async def list_astro_pairs_readonly(request: Request):
     """仅供只读汇总热路径使用的零深拷贝接口；保持 list_astro_pairs 原返回语义不动。"""
     client = getattr(request.app.state, "astro_client", None)
     readonly_fn = getattr(client, "list_pairs_cached_readonly", None)
-    if callable(readonly_fn):
+    use_readonly = callable(readonly_fn) and not (
+        getattr(client, "_pairs_readonly_cache", None) is None
+        and getattr(client, "_pairs_cache", None) is not None
+    )
+    if use_readonly:
         from app.services.astro_client import AstroClientError
 
         try:
